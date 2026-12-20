@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -52,6 +53,32 @@ pub trait WindowBackend {
 enum Asker {
     Renderer { wc: u32, local_id: u32 },
     Image,
+}
+
+/// Lets a worker thread make protocol requests for images: `reserve` an id (so the answer finds
+/// its owner whenever it arrives), then `send` the request to the main process.
+#[derive(Clone)]
+pub struct ProtocolPort {
+    requests: Arc<Mutex<HashMap<u32, Asker>>>,
+    next: Arc<AtomicU32>,
+    events: UnboundedSender<UiEvent>,
+}
+
+impl ProtocolPort {
+    pub fn reserve(&self) -> u32 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.requests.lock().unwrap().insert(id, Asker::Image);
+        id
+    }
+
+    pub fn send(&self, request_id: u32, url: &str) {
+        let _ = self.events.send(UiEvent::ProtocolRequest {
+            request_id,
+            url: url.to_owned(),
+            method: "GET".into(),
+            headers: Vec::new(),
+        });
+    }
 }
 
 /// A protocol answer for an image request (`next_protocol_request`).
@@ -150,8 +177,8 @@ pub struct HostCore {
     channels: Arc<Mutex<Vec<String>>>,
     windows: HashMap<u32, Window>,
     contents: HashMap<u32, Contents>,
-    next_request: u32,
-    requests: HashMap<u32, Asker>,
+    next_request: Arc<AtomicU32>,
+    requests: Arc<Mutex<HashMap<u32, Asker>>>,
     image_responses: Vec<ImageResponse>,
     /// The app's own URL schemes (`RegisterSchemes`), which the main process answers.
     schemes: Vec<String>,
@@ -192,8 +219,8 @@ impl HostCore {
             channels,
             windows: HashMap::new(),
             contents: HashMap::new(),
-            next_request: 1,
-            requests: HashMap::new(),
+            next_request: Arc::new(AtomicU32::new(1)),
+            requests: Arc::default(),
             image_responses: Vec::new(),
             schemes: Vec::new(),
             image_loaders: Vec::new(),
@@ -304,10 +331,19 @@ impl HostCore {
         std::mem::take(&mut self.image_responses)
     }
 
+    /// A handle image workers use to ask the main process for the body of an app-scheme image
+    /// when they start the job (not when it is queued).
+    pub fn protocol_port(&self) -> ProtocolPort {
+        ProtocolPort {
+            requests: Arc::clone(&self.requests),
+            next: Arc::clone(&self.next_request),
+            events: self.events.clone(),
+        }
+    }
+
     fn new_request(&mut self, asker: Asker) -> u32 {
-        let id = self.next_request;
-        self.next_request += 1;
-        self.requests.insert(id, asker);
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        self.requests.lock().unwrap().insert(id, asker);
         id
     }
 
@@ -430,7 +466,8 @@ impl HostCore {
                 headers,
                 body,
             } => {
-                match self.requests.remove(&request_id) {
+                let asker = self.requests.lock().unwrap().remove(&request_id);
+                match asker {
                     Some(Asker::Renderer { wc, local_id }) => {
                         if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
                             page.send(RendererInput::Protocol {

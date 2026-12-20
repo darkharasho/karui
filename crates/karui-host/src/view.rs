@@ -178,47 +178,67 @@ impl WindowView {
     /// End of a frame's images: releases what nothing shows, starts the fetches the frame asked
     /// for (the core is free again here) and sends the `load` and `error` events.
     fn finish_images(&mut self, frame: FrameImages, window: &mut Window, cx: &mut Context<Self>) {
-        let FrameImages { seen_images, seen_svgs, wanted, events } = frame;
+        let FrameImages { seen_images, seen_svgs, mut wanted, events } = frame;
         self.images.prune(&seen_images, &seen_svgs, window);
         if !wanted.is_empty() {
-            if self.images.loader.is_none() {
-                let (done, finished) = async_channel::unbounded();
-                self.images.loader = Some(Arc::new(crate::images::ImageLoader::new(self.images.schemes.clone(), done)));
-                if self.images.polled {
-                    self.images.finished = Some(finished);
-                } else {
-                    self.images.pump = Some(cx.spawn(async move |this, cx| {
-                        while let Ok(done) = finished.recv().await {
-                            let alive = this.update(cx, |this, cx| {
-                                this.images.apply(done);
-                                cx.notify();
-                            });
-                            if alive.is_err() {
-                                break;
-                            }
-                        }
-                    }));
+            if self.images.loader.is_none() && !self.start_image_loader(cx) {
+                // The core was busy: forget the requests and try again next frame.
+                for (key, _) in &wanted {
+                    self.images.unrequest(key);
                 }
+                wanted.clear();
+                let view_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(view_id));
             }
-            let loader = self.images.loader.clone().expect("the loader exists");
-            if !self.images.attached
-                && let Ok(mut core) = self.core.try_borrow_mut()
-            {
-                core.attach_image_loader(&loader);
-                self.images.attached = true;
-            }
-            for (key, cover) in wanted {
-                let id = if loader.is_protocol_url(&key.url) {
-                    self.core.try_borrow_mut().ok().map(|mut core| core.next_protocol_request(key.url.clone()))
-                } else {
-                    None
-                };
-                loader.request_fit(key, id, cover);
+            if let Some(loader) = self.images.loader.clone() {
+                // The nearest is requested last, so a worker takes it first.
+                wanted.sort_by(|a, b| b.1.total_cmp(&a.1));
+                loader.set_wanted(self.images.wanted_keys());
+                for (key, _) in wanted {
+                    loader.request(key, None);
+                }
             }
         }
         for json in events {
             (self.sink)(json);
         }
+    }
+
+    /// Creates the window's image loader and connects it to the host core. False when the core
+    /// is borrowed right now.
+    fn start_image_loader(&mut self, cx: &mut Context<Self>) -> bool {
+        let Ok(mut core) = self.core.try_borrow_mut() else { return false };
+        let (done, finished) = async_channel::unbounded();
+        let loader = Arc::new(crate::images::ImageLoader::with_port(
+            self.images.schemes.clone(),
+            done,
+            Some(core.protocol_port()),
+        ));
+        core.attach_image_loader(&loader);
+        drop(core);
+        self.images.loader = Some(loader);
+        if self.images.polled {
+            self.images.finished = Some(finished);
+        } else {
+            self.images.pump = Some(cx.spawn(async move |this, cx| {
+                while let Ok(done) = finished.recv().await {
+                    let alive = this.update(cx, |this, cx| {
+                        this.images.apply(done);
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        true
+    }
+
+    /// Tests: pretends the image workers reported `done`.
+    #[doc(hidden)]
+    pub fn feed_image_done(&mut self, done: crate::images::ImageDone) {
+        self.images.apply(done);
     }
 
     /// Tells the host core what the window looks like now.

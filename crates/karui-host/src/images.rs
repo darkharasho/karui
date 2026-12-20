@@ -15,23 +15,24 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Hsla, Image, ImageFormat, ImageSource, ObjectFit, Pixels, RenderImage,
+    AnyElement, Bounds, Hsla, ImageSource, ObjectFit, Pixels, RenderImage,
     Size, Window, point, px,
 };
 use image::imageops::FilterType;
 use karui_tree::{Decl, NodeKind, Props};
 
+use crate::commands::ProtocolPort;
 use crate::events;
 use crate::style_map::{base_refinement, color};
-use crate::svg::{svg_fingerprint, svg_markup};
+use crate::svg::{svg_fingerprint, svg_markup, svg_markup_sized};
 use crate::view::Builder;
 
 /// Largest response body fetched (25 MB, as in sai-rs's `http.rs`).
@@ -44,6 +45,8 @@ pub const LAZY_MARGIN: f32 = 300.0;
 pub const KEEP_MARGIN: f32 = 600.0;
 /// The size an image without a CSS size is decoded to (it fits in a square of this many pixels).
 const INTRINSIC_PX: u32 = 256;
+/// A coloured SVG is rasterised at most this many pixels on a side.
+const SVG_MAX_PX: u32 = 512;
 
 /// What to decode: a URL at a size (the laid-out size x scale factor, rounded up to a multiple of
 /// 32 so small layout changes do not re-decode).
@@ -52,12 +55,16 @@ pub struct ImageKey {
     pub url: String,
     pub width_px: u32,
     pub height_px: u32,
+    /// `object-fit: cover` (fill the size and crop) rather than contain (fit inside it).
+    pub cover: bool,
 }
 
 #[derive(Debug)]
 pub enum ImageDone {
     Ready(ImageKey, Arc<RenderImage>),
     Failed(ImageKey, String),
+    /// No node wanted it by the time a worker got to it. Not a failure.
+    Cancelled(ImageKey),
 }
 
 /// `v` pixels, rounded up to a multiple of 32 (at least 32).
@@ -102,22 +109,49 @@ type Answers = Arc<Mutex<HashMap<u32, mpsc::Sender<(u16, Vec<u8>)>>>>;
 enum Source {
     Http,
     Data,
-    /// Waiting for the main process's answer to this request id.
+    /// Waiting for the main process's answer to this request id (made by the caller).
     Protocol(mpsc::Receiver<(u16, Vec<u8>)>, u32),
+    /// The worker asks the main process when it starts the job.
+    LazyProtocol,
 }
 
 struct Job {
     key: ImageKey,
-    cover: bool,
     source: Source,
 }
 
-/// Fetches and decodes images on two worker threads.
+/// Why a job produced no image.
+enum Stop {
+    /// No node wants the key any more: nothing was (or no more was) fetched.
+    Cancelled,
+    Failed(anyhow::Error),
+}
+
+/// What the workers and the loader share.
+struct Shared {
+    /// Newest last; workers take the newest (what the user is looking at now).
+    jobs: Mutex<Vec<Job>>,
+    ready: Condvar,
+    closed: AtomicBool,
+    /// The keys some node still wants (`None` until the view says): a job for any other key is
+    /// dropped before it fetches and again before it decodes.
+    wanted: Mutex<Option<HashSet<ImageKey>>>,
+    answers: Answers,
+    port: Option<ProtocolPort>,
+}
+
+impl Shared {
+    fn is_wanted(&self, key: &ImageKey) -> bool {
+        self.wanted.lock().unwrap().as_ref().is_none_or(|w| w.contains(key))
+    }
+}
+
+/// Fetches and decodes images on two worker threads, newest request first. A request for a key no
+/// node wants any more ([`ImageLoader::set_wanted`]) is cancelled instead of fetched.
 pub struct ImageLoader {
-    jobs: async_channel::Sender<Job>,
+    shared: Arc<Shared>,
     done: async_channel::Sender<ImageDone>,
     schemes: Vec<String>,
-    answers: Answers,
     requested: AtomicUsize,
 }
 
@@ -125,13 +159,33 @@ fn scheme_of(url: &str) -> &str {
     url.split_once(':').map_or("", |(scheme, _)| scheme)
 }
 
+impl Drop for ImageLoader {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Relaxed);
+        self.shared.ready.notify_all();
+    }
+}
+
 impl ImageLoader {
-    /// `schemes` are the app's own (registered) schemes; finished images go to `done`.
+    /// `schemes` are the app's own (registered) schemes; finished images go to `done`. A request
+    /// for such a scheme needs a protocol id from the caller (see `request`).
     pub fn new(schemes: Vec<String>, done: async_channel::Sender<ImageDone>) -> ImageLoader {
-        let (jobs, queue) = async_channel::unbounded::<Job>();
-        let answers: Answers = Arc::default();
+        ImageLoader::with_port(schemes, done, None)
+    }
+
+    /// Like [`ImageLoader::new`]; with a `port`, requests for a registered scheme need no id: the
+    /// worker asks the main process when it starts the job.
+    pub fn with_port(schemes: Vec<String>, done: async_channel::Sender<ImageDone>, port: Option<ProtocolPort>) -> ImageLoader {
+        let shared = Arc::new(Shared {
+            jobs: Mutex::new(Vec::new()),
+            ready: Condvar::new(),
+            closed: AtomicBool::new(false),
+            wanted: Mutex::new(None),
+            answers: Arc::default(),
+            port,
+        });
         for n in 0..2 {
-            let (queue, done, answers) = (queue.clone(), done.clone(), Arc::clone(&answers));
+            let (shared, done) = (Arc::clone(&shared), done.clone());
             std::thread::Builder::new()
                 .name(format!("karui-image-{n}"))
                 .spawn(move || {
@@ -140,77 +194,86 @@ impl ImageLoader {
                         .timeout(Duration::from_secs(30))
                         .user_agent("karui")
                         .build();
-                    while let Ok(job) = queue.recv_blocking() {
-                        let Job { key, cover, source } = job;
-                        let result = run(&agent, &key, cover, source, &answers);
-                        let message = match result {
+                    loop {
+                        let job = {
+                            let mut jobs = shared.jobs.lock().unwrap();
+                            loop {
+                                if shared.closed.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if let Some(job) = jobs.pop() {
+                                    break job;
+                                }
+                                jobs = shared.ready.wait(jobs).unwrap();
+                            }
+                        };
+                        let Job { key, source } = job;
+                        let message = match run(&agent, &key, source, &shared) {
                             Ok(image) => ImageDone::Ready(key, Arc::new(image)),
-                            Err(err) => ImageDone::Failed(key, format!("{err:#}")),
+                            Err(Stop::Cancelled) => ImageDone::Cancelled(key),
+                            Err(Stop::Failed(err)) => ImageDone::Failed(key, format!("{err:#}")),
                         };
                         if done.send_blocking(message).is_err() {
-                            break;
+                            return;
                         }
                     }
                 })
                 .expect("spawning an image worker");
         }
-        ImageLoader {
-            jobs,
-            done,
-            schemes,
-            answers,
-            requested: AtomicUsize::new(0),
-        }
+        ImageLoader { shared, done, schemes, requested: AtomicUsize::new(0) }
     }
 
-    /// Whether `url` is one of the app's own schemes, which the main process answers (the caller
-    /// gets a protocol id from `HostCore::next_protocol_request` first).
+    /// Whether `url` is one of the app's own schemes, which the main process answers.
     pub fn is_protocol_url(&self, url: &str) -> bool {
         let scheme = scheme_of(url);
         self.schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme))
     }
 
-    /// Fetches and decodes `key` to fill its size (`cover`). `protocol_id` is the id of the
-    /// protocol request for a registered scheme. Exactly one `ImageDone` follows.
-    pub fn request(&self, key: ImageKey, protocol_id: Option<u32>) {
-        self.request_fit(key, protocol_id, true);
+    /// Tells the loader which keys some node still wants. Jobs for others are cancelled.
+    pub fn set_wanted(&self, keys: HashSet<ImageKey>) {
+        *self.shared.wanted.lock().unwrap() = Some(keys);
     }
 
-    /// [`ImageLoader::request`] with the fit: `cover` fills the size, otherwise the image fits in it.
-    pub fn request_fit(&self, key: ImageKey, protocol_id: Option<u32>, cover: bool) {
+    /// Fetches and decodes `key` (`key.cover`: fill the size, else fit in it). `protocol_id` is
+    /// the id of the protocol request for a registered scheme (`HostCore::next_protocol_request`);
+    /// without one, a loader with a port asks the main process itself, when the job starts.
+    /// Exactly one `ImageDone` follows.
+    pub fn request(&self, key: ImageKey, protocol_id: Option<u32>) {
         self.requested.fetch_add(1, Ordering::Relaxed);
         let source = if key.url.starts_with("data:") {
             Source::Data
         } else if self.is_protocol_url(&key.url) {
-            let Some(id) = protocol_id else {
-                return self.fail(key, "a registered scheme needs a protocol request id");
-            };
-            let (tx, rx) = mpsc::channel();
-            self.answers.lock().unwrap().insert(id, tx);
-            Source::Protocol(rx, id)
+            match protocol_id {
+                Some(id) => {
+                    let (tx, rx) = mpsc::channel();
+                    self.shared.answers.lock().unwrap().insert(id, tx);
+                    Source::Protocol(rx, id)
+                }
+                None if self.shared.port.is_some() => Source::LazyProtocol,
+                None => return self.fail(key, "a registered scheme needs a protocol request id"),
+            }
         } else if key.url.starts_with("https://") || key.url.starts_with("http://") {
             Source::Http
         } else {
             let message = format!("unsupported image URL scheme {:?}", scheme_of(&key.url));
             return self.fail(key, &message);
         };
-        let _ = self.jobs.try_send(Job { key, cover, source });
+        self.shared.jobs.lock().unwrap().push(Job { key, source });
+        self.shared.ready.notify_one();
     }
 
     fn fail(&self, key: ImageKey, message: &str) {
-        let _ = self
-            .done
-            .try_send(ImageDone::Failed(key, message.to_owned()));
+        let _ = self.done.try_send(ImageDone::Failed(key, message.to_owned()));
     }
 
     /// Whether `request_id` is a protocol request this loader is waiting on.
     pub fn owns_request(&self, request_id: u32) -> bool {
-        self.answers.lock().unwrap().contains_key(&request_id)
+        self.shared.answers.lock().unwrap().contains_key(&request_id)
     }
 
     /// The main process's answer to a protocol request (`HostCore` calls this).
     pub fn answer_protocol(&self, request_id: u32, status: u16, body: Vec<u8>) {
-        if let Some(tx) = self.answers.lock().unwrap().remove(&request_id) {
+        if let Some(tx) = self.shared.answers.lock().unwrap().remove(&request_id) {
             let _ = tx.send((status, body));
         }
     }
@@ -221,28 +284,37 @@ impl ImageLoader {
     }
 }
 
-fn run(
-    agent: &ureq::Agent,
-    key: &ImageKey,
-    cover: bool,
-    source: Source,
-    answers: &Answers,
-) -> anyhow::Result<RenderImage> {
+fn run(agent: &ureq::Agent, key: &ImageKey, source: Source, shared: &Shared) -> Result<RenderImage, Stop> {
+    if !shared.is_wanted(key) {
+        return Err(Stop::Cancelled);
+    }
     let bytes = match source {
-        Source::Http => fetch_http(agent, &key.url)?,
-        Source::Data => data_url_bytes(&key.url)?,
-        Source::Protocol(rx, id) => {
-            let answer = rx.recv_timeout(PROTOCOL_TIMEOUT);
-            answers.lock().unwrap().remove(&id);
-            let (status, body) =
-                answer.map_err(|_| anyhow::anyhow!("no answer to the protocol request"))?;
-            if !(200..300).contains(&status) {
-                bail!("the protocol handler answered {status}");
-            }
-            body
+        Source::Http => fetch_http(agent, &key.url).map_err(Stop::Failed)?,
+        Source::Data => data_url_bytes(&key.url).map_err(Stop::Failed)?,
+        Source::Protocol(rx, id) => wait_for_answer(shared, rx, id)?,
+        Source::LazyProtocol => {
+            let port = shared.port.as_ref().expect("a lazy protocol job needs a port");
+            let (tx, rx) = mpsc::channel();
+            let id = port.reserve();
+            shared.answers.lock().unwrap().insert(id, tx);
+            port.send(id, &key.url);
+            wait_for_answer(shared, rx, id)?
         }
     };
-    decode_to_render_image(&bytes, (key.width_px, key.height_px), cover)
+    if !shared.is_wanted(key) {
+        return Err(Stop::Cancelled);
+    }
+    decode_to_render_image(&bytes, (key.width_px, key.height_px), key.cover).map_err(Stop::Failed)
+}
+
+fn wait_for_answer(shared: &Shared, rx: mpsc::Receiver<(u16, Vec<u8>)>, id: u32) -> Result<Vec<u8>, Stop> {
+    let answer = rx.recv_timeout(PROTOCOL_TIMEOUT);
+    shared.answers.lock().unwrap().remove(&id);
+    let (status, body) = answer.map_err(|_| Stop::Failed(anyhow::anyhow!("no answer to the protocol request")))?;
+    if !(200..300).contains(&status) {
+        return Err(Stop::Failed(anyhow::anyhow!("the protocol handler answered {status}")));
+    }
+    Ok(body)
 }
 
 fn fetch_http(agent: &ureq::Agent, url: &str) -> anyhow::Result<Vec<u8>> {
@@ -320,14 +392,43 @@ fn zone_of(bounds: Option<Bounds<Pixels>>, viewport: Size<Pixels>, lazy: bool) -
     }
 }
 
-/// The decode size for `bounds` (an image without a CSS size gets a fixed one; with a CSS size
-/// that has not been laid out yet there is none).
-fn target_of(bounds: Option<Bounds<Pixels>>, scale: f32, intrinsic: bool) -> Option<(u32, u32)> {
+/// How far (px) `bounds` is from the viewport; 0 when it is inside. Nearer loads first.
+fn distance(bounds: Option<Bounds<Pixels>>, viewport: Size<Pixels>) -> f32 {
+    let Some(b) = bounds else { return f32::MAX / 4.0 };
+    let (top, bottom) = (f32::from(b.origin.y), f32::from(b.bottom()));
+    let (left, right) = (f32::from(b.origin.x), f32::from(b.right()));
+    let dy = (top - f32::from(viewport.height)).max(-bottom).max(0.0);
+    let dx = (left - f32::from(viewport.width)).max(-right).max(0.0);
+    dx + dy
+}
+
+/// How a node's decode size follows its layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sizing {
+    /// A CSS-sized image: the laid-out size x scale, rounded up to 32.
+    Layout,
+    /// No CSS size: a fixed decode that does not follow the layout (which follows it).
+    Fixed,
+    /// A coloured SVG: the exact laid-out size x scale, at most [`SVG_MAX_PX`].
+    Exact,
+}
+
+/// The decode size for `bounds`, or `None` while a laid-out size is needed and not known yet.
+fn target_of(bounds: Option<Bounds<Pixels>>, scale: f32, sizing: Sizing) -> Option<(u32, u32)> {
+    if sizing == Sizing::Fixed {
+        return Some((INTRINSIC_PX, INTRINSIC_PX));
+    }
     let size = bounds?.size;
     if f32::from(size.width) <= 0.0 || f32::from(size.height) <= 0.0 {
-        return intrinsic.then_some((INTRINSIC_PX, INTRINSIC_PX));
+        return None;
     }
-    Some(target_size(size, scale))
+    Some(match sizing {
+        Sizing::Exact => {
+            let exact = |v: f32| ((v * scale - 0.01).ceil().max(1.0) as u32).min(SVG_MAX_PX);
+            (exact(f32::from(size.width)), exact(f32::from(size.height)))
+        }
+        _ => target_size(size, scale),
+    })
 }
 
 /// What the view's bounds recorder compares a frame's bounds with: when the zone or the decode
@@ -335,20 +436,14 @@ fn target_of(bounds: Option<Bounds<Pixels>>, scale: f32, intrinsic: bool) -> Opt
 #[derive(Clone, Copy)]
 pub(crate) struct Watch {
     lazy: bool,
-    intrinsic: bool,
+    sizing: Sizing,
     zone: Zone,
     target: Option<(u32, u32)>,
 }
 
 impl Watch {
-    pub(crate) fn changed(
-        &self,
-        bounds: Bounds<Pixels>,
-        viewport: Size<Pixels>,
-        scale: f32,
-    ) -> bool {
-        zone_of(Some(bounds), viewport, self.lazy) != self.zone
-            || target_of(Some(bounds), scale, self.intrinsic) != self.target
+    pub(crate) fn changed(&self, bounds: Bounds<Pixels>, viewport: Size<Pixels>, scale: f32) -> bool {
+        zone_of(Some(bounds), viewport, self.lazy) != self.zone || target_of(Some(bounds), scale, self.sizing) != self.target
     }
 }
 
@@ -367,9 +462,10 @@ struct NodeImage {
 
 struct SvgEntry {
     fingerprint: u64,
+    monochrome: bool,
     markup: Vec<u8>,
-    /// For a coloured SVG: GPUI rasterises it as an image.
-    image: Option<Arc<Image>>,
+    /// A coloured SVG's raster in the cache.
+    key: Option<ImageKey>,
 }
 
 /// Where an image node is in its life, for tests and tools.
@@ -382,11 +478,13 @@ pub enum ImageStatus {
     Failed,
 }
 
+/// A URL that decoded once and failed on a later fetch is tried again after this long.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
+
 /// A window's images: the cache, the loader and what each node is showing.
 #[derive(Default)]
 pub(crate) struct ImageState {
     pub(crate) loader: Option<Arc<ImageLoader>>,
-    pub(crate) attached: bool,
     pub(crate) schemes: Vec<String>,
     pub(crate) pump: Option<gpui::Task<()>>,
     /// Tests: the view drains finished images when it renders instead of being woken by the
@@ -395,8 +493,10 @@ pub(crate) struct ImageState {
     pub(crate) finished: Option<async_channel::Receiver<ImageDone>>,
     cache: HashMap<ImageKey, Arc<RenderImage>>,
     inflight: HashSet<ImageKey>,
-    /// URLs that failed, with why. A URL is never fetched again.
-    failed: HashMap<String, String>,
+    /// URLs that failed, with why and when.
+    failed: HashMap<String, (String, Instant)>,
+    /// URLs that decoded at least once: a later failure never takes their picture away.
+    loaded_urls: HashSet<String>,
     nodes: HashMap<u64, NodeImage>,
     pub(crate) watch: SharedWatch,
     svgs: HashMap<u64, SvgEntry>,
@@ -407,16 +507,34 @@ impl ImageState {
         match done {
             ImageDone::Ready(key, image) => {
                 self.inflight.remove(&key);
+                self.failed.remove(&key.url);
+                self.loaded_urls.insert(key.url.clone());
                 self.cache.insert(key, image);
             }
             ImageDone::Failed(key, why) => {
                 self.inflight.remove(&key);
-                eprintln!(
-                    "karui: image {}: {why}",
-                    key.url.chars().take(120).collect::<String>()
-                );
-                self.failed.insert(key.url, why);
+                if !self.loaded_urls.contains(&key.url) {
+                    eprintln!("karui: image {}: {why}", key.url.chars().take(120).collect::<String>());
+                }
+                self.failed.insert(key.url, (why, Instant::now()));
             }
+            ImageDone::Cancelled(key) => {
+                self.inflight.remove(&key);
+            }
+        }
+    }
+
+    /// A request that could not be started (the frame retries it).
+    pub(crate) fn unrequest(&mut self, key: &ImageKey) {
+        self.inflight.remove(key);
+    }
+
+    /// Whether `url` is not to be fetched now: it failed, and it never decoded (never retried) or
+    /// it did and failed again just now.
+    fn blocked(&self, url: &str) -> bool {
+        match self.failed.get(url) {
+            None => false,
+            Some((_, at)) => !self.loaded_urls.contains(url) || at.elapsed() < RETRY_AFTER,
         }
     }
 
@@ -428,17 +546,11 @@ impl ImageState {
     }
 
     pub(crate) fn status(&self, id: u64) -> ImageStatus {
-        let Some(node) = self.nodes.get(&id) else {
-            return ImageStatus::Idle;
-        };
-        if self.failed.contains_key(&node.src) {
-            ImageStatus::Failed
-        } else if node
-            .shown
-            .as_ref()
-            .is_some_and(|k| self.cache.contains_key(k))
-        {
+        let Some(node) = self.nodes.get(&id) else { return ImageStatus::Idle };
+        if node.shown.as_ref().is_some_and(|k| self.cache.contains_key(k)) {
             ImageStatus::Ready
+        } else if self.blocked(&node.src) {
+            ImageStatus::Failed
         } else if node.key.is_some() {
             ImageStatus::Loading
         } else {
@@ -446,30 +558,27 @@ impl ImageState {
         }
     }
 
+    /// The keys nodes want decoded.
+    pub(crate) fn wanted_keys(&self) -> HashSet<ImageKey> {
+        self.nodes.values().filter_map(|n| n.key.clone()).collect()
+    }
+
     /// Forgets nodes that are gone and releases decoded images nothing shows or wants.
-    pub(crate) fn prune(
-        &mut self,
-        seen_images: &HashSet<u64>,
-        seen_svgs: &HashSet<u64>,
-        window: &mut Window,
-    ) {
+    pub(crate) fn prune(&mut self, seen_images: &HashSet<u64>, seen_svgs: &HashSet<u64>, window: &mut Window) {
         self.nodes.retain(|id, _| seen_images.contains(id));
-        self.watch
-            .borrow_mut()
-            .retain(|id, _| seen_images.contains(id));
+        self.watch.borrow_mut().retain(|id, _| seen_images.contains(id) || seen_svgs.contains(id));
         self.svgs.retain(|id, _| seen_svgs.contains(id));
+        if let Some(loader) = &self.loader {
+            loader.set_wanted(self.wanted_keys());
+        }
         let used: HashSet<&ImageKey> = self
             .nodes
             .values()
             .flat_map(|n| [n.key.as_ref(), n.shown.as_ref()])
+            .chain(self.svgs.values().map(|e| e.key.as_ref()))
             .flatten()
             .collect();
-        let stale: Vec<ImageKey> = self
-            .cache
-            .keys()
-            .filter(|k| !used.contains(k))
-            .cloned()
-            .collect();
+        let stale: Vec<ImageKey> = self.cache.keys().filter(|k| !used.contains(k)).cloned().collect();
         for key in stale {
             if let Some(image) = self.cache.remove(&key) {
                 let _ = window.drop_image(image);
@@ -479,11 +588,7 @@ impl ImageState {
 
     /// How many decoded images are held, and their pixel bytes.
     pub(crate) fn cached(&self) -> (usize, usize) {
-        let bytes = self
-            .cache
-            .values()
-            .map(|i| i.as_bytes(0).map_or(0, <[u8]>::len))
-            .sum();
+        let bytes = self.cache.values().map(|i| i.as_bytes(0).map_or(0, <[u8]>::len)).sum();
         (self.cache.len(), bytes)
     }
 }
@@ -493,8 +598,8 @@ impl ImageState {
 pub(crate) struct FrameImages {
     pub(crate) seen_images: HashSet<u64>,
     pub(crate) seen_svgs: HashSet<u64>,
-    /// Decodes to start, with their fit (cover).
-    pub(crate) wanted: Vec<(ImageKey, bool)>,
+    /// Decodes to start, with how far (px) their node is from the viewport.
+    pub(crate) wanted: Vec<(ImageKey, f32)>,
     /// `load` and `error` events (JSON) to send once the host core is free.
     pub(crate) events: Vec<String>,
 }
@@ -502,22 +607,18 @@ pub(crate) struct FrameImages {
 impl Builder<'_, '_> {
     /// The picture inside an `<img>` node's box, or `None` while there is nothing to draw (not
     /// loaded yet, out of range, or failed: the box alone, with the node's own style).
-    pub(crate) fn image_child(
-        &mut self,
-        id: u64,
-        props: &Props,
-        decl: &Decl,
-    ) -> Option<AnyElement> {
+    pub(crate) fn image_child(&mut self, id: u64, props: &Props, decl: &Decl) -> Option<AnyElement> {
         let src = props.src.as_deref().filter(|s| !s.is_empty())?;
         self.frame_images.seen_images.insert(id);
         let viewport = self.window.viewport_size();
         let scale = self.window.scale_factor();
         let bounds = self.last_bounds.borrow().get(&id).copied();
-        let intrinsic =
-            decl.width.is_none() && decl.height.is_none() && decl.aspect_ratio.is_none();
+        let intrinsic = decl.width.is_none() && decl.height.is_none() && decl.aspect_ratio.is_none();
+        let sizing = if intrinsic { Sizing::Fixed } else { Sizing::Layout };
         let cover = decl.object_fit_cover == Some(true);
         let zone = zone_of(bounds, viewport, props.lazy);
-        let target = target_of(bounds, scale, intrinsic);
+        let target = target_of(bounds, scale, sizing);
+        let dist = distance(bounds, viewport);
         // The parent's rounded corners stand in for an overflow clip (GPUI clips to rectangles).
         let own = base_refinement(decl, &self.ctx).corner_radii;
         let radii = match own.top_left {
@@ -526,53 +627,39 @@ impl Builder<'_, '_> {
         };
 
         let state = &mut *self.images;
+        let blocked = state.blocked(src);
         let node = state.nodes.entry(id).or_default();
         if node.src != src {
-            *node = NodeImage {
-                src: src.to_owned(),
-                ..Default::default()
-            };
+            *node = NodeImage { src: src.to_owned(), ..Default::default() };
         }
-        state.watch.borrow_mut().insert(
-            id,
-            Watch {
-                lazy: props.lazy,
-                intrinsic,
-                zone,
-                target,
-            },
-        );
+        state.watch.borrow_mut().insert(id, Watch { lazy: props.lazy, sizing, zone, target });
         match (zone, target) {
             (Zone::Far, _) => {
                 node.key = None;
                 node.shown = None;
             }
             (Zone::Near, Some((width_px, height_px))) => {
-                let key = ImageKey {
-                    url: src.to_owned(),
-                    width_px,
-                    height_px,
-                };
+                let key = ImageKey { url: src.to_owned(), width_px, height_px, cover };
                 if node.key.as_ref() != Some(&key) {
                     node.key = Some(key);
                 }
             }
             _ => {}
         }
-        if state.failed.contains_key(src) {
+        if blocked && !node.loaded_sent {
+            // Never loaded and failed: tell the page once, then show the box alone.
             if !node.error_sent {
                 node.error_sent = true;
-                self.frame_images
-                    .events
-                    .push(events::node_json("error", id));
+                self.frame_images.events.push(events::node_json("error", id));
             }
             return None;
         }
-        if let Some(key) = &node.key
+        if !blocked
+            && let Some(key) = &node.key
             && !state.cache.contains_key(key)
             && state.inflight.insert(key.clone())
         {
-            self.frame_images.wanted.push((key.clone(), cover));
+            self.frame_images.wanted.push((key.clone(), dist));
         }
         if let Some(key) = node.key.clone().filter(|k| state.cache.contains_key(k)) {
             node.shown = Some(key);
@@ -582,58 +669,62 @@ impl Builder<'_, '_> {
             node.loaded_sent = true;
             self.frame_images.events.push(events::node_json("load", id));
         }
-        let mut picture = gpui::img(ImageSource::Render(image))
-            .object_fit(if cover {
-                ObjectFit::Cover
-            } else {
-                ObjectFit::Contain
-            })
+        let mut picture = gpui::img(ImageSource::Render(image.clone()))
+            .object_fit(if cover { ObjectFit::Cover } else { ObjectFit::Contain })
             .grayscale(decl.grayscale.is_some_and(|g| g > 0.5));
         picture.style().corner_radii = radii;
         Some(if intrinsic {
-            picture.into_any_element()
+            // As big as its pixels say, in layout points, whatever the decode size: the layout
+            // never feeds back into the decode.
+            let pixels = image.size(0);
+            picture.w(px(pixels.width.0 as f32 / scale)).h(px(pixels.height.0 as f32 / scale)).into_any_element()
         } else {
             picture.size_full().into_any_element()
         })
     }
 
     /// The drawing inside an `<svg>` node's box: its markup, as a tinted mask when monochrome and
-    /// as an image otherwise. The markup is rebuilt only when the subtree's props changed.
+    /// as a raster at the laid-out size otherwise (kept in the same cache as covers, so it is
+    /// released the same way). The markup is rebuilt only when the subtree's props changed.
     pub(crate) fn svg_child(&mut self, id: u64, decl: &Decl) -> AnyElement {
         self.frame_images.seen_svgs.insert(id);
         let fingerprint = svg_fingerprint(self.tree, id);
-        let stale = self
-            .images
-            .svgs
-            .get(&id)
-            .is_none_or(|e| e.fingerprint != fingerprint);
+        let stale = self.images.svgs.get(&id).is_none_or(|e| e.fingerprint != fingerprint);
         if stale {
             let (markup, monochrome) = svg_markup(self.tree, id);
-            let markup = markup.into_bytes();
-            let image = (!monochrome)
-                .then(|| Arc::new(Image::from_bytes(ImageFormat::Svg, markup.clone())));
-            self.images.svgs.insert(
-                id,
-                SvgEntry {
-                    fingerprint,
-                    markup,
-                    image,
-                },
-            );
+            self.images.svgs.insert(id, SvgEntry { fingerprint, monochrome, markup: markup.into_bytes(), key: None });
         }
-        let entry = &self.images.svgs[&id];
-        if let Some(image) = entry.image.clone() {
-            return gpui::img(ImageSource::Image(image))
-                .size_full()
-                .into_any_element();
+        if self.images.svgs[&id].monochrome {
+            let markup = self.images.svgs[&id].markup.clone();
+            let tint = self.text_color(id, decl);
+            return gpui::svg().data(&markup).text_color(tint).size_full().into_any_element();
         }
-        let markup = entry.markup.clone();
-        let tint = self.text_color(id, decl);
-        gpui::svg()
-            .data(&markup)
-            .text_color(tint)
-            .size_full()
-            .into_any_element()
+
+        let scale = self.window.scale_factor();
+        let bounds = self.last_bounds.borrow().get(&id).copied();
+        let target = target_of(bounds, scale, Sizing::Exact);
+        self.images.watch.borrow_mut().insert(
+            id,
+            Watch { lazy: false, sizing: Sizing::Exact, zone: Zone::Near, target },
+        );
+        let Some((width_px, height_px)) = target else { return gpui::div().into_any_element() };
+        let key = ImageKey { url: format!("svg:{fingerprint:x}"), width_px, height_px, cover: false };
+        if !self.images.cache.contains_key(&key) {
+            let sized = svg_markup_sized(self.tree, id, (width_px, height_px));
+            // GPUI renders an SVG at twice the scale it is given (and marks the raster 2x).
+            match self.cx.svg_renderer().render_single_frame(sized.as_bytes(), 0.5) {
+                Ok(raster) => {
+                    self.images.cache.insert(key.clone(), raster);
+                }
+                Err(err) => {
+                    eprintln!("karui: inline svg: {err}");
+                    return gpui::div().into_any_element();
+                }
+            }
+        }
+        let image = self.images.cache[&key].clone();
+        self.images.svgs.get_mut(&id).expect("just inserted").key = Some(key);
+        gpui::img(ImageSource::Render(image)).size_full().into_any_element()
     }
 
     fn parent_radii(&mut self, parent: u64) -> gpui::CornersRefinement<gpui::AbsoluteLength> {
@@ -654,11 +745,7 @@ impl Builder<'_, '_> {
         let mut at = tree.parent(id);
         while let Some(parent) = at {
             if let Some(NodeKind::Element { props, .. }) = tree.node(parent).map(|n| &n.kind) {
-                let mut decl = props
-                    .class_name
-                    .as_deref()
-                    .map(|c| self.styles.resolve(c).base.clone())
-                    .unwrap_or_default();
+                let mut decl = props.class_name.as_deref().map(|c| self.styles.resolve(c).base.clone()).unwrap_or_default();
                 if let Some(inline) = &props.style {
                     decl.merge_from(inline);
                 }
@@ -668,10 +755,6 @@ impl Builder<'_, '_> {
             }
             at = tree.parent(parent);
         }
-        self.styles
-            .root()
-            .color
-            .map(color)
-            .unwrap_or_else(gpui::black)
+        self.styles.root().color.map(color).unwrap_or_else(gpui::black)
     }
 }

@@ -93,6 +93,7 @@ fn key(url: &str, w: u32, h: u32) -> ImageKey {
         url: url.into(),
         width_px: w,
         height_px: h,
+        cover: true,
     }
 }
 
@@ -218,7 +219,8 @@ fn styles() -> StyleTable {
         r#"{"classes":{
             "spacer":{"variant":"base","order":1,"decl":{"height":{"px":3000},"width":{"px":50}}},
             "cover":{"variant":"base","order":2,"decl":{"width":{"px":100},"height":{"px":150},"objectFitCover":true}},
-            "scroller":{"variant":"base","order":3,"decl":{"height":{"px":400},"overflowY":"scroll"}}
+            "scroller":{"variant":"base","order":3,"decl":{"height":{"px":400},"overflowY":"scroll"}},
+            "icon":{"variant":"base","order":4,"decl":{"width":{"px":20},"height":{"px":20}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -377,4 +379,130 @@ fn lazy_image_loads_when_visible(cx: &mut TestAppContext) {
         view.read_with(cx, |v, _| (v.image_status(4), v.decoded_images())),
         (ImageStatus::Idle, (0, 0))
     );
+}
+
+fn scale_of(cx: &mut VisualTestContext) -> f32 {
+    cx.update(|window, _| window.scale_factor())
+}
+
+#[gpui::test]
+fn coloured_svg_is_rasterised_at_its_laid_out_size(cx: &mut TestAppContext) {
+    let batch = r##"[["c",3,"svg",{"viewBox":"0 0 1024 1024","className":"icon"}],
+        ["c",4,"circle",{"cx":"512","cy":"512","r":"500","fill":"#ff9a3c"}],["a",3,4],["a",0,3]]"##;
+    let (view, cx, _rig) = open(cx, batch);
+    frames(cx, 4);
+    let scale = scale_of(cx);
+    let side = (20.0 * scale).ceil() as usize;
+    let (count, bytes) = view.read_with(cx, |v, _| v.decoded_images());
+    assert_eq!((count, bytes), (1, side * side * 4), "a 20 px logo at scale {scale}, not 1024 x 1024");
+}
+
+#[gpui::test]
+fn image_without_css_size_keeps_a_fixed_decode(cx: &mut TestAppContext) {
+    let url = png_data_url(300, 300);
+    let batch = format!(r#"[["c",3,"img",{{"src":"{url}"}}],["a",0,3]]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    settle(cx, |cx| view.read_with(cx, |v, _| v.image_status(3)) == ImageStatus::Ready);
+    frames(cx, 2);
+    let first = view.read_with(cx, |v, _| (v.decoded_images(), v.bounds_of(3)));
+    frames(cx, 6);
+    let later = view.read_with(cx, |v, _| (v.decoded_images(), v.bounds_of(3)));
+    assert_eq!(first, later, "the layout must not feed back into the decode");
+    assert_eq!(later.0, (1, 256 * 256 * 4));
+    let scale = scale_of(cx);
+    let height = f32::from(later.1.unwrap().size.height);
+    assert!((height - 256.0 / scale).abs() < 0.5, "laid out {height} points high at scale {scale}");
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 1);
+    assert_eq!(rig.events("load", 3), 1);
+}
+
+#[gpui::test]
+fn a_failed_refetch_never_takes_a_loaded_picture_away(cx: &mut TestAppContext) {
+    let url = png_data_url(200, 300);
+    let batch = format!(r#"[["c",3,"img",{{"src":"{url}","className":"cover"}}],["a",0,3]]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    settle(cx, |cx| view.read_with(cx, |v, _| v.image_status(3)) == ImageStatus::Ready);
+    frames(cx, 2);
+    assert_eq!(rig.events("load", 3), 1);
+    // The same URL fails later (a refetch at another size, say): the page is not told and the
+    // picture stays.
+    let failed = ImageDone::Failed(key(&url, 32, 32), "network down".into());
+    view.update(cx, |v, cx| {
+        v.feed_image_done(failed);
+        cx.notify();
+    });
+    frames(cx, 3);
+    assert_eq!(rig.events("error", 3), 0, "{:?}", rig.sent.borrow());
+    assert_eq!(view.read_with(cx, |v, _| v.image_status(3)), ImageStatus::Ready);
+    let before = view.read_with(cx, |v, _| v.image_request_count());
+    frames(cx, 3);
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), before, "no refetch loop");
+}
+
+#[test]
+fn cancelled_requests_never_fetch() {
+    let (tx, rx) = async_channel::unbounded();
+    let loader = ImageLoader::new(vec![], tx);
+    let visible = key(&png_data_url(64, 64), 32, 32);
+    loader.set_wanted([visible.clone()].into_iter().collect());
+    // Thirty far-away requests (each would fail if it were fetched), then the visible one.
+    for n in 0..30 {
+        loader.request(key(&format!("https://127.0.0.1:9/far{n}.png"), 32, 32), None);
+    }
+    loader.request(visible.clone(), None);
+    let (mut ready, mut cancelled) = (0, 0);
+    while ready + cancelled < 31 {
+        match wait_done(&rx) {
+            ImageDone::Ready(k, _) => {
+                assert_eq!(k, visible);
+                ready += 1;
+            }
+            ImageDone::Cancelled(_) => cancelled += 1,
+            other => panic!("a far request was fetched: {other:?}"),
+        }
+    }
+    assert_eq!((ready, cancelled), (1, 30));
+}
+
+#[test]
+fn app_scheme_bodies_are_requested_only_when_a_worker_starts_the_job() {
+    let (events, mut main_events) = unbounded_channel();
+    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+    let scheme = Scheme { scheme: "hml-art".into(), standard: true, secure: true, support_fetch_api: true, cors_enabled: true };
+    core.handle(UiCommand::RegisterSchemes { schemes: vec![scheme] }, &mut NoWindows);
+    let (tx, rx) = async_channel::unbounded();
+    let loader = Arc::new(ImageLoader::with_port(core.image_schemes(), tx, Some(core.protocol_port())));
+    core.attach_image_loader(&loader);
+    let visible = key("hml-art://steam/visible", 32, 32);
+    loader.set_wanted([visible.clone()].into_iter().collect());
+    for n in 0..20 {
+        loader.request(key(&format!("hml-art://steam/far{n}"), 32, 32), None);
+    }
+    loader.request(visible.clone(), None);
+    // Only the wanted one reaches the main process.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let event = loop {
+        if let Ok(event) = main_events.try_recv() {
+            break event;
+        }
+        assert!(Instant::now() < deadline, "no protocol request");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let UiEvent::ProtocolRequest { request_id, url, .. } = event else { panic!("not a ProtocolRequest") };
+    assert_eq!(url, "hml-art://steam/visible");
+    core.handle(
+        UiCommand::ProtocolResponse { request_id, status: 200, headers: vec![], body: encode(gradient(40, 40), image::ImageFormat::Png) },
+        &mut NoWindows,
+    );
+    let (mut ready, mut cancelled) = (0, 0);
+    while ready + cancelled < 21 {
+        match wait_done(&rx) {
+            ImageDone::Ready(..) => ready += 1,
+            ImageDone::Cancelled(_) => cancelled += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((ready, cancelled), (1, 20));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(main_events.try_recv().is_err(), "a cancelled job asked the main process for its body");
 }

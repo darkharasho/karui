@@ -157,6 +157,8 @@ fn hml_covers_and_scroll() {
     println!("first screen's covers loaded in {took:?}");
     rig.line("first screen");
     let first = rss_kb();
+    let (first_counts, (first_cached, _)) = rig.report();
+    assert!(first_counts[1] > 0, "no cover was ready on the first screen: {first_counts:?}");
     let size = rig.cx.update_window(window, |_, window, _| window.viewport_size()).unwrap();
     let at = point(size.width / 2.0, size.height / 2.0);
     std::fs::create_dir_all(&out).unwrap();
@@ -194,6 +196,17 @@ fn hml_covers_and_scroll() {
         last / 1024,
         (last as f64 / first as f64 - 1.0) * 100.0
     );
+    let (_, (back_cached, _)) = rig.report();
+    assert!(
+        back_cached * 2 >= first_cached && back_cached <= first_cached * 2,
+        "decoded images at the top again: {back_cached}, first screen {first_cached}"
+    );
+    // Decoded pixels stay within the viewport plus the kept band on both sides (x1.5 slack for
+    // rounding up to 32 px).
+    let scale = rig.cx.update_window(window, |_, window, _| window.scale_factor()).unwrap();
+    let (vw, vh) = (f32::from(size.width), f32::from(size.height));
+    let bound = vw * (vh + 2.0 * karui_host::images::KEEP_MARGIN) * scale * scale * 4.0 * 1.5;
+    assert!((peak_bytes as f32) <= bound, "peak decoded {peak_bytes} bytes > {bound}");
     assert!(last as f64 <= first as f64 * 1.2, "RSS grew more than 20%: {first} kB -> {last} kB");
 
     rig.host.request_close();

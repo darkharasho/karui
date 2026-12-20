@@ -47,6 +47,16 @@ fn paints_with_text_color(value: &str) -> bool {
 /// The `svg` element `svg_id` and its `path`/`rect`/`circle` children as SVG markup, and whether
 /// it is monochrome: every `fill` and `stroke` is `currentColor` or `none`.
 pub fn svg_markup(tree: &Tree, svg_id: u64) -> (String, bool) {
+    build(tree, svg_id, None)
+}
+
+/// [`svg_markup`] sized to `size` pixels (its `width` and `height`), for rasterising an SVG at the
+/// size it is drawn instead of its intrinsic size.
+pub fn svg_markup_sized(tree: &Tree, svg_id: u64, size: (u32, u32)) -> String {
+    build(tree, svg_id, Some(size)).0
+}
+
+fn build(tree: &Tree, svg_id: u64, size: Option<(u32, u32)>) -> (String, bool) {
     let mut out = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
     let mut monochrome = true;
     let mut write = |tag: &str, id: u64, out: &mut String, root: bool| {
@@ -60,7 +70,7 @@ pub fn svg_markup(tree: &Tree, svg_id: u64) -> (String, bool) {
         }
         for (name, value) in &props.svg {
             // A root with a viewBox is sized by its box, not by width and height attributes.
-            if root && has_view_box && matches!(name.as_str(), "width" | "height") {
+            if root && (has_view_box || size.is_some()) && matches!(name.as_str(), "width" | "height") {
                 continue;
             }
             if matches!(name.as_str(), "fill" | "stroke") && !paints_with_text_color(value) {
@@ -72,6 +82,14 @@ pub fn svg_markup(tree: &Tree, svg_id: u64) -> (String, bool) {
         }
     };
     write("svg", svg_id, &mut out, true);
+    if let Some((w, h)) = size {
+        if !tree.node(svg_id).is_some_and(|n| matches!(&n.kind, NodeKind::Element { props, .. } if props.svg.contains_key("viewBox")))
+            && let Some((iw, ih)) = intrinsic_size(tree, svg_id)
+        {
+            let _ = write!(out, r#" viewBox="0 0 {iw} {ih}""#);
+        }
+        let _ = write!(out, r#" width="{w}" height="{h}""#);
+    }
     out.push('>');
     for &child in tree.children(svg_id) {
         let tag = match tree.node(child).map(|n| &n.kind) {
