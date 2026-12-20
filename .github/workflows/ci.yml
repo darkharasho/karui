@@ -1,0 +1,149 @@
+# KarUI CI: build and test on Linux and Windows.
+#
+# Linux runs on a self-hosted runner (the maintainer's dev machine). The owner must register it
+# with the labels self-hosted, Linux, X64 and karui. It already has SpiderMonkey's build
+# prerequisites and keeps its target dir between runs, so no prerequisite or cache steps run there.
+#
+# The repo is public, so this workflow triggers on push only, never on pull_request: a pull
+# request from a fork must not be able to run code on the self-hosted machine.
+#
+# Windows prerequisites (for mozjs's SpiderMonkey build):
+#   - LLVM/clang 20.1 via KyleMayes/install-llvm-action and LIBCLANG_PATH (bin dir).
+#   - "moztools" 4.0, which mozjs_sys (build.rs find_moztools) locates through MOZTOOLS_PATH,
+#     and CC/CXX=clang-cl.exe.
+#   - The windows-latest MSVC STL rejects clang < 22 (STL1000); the documented escape hatch
+#     _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH keeps clang 20.1 working.
+#   - Toolchain: rust-toolchain.toml is honoured by rustup.
+#
+# The Windows `--smoke` step proves WARP / the Basic Render Driver gives GPUI a D3D11 device
+# on a GPU-less VM.
+name: CI
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: [self-hosted, Linux, X64, karui]
+            name: linux
+          - runs-on: windows-latest
+            name: windows
+    steps:
+      # No `git clean -ffdx` on the self-hosted runner: it would delete the kept target/ dir.
+      - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.os != 'Linux' }}
+
+      # Leave cores free on the self-hosted dev machine.
+      - name: Limit build jobs (Linux)
+        if: runner.os == 'Linux'
+        run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+
+      - name: Install LLVM and Clang (Windows)
+        if: runner.os == 'Windows'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
+          directory: ${{ runner.temp }}/llvm
+
+      - name: Set LIBCLANG_PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm_bin = Join-Path $env:LLVM_PATH "bin"
+          "LIBCLANG_PATH=$llvm_bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$llvm_bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install MozTools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "moztools"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $dest "moztools-4.0.zip"
+          Invoke-WebRequest -Uri "https://github.com/servo/servo-build-deps/releases/download/msvc-deps/moztools-4.0.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $root = Join-Path $dest "moztools-4.0"
+          if (-not (Test-Path (Join-Path $root "msys2/usr/bin"))) { throw "moztools layout unexpected under $dest" }
+          "MOZTOOLS_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXX=clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXXFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # bindgen parses MSVC headers through libclang and ignores CXXFLAGS.
+          "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      # The self-hosted runner keeps target/ in its workspace, so only Windows needs the cache.
+      - name: Cache cargo and target (Windows)
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cargo
+
+      # Node 24.22.3 is the reference the JS tests compare against. On the self-hosted runner
+      # this installs into the runner's tool cache.
+      - name: Install Node (reference for the JS tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+
+      # Release throughout, so SpiderMonkey is compiled once and shared by every step.
+      # KARUI_REQUIRE_NODE=1 makes a missing or wrong Node a failure instead of a skip.
+      - name: Test karui-js (Linux)
+        if: runner.os == 'Linux'
+        env:
+          KARUI_REQUIRE_NODE: "1"
+        run: nice -n 19 cargo test -p karui-js --release -j 4
+
+      - name: Test karui-js (Windows)
+        if: runner.os == 'Windows'
+        env:
+          KARUI_REQUIRE_NODE: "1"
+        run: cargo test -p karui-js --release
+
+      - name: Test karui-electron (Linux)
+        if: runner.os == 'Linux'
+        env:
+          KARUI_REQUIRE_NODE: "1"
+        run: nice -n 19 cargo test -p karui-electron --release -j 4
+
+      - name: Test karui-electron (Windows)
+        if: runner.os == 'Windows'
+        env:
+          KARUI_REQUIRE_NODE: "1"
+        run: cargo test -p karui-electron --release
+
+      - name: Build release (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4
+
+      - name: Build release (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release -p karui-host -p karui-bench
+
+      # The GPU-less windows-latest VM must still give GPUI a D3D11 device (WARP).
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          target/release/karui.exe --smoke
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
