@@ -1,6 +1,6 @@
 # KarUI: design
 
-**Status:** draft for the owner's approval, 2026-12-20.
+**Status:** draft for the owner's approval, 2026-12-20 (builder check done; owner's answers folded in).
 **Owner:** darkharasho. **First app:** HML (`~/Documents/GitHub/hml`).
 **Name:** KarUI — *karui* (軽い, "light") + UI. Packages and repo: `karui`.
 
@@ -57,6 +57,9 @@ owner accepted adapting each app's UI code in exchange for the memory win.
   code, docs, commits or release text.
 - Windows builds are code-signed (Azure Artifact Signing; see the owner's signing template).
 - Builds and tests on the owner's machine run under `nice -n 19 taskset -c 0-3`, cargo `-j 4`.
+- **A GPU is required.** GPUI renders on the GPU (DirectX on Windows, Vulkan on Linux). v1 has no
+  software fallback: on start it detects a missing or unusable GPU and shows a clear message naming
+  the problem, instead of a blank or crashing window. *(Claude's call, approved.)*
 
 ## 4. Approaches considered
 
@@ -91,6 +94,10 @@ owner accepted adapting each app's UI code in exchange for the memory win.
 ```
 
 ### 5.1 What carries over from Rustron
+KarUI takes **its own copy** of the reused Rustron crates (renamed into the KarUI workspace) and is
+free to change them, including upgrading `mozjs` (pinned to Servo's version in Rustron). Rustron is
+frozen and doesn't need to keep building against KarUI's changes. *(Claude's call, approved.)*
+
 - `rustron-js`: the Node-compatible runtime on SpiderMonkey (M2; HML's main tests pass on it).
 - `rustron-electron`: the `electron` module, the `UiCommand`/`UiEvent` protocol between main-process
   JS and the UI host, the structured-clone IPC codec, preload/`contextBridge`, and its test suite
@@ -124,8 +131,20 @@ Supported in v1 (what HML uses, plus obvious neighbours): `div`, `span`, `p`, `h
 `li`, `label`, `button`, `a` (opens via `shell.openExternal` or in-app handler), `form`, `input`
 (text, password, search, number, checkbox, range), `textarea`, `select`/`option` (GPUI popup),
 `img` (file/app/https/data URLs), inline `svg` (rendered from its markup), and `Markdown` (a
-project component, replacing `marked` + `dangerouslySetInnerHTML`). Unknown tags are an error in
+project component, replacing `marked` + `dangerouslySetInnerHTML`), plus `dialog` (modal layer),
+`title` tooltips (HML has ~112), and `draggable` with `dataTransfer`. `img` also loads from the app's
+own schemes registered with `protocol.handle` (HML's `hml-art://`). Unknown tags are an error in
 development builds and render as `div` in release.
+
+**Markdown (mod READMEs).** GitHub-flavoured markdown plus an allow-list of raw HTML that mod READMEs
+commonly use: `img` (remote, lazy-loaded, size-capped), `br`, `table`/`thead`/`tbody`/`tr`/`th`/`td`,
+`details`/`summary`, `center` and `align`, `a`, `b`/`i`/`em`/`strong`/`code`/`pre`, `hr`, `sub`/`sup`.
+Everything else is dropped as text-safe output (no scripts, no styles). *(Claude's call, approved.)*
+
+**Text selection.** Text is selectable and copyable **within one text block**: a `Markdown` element,
+an element marked `select-text` (HML's log viewer), and inputs. Selection does not span separate
+React elements across the page. `window.getSelection()` returns the selection in the focused block.
+*(Claude's call, approved.)*
 
 ### 5.5 Styling
 - **Tailwind** (HML uses Tailwind v4 via `@tailwindcss/vite`): a build plugin compiles every class
@@ -170,7 +189,17 @@ a handful of places (2 `MutationObserver`, 4 query calls, 1 `innerHTML`, 1 `getS
 ### 5.8 Escape hatch: web panes
 For content that must be web (an OAuth page, a third-party page), a `WebPane` element embeds the OS
 webview via `wry`, reusing sai-rs's GPUI webview pane (WebView2 on Windows, WebKitGTK on Linux).
-It costs memory only while shown. HML doesn't need it for v1; it exists so other apps aren't blocked.
+It costs memory only while shown. HML doesn't use it in v1; it exists so other apps aren't blocked,
+and it is not a priority for the first milestones.
+
+### 5.8a HML's Nexus Mods window (owner decision)
+Today HML opens the Nexus Mods website in its own Chromium `BrowserWindow` (`src/main/nexus/
+pagesWindow.ts`: a `persist:nexus` session, `will-download` capture, popup/navigation guards), and
+Cloudflare's sign-in check passes only because it is real Chromium. On KarUI, **Nexus pages open in
+the user's own browser** (`shell.openExternal`), and downloads arrive through Nexus's
+"mod manager download" (`nxm://`) links handed to HML as a registered protocol client (deep links
+already work in Rustron M3). The in-app Nexus window and its session are dropped on KarUI.
+Manual-download capture from file pages without `nxm://` is not supported in v1.
 
 ### 5.9 Build and packaging
 - The app keeps electron-vite / Vite. A project Vite plugin aliases `react-dom`, compiles Tailwind and
@@ -188,10 +217,26 @@ It costs memory only while shown. HML doesn't need it for v1; it exists so other
   6 runs each: memory, launch → first screen, scroll frame median and long frames, typing p50/p95,
   IPC round trip, JS errors.
 - **First gate (the spike, before the full build):** a minimal renderer + GPUI host draws HML's
-  game-grid screen from HML's real components with recorded data. **Go** if memory ≤ 50% of
-  Electron's and launch is no slower; otherwise stop and report. *(Claude's call for the threshold.)*
+  game-grid screen from HML's real components. The measured process is the **whole app**: HML's main
+  process running on the KarUI JS runtime and answering the grid's requests over real IPC (recorded
+  data behind it, as Rustron M1 did), not a renderer alone. It must pass on **Linux and Windows**.
+  **Go** if memory ≤ 50% of Electron's on both and launch is no slower; otherwise stop and report.
+  *(Claude's calls, approved.)*
 - **Ship gate:** every parity row passes on Windows and Linux, HML's main features work by hand,
   and HML's adaptation diff is under ~10% of renderer lines.
+
+## 6a. Rollout (owner decisions)
+
+- **HML builds on both Electron and KarUI until KarUI ships.** Every adaptation must work under
+  `react-dom` on Electron too: KarUI's project components (`Markdown`, etc.) ship a web version, and
+  replacements for DOM-only code (`MutationObserver`, `querySelectorAll` in `modalLayers.ts`, etc.)
+  must run in both. This keeps a way back for users if KarUI misbehaves, and lets the parity bench
+  compare one HML commit against itself. After KarUI ships and settles, Electron support is dropped.
+- **Beta channel first.** The first KarUI builds of HML go to a separate opt-in beta channel; the
+  main channel stays on Electron. Once the beta has proven itself, the main channel's
+  electron-updater moves users in place (same `appId` `com.darkharasho.hml`, same install location,
+  data migrated). Published versions can't be pulled back, so the in-place switch also ships a way
+  back (an Electron build at a higher version) ready before it goes out.
 
 ## 7. Milestones (outline; each gets its own plan)
 
@@ -225,7 +270,8 @@ component model; that migration is its own design.
 - **SpiderMonkey per-realm and per-thread memory** may eat into the win; the spike measures it.
 - **Tailwind/CSS subset gaps** surface as build errors, which is intended; the subset grows with apps.
 - **Event semantics** (focus order, keyboard shortcuts, text selection) are where React Native ports
-  usually hurt; HML's keyboard handling (`before-input-event`, global key listeners) is the test.
+  usually hurt; HML's keyboard handling (`document`/`window` key listeners and
+  `webContents.cut/copy/paste/selectAll`) is the test.
 
 ## 11. Left to the builder
 
@@ -234,3 +280,5 @@ component model; that migration is its own design.
 - How style tables are represented and cached.
 - The internal crate layout and how sai-rs's pieces are shared (copy vs shared crate).
 - Animation scope beyond what HML's `main.css` uses.
+- The renderer API and op protocol are sized for HML; generalising them waits for the second app
+  (breaking changes before then are fine). *(Claude's call, approved.)*
