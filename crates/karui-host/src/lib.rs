@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod events;
 pub mod headless;
+mod interact;
 pub mod launch;
 pub mod style_map;
 pub mod text_input;

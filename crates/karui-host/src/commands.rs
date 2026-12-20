@@ -22,12 +22,15 @@ use karui_tree::{decode_batch, StyleTable, Tree};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-/// A focus change the page asked for (`el.focus()`, `el.blur()`, `el.select()`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A change the page asked for on a node (`el.focus()`, `el.blur()`, `el.select()`, or putting a
+/// controlled input's value back).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeFocus {
     Focus(u64),
     Blur(u64),
     Select(u64),
+    /// Input `id` shows this value again (React DOM's restoreControlledState).
+    Restore(u64, String),
 }
 
 /// What a host window system does for [`HostCore`].
@@ -562,6 +565,9 @@ impl HostCore {
                         }
                         if let Some(id) = applied.select {
                             ui.node_focus(wc, NodeFocus::Select(id));
+                        }
+                        if let Some((id, value)) = applied.restore {
+                            ui.node_focus(wc, NodeFocus::Restore(id, value));
                         }
                     }
                     Err(err) => {

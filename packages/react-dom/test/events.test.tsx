@@ -200,4 +200,34 @@ describe('host events', () => {
     click(2);
     expect(seen).toEqual([]);
   });
+
+  it('modal_backdrop_pattern_sees_target_differ_from_currentTarget', async () => {
+    const closed: string[] = [];
+    await mount(
+      <div onClick={(e) => e.target === e.currentTarget && closed.push('closed')}>
+        <p>dialog</p>
+      </div>,
+    );
+    click(3); // the inner <p> (ids: text 2, p 3, div 4)
+    expect(closed).toEqual([]);
+    click(4); // the backdrop itself
+    expect(closed).toEqual(['closed']);
+  });
+
+  it('controlled_input_that_keeps_the_old_value_is_restored', async () => {
+    const Limited = () => {
+      const [v, setV] = React.useState('ab');
+      return <input value={v} onChange={(e) => e.target.value.length <= 2 && setV(e.target.value)} />;
+    };
+    await mount(<Limited />);
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'abc' });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { __restoreValue: 'ab' }, []]]]);
+    // A change the handler accepts commits the prop and needs no restore.
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'a' });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { value: 'a' }, []]]]);
+  });
 });

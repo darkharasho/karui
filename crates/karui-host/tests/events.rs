@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use karui_electron::WindowOp;
-use karui_host::commands::{HostCore, WindowBackend};
+use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
 use karui_renderer::RendererOutput;
 use karui_host::text_input;
 use karui_host::view::{EventSink, WindowView};
@@ -20,6 +20,7 @@ fn styles() -> StyleTable {
             "bg-panel":{"variant":"base","order":2,"decl":{"background":{"color":[0,0,1,1]}}},
             "hover:bg-raised":{"variant":"hover","order":3,"decl":{"background":{"color":[1,0,0,1]}}},
             "none":{"variant":"base","order":4,"decl":{"pointerEventsNone":true}},
+            "abs":{"variant":"base","order":7,"decl":{"position":"absolute","top":{"px":0},"left":{"px":0}}},
             "auto":{"variant":"base","order":5,"decl":{"pointerEventsNone":false}},
             "focus:border":{"variant":"focus","order":6,"decl":{"borderColor":[1,1,0,1]}}
         },"root":{"fontSize":14}}"#,
@@ -32,9 +33,13 @@ struct Rig {
     core: Rc<RefCell<HostCore>>,
 }
 
-struct NoWindows;
+#[derive(Default)]
+struct NoWindows(Vec<NodeFocus>);
 
 impl WindowBackend for NoWindows {
+    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+        self.0.push(op);
+    }
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
     fn batch_applied(&mut self, _: u32) {}
@@ -42,9 +47,12 @@ impl WindowBackend for NoWindows {
 }
 
 impl Rig {
-    /// The page sends a batch (what a commit after an event looks like).
-    fn batch(&self, json: &str) {
-        self.core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(json.into()), &mut NoWindows);
+    /// The page sends a batch (what a commit after an event looks like); the focus and value
+    /// requests in it go to the view, as the real backend does.
+    fn batch(&self, json: &str) -> Vec<NodeFocus> {
+        let mut backend = NoWindows::default();
+        self.core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(json.into()), &mut backend);
+        backend.0
     }
 }
 
@@ -107,7 +115,8 @@ fn click_on_node_sends_click_json(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn only_the_topmost_node_gets_the_pointer_event(cx: &mut TestAppContext) {
-    // Node 4 sits in node 3: one mousedown, for 4; the click for the nearest node with onClick.
+    // Node 4 sits in node 3: one mousedown, for 4; and the click is for 4 too (the page bubbles
+    // it to node 3's handler).
     let batch = r#"[["c",4,"div",{"className":"box"}],["c",3,"div",{"className":"box","onClick":true}],["a",3,4],["a",0,3]]"#;
     let (view, cx, rig) = open(cx, batch);
     let bounds = view.read_with(cx, |v, _| v.bounds_of(4)).expect("node 4 laid out");
@@ -117,7 +126,30 @@ fn only_the_topmost_node_gets_the_pointer_event(cx: &mut TestAppContext) {
     assert_eq!(down[0]["target"], 4);
     let clicks = rig.events("click");
     assert_eq!(clicks.len(), 1);
-    assert_eq!(clicks[0]["target"], 3);
+    assert_eq!(clicks[0]["target"], 4);
+}
+
+#[gpui::test]
+fn click_inside_a_modal_is_not_a_backdrop_click(cx: &mut TestAppContext) {
+    // HML's Modal closes when `e.target === e.currentTarget`: the backdrop (3, onClick) must see
+    // the inner dialog node (4) as the target of a click on the dialog, and itself for its own.
+    let batch = r#"[["c",4,"div",{"className":"box"}],["c",3,"div",{"className":"box abs","onClick":true}],["a",3,4],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let inner = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_click(inner, Modifiers::none());
+    let clicks = rig.events("click");
+    assert_eq!(clicks.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(clicks[0]["target"], 4);
+}
+
+#[gpui::test]
+fn a_disabled_node_takes_the_click_from_its_clickable_parent(cx: &mut TestAppContext) {
+    let batch = r#"[["c",4,"button",{"className":"box","disabled":true}],["c",3,"div",{"className":"box","onClick":true}],["a",3,4],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    assert!(rig.events("click").is_empty(), "{:?}", rig.sent.borrow());
+    assert!(rig.events("mousedown").is_empty());
 }
 
 #[gpui::test]
@@ -134,19 +166,31 @@ fn right_button_sends_contextmenu(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn pointer_events_none_passes_the_pointer_through(cx: &mut TestAppContext) {
-    // Node 4 (pointer-events: none) lies over node 3 (absolute); its `auto` child 5 does not.
+    // Node 4 (pointer-events: none, onClick) lies over node 3 at the same place: 3 gets the click.
+    let batch = r#"[["c",3,"div",{"className":"box","onClick":true}],
+        ["c",4,"div",{"className":"box abs none","onClick":true}],
+        ["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    let clicks = rig.events("click");
+    assert_eq!(clicks.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(clicks[0]["target"], 3);
+}
+
+#[gpui::test]
+fn pointer_events_auto_child_of_a_none_parent_is_hit(cx: &mut TestAppContext) {
+    // As HML's toast list: a none container over node 3, with an auto child (5).
     let batch = r#"[["c",3,"div",{"className":"box","onClick":true}],
         ["c",5,"div",{"className":"box auto","onClick":true}],
-        ["c",4,"div",{"className":"box none","onClick":true}],
+        ["c",4,"div",{"className":"box abs none"}],
         ["a",4,5],["a",0,3],["a",0,4]]"#;
     let (view, cx, rig) = open(cx, batch);
-    let over_four = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
-    cx.simulate_click(over_four, Modifiers::none());
-    assert!(rig.events("click").is_empty() || rig.events("click")[0]["target"] != 4, "{:?}", rig.sent.borrow());
-    let over_five = view.read_with(cx, |v, _| v.bounds_of(5)).unwrap().center();
-    rig.sent.borrow_mut().clear();
-    cx.simulate_click(over_five, Modifiers::none());
-    assert_eq!(rig.events("click")[0]["target"], 5);
+    let at = view.read_with(cx, |v, _| v.bounds_of(5)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    let clicks = rig.events("click");
+    assert_eq!(clicks.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(clicks[0]["target"], 5);
 }
 
 #[gpui::test]
@@ -244,4 +288,23 @@ fn focus_request_for_a_missing_node_is_ignored(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     assert_eq!(rig.events("focus")[0]["target"], 3);
+}
+
+#[gpui::test]
+fn a_rejected_input_is_put_back(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"value":"ab","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("c");
+    let text = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.input_text(3, cx)).unwrap();
+    assert_eq!(text(&view, cx), "abc");
+    // The page's handler refused (a length limit): it sends the restore pseudo-op, no `value` prop.
+    for op in rig.batch(r#"[["p",3,{"__restoreValue":"ab"},[]]]"#) {
+        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
+    }
+    redraw(cx);
+    assert_eq!(text(&view, cx), "ab");
+    // And a later echo of "abc" must not bring the rejected text back.
+    rig.batch(r#"[["p",3,{"value":"ab"},[]]]"#);
+    redraw(cx);
+    assert_eq!(text(&view, cx), "ab");
 }

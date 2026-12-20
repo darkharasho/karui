@@ -134,6 +134,7 @@ pub fn is_modifier_key(k: &Keystroke) -> bool {
 pub struct Pointer {
     claimed: Cell<bool>,
     region: Cell<Option<AppRegion>>,
+    target: Cell<Option<u64>>,
 }
 
 impl Pointer {
@@ -141,15 +142,23 @@ impl Pointer {
     pub fn reset(&self) {
         self.claimed.set(false);
         self.region.set(None);
+        self.target.set(None);
     }
 
-    /// The first caller after `reset` gets true; `region` is the claiming node's app region.
-    pub fn claim(&self, region: Option<AppRegion>) -> bool {
+    /// The first caller after `reset` gets true; `region` is the claiming node's app region and
+    /// `id` the node.
+    pub fn claim(&self, region: Option<AppRegion>, id: u64) -> bool {
         if self.claimed.replace(true) {
             return false;
         }
         self.region.set(region);
+        self.target.set(Some(id));
         true
+    }
+
+    /// The node that claimed the event.
+    pub fn target(&self) -> Option<u64> {
+        self.target.get()
     }
 
     /// The app region of the node that claimed the event.
@@ -184,11 +193,13 @@ mod tests {
     #[test]
     fn the_first_claim_wins() {
         let p = Pointer::default();
-        assert!(p.claim(Some(AppRegion::NoDrag)));
-        assert!(!p.claim(Some(AppRegion::Drag)));
+        assert!(p.claim(Some(AppRegion::NoDrag), 7));
+        assert!(!p.claim(Some(AppRegion::Drag), 8));
         assert_eq!(p.region(), Some(AppRegion::NoDrag));
+        assert_eq!(p.target(), Some(7));
         p.reset();
-        assert!(p.claim(None));
+        assert!(p.claim(None, 9));
         assert_eq!(p.region(), None);
+        assert_eq!(p.target(), Some(9));
     }
 }

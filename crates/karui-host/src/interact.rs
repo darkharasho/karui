@@ -1,0 +1,242 @@
+//! Interaction state of a window's view: what pointer, focus and text-field handling keep between
+//! frames, and the parts of the node builder that attach them to elements.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{Context, Entity, FocusHandle, Hsla, MouseButton, StyleRefinement, Subscription, Window};
+use gpui::Focusable as _;
+use karui_tree::{AppRegion, NodeKind};
+
+use crate::commands::NodeFocus;
+use crate::events::{self, Pointer};
+use crate::text_input::{InputEvent, TextInput};
+use crate::view::{Builder, WindowView};
+
+/// One `<input>`: its entity, and what the page last heard from it.
+pub(crate) struct InputState {
+    pub(crate) entity: Entity<TextInput>,
+    /// Values sent to the page that its `value` prop has not echoed yet, oldest first. A prop
+    /// that matches one of them is an echo (a fast typist is ahead of it), not a new value.
+    pub(crate) in_flight: Vec<String>,
+    /// The `value` prop as last applied.
+    pub(crate) prop: Option<String>,
+    pub(crate) _changed: Subscription,
+    pub(crate) _focus: [Subscription; 2],
+}
+
+/// A focusable node's handle, and the listeners that report its focus and blur.
+pub(crate) struct FocusEntry {
+    pub(crate) handle: FocusHandle,
+    pub(crate) _subs: [Subscription; 2],
+}
+
+/// What the view keeps between frames about interaction.
+#[derive(Default)]
+pub(crate) struct Interact {
+    pub(crate) inputs: HashMap<u64, InputState>,
+    pub(crate) focus: HashMap<u64, FocusEntry>,
+    /// Nodes whose `autoFocus` already took focus.
+    pub(crate) auto_focused: HashSet<u64>,
+    /// Focus requests for nodes that have no handle yet; retried after the next frame.
+    pub(crate) pending: Vec<NodeFocus>,
+}
+
+/// Window-wide state the node listeners share.
+#[derive(Clone, Default)]
+pub(crate) struct Shared {
+    pub(crate) down: Rc<Pointer>,
+    pub(crate) up: Rc<Pointer>,
+    pub(crate) click: Rc<Pointer>,
+    /// The node that has focus (reported by the focus listeners); key events go to it.
+    pub(crate) focused: Rc<Cell<Option<u64>>>,
+    pub(crate) hovered: Rc<RefCell<HashSet<u64>>>,
+    pub(crate) hover_built: Rc<RefCell<HashMap<u64, StyleRefinement>>>,
+}
+
+
+impl WindowView {
+    /// Runs a focus request from the page (`el.focus()`, `el.blur()`, `el.select()`). A node that
+    /// is gone is ignored; one that has no handle yet waits for the next frame.
+    pub fn node_focus(&mut self, op: NodeFocus, window: &mut Window, cx: &mut Context<Self>) {
+        match op.clone() {
+            NodeFocus::Focus(id) => match self.handle_for(id, window, cx) {
+                Some(handle) => {
+                    window.focus(&handle, cx);
+                    cx.notify();
+                }
+                None => self.interact.pending.push(op),
+            },
+            NodeFocus::Blur(id) => {
+                if self.shared.focused.get() == Some(id) {
+                    window.blur(cx);
+                }
+            }
+            NodeFocus::Select(id) => match self.interact.inputs.get(&id) {
+                Some(input) => input.entity.update(cx, |input, cx| input.select_all_text(cx)),
+                None => self.interact.pending.push(op),
+            },
+            NodeFocus::Restore(id, value) => {
+                if let Some(state) = self.interact.inputs.get_mut(&id) {
+                    state.in_flight.clear();
+                    state.prop = Some(value.clone());
+                    state.entity.update(cx, |input, cx| input.apply_value(&value, cx));
+                }
+            }
+        }
+    }
+
+    /// The focus handle of element `id`: its input's, or one made now (it is tracked by the
+    /// element from the next frame on). `None` for a node that is not an element.
+    pub(crate) fn handle_for(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        if let Some(input) = self.interact.inputs.get(&id) {
+            return Some(input.entity.read(cx).focus_handle(cx));
+        }
+        if let Some(entry) = self.interact.focus.get(&id) {
+            return Some(entry.handle.clone());
+        }
+        let is_element = {
+            let core = self.core.borrow();
+            matches!(core.tree(self.wc)?.node(id)?.kind, NodeKind::Element { .. })
+        };
+        if !is_element {
+            return None;
+        }
+        let handle = cx.focus_handle();
+        self.interact.focus.insert(id, FocusEntry { _subs: focus_listeners(id, &handle, window, cx), handle: handle.clone() });
+        Some(handle)
+    }
+}
+
+impl Builder<'_, '_> {
+    /// Mouse listeners for node `id`: `mousedown` (and `contextmenu` on a right button) and
+    /// `mouseup` go to the topmost node under the pointer, whatever its handlers, since
+    /// `document` listeners may want them. A click is reported once, for the node that took the
+    /// mouse press (the page bubbles it to the `onClick` handlers), but only when some node under
+    /// the pointer has an `onClick`. A disabled node takes the pointer and sends nothing, so
+    /// the nodes around it do not react to it.
+    pub(crate) fn pointer_listeners(
+        &self,
+        mut el: gpui::Stateful<gpui::Div>,
+        id: u64,
+        region: Option<AppRegion>,
+        click: bool,
+        disabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (sink, down) = (self.sink.clone(), self.shared.down.clone());
+        el = el.on_any_mouse_down(move |ev, _, _| {
+            if !down.claim(region, id) || disabled {
+                return;
+            }
+            sink(events::mouse_json("mousedown", id, ev.position, ev.button, &ev.modifiers));
+            if ev.button == MouseButton::Right {
+                sink(events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers));
+            }
+        });
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let (sink, up) = (self.sink.clone(), self.shared.up.clone());
+            el = el.on_mouse_up(button, move |ev, _, _| {
+                if up.claim(region, id) && !disabled {
+                    sink(events::mouse_json("mouseup", id, ev.position, ev.button, &ev.modifiers));
+                }
+            });
+        }
+        if click {
+            let (sink, claims, down) = (self.sink.clone(), self.shared.click.clone(), self.shared.down.clone());
+            el = el.on_click(move |ev, _, _| {
+                if claims.claim(region, id) && !disabled {
+                    let target = down.target().unwrap_or(id);
+                    sink(events::mouse_json("click", target, ev.position(), MouseButton::Left, &ev.modifiers()));
+                }
+            });
+        }
+        el
+    }
+
+    /// The `TextInput` of `<input>` node `id`, made on first sight and kept in step with the
+    /// node's props.
+    pub(crate) fn input_entity(&mut self, id: u64, props: &karui_tree::Props, hint: Option<Hsla>) -> Entity<TextInput> {
+        self.seen_inputs.insert(id);
+        let placeholder = props.placeholder.clone().unwrap_or_default();
+        if !self.interact.inputs.contains_key(&id) {
+            let value = props.value.clone().unwrap_or_default();
+            let entity = self.cx.new(|cx| {
+                let mut input = TextInput::new(placeholder.clone(), cx);
+                input.apply_value(&value, cx);
+                input
+            });
+            let changed = self.cx.subscribe(&entity, move |this, input, _: &InputEvent, cx| {
+                let text = input.read(cx).text().to_owned();
+                if let Some(state) = this.interact.inputs.get_mut(&id) {
+                    state.in_flight.push(text.clone());
+                    if state.in_flight.len() > 64 {
+                        state.in_flight.remove(0);
+                    }
+                }
+                (this.sink)(events::input_json(id, &text));
+            });
+            let handle = entity.read(self.cx).focus_handle(self.cx);
+            let focus = focus_listeners(id, &handle, self.window, self.cx);
+            self.interact.inputs.insert(
+                id,
+                InputState { entity, in_flight: Vec::new(), prop: props.value.clone(), _changed: changed, _focus: focus },
+            );
+        }
+        let state = self.interact.inputs.get_mut(&id).expect("just inserted");
+        let entity = state.entity.clone();
+        if state.prop != props.value {
+            state.prop = props.value.clone();
+            if let Some(value) = &props.value {
+                match state.in_flight.iter().position(|sent| sent == value) {
+                    // The page caught up with what was typed.
+                    Some(i) => {
+                        state.in_flight.drain(..=i);
+                    }
+                    None => {
+                        state.in_flight.clear();
+                        entity.update(self.cx, |input, cx| input.apply_value(value, cx));
+                    }
+                }
+            }
+        }
+        entity.update(self.cx, |input, cx| input.set_placeholder(placeholder, hint, cx));
+        entity
+    }
+
+    /// The focus handle `track_focus` should use for element `id` (an input's own, or one made
+    /// for a node that styles, reports or asks for focus); `None` for a node nothing focuses.
+    pub(crate) fn focus_handle(&mut self, id: u64, wanted: bool) -> Option<FocusHandle> {
+        if let Some(input) = self.interact.inputs.get(&id) {
+            self.seen_focus.insert(id);
+            return Some(input.entity.read(self.cx).focus_handle(self.cx));
+        }
+        if !wanted && !self.interact.focus.contains_key(&id) {
+            return None;
+        }
+        self.seen_focus.insert(id);
+        if !self.interact.focus.contains_key(&id) {
+            let handle = self.cx.focus_handle();
+            let subs = focus_listeners(id, &handle, self.window, self.cx);
+            self.interact.focus.insert(id, FocusEntry { handle, _subs: subs });
+        }
+        Some(self.interact.focus[&id].handle.clone())
+    }
+}
+
+/// Listeners that report focus and blur of `handle` as events of node `id`.
+fn focus_listeners(id: u64, handle: &FocusHandle, window: &mut Window, cx: &mut Context<WindowView>) -> [Subscription; 2] {
+    [
+        cx.on_focus(handle, window, move |this, _, _| {
+            this.shared.focused.set(Some(id));
+            (this.sink)(events::node_json("focus", id));
+        }),
+        cx.on_blur(handle, window, move |this, _, _| {
+            if this.shared.focused.get() == Some(id) {
+                this.shared.focused.set(None);
+            }
+            (this.sink)(events::node_json("blur", id));
+        }),
+    ]
+}

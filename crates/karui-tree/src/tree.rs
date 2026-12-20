@@ -81,6 +81,9 @@ pub struct Applied {
     pub focus: Option<u64>,
     pub blur: Option<u64>,
     pub select: Option<u64>,
+    /// From `__restoreValue`: the page wants input `id` to show this value again (a controlled
+    /// input whose handler kept the old value).
+    pub restore: Option<(u64, String)>,
     /// Every node id freed by the batch (whole subtrees, parents first).
     pub removed: Vec<u64>,
 }
@@ -323,6 +326,9 @@ impl Tree {
         }
         if on("__select") {
             applied.select = Some(id);
+        }
+        if let Some(value) = set.get("__restoreValue").and_then(serde_json::Value::as_str) {
+            applied.restore = Some((id, value.to_owned()));
         }
     }
 }

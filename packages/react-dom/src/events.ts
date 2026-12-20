@@ -1,8 +1,9 @@
 // Host events (JSON from the GPUI host) -> React-style synthetic events. The host sends
 // `{"type": ..., "target": <node id> | null, ...}`; `dispatchHostEvent` bubbles it from the target
 // through its parents' `onXxx` props, then through `document` and `window` listeners (spec §5.6).
-import { instances, KarElement } from './elements';
+import { instances, KarElement, KarInputElement } from './elements';
 import { reconciler } from './hostConfig';
+import { queuePseudo } from './ops';
 
 type Handler = (e: SyntheticEvent) => void;
 
@@ -134,4 +135,9 @@ export function dispatchHostEvent(json: string): void {
     if (target) target.typed = null;
   }
   reconciler.flushSyncWork();
+  // React DOM puts a controlled input's value back after every event (restoreControlledState):
+  // when the handler kept the old value no commit follows, so tell the host what to show.
+  if (type === 'input' && target instanceof KarInputElement && typeof target.props.value === 'string') {
+    if (target.props.value !== native.value) queuePseudo(['p', target.id, { __restoreValue: target.props.value }, []]);
+  }
 }

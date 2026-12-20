@@ -8,16 +8,15 @@
 //! Spike gaps (not drawn): `backdrop-blur`, `letter-spacing`, transitions, animations; images
 //! and inline SVG are empty boxes until Task 13.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
-use gpui::Focusable as _;
 use gpui::{
-    AlignContent, AnyElement, App, Bounds, Context, ElementId, Entity, EntityId, Fill, FocusHandle, Hsla,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, SharedString, StyleRefinement, Subscription, Window,
+    AlignContent, AnyElement, App, Bounds, Context, ElementId, EntityId, Fill, Hsla,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, SharedString, Subscription, Window,
     WindowControlArea, canvas, div, px,
 };
 use karui_tree::{
@@ -26,9 +25,9 @@ use karui_tree::{
 };
 
 use crate::commands::{HostCore, NodeFocus};
-use crate::events::{self, Pointer};
+use crate::interact::{Interact, Shared};
+use crate::events;
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of};
-use crate::text_input::{InputEvent, TextInput};
 
 static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -48,7 +47,7 @@ pub fn warnings() -> Vec<String> {
 }
 
 /// What a node's auto-fill grid assumed when it was last built.
-struct AutoFillUse {
+pub(crate) struct AutoFillUse {
     min_px: f32,
     gap_px: f32,
     /// Horizontal padding and border: subtracted from the node's width to get the track area.
@@ -61,61 +60,20 @@ type SharedBounds = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
 /// Sends a host event (JSON) to the page.
 pub type EventSink = Rc<dyn Fn(String)>;
 
-/// One `<input>`: its entity, and what the page last heard from it.
-struct InputState {
-    entity: Entity<TextInput>,
-    /// Values sent to the page that its `value` prop has not echoed yet, oldest first. A prop
-    /// that matches one of them is an echo (a fast typist is ahead of it), not a new value.
-    in_flight: Vec<String>,
-    /// The `value` prop as last applied.
-    prop: Option<String>,
-    _changed: Subscription,
-    _focus: [Subscription; 2],
-}
-
-/// A focusable node's handle, and the listeners that report its focus and blur.
-struct FocusEntry {
-    handle: FocusHandle,
-    _subs: [Subscription; 2],
-}
-
-/// What the view keeps between frames about interaction.
-#[derive(Default)]
-struct Interact {
-    inputs: HashMap<u64, InputState>,
-    focus: HashMap<u64, FocusEntry>,
-    /// Nodes whose `autoFocus` already took focus.
-    auto_focused: HashSet<u64>,
-    /// Focus requests for nodes that have no handle yet; retried after the next frame.
-    pending: Vec<NodeFocus>,
-}
-
-/// Window-wide state the node listeners share.
-#[derive(Clone, Default)]
-struct Shared {
-    down: Rc<Pointer>,
-    up: Rc<Pointer>,
-    click: Rc<Pointer>,
-    /// The node that has focus (reported by the focus listeners); key events go to it.
-    focused: Rc<Cell<Option<u64>>>,
-    hovered: Rc<RefCell<HashSet<u64>>>,
-    hover_built: Rc<RefCell<HashMap<u64, StyleRefinement>>>,
-}
-
 pub struct WindowView {
-    core: Rc<RefCell<HostCore>>,
-    wc: u32,
-    last_bounds: SharedBounds,
-    autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
+    pub(crate) core: Rc<RefCell<HostCore>>,
+    pub(crate) wc: u32,
+    pub(crate) last_bounds: SharedBounds,
+    pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
     /// The text system's family names, read once.
-    fonts: Option<Vec<String>>,
+    pub(crate) fonts: Option<Vec<String>>,
     /// The `backgroundColor` window option: painted behind the page.
-    background: Option<Hsla>,
-    sink: EventSink,
-    shared: Shared,
-    interact: Interact,
+    pub(crate) background: Option<Hsla>,
+    pub(crate) sink: EventSink,
+    pub(crate) shared: Shared,
+    pub(crate) interact: Interact,
     /// Window-level listeners (keys, bounds, activation), kept for as long as the view lives.
-    _subs: Vec<Subscription>,
+    pub(crate) _subs: Vec<Subscription>,
 }
 
 impl WindowView {
@@ -205,49 +163,6 @@ impl WindowView {
         }
     }
 
-    /// Runs a focus request from the page (`el.focus()`, `el.blur()`, `el.select()`). A node that
-    /// is gone is ignored; one that has no handle yet waits for the next frame.
-    pub fn node_focus(&mut self, op: NodeFocus, window: &mut Window, cx: &mut Context<Self>) {
-        match op {
-            NodeFocus::Focus(id) => match self.handle_for(id, window, cx) {
-                Some(handle) => {
-                    window.focus(&handle, cx);
-                    cx.notify();
-                }
-                None => self.interact.pending.push(op),
-            },
-            NodeFocus::Blur(id) => {
-                if self.shared.focused.get() == Some(id) {
-                    window.blur(cx);
-                }
-            }
-            NodeFocus::Select(id) => match self.interact.inputs.get(&id) {
-                Some(input) => input.entity.update(cx, |input, cx| input.select_all_text(cx)),
-                None => self.interact.pending.push(op),
-            },
-        }
-    }
-
-    /// The focus handle of element `id`: its input's, or one made now (it is tracked by the
-    /// element from the next frame on). `None` for a node that is not an element.
-    fn handle_for(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        if let Some(input) = self.interact.inputs.get(&id) {
-            return Some(input.entity.read(cx).focus_handle(cx));
-        }
-        if let Some(entry) = self.interact.focus.get(&id) {
-            return Some(entry.handle.clone());
-        }
-        let is_element = {
-            let core = self.core.borrow();
-            matches!(core.tree(self.wc)?.node(id)?.kind, NodeKind::Element { .. })
-        };
-        if !is_element {
-            return None;
-        }
-        let handle = cx.focus_handle();
-        self.interact.focus.insert(id, FocusEntry { _subs: focus_listeners(id, &handle, window, cx), handle: handle.clone() });
-        Some(handle)
-    }
 }
 
 impl Render for WindowView {
@@ -263,6 +178,8 @@ impl Render for WindowView {
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
         };
         self.last_bounds.borrow_mut().retain(|id, _| tree.node(*id).is_some());
+        self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
+        self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         let view_id = cx.entity_id();
         let viewport_width = f32::from(window.viewport_size().width);
         let mut builder = Builder {
@@ -379,37 +296,37 @@ enum Flow {
 
 /// What a node inherits from its ancestors besides text style.
 #[derive(Clone)]
-struct Inherited {
+pub(crate) struct Inherited {
     pointer_none: bool,
     region: Option<AppRegion>,
     groups: Vec<SharedString>,
 }
 
-struct Builder<'a, 'c> {
-    tree: &'a Tree,
-    styles: &'a mut StyleTable,
-    ctx: StyleCtx,
-    last_bounds: SharedBounds,
-    autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
-    seen_autofill: HashSet<u64>,
-    viewport_width: f32,
-    view_id: EntityId,
+pub(crate) struct Builder<'a, 'c> {
+    pub(crate) tree: &'a Tree,
+    pub(crate) styles: &'a mut StyleTable,
+    pub(crate) ctx: StyleCtx,
+    pub(crate) last_bounds: SharedBounds,
+    pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
+    pub(crate) seen_autofill: HashSet<u64>,
+    pub(crate) viewport_width: f32,
+    pub(crate) view_id: EntityId,
     /// `position: fixed` nodes met while building, in tree order, with their z-index and what
     /// they inherit (a fixed node sits in the overlay, but inherits from where it is in the tree).
-    fixed: Vec<(u64, i32, Inherited)>,
-    window: &'a mut Window,
-    cx: &'a mut Context<'c, WindowView>,
-    interact: &'a mut Interact,
-    shared: &'a Shared,
-    sink: &'a EventSink,
-    seen_inputs: HashSet<u64>,
-    seen_focus: HashSet<u64>,
+    pub(crate) fixed: Vec<(u64, i32, Inherited)>,
+    pub(crate) window: &'a mut Window,
+    pub(crate) cx: &'a mut Context<'c, WindowView>,
+    pub(crate) interact: &'a mut Interact,
+    pub(crate) shared: &'a Shared,
+    pub(crate) sink: &'a EventSink,
+    pub(crate) seen_inputs: HashSet<u64>,
+    pub(crate) seen_focus: HashSet<u64>,
     /// `pointer-events: none` is inherited.
-    pointer_none: bool,
+    pub(crate) pointer_none: bool,
     /// `-webkit-app-region` is inherited.
-    region: Option<AppRegion>,
+    pub(crate) region: Option<AppRegion>,
     /// The `group` ancestors' names, nearest last.
-    groups: Vec<SharedString>,
+    pub(crate) groups: Vec<SharedString>,
 }
 
 impl Builder<'_, '_> {
@@ -443,7 +360,7 @@ impl Builder<'_, '_> {
         *el.style() = style;
         if id == ROOT {
             // Bare page: a click that lands on no node still reaches `document` listeners.
-            el = self.pointer_listeners(el, ROOT, None, false);
+            el = self.pointer_listeners(el, ROOT, None, false, false);
         }
         el.children(kids.into_iter().map(|(_, e)| e)).into_any_element()
     }
@@ -580,114 +497,6 @@ impl Builder<'_, '_> {
         let mut row = Self::inline_row(justify);
         row = row.on_children_prepainted(self.recorder(run.iter().map(|(id, _)| *id).collect()));
         out.push((None, row.children(run.drain(..).map(|(_, e)| e)).into_any_element()));
-    }
-
-    /// Mouse listeners for node `id`: `mousedown` (and `contextmenu` on a right button) and
-    /// `mouseup` go to the topmost node under the pointer, whatever its handlers, since
-    /// `document` listeners may want them. `click` only comes from nodes with an `onClick`.
-    fn pointer_listeners(
-        &self,
-        mut el: gpui::Stateful<gpui::Div>,
-        id: u64,
-        region: Option<AppRegion>,
-        click: bool,
-    ) -> gpui::Stateful<gpui::Div> {
-        let (sink, down) = (self.sink.clone(), self.shared.down.clone());
-        el = el.on_any_mouse_down(move |ev, _, _| {
-            if !down.claim(region) {
-                return;
-            }
-            sink(events::mouse_json("mousedown", id, ev.position, ev.button, &ev.modifiers));
-            if ev.button == MouseButton::Right {
-                sink(events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers));
-            }
-        });
-        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-            let (sink, up) = (self.sink.clone(), self.shared.up.clone());
-            el = el.on_mouse_up(button, move |ev, _, _| {
-                if up.claim(region) {
-                    sink(events::mouse_json("mouseup", id, ev.position, ev.button, &ev.modifiers));
-                }
-            });
-        }
-        if click {
-            let (sink, claims) = (self.sink.clone(), self.shared.click.clone());
-            el = el.on_click(move |ev, _, _| {
-                if claims.claim(region) {
-                    sink(events::mouse_json("click", id, ev.position(), MouseButton::Left, &ev.modifiers()));
-                }
-            });
-        }
-        el
-    }
-
-    /// The `TextInput` of `<input>` node `id`, made on first sight and kept in step with the
-    /// node's props.
-    fn input_entity(&mut self, id: u64, props: &karui_tree::Props, hint: Option<Hsla>) -> Entity<TextInput> {
-        self.seen_inputs.insert(id);
-        let placeholder = props.placeholder.clone().unwrap_or_default();
-        if !self.interact.inputs.contains_key(&id) {
-            let value = props.value.clone().unwrap_or_default();
-            let entity = self.cx.new(|cx| {
-                let mut input = TextInput::new(placeholder.clone(), cx);
-                input.apply_value(&value, cx);
-                input
-            });
-            let changed = self.cx.subscribe(&entity, move |this, input, _: &InputEvent, cx| {
-                let text = input.read(cx).text().to_owned();
-                if let Some(state) = this.interact.inputs.get_mut(&id) {
-                    state.in_flight.push(text.clone());
-                    if state.in_flight.len() > 64 {
-                        state.in_flight.remove(0);
-                    }
-                }
-                (this.sink)(events::input_json(id, &text));
-            });
-            let handle = entity.read(self.cx).focus_handle(self.cx);
-            let focus = focus_listeners(id, &handle, self.window, self.cx);
-            self.interact.inputs.insert(
-                id,
-                InputState { entity, in_flight: Vec::new(), prop: props.value.clone(), _changed: changed, _focus: focus },
-            );
-        }
-        let state = self.interact.inputs.get_mut(&id).expect("just inserted");
-        let entity = state.entity.clone();
-        if state.prop != props.value {
-            state.prop = props.value.clone();
-            if let Some(value) = &props.value {
-                match state.in_flight.iter().position(|sent| sent == value) {
-                    // The page caught up with what was typed.
-                    Some(i) => {
-                        state.in_flight.drain(..=i);
-                    }
-                    None => {
-                        state.in_flight.clear();
-                        entity.update(self.cx, |input, cx| input.apply_value(value, cx));
-                    }
-                }
-            }
-        }
-        entity.update(self.cx, |input, cx| input.set_placeholder(placeholder, hint, cx));
-        entity
-    }
-
-    /// The focus handle `track_focus` should use for element `id` (an input's own, or one made
-    /// for a node that styles, reports or asks for focus); `None` for a node nothing focuses.
-    fn focus_handle(&mut self, id: u64, wanted: bool) -> Option<FocusHandle> {
-        if let Some(input) = self.interact.inputs.get(&id) {
-            self.seen_focus.insert(id);
-            return Some(input.entity.read(self.cx).focus_handle(self.cx));
-        }
-        if !wanted && !self.interact.focus.contains_key(&id) {
-            return None;
-        }
-        self.seen_focus.insert(id);
-        if !self.interact.focus.contains_key(&id) {
-            let handle = self.cx.focus_handle();
-            let subs = focus_listeners(id, &handle, self.window, self.cx);
-            self.interact.focus.insert(id, FocusEntry { handle, _subs: subs });
-        }
-        Some(self.interact.focus[&id].handle.clone())
     }
 
     /// One node as an element, or `None` when it draws nothing here (hidden, missing, or fixed
@@ -890,8 +699,9 @@ impl Builder<'_, '_> {
             Some(AppRegion::NoDrag) if parent_region == Some(AppRegion::Drag) => el = el.occlude(),
             _ => {}
         }
-        if !pointer_none && !disabled {
-            el = self.pointer_listeners(el, id, region, props.events.contains(EventMask::CLICK));
+        if !pointer_none {
+            let click = props.events.contains(EventMask::CLICK) || disabled;
+            el = self.pointer_listeners(el, id, region, click, disabled);
         }
         // A fixed node covers what is behind it, as in a browser.
         if decl.position == Some(Position::Fixed) && !pointer_none {
@@ -899,20 +709,4 @@ impl Builder<'_, '_> {
         }
         Some(el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).into_any_element())
     }
-}
-
-/// Listeners that report focus and blur of `handle` as events of node `id`.
-fn focus_listeners(id: u64, handle: &FocusHandle, window: &mut Window, cx: &mut Context<WindowView>) -> [Subscription; 2] {
-    [
-        cx.on_focus(handle, window, move |this, _, _| {
-            this.shared.focused.set(Some(id));
-            (this.sink)(events::node_json("focus", id));
-        }),
-        cx.on_blur(handle, window, move |this, _, _| {
-            if this.shared.focused.get() == Some(id) {
-                this.shared.focused.set(None);
-            }
-            (this.sink)(events::node_json("blur", id));
-        }),
-    ]
 }
