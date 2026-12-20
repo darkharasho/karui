@@ -25,6 +25,8 @@ karui-js = { path = "../karui-js" }
 karui-electron = { path = "../karui-electron" }
 karui-renderer = { path = "../karui-renderer" }
 karui-tree = { path = "../karui-tree" }
+ureq = "2"
+base64 = "0.22"
 tokio = { version = "1.54", features = ["sync"] }
 
 [target.'cfg(unix)'.dependencies]

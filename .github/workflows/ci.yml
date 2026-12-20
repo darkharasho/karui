@@ -184,6 +184,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test events
 
+      # Image decode and downscale, lazy loading, load/error events, inline SVG markup.
+      - name: Test karui-host images (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test images --test svg -j 4
+
+      - name: Test karui-host images (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test images --test svg
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4

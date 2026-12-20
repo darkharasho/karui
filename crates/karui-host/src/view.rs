@@ -5,8 +5,11 @@
 //! GPUI's state APIs; pointer and key events go to the page as JSON (see [`crate::events`]);
 //! `<input>` is a [`TextInput`] entity; `-webkit-app-region` drags the window.
 //!
-//! Spike gaps (not drawn): `backdrop-blur`, `letter-spacing`, transitions, animations; images
-//! and inline SVG are empty boxes until Task 13.
+//! Images and inline SVG: see [`crate::images`] and [`crate::svg`]. An `<img>` is its box until its
+//! decoded picture is ready.
+//!
+//! Spike gaps (not drawn): `backdrop-blur`, `letter-spacing`, transitions, animations; an SVG's
+//! colour does not follow `hover:`/`group-hover:` text colours.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +28,7 @@ use karui_tree::{
 };
 
 use crate::commands::{HostCore, NodeFocus};
+use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
 use crate::events;
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of};
@@ -72,6 +76,7 @@ pub struct WindowView {
     pub(crate) sink: EventSink,
     pub(crate) shared: Shared,
     pub(crate) interact: Interact,
+    pub(crate) images: ImageState,
     /// Window-level listeners (keys, bounds, activation), kept for as long as the view lives.
     pub(crate) _subs: Vec<Subscription>,
 }
@@ -95,12 +100,19 @@ impl WindowView {
             sink,
             shared: Shared::default(),
             interact: Interact::default(),
+            images: ImageState::default(),
             _subs: Vec::new(),
         }
     }
 
     pub fn with_background(mut self, background: Option<Hsla>) -> WindowView {
         self.background = background;
+        self
+    }
+
+    /// Tests: drain finished images at each render instead of being woken by the image workers.
+    pub fn with_polled_images(mut self) -> WindowView {
+        self.images.polled = true;
         self
     }
 
@@ -113,6 +125,21 @@ impl WindowView {
     /// Where node `id` was laid out in the last frame, in window coordinates.
     pub fn bounds_of(&self, id: u64) -> Option<Bounds<Pixels>> {
         self.last_bounds.borrow().get(&id).copied()
+    }
+
+    /// Where image node `id` is in loading its picture.
+    pub fn image_status(&self, id: u64) -> ImageStatus {
+        self.images.status(id)
+    }
+
+    /// How many image fetches this window started.
+    pub fn image_request_count(&self) -> usize {
+        self.images.loader.as_ref().map_or(0, |l| l.request_count())
+    }
+
+    /// How many decoded images this window holds, and their pixel bytes.
+    pub fn decoded_images(&self) -> (usize, usize) {
+        self.images.cached()
     }
 
     /// Whether the pointer is over node `id` (known for nodes with a `hover:` style).
@@ -148,6 +175,52 @@ impl WindowView {
         self._subs.push(cx.observe_window_activation(window, |this, window, _| this.sync_window(window)));
     }
 
+    /// End of a frame's images: releases what nothing shows, starts the fetches the frame asked
+    /// for (the core is free again here) and sends the `load` and `error` events.
+    fn finish_images(&mut self, frame: FrameImages, window: &mut Window, cx: &mut Context<Self>) {
+        let FrameImages { seen_images, seen_svgs, wanted, events } = frame;
+        self.images.prune(&seen_images, &seen_svgs, window);
+        if !wanted.is_empty() {
+            if self.images.loader.is_none() {
+                let (done, finished) = async_channel::unbounded();
+                self.images.loader = Some(Arc::new(crate::images::ImageLoader::new(self.images.schemes.clone(), done)));
+                if self.images.polled {
+                    self.images.finished = Some(finished);
+                } else {
+                    self.images.pump = Some(cx.spawn(async move |this, cx| {
+                        while let Ok(done) = finished.recv().await {
+                            let alive = this.update(cx, |this, cx| {
+                                this.images.apply(done);
+                                cx.notify();
+                            });
+                            if alive.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+            }
+            let loader = self.images.loader.clone().expect("the loader exists");
+            if !self.images.attached
+                && let Ok(mut core) = self.core.try_borrow_mut()
+            {
+                core.attach_image_loader(&loader);
+                self.images.attached = true;
+            }
+            for (key, cover) in wanted {
+                let id = if loader.is_protocol_url(&key.url) {
+                    self.core.try_borrow_mut().ok().map(|mut core| core.next_protocol_request(key.url.clone()))
+                } else {
+                    None
+                };
+                loader.request_fit(key, id, cover);
+            }
+        }
+        for json in events {
+            (self.sink)(json);
+        }
+    }
+
     /// Tells the host core what the window looks like now.
     fn sync_window(&self, window: &Window) {
         let size = window.bounds().size;
@@ -171,8 +244,12 @@ impl Render for WindowView {
             .fonts
             .take()
             .unwrap_or_else(|| window.text_system().all_font_names());
+        self.images.drain();
         let core_rc = self.core.clone();
         let mut core = core_rc.borrow_mut();
+        if self.images.loader.is_none() {
+            self.images.schemes = core.image_schemes();
+        }
         let Some((tree, styles)) = core.page_mut(self.wc) else {
             self.fonts = Some(fonts);
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
@@ -202,6 +279,8 @@ impl Render for WindowView {
             pointer_none: false,
             region: None,
             groups: Vec::new(),
+            images: &mut self.images,
+            frame_images: FrameImages::default(),
         };
 
         let root_decl = builder.styles.root().clone();
@@ -214,8 +293,9 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let Builder { ctx, seen_autofill, seen_inputs, seen_focus, .. } = builder;
+        let Builder { ctx, seen_autofill, seen_inputs, seen_focus, frame_images, .. } = builder;
         drop(core);
+        self.finish_images(frame_images, window, cx);
         self.autofill.borrow_mut().retain(|id, _| seen_autofill.contains(id));
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
@@ -327,6 +407,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) region: Option<AppRegion>,
     /// The `group` ancestors' names, nearest last.
     pub(crate) groups: Vec<SharedString>,
+    pub(crate) images: &'a mut ImageState,
+    pub(crate) frame_images: FrameImages,
 }
 
 impl Builder<'_, '_> {
@@ -440,14 +522,21 @@ impl Builder<'_, '_> {
     fn recorder(&self, ids: Vec<Option<u64>>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let last = self.last_bounds.clone();
         let autofill = self.autofill.clone();
+        let watch = self.images.watch.clone();
         let view_id = self.view_id;
         move |bounds, window, _| {
             let mut last = last.borrow_mut();
             let mut fills = autofill.borrow_mut();
+            let watch = watch.borrow();
+            let (viewport, scale) = (window.viewport_size(), window.scale_factor());
             let mut changed = false;
             for (id, b) in ids.iter().zip(bounds) {
                 let Some(id) = id else { continue };
                 last.insert(*id, b);
+                // An image that came into range, left it or changed size needs a new frame.
+                if watch.get(id).is_some_and(|w| w.changed(b, viewport, scale)) {
+                    changed = true;
+                }
                 if let Some(fill) = fills.get_mut(id) {
                     let cols = autofill_columns(f32::from(b.size.width) - fill.inset_px, fill.min_px, fill.gap_px);
                     if cols != fill.used {
@@ -563,8 +652,7 @@ impl Builder<'_, '_> {
             self.groups.push(group.clone());
         }
 
-        // Children: a text field for a text input, nothing for a replaced element (Task 13
-        // draws those).
+        // Children: a text field for a text input, the picture of a replaced element.
         let mut input_child: Option<AnyElement> = None;
         let text_input = matches!(tag, Tag::Input)
             && matches!(props.input_type.as_deref(), None | Some("" | "text" | "search"));
@@ -590,7 +678,15 @@ impl Builder<'_, '_> {
             }
         }
         let kids: Vec<(Option<u64>, AnyElement)> = match tag {
-            Tag::Img | Tag::Svg | Tag::Path | Tag::Rect | Tag::Circle => Vec::new(),
+            Tag::Img => {
+                input_child = self.image_child(id, props, &decl);
+                Vec::new()
+            }
+            Tag::Svg => {
+                input_child = Some(self.svg_child(id, &decl));
+                Vec::new()
+            }
+            Tag::Path | Tag::Rect | Tag::Circle => Vec::new(),
             Tag::Input if text_input => {
                 let hint = resolved.as_ref().and_then(|r| r.placeholder.as_ref()).and_then(|d| d.color).map(color);
                 input_child = Some(self.input_entity(id, props, hint).into_any_element());
@@ -625,6 +721,15 @@ impl Builder<'_, '_> {
                 style.justify_content = justify;
             } else {
                 style.display = Some(gpui::Display::Block);
+            }
+        }
+        if matches!(tag, Tag::Svg) && let Some((w, h)) = crate::svg::intrinsic_size(tree, id) {
+            // An SVG without a CSS size is as big as it says.
+            if style.size.width.is_none() {
+                style.size.width = Some(px(w).into());
+            }
+            if style.size.height.is_none() {
+                style.size.height = Some(px(h).into());
             }
         }
         let (scroll_x, scroll_y) = (
@@ -707,6 +812,12 @@ impl Builder<'_, '_> {
         if decl.position == Some(Position::Fixed) && !pointer_none {
             el = el.occlude();
         }
-        Some(el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).into_any_element())
+        let built = el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).into_any_element();
+        // A positioned icon sits over the field next to it (CSS paints positioned boxes above
+        // in-flow ones; GPUI paints in tree order).
+        if matches!(tag, Tag::Svg) && decl.position == Some(Position::Absolute) {
+            return Some(gpui::deferred(built).with_priority(1).into_any_element());
+        }
+        Some(built)
     }
 }

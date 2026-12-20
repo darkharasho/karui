@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use karui_renderer::{
 use karui_tree::{decode_batch, StyleTable, Tree};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+use crate::images::ImageLoader;
 
 /// A change the page asked for on a node (`el.focus()`, `el.blur()`, `el.select()`, or putting a
 /// controlled input's value back).
@@ -151,6 +153,11 @@ pub struct HostCore {
     next_request: u32,
     requests: HashMap<u32, Asker>,
     image_responses: Vec<ImageResponse>,
+    /// The app's own URL schemes (`RegisterSchemes`), which the main process answers.
+    schemes: Vec<String>,
+    /// Loaders waiting on answers to image requests; with none, answers queue up for
+    /// `take_image_responses`.
+    image_loaders: Vec<Weak<ImageLoader>>,
     errors: usize,
 }
 
@@ -188,6 +195,8 @@ impl HostCore {
             next_request: 1,
             requests: HashMap::new(),
             image_responses: Vec::new(),
+            schemes: Vec::new(),
+            image_loaders: Vec::new(),
             errors: 0,
         }
     }
@@ -277,6 +286,17 @@ impl HostCore {
             headers: Vec::new(),
         });
         request_id
+    }
+
+    /// The URL schemes the app registered (`protocol.registerSchemesAsPrivileged`).
+    pub fn image_schemes(&self) -> Vec<String> {
+        self.schemes.clone()
+    }
+
+    /// Routes answers to image requests to `loader` (for the ids it asked for).
+    pub fn attach_image_loader(&mut self, loader: &Arc<ImageLoader>) {
+        self.image_loaders.retain(|l| l.strong_count() > 0);
+        self.image_loaders.push(Arc::downgrade(loader));
     }
 
     /// Answers to `next_protocol_request`s that have arrived, oldest first.
@@ -421,12 +441,22 @@ impl HostCore {
                             });
                         }
                     }
-                    Some(Asker::Image) => self.image_responses.push(ImageResponse {
-                        request_id,
-                        status,
-                        headers,
-                        body,
-                    }),
+                    Some(Asker::Image) => {
+                        let owner = self
+                            .image_loaders
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .find(|l| l.owns_request(request_id));
+                        match owner {
+                            Some(loader) => loader.answer_protocol(request_id, status, body),
+                            None => self.image_responses.push(ImageResponse {
+                                request_id,
+                                status,
+                                headers,
+                                body,
+                            }),
+                        }
+                    }
                     None => {}
                 }
                 Vec::new()
@@ -441,8 +471,11 @@ impl HostCore {
                 ui.quit(code);
                 Vec::new()
             }
-            UiCommand::RegisterSchemes { .. }
-            | UiCommand::SetTitle { .. }
+            UiCommand::RegisterSchemes { schemes } => {
+                self.schemes = schemes.into_iter().map(|s| s.scheme).collect();
+                Vec::new()
+            }
+            UiCommand::SetTitle { .. }
             | UiCommand::SetMinimumSize { .. }
             | UiCommand::EditCommand { .. }
             | UiCommand::NavigationReply { .. }

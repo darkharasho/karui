@@ -3672,6 +3672,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "gpui",
  "gpui_platform",
  "gpui_renderer_wgpu",
@@ -3684,6 +3685,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-segmentation",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

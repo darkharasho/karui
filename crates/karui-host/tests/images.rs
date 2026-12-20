@@ -1,0 +1,380 @@
+//! The host-side image pipeline: decode and downscale, the loader's sources, and the view's
+//! lazy loading, `load`/`error` events and memory release, on GPUI's test platform.
+
+use std::cell::RefCell;
+use std::io::Cursor;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use gpui::{TestAppContext, VisualTestContext, px, size};
+use karui_electron::{Scheme, UiCommand, UiEvent, WindowOp};
+use karui_host::commands::{HostCore, WindowBackend};
+use karui_host::images::{ImageDone, ImageKey, ImageLoader, ImageStatus, decode_to_render_image};
+use karui_host::view::{EventSink, WindowView};
+use karui_tree::{StyleTable, Tree, decode_batch};
+use serde_json::Value;
+use tokio::sync::mpsc::unbounded_channel;
+
+fn encode(image: image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, format).unwrap();
+    out.into_inner()
+}
+
+/// A `w` x `h` image whose colour changes along both axes.
+fn gradient(w: u32, h: u32) -> image::DynamicImage {
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x * 255 / w) as u8, (y * 255 / h) as u8, 90])
+    }))
+}
+
+fn png_data_url(w: u32, h: u32) -> String {
+    let bytes = encode(gradient(w, h), image::ImageFormat::Png);
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn dims(image: &gpui::RenderImage) -> (i32, i32) {
+    let s = image.size(0);
+    (s.width.0, s.height.0)
+}
+
+#[test]
+fn downscales_to_target() {
+    let jpeg = encode(gradient(600, 900), image::ImageFormat::Jpeg);
+    let cover = decode_to_render_image(&jpeg, (160, 214), true).unwrap();
+    assert_eq!(cover.frame_count(), 1);
+    assert_eq!(dims(&cover), (160, 214));
+    let (w, h) = dims(&decode_to_render_image(&jpeg, (160, 214), false).unwrap());
+    assert_eq!(h, 214);
+    assert!(w <= 160 && w > 100, "contain width {w}");
+}
+
+#[test]
+fn decodes_every_format() {
+    for format in [
+        image::ImageFormat::Png,
+        image::ImageFormat::Jpeg,
+        image::ImageFormat::Gif,
+        image::ImageFormat::WebP,
+    ] {
+        let image = match format {
+            image::ImageFormat::Gif | image::ImageFormat::WebP => {
+                image::DynamicImage::ImageRgba8(gradient(40, 30).to_rgba8())
+            }
+            _ => gradient(40, 30),
+        };
+        let bytes = encode(image, format);
+        let decoded = decode_to_render_image(&bytes, (32, 32), false)
+            .unwrap_or_else(|e| panic!("{format:?}: {e:#}"));
+        assert_eq!(dims(&decoded).0, 32, "{format:?}");
+    }
+    assert!(decode_to_render_image(b"not an image", (32, 32), true).is_err());
+}
+
+#[test]
+fn bgra_order() {
+    let red = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([255, 0, 0, 255]),
+    ));
+    let png = encode(red, image::ImageFormat::Png);
+    let image = decode_to_render_image(&png, (1, 1), true).unwrap();
+    assert_eq!(&image.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+}
+
+fn key(url: &str, w: u32, h: u32) -> ImageKey {
+    ImageKey {
+        url: url.into(),
+        width_px: w,
+        height_px: h,
+    }
+}
+
+fn wait_done(rx: &async_channel::Receiver<ImageDone>) -> ImageDone {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(done) = rx.try_recv() {
+            return done;
+        }
+        assert!(Instant::now() < deadline, "no ImageDone within 20 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn data_url_decodes_inline() {
+    let (tx, rx) = async_channel::unbounded();
+    let loader = ImageLoader::new(vec![], tx);
+    loader.request(key(&png_data_url(64, 64), 32, 32), None);
+    match wait_done(&rx) {
+        ImageDone::Ready(k, image) => assert_eq!((k.width_px, dims(&image)), (32, (32, 32))),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unreachable_src_emits_one_error() {
+    let (tx, rx) = async_channel::unbounded();
+    let loader = ImageLoader::new(vec![], tx);
+    loader.request(key("https://127.0.0.1:9/x.png", 32, 32), None);
+    assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(rx.try_recv().is_err(), "a second ImageDone");
+    // An unsupported scheme fails at once, also once.
+    loader.request(key("ftp://example.invalid/x.png", 32, 32), None);
+    assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
+    assert!(rx.try_recv().is_err());
+}
+
+struct NoWindows;
+
+impl WindowBackend for NoWindows {
+    fn create(&mut self, _: u32, _: u32, _: &Value) {}
+    fn op(&mut self, _: u32, _: WindowOp) {}
+    fn batch_applied(&mut self, _: u32) {}
+    fn quit(&mut self, _: i32) {}
+}
+
+#[test]
+fn protocol_scheme_goes_to_main() {
+    let (events, mut main_events) = unbounded_channel();
+    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+    let scheme = Scheme {
+        scheme: "hml-art".into(),
+        standard: true,
+        secure: true,
+        support_fetch_api: true,
+        cors_enabled: true,
+    };
+    core.handle(
+        UiCommand::RegisterSchemes {
+            schemes: vec![scheme],
+        },
+        &mut NoWindows,
+    );
+    assert_eq!(core.image_schemes(), vec!["hml-art".to_owned()]);
+
+    let (tx, rx) = async_channel::unbounded();
+    let loader = Arc::new(ImageLoader::new(core.image_schemes(), tx));
+    core.attach_image_loader(&loader);
+    let url = "hml-art://steam/1";
+    assert!(loader.is_protocol_url(url) && !loader.is_protocol_url("https://x/y.png"));
+    let request_id = core.next_protocol_request(url.into());
+    loader.request(key(url, 32, 32), Some(request_id));
+
+    let UiEvent::ProtocolRequest {
+        request_id: got,
+        url: got_url,
+        method,
+        ..
+    } = main_events.try_recv().expect("a request to main")
+    else {
+        panic!("not a ProtocolRequest");
+    };
+    assert_eq!(
+        (got, got_url.as_str(), method.as_str()),
+        (request_id, url, "GET")
+    );
+
+    let png = encode(gradient(50, 80), image::ImageFormat::Png);
+    core.handle(
+        UiCommand::ProtocolResponse {
+            request_id,
+            status: 200,
+            headers: vec![],
+            body: png,
+        },
+        &mut NoWindows,
+    );
+    match wait_done(&rx) {
+        ImageDone::Ready(k, image) => {
+            assert_eq!((k.url.as_str(), dims(&image).0 <= 32), (url, true))
+        }
+        other => panic!("{other:?}"),
+    }
+    // A 404 from the handler is a failure.
+    let request_id = core.next_protocol_request("hml-art://steam/2".into());
+    loader.request(key("hml-art://steam/2", 32, 32), Some(request_id));
+    core.handle(
+        UiCommand::ProtocolResponse {
+            request_id,
+            status: 404,
+            headers: vec![],
+            body: vec![],
+        },
+        &mut NoWindows,
+    );
+    assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
+}
+
+fn styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "spacer":{"variant":"base","order":1,"decl":{"height":{"px":3000},"width":{"px":50}}},
+            "cover":{"variant":"base","order":2,"decl":{"width":{"px":100},"height":{"px":150},"objectFitCover":true}},
+            "scroller":{"variant":"base","order":3,"decl":{"height":{"px":400},"overflowY":"scroll"}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap()
+}
+
+struct Rig {
+    sent: Rc<RefCell<Vec<Value>>>,
+    core: Rc<RefCell<HostCore>>,
+}
+
+impl Rig {
+    fn events(&self, kind: &str, target: u64) -> usize {
+        self.sent
+            .borrow()
+            .iter()
+            .filter(|e| e["type"] == kind && e["target"] == target)
+            .count()
+    }
+}
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    batch: &str,
+) -> (gpui::Entity<WindowView>, &'a mut VisualTestContext, Rig) {
+    let (events, _rx) = unbounded_channel();
+    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+    let mut tree = Tree::new();
+    tree.apply(decode_batch(batch).unwrap()).unwrap();
+    core.attach_static_page(1, 1, tree, styles());
+    let core = Rc::new(RefCell::new(core));
+    let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let sink: EventSink = {
+        let sent = sent.clone();
+        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
+    };
+    let page = core.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| {
+        WindowView::new(core, 1)
+            .with_polled_images()
+            .with_sink(sink)
+    });
+    cx.run_until_parked();
+    (view, cx, Rig { sent, core: page })
+}
+
+/// Draws frames (the test platform has no frame loop) until `done` or 20 s pass; the image
+/// workers are real threads.
+fn settle(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.update(|window, app| {
+            window.refresh();
+            window.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "did not settle within 20 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn frames(cx: &mut VisualTestContext, n: usize) {
+    for _ in 0..n {
+        settle(cx, |_| true);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[gpui::test]
+fn unreachable_src_sends_one_error_event(cx: &mut TestAppContext) {
+    let batch =
+        r#"[["c",3,"img",{"src":"https://127.0.0.1:9/x.png","className":"cover"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    settle(cx, |cx| {
+        view.read_with(cx, |v, _| v.image_status(3)) == ImageStatus::Failed
+    });
+    frames(cx, 3);
+    assert_eq!(rig.events("error", 3), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(rig.events("load", 3), 0);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.image_request_count()),
+        1,
+        "never retried"
+    );
+}
+
+#[gpui::test]
+fn image_loads_once_and_is_released_with_its_node(cx: &mut TestAppContext) {
+    let url = png_data_url(300, 450);
+    let batch = format!(r#"[["c",3,"img",{{"src":"{url}","className":"cover"}}],["a",0,3]]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    settle(cx, |cx| {
+        view.read_with(cx, |v, _| v.image_status(3)) == ImageStatus::Ready
+    });
+    frames(cx, 3);
+    assert_eq!(rig.events("load", 3), 1);
+    assert_eq!(rig.events("error", 3), 0);
+    // Decoded at the laid-out size (100 x 150, rounded up to 32s, at the test scale factor).
+    let (count, bytes) = view.read_with(cx, |v, _| v.decoded_images());
+    assert_eq!(count, 1);
+    let scale = cx.update(|window, _| window.scale_factor());
+    let (w, h) = (
+        (100.0 * scale / 32.0).ceil() as usize * 32,
+        (150.0 * scale / 32.0).ceil() as usize * 32,
+    );
+    assert_eq!(bytes, w * h * 4);
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 1);
+
+    // The node goes away: its decoded image is released.
+    let mut empty = Tree::new();
+    empty
+        .apply(decode_batch(r#"[["c",4,"div",{}],["a",0,4]]"#).unwrap())
+        .unwrap();
+    rig.core
+        .borrow_mut()
+        .attach_static_page(1, 1, empty, styles());
+    frames(cx, 2);
+    assert_eq!(view.read_with(cx, |v, _| v.decoded_images()), (0, 0));
+}
+
+#[gpui::test]
+fn lazy_image_loads_when_visible(cx: &mut TestAppContext) {
+    let url = png_data_url(200, 300);
+    // The image sits 3000 px down; the window is 1024 x 768 at first.
+    let batch = format!(
+        r#"[["c",3,"div",{{"className":"spacer"}}],["c",4,"img",{{"src":"{url}","loading":"lazy","className":"cover"}}],
+            ["a",0,3],["a",0,4]]"#
+    );
+    let (view, cx, rig) = open(cx, &batch);
+    frames(cx, 4);
+    assert!(
+        view.read_with(cx, |v, _| v.bounds_of(4))
+            .is_some_and(|b| f32::from(b.origin.y) > 2900.0)
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| (v.image_status(4), v.image_request_count())),
+        (ImageStatus::Idle, 0)
+    );
+    assert_eq!(rig.events("load", 4) + rig.events("error", 4), 0);
+
+    // A taller window brings it into range: it is requested, loads and says so.
+    cx.simulate_resize(size(px(1024.), px(3400.)));
+    settle(cx, |cx| {
+        view.read_with(cx, |v, _| v.image_status(4)) == ImageStatus::Ready
+    });
+    frames(cx, 2);
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 1);
+    assert_eq!(rig.events("load", 4), 1);
+
+    // Far out of range again: the decoded image is released.
+    cx.simulate_resize(size(px(1024.), px(768.)));
+    frames(cx, 3);
+    assert_eq!(
+        view.read_with(cx, |v, _| (v.image_status(4), v.decoded_images())),
+        (ImageStatus::Idle, (0, 0))
+    );
+}
