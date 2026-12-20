@@ -1,0 +1,3 @@
+open: {"canceled":false,"filePaths":["/tmp/a.txt"]}
+open (no window): {"canceled":false,"filePaths":["/tmp/a.txt"]}
+save: {"canceled":false,"filePath":"/tmp/b.txt"}

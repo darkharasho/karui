@@ -1,0 +1,11 @@
+writeFile 1 null undefined
+appendFile 1 null undefined
+close 1 null undefined
+mkdir 1 null undefined
+mkdir recursive 2 null string
+mkdir recursive, exists 1 null undefined
+rename 1 null undefined
+readFile 2 null string
+access 1 null undefined
+unlink 1 null undefined
+rm 1 null undefined

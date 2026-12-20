@@ -1,0 +1,3 @@
+open handler: https://example.com/
+[renderer] window.open returned null: true
+windows: 1

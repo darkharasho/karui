@@ -1,0 +1,3 @@
+file:///etc/passwd rejected
+javascript:alert(1) rejected
+not a url rejected

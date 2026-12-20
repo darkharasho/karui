@@ -1,0 +1,20 @@
+GET 200 true OK true false basic
+GET headers text/plain; charset=utf-8 yes
+GET body hello from the fixture
+POST 200 {"method":"POST","contentType":"application/json","custom":"yes","body":{"n":1,"s":"two"}}
+404 404 false Not Found no such page
+redirect 200 true true
+redirect body hello from the fixture
+manual redirect 302 false /text
+redirect error true fetch failed
+gzip compressed hello
+cookies ["a=1; Path=/","b=2"]
+HEAD 200 null
+chunks ["one","two","three"]
+abort AbortError true true
+abort reason true
+abort mid-body AbortError
+closed port true fetch failed true ECONNREFUSED connect
+closed port cause true
+bad port fetch failed bad port
+bad url true

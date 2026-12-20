@@ -1,0 +1,11 @@
+name Fixture App
+version 1.2.3
+isPackaged false
+appPath fixture-app
+userData Fixture App
+sessionData is userData true
+logs logs
+home true
+exe is execPath true
+setPath tmp
+bad name: Failed to get 'nope' path

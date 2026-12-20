@@ -1,0 +1,144 @@
+//! `appInfo()`: what `app` needs to know about the app and the machine (paths, `package.json`).
+
+use std::path::{Path, PathBuf};
+
+use karui_js::{OpError, OpRegistry, OpState, OpValue};
+use serde_json::Value;
+
+use crate::protocol::json_to_op;
+use crate::AppSpec;
+
+/// The app being run, kept in the op state.
+pub(crate) struct AppInfo {
+    pub(crate) spec: AppSpec,
+    /// `package.json` when the app runs from a directory; `None` for a lone script.
+    pub(crate) manifest: Option<Value>,
+}
+
+pub(crate) fn register(registry: &mut OpRegistry) {
+    registry.sync("appInfo", app_info);
+}
+
+fn text(value: impl AsRef<Path>) -> OpValue {
+    OpValue::String(value.as_ref().to_string_lossy().into_owned())
+}
+
+fn home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
+}
+
+/// `$XDG_CONFIG_HOME` or `~/.config` on Linux; `%APPDATA%` on Windows; Library/Application Support
+/// on macOS.
+fn app_data() -> PathBuf {
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("AppData").join("Roaming"));
+    }
+    if cfg!(target_os = "macos") {
+        return home().join("Library").join("Application Support");
+    }
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        _ => home().join(".config"),
+    }
+}
+
+/// A user folder (`Desktop`, `Documents`, `Downloads`): from `user-dirs.dirs` on Linux, else under
+/// the home folder.
+fn user_dir(xdg_key: &str, fallback: &str) -> PathBuf {
+    let home = home();
+    if cfg!(target_os = "linux") {
+        let config = match std::env::var_os("XDG_CONFIG_HOME") {
+            Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+            _ => home.join(".config"),
+        };
+        if let Ok(file) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
+            for line in file.lines() {
+                let Some(rest) = line.trim().strip_prefix(xdg_key) else {
+                    continue;
+                };
+                let value = rest.trim_start_matches('=').trim().trim_matches('"');
+                let value = value.replace("$HOME", &home.to_string_lossy());
+                if Path::new(&value).is_absolute() {
+                    return PathBuf::from(value);
+                }
+            }
+        }
+    }
+    home.join(fallback)
+}
+
+/// The locale as a BCP 47 tag, from `LC_ALL`, `LC_MESSAGES` or `LANG` (`en_US.UTF-8` is `en-US`).
+fn locale() -> String {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            let tag = value.split(['.', '@']).next().unwrap_or("");
+            if !tag.is_empty() && tag != "C" && tag != "POSIX" {
+                return tag.replace('_', "-");
+            }
+        }
+    }
+    "en-US".into()
+}
+
+fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let Some(info) = state.extra::<AppInfo>() else {
+        return Err(OpError::with_code(
+            "ERR_RUSTRON_NO_APP",
+            "no app is attached",
+        ));
+    };
+    let field = |key: &str| {
+        info.manifest
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let name = field("productName")
+        .or_else(|| field("name"))
+        .unwrap_or_else(|| "Electron".into());
+    let version = field("version").unwrap_or_else(|| crate::ELECTRON_VERSION.into());
+    let exec_dir = info
+        .spec
+        .exec_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let fields = vec![
+        ("appDir", text(&info.spec.app_dir)),
+        ("execPath", text(&info.spec.exec_path)),
+        ("resourcesPath", text(exec_dir.join("resources"))),
+        ("isApp", OpValue::Bool(info.manifest.is_some())),
+        (
+            "manifest",
+            info.manifest.as_ref().map_or(OpValue::Null, json_to_op),
+        ),
+        ("name", OpValue::String(name)),
+        ("version", OpValue::String(version)),
+        ("home", text(home())),
+        ("appData", text(app_data())),
+        ("temp", text(std::env::temp_dir())),
+        ("desktop", text(user_dir("XDG_DESKTOP_DIR", "Desktop"))),
+        (
+            "documents",
+            text(user_dir("XDG_DOCUMENTS_DIR", "Documents")),
+        ),
+        ("downloads", text(user_dir("XDG_DOWNLOAD_DIR", "Downloads"))),
+        ("locale", OpValue::String(locale())),
+        ("windows", OpValue::Bool(cfg!(windows))),
+        (
+            "rustronVersion",
+            OpValue::String(env!("CARGO_PKG_VERSION").into()),
+        ),
+        (
+            "electronVersion",
+            OpValue::String(crate::ELECTRON_VERSION.into()),
+        ),
+    ];
+    Ok(OpValue::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    ))
+}

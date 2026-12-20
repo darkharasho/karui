@@ -1,0 +1,22 @@
+Buffer(42, "utf8") ! TypeError ERR_INVALID_ARG_TYPE The "string" argument must be of type string. Received type number (42)
+Buffer(-100) ! RangeError ERR_OUT_OF_RANGE 
+Buffer(kMaxLength + 1) ! RangeError ERR_OUT_OF_RANGE 
+SlowBuffer(NaN) ! RangeError ERR_OUT_OF_RANGE 
+SlowBuffer(-1) ! RangeError ERR_OUT_OF_RANGE 
+SlowBuffer(2) -> 2 0,0 true true
+new Buffer(3) -> 3 0,0,0 true true
+Buffer("ab") -> 2 97,98 true true
+Buffer(ab, 6) ! RangeError ERR_BUFFER_OUT_OF_BOUNDS "offset" is outside of buffer bounds
+from(ab, 3, 6) ! RangeError ERR_BUFFER_OUT_OF_BOUNDS "length" is outside of buffer bounds
+from(ab, Infinity) ! RangeError ERR_BUFFER_OUT_OF_BOUNDS "offset" is outside of buffer bounds
+from(ab, "x") -> 5 0,0,0,0,0 true true
+from(ab, 1, -1) -> 0  true true
+from(fake AB) ! TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of AB
+from({length: "x"}) -> 0  true true
+from({type: "Buffer", data: [1, 2]}) -> 2 1,2 true true
+from(new String("hi")) -> 2 104,105 true true
+from(toPrimitive) -> 2 121,111 true true
+from(5) ! TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received type number (5)
+from({}) ! TypeError ERR_INVALID_ARG_TYPE The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received an instance of Object
+true Buffer function true
+true

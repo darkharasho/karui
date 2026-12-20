@@ -1,0 +1,11 @@
+true true
+true 2 true
+true 1,two
+true 0 true
+true 1,2,3 true
+true 1.5
+{"list":[1,{"x":null}]} true 10n /a+/gi
+true false 2
+DataCloneError true
+DataCloneError
+1 s null

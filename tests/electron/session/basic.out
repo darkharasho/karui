@@ -1,0 +1,4 @@
+same protocol: true
+fromPartition: true
+userAgent: Test/1.0
+clearCache: undefined

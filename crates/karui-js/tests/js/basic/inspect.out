@@ -1,0 +1,8 @@
+[] {} [ [] ] [ {} ] top-level string
+[ "it's", 'a\nb', 'q"uote' ] { '3': 'num', 'key-with-dash': 1, valid_id: 2 }
+{ a: { b: { c: 1 } }, list: [ 1, [ 2, [Array] ] ] }
+-0 [ -0 ] 0.5 1e+21 NaN -Infinity 10n [ 10n ]
+[ undefined, null, true ] { u: undefined, n: null }
+
+
+[ '1', '2', '3' ]

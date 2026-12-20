@@ -1,0 +1,5 @@
+senderFrame is mainFrame: true
+fromWebContents is win: true
+sender is win.webContents: true
+frameId type: number processId type: number
+[renderer] "ok"

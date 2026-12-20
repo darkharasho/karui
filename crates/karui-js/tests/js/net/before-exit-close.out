@@ -1,0 +1,6 @@
+beforeExit 1
+closed
+beforeExit 2
+timer
+beforeExit 3
+exit

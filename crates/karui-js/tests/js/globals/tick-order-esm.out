@@ -1,0 +1,13 @@
+promise
+qm
+promise2
+tick
+tick-in-microtask
+-- import()
+import promise
+import promise2
+-- require()
+require promise
+require promise2
+import tick
+require tick

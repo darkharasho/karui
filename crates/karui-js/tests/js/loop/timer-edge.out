@@ -1,0 +1,9 @@
+true true undefined
+warning TimeoutOverflowWarning "2147483648 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1."
+warning TimeoutOverflowWarning "2147483648 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1."
+warning TimeoutNegativeWarning "-1 is a negative number.\nTimeout duration was set to 1."
+warning TimeoutNaNWarning "NaN is not a number.\nTimeout duration was set to 1."
+called immediate
+called timeout
+called interval
+order 1,2,3,4

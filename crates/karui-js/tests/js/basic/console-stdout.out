@@ -1,0 +1,12 @@
+[ 'log formatted { a: 1 }\n', 'info\n', 'debug\n' ]
+[ 'err\n', 'warn\n' ]
+group
+  indented
+    { nested: true }
+back
+default: 1
+x: 1
+default: 2
+default: 1
+{ d: [Object] }
+

@@ -1,0 +1,13 @@
+a true
+{ answer: 42, list: [ 1, 2 ] }
+index
+replaced
+plain main
+true true
+true true . true
+{ a1: 'a1', a2: 'a2', bSawA: 'a1' }
+true true
+true true
+false
+function node:module module
+ERR_INVALID_ARG_VALUE

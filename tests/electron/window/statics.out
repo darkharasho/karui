@@ -1,0 +1,7 @@
+count: 2
+ids: 1 2 webContents ids: 1 2
+fromWebContents(w2): true
+fromId(1): true
+fromId(99): null
+after destroy: 1 true false
+focused: null

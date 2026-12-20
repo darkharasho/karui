@@ -1,0 +1,15 @@
+console.log('typeof api:', typeof window.api);
+console.log('f(2):', window.api.f(2));
+console.log('n:', window.api.n, 'g:', window.api.nested.g(), 'deep:', window.api.nested.deep.s);
+console.log('list:', describe(window.api.list));
+console.log('frozen:', Object.isFrozen(window.api));
+const before = window.api;
+window.api = 1;
+console.log('assignment replaced it:', window.api !== before);
+console.log('configurable:', Object.getOwnPropertyDescriptor(window, 'api').configurable);
+console.log('writable:', Object.getOwnPropertyDescriptor(window, 'api').writable);
+console.log('typeof ipcRenderer:', typeof window.ipcRenderer, 'typeof require:', typeof window.require, 'typeof process:', typeof window.process);
+console.log('second expose:', window.secondExposeError);
+const proxy = window.api.f;
+console.log('f is function:', typeof proxy);
+window.api.finish();

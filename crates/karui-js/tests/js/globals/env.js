@@ -1,0 +1,12 @@
+const key = 'RUSTRON_TEST_ENV_VAR';
+console.log(process.env[key]);
+process.env[key] = 42;
+console.log(process.env[key], typeof process.env[key]);
+console.log(key in process.env, Object.keys(process.env).includes(key));
+console.log({ ...process.env }[key]);
+console.log(delete process.env[key], process.env[key], key in process.env);
+process.env[key] = undefined;
+console.log(process.env[key]);
+delete process.env[key];
+console.log(typeof process.env.PATH);
+console.log(Object.keys(process.env).every((k) => typeof process.env[k] === 'string'));

@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>frameless</title>
+    <style>
+      html, body { margin: 0; height: 100%; font-family: sans-serif; background: #12202a; color: #dde; }
+      .titlebar { height: 36px; background: #1d3342; display: flex; align-items: center; justify-content: space-between; padding: 0 8px; -webkit-app-region: drag; }
+      .titlebar button { -webkit-app-region: no-drag; }
+      .\[-webkit-app-region\:no-drag\] { -webkit-app-region: no-drag; }
+      main { padding: 16px; display: grid; gap: 12px; max-width: 420px; }
+      input { padding: 6px; }
+    </style>
+  </head>
+  <body>
+    <div class="titlebar"><span>Frameless (drag me, double-click to maximize)</span><button onclick="window.close()">x</button></div>
+    <main>
+      <input id="text" placeholder="type here: dead keys, IME, copy and paste" />
+      <button id="file" class="[-webkit-app-region:no-drag]">Open file...</button>
+      <pre id="out">(no file chosen)</pre>
+    </main>
+    <script>
+      document.getElementById('file').addEventListener('click', async () => {
+        document.getElementById('out').textContent = JSON.stringify(await window.api.pick(), null, 2);
+      });
+    </script>
+  </body>
+</html>

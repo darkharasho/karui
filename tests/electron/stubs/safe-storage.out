@@ -1,0 +1,4 @@
+available: false
+backend: basic_text
+encrypt: Error while encrypting the text provided to safeStorage.encryptString. Encryption is not available.
+decrypt: Error while decrypting the text provided to safeStorage.decryptString. Decryption is not available.

@@ -1,0 +1,4 @@
+ERR_FEATURE_UNAVAILABLE_ON_PLATFORM The feature stat with { bigint: true } is unavailable on the current platform, which is being used to run Node.js
+ERR_FEATURE_UNAVAILABLE_ON_PLATFORM The feature stat with { bigint: true } is unavailable on the current platform, which is being used to run Node.js
+ERR_FEATURE_UNAVAILABLE_ON_PLATFORM The feature stat with { bigint: true } is unavailable on the current platform, which is being used to run Node.js
+promise: ERR_FEATURE_UNAVAILABLE_ON_PLATFORM

@@ -1,0 +1,4 @@
+{ named: 'n', other: 42 } n 42
+[ 'default', 'module.exports', 'named', 'other' ] true true
+cjs 42
+true

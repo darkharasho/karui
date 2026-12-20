@@ -1,0 +1,2 @@
+main got [{a:[1,2,{b:Date(5)}],t:Uint8Array[9]},"text"]
+[renderer] {big:5n,bytes:Uint8Array[1,2],m:Map{1=>"a"},n:1,nan:NaN,neg0:-0,s:Set{"x"},u:undefined,when:Date(0)}

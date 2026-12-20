@@ -1,0 +1,30 @@
+href "file:///x/a?b=1#c"
+origin "null"
+protocol "file:"
+username ""
+password ""
+host ""
+hostname ""
+port ""
+pathname "/x/a"
+search "?b=1"
+hash "#c"
+1 file:///x/a?b=1#c "file:///x/a?b=1#c"
+http://User:Pa%20ss@example.com/c?q=a%20b#f%20g http://example.com example.com  User Pa%20ss
+example.com:8443 8443 https://example.com:8443
+https://example.com/new%20path?x=1#top
+https://example.com/new%20path?x=1&y=a+b%26c#top ?x=1&y=a+b%26c
+0 https://example.com/new%20path#top
+xn--mnchen-3ya.de [::1]:3000
+2 2|1 true  x y 4
+a=2&a=1&b=+x+y&z=1
+a 2
+a 1
+b  x y
+z 1
+a,a,b,z 2,1, x y,1
+b=+x+y&z=%C3%A9&n=v
+a=1&b=two x=y
+1
+false true true
+true ERR_INVALID_URL Invalid URL

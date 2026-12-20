@@ -1,0 +1,20 @@
+true true boolean
+true 10
+po1 p1 a1 o1 p2 a2 2 2
+a b a [ 'x', 'y' ] 1
+newListener removeListener
+newListener z
+removeListener z
+thrown: bad
+thrown: ERR_UNHANDLED_ERROR Unhandled error. ('str')
+monitor: later
+handled: later
+ERR_INVALID_ARG_TYPE
+1
+stopped: rejected AbortError
+once: [ 1, 2 ]
+aborted: AbortError ABORT_ERR
+once error: rejected
+on: [ 'a', 'b' ] AbortError
+captured: async boom
+1 1

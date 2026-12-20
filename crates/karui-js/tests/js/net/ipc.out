@@ -1,0 +1,7 @@
+server: address is the path true
+client: connect
+server: request {"token":"t","argv":["list","mods"],"cwd":"."} undefined
+client: reply {"code":0,"stdout":"list mods"}
+server: closed
+socket file gone true
+exit 0

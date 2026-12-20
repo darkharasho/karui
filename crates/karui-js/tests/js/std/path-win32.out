@@ -1,0 +1,23 @@
+true \ ;
+C:\b\c \\server\share\y a\b\
+C:\b \\server\share\x\ C:. c:\x\y\
+D:\x\y \\server\share\z D:\b\c
+..\c D:\b ..\y\z
+{
+  root: 'C:\\',
+  dir: 'C:\\path\\dir',
+  base: 'file.txt',
+  ext: '.txt',
+  name: 'file'
+}
+{
+  root: '\\\\server\\share\\',
+  dir: '\\\\server\\share\\',
+  base: 'x',
+  ext: '',
+  name: 'x'
+} { root: 'C:', dir: 'C:', base: '', ext: '', name: '' }
+C:\path\f.txt
+true false true true false
+\\?\C:\a\b \\?\UNC\server\share\x \\?\C:\Users\me\rel
+C:\a b .TXT \\server\share\

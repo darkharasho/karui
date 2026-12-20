@@ -1,0 +1,11 @@
+require
+x (require)
+$& (require)
+dual
+node
+module-sync
+plain main
+ERR_PACKAGE_PATH_NOT_EXPORTED
+import
+x (import)
+module-sync

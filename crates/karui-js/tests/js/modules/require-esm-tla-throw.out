@@ -1,0 +1,4 @@
+tla: before await
+ERR_REQUIRE_ASYNC_MODULE
+after require
+tla: after await

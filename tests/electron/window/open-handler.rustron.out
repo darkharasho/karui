@@ -1,0 +1,3 @@
+open handler: 
+[renderer] window.open returned null: true
+windows: 1

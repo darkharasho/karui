@@ -1,0 +1,19 @@
+stat: true true false false 12
+lstat: false true
+keys: dev mode nlink uid gid rdev blksize ino size blocks atimeMs mtimeMs ctimeMs birthtimeMs
+dates: true true
+dir: true true
+utimes: 1700000000500 2023-11-14T22:13:20.500Z 1000000
+utimes dates: 2021-01-02T03:04:05.000Z 2020-01-02T03:04:05.000Z
+access F_OK/R_OK/W_OK: ok 0 4 2 1
+access X_OK: EACCES access
+chmod read-only: true
+chmod writable: true
+stat cb: null true 12
+lstat cb: null true
+access cb: ENOENT
+stat promise: true 12
+lstat promise: true
+readlink: file.txt file.txt
+utimes promise: 6000
+access promise: undefined

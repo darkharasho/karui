@@ -1,0 +1,8 @@
+second handle: Attempted to register a second handler for 'twice'
+[renderer] throws rejected: Error invoking remote method 'throws': Error: boom
+[renderer] throws-string rejected: Error invoking remote method 'throws-string': plain string
+[renderer] throws-type rejected: Error invoking remote method 'throws-type': TypeError: bad type
+[renderer] rejects rejected: Error invoking remote method 'rejects': Error: async boom
+[renderer] rejects-value rejected: Error invoking remote method 'rejects-value': 42
+[renderer] nope rejected: Error invoking remote method 'nope': Error: No handler registered for 'nope'
+[renderer] twice resolved 1

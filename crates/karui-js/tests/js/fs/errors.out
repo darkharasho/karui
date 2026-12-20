@@ -1,0 +1,13 @@
+readFileSync: ENOENT | open | number | ENOENT | ENOENT: no such file or directory, open '<tmp>/missing.txt' | <tmp>/missing.txt | undefined true
+renameSync: ENOENT | rename | number | ENOENT | ENOENT: no such file or directory, rename '<tmp>/missing.txt' -> '<tmp>/dest.txt' | <tmp>/missing.txt | <tmp>/dest.txt
+mkdirSync: EEXIST | mkdir | number | EEXIST | EEXIST: file already exists, mkdir '<tmp>' | <tmp> | undefined
+readdirSync: ENOENT | scandir | number | ENOENT | ENOENT: no such file or directory, scandir '<tmp>/missing.txt' | <tmp>/missing.txt | undefined
+readFileSync dir: EISDIR read undefined
+no callback: ERR_INVALID_ARG_TYPE The "cb" argument must be of type function. Received undefined
+bad path: ERR_INVALID_ARG_TYPE The "path" argument must be of type string or an instance of Buffer or URL. Received type number (42.5)
+existsSync: false true
+throwIfNoEntry: undefined
+readFile cb: ENOENT | open | number | ENOENT | ENOENT: no such file or directory, open '<tmp>/missing.txt' | <tmp>/missing.txt | undefined undefined
+rename cb: ENOENT | rename | number | ENOENT | ENOENT: no such file or directory, rename '<tmp>/missing.txt' -> '<tmp>/dest.txt' | <tmp>/missing.txt | <tmp>/dest.txt
+mkdir promise: EEXIST | mkdir | number | EEXIST | EEXIST: file already exists, mkdir '<tmp>' | <tmp> | undefined
+copyFile promise: ENOENT | copyfile | number | ENOENT | ENOENT: no such file or directory, copyfile '<tmp>/missing.txt' -> '<tmp>/copy.txt' | <tmp>/missing.txt | <tmp>/copy.txt

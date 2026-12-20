@@ -1,0 +1,4 @@
+before-input-event: keyDown a KeyA ctrl true shift false repeat false
+before-input-event: keyUp a KeyA ctrl true shift false repeat false
+[renderer] keydown: a KeyA ctrl=true
+[renderer] keyup: a KeyA ctrl=true

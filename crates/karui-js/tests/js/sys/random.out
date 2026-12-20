@@ -1,0 +1,21 @@
+16 true
+0
+RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 2147483647. Received -1
+TypeError ERR_INVALID_ARG_TYPE The "size" argument must be of type number. Received type string ('8')
+RangeError ERR_OUT_OF_RANGE The value of "size" is out of range. It must be >= 0 && <= 2147483647. Received 2147483648
+true true
+true
+false
+true
+RangeError ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH Input buffers must have the same byte length
+TypeError ERR_INVALID_ARG_TYPE The "buf1" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.
+true true
+TypeError ERR_INVALID_ARG_TYPE The "max" argument must be a safe integer. Received type number (5.5)
+RangeError ERR_OUT_OF_RANGE The value of "max" is out of range. It must be greater than the value of "min" (5). Received 2
+RangeError ERR_OUT_OF_RANGE The value of "max" is out of range. It must be <= 281474976710655. Received 562_949_953_421_312
+RangeError ERR_OUT_OF_RANGE The value of "max - min" is out of range. It must be <= 281474976710655. Received 562_949_953_421_312
+true 4
+3
+sync code ends
+randomInt callback undefined true
+randomBytes callback null 8 true

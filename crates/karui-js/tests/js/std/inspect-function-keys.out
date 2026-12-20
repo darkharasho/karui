@@ -1,0 +1,20 @@
+<ref *1> [Function: func] {
+  [length]: 0,
+  [name]: 'func',
+  [prototype]: { [constructor]: [Circular *1] },
+  extra: 1
+}
+<ref *1> [class K] {
+  [length]: 0,
+  [name]: 'K',
+  [prototype]: { [constructor]: [Circular *1] }
+}
+[Function (anonymous)] { [length]: 0, [name]: '' }
+{
+  func: <ref *1> [Function: func] {
+    [length]: 0,
+    [name]: 'func',
+    [prototype]: { [constructor]: [Circular *1] },
+    extra: 1
+  }
+}

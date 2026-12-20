@@ -1,0 +1,17 @@
+{
+  "name": "rustron-hml-tests",
+  "private": true,
+  "type": "module",
+  "description": "Bundles HML's vitest tests with a small vitest shim and runs them on karui-node",
+  "license": "MIT",
+  "scripts": {
+    "bundle": "node bundle.mjs",
+    "run": "node run.mjs"
+  },
+  "devDependencies": {
+    "@sinonjs/fake-timers": "15.4.0",
+    "@vitest/expect": "5.0.5",
+    "@vitest/spy": "5.0.5",
+    "esbuild": "0.28.2"
+  }
+}

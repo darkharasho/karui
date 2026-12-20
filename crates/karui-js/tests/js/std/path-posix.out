@@ -1,0 +1,18 @@
+true true true
+/ :
+/a/c/d . a/b/ /x
+/home/user/project/a/b /x/z /home/user/project /
+../../c/d "" c/d x
+{
+  root: '/',
+  dir: '/home/user',
+  base: 'file.tar.gz',
+  ext: '.gz',
+  name: 'file.tar'
+}
+{ root: '', dir: '.', base: '.bashrc', ext: '', name: '.bashrc' } { root: '/', dir: '/', base: '', ext: '', name: '' } { root: '', dir: '', base: 'dir', ext: '', name: 'dir' }
+/home/f.txt n.e /x.y
+/a/c/d/ . .. /x
+true false false
+/a/b /a . b b .gz ""
+TypeError ERR_INVALID_ARG_TYPE The "path" argument must be of type string. Received type number (1)

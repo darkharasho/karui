@@ -1,0 +1,10 @@
+missing: pid undefined
+missing: error ENOENT spawn definitely-not-a-program-xyz definitely-not-a-program-xyz [ 'arg' ]
+missing: close
+kill: returns true true
+kill: exit null SIGTERM
+kill: close null SIGTERM null SIGTERM
+kill: again false
+stdin: echoed "hello world" 0
+shell: output "script-ok arg" 0
+done

@@ -1,0 +1,5 @@
+a HTTP/1.1 200 OK
+b HTTP/1.1 200 OK
+closing
+closed
+exit 0 b ended true

@@ -1,0 +1,9 @@
+TypeError ERR_INVALID_URL
+TypeError ERR_INVALID_URL
+TypeError ERR_INVALID_URL
+TypeError ERR_INVALID_URL
+TypeError ERR_INVALID_URL
+file://host/share/f
+file://host/share/f
+file://host/share/f
+file://server/share/a%20b.txt

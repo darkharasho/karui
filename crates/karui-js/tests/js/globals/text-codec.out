@@ -1,0 +1,26 @@
+"�a"
+true ERR_ENCODING_INVALID_ENCODED_DATA
+239,191,189
+239,191,189
+utf-8 false false
+hi
+2
+ true
+hé
+bc
+"€"
+utf-16le h€
+RangeError ERR_ENCODING_NOT_SUPPORTED
+{"read":2,"written":4} 97,226,130,172
+utf-8 0
+aGVsbG8= hello hello
+InvalidCharacterError true
+InvalidCharacterError
+"" ""
+utf8 97,240,144,128,128,239,191,189,98 9 0,97,240,144,128,128,239,191,189,98 9
+utf16le 97,0,0,216,0,220,255,223,98,0 10 0,97,0,0,216,0,220,255,223,98,0 10
+ucs2 97,0,0,216,0,220,255,223,98,0 10 0,97,0,0,216,0,220,255,223,98,0 10
+latin1 97,0,0,255,98 5 0,97,0,0,255,98 5
+binary 97,0,0,255,98 5 0,97,0,0,255,98 5
+ascii 97,0,0,255,98 5 0,97,0,0,255,98 5
+true

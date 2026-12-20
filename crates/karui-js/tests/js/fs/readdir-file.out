@@ -1,0 +1,3 @@
+sync ENOTDIR scandir
+callback ENOTDIR scandir
+promise ENOTDIR scandir

@@ -1,0 +1,73 @@
+[package]
+name = "karui-js"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "Node-style main-process JavaScript on SpiderMonkey for KarUI"
+
+[[bin]]
+name = "karui-node"
+path = "src/bin/karui-node.rs"
+
+# Test-only: karui-node with a test extension and Electron's error policy.
+[[bin]]
+name = "karui-ext-test"
+path = "src/bin/karui-ext-test.rs"
+
+[dependencies]
+anyhow = "1"
+# fetch: response bodies as reqwest yields them.
+bytes = "1"
+# zlib's formats on miniz_oxide (flate2's default backend).
+flate2 = "1.1"
+futures-core = "0.3"
+getrandom = "0.3"
+hmac = "0.12"
+# The http module's server side.
+http-body-util = "0.1.5"
+hyper = { version = "1.12", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The version `url` already uses, for url.domainToUnicode.
+idna = "1"
+libc = "0.2"
+md-5 = "0.10"
+# Exactly the version Servo 75d20deef pins, so the host links one SpiderMonkey.
+mozjs = "=0.26.14"
+# fetch's HTTP client: rustls with webpki's roots plus the OS store (rustls-native-certs), gzip and
+# brotli decoding. HTTP/1.1 only, as Node's fetch (undici) without allowH2.
+reqwest = { version = "0.12.28", default-features = false, features = [
+    "rustls-tls-webpki-roots",
+    "rustls-tls-native-roots",
+    "gzip",
+    "brotli",
+    "stream",
+] }
+sha1 = "0.10"
+sha2 = "0.10"
+# net's listening sockets: dual-stack `::` and libuv's socket options.
+socket2 = "0.6.5"
+tokio = { version = "1.54", features = ["rt", "time", "sync", "process", "io-util", "net"] }
+url = "2.5"
+
+[dev-dependencies]
+# The local HTTP server of tests/support/http_fixture.rs, which fetch's tests use.
+http-body-util = { version = "0.1.5", features = ["channel"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemInformation",
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+] }

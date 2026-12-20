@@ -1,0 +1,2 @@
+ready-to-show; visible: false
+after show(); visible: true

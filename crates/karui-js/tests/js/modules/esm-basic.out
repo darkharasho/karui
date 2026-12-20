@@ -1,0 +1,11 @@
+value default esm
+true true
+true string
+true
+undefined undefined undefined
+dynamic
+after top-level await
+function true
+true true false true
+function true true
+42

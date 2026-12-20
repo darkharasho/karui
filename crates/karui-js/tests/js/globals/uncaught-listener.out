@@ -1,0 +1,6 @@
+caught from timer uncaughtException
+caught from tick uncaughtException
+caught from queueMicrotask uncaughtException
+caught from rejection unhandledRejection
+still running
+exit 0

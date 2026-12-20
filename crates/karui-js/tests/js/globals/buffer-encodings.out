@@ -1,0 +1,20 @@
+97,98,99
+97,98,99
+97,98,99
+97,98,99
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: null
+"abc"
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: 
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: 5
+"abc"
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+97,98,97,98
+97,98,97,98
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+1,1,1,1
+TypeError ERR_UNKNOWN_ENCODING Unknown encoding: nope
+TypeError ERR_INVALID_ARG_TYPE The "offset" argument must be of type number. Received null
+3

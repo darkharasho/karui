@@ -1,0 +1,2 @@
+# Node's tests and fixtures are vendored byte for byte (x.txt must stay "xyz\n").
+* -text

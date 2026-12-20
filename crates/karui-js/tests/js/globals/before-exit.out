@@ -1,0 +1,6 @@
+beforeExit 2 0
+timer 1
+beforeExit 2 1
+timer 2
+beforeExit 2 2
+exit 2

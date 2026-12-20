@@ -1,0 +1,11 @@
+isEmpty: false size: {"width":2,"height":1}
+bitmap (BGRA): 0,0,255,255,0,255,0,255
+aspect: 2
+toPNG starts with PNG magic: 89504e47
+round trip size: {"width":2,"height":1}
+dataURL prefix: data:image/png;base64,iVBORw0K
+resize width 2: {"width":2,"height":1}
+resize height 1: {"width":2,"height":1}
+resize both: {"width":3,"height":3}
+bad isEmpty: true {"width":0,"height":0}
+empty isEmpty: true

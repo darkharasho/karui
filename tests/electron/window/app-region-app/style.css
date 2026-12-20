@@ -1,0 +1,2 @@
+.bar { -webkit-app-region: drag; height: 20px; }
+.\[-webkit-app-region\:no-drag\] { -webkit-app-region:no-drag }

@@ -1,0 +1,18 @@
+read: number for buffer TypeError ERR_INVALID_ARG_TYPE The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received type number (4)
+read: no callback TypeError ERR_INVALID_ARG_TYPE The "cb" argument must be of type function. Received undefined
+read: offset -1 RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+read: offset NaN RangeError ERR_OUT_OF_RANGE The value of "offset" is out of range. It must be an integer. Received NaN
+read: length -1 RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0. Received -1
+read: length 5 RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be <= 4. Received 5
+read: position true TypeError ERR_INVALID_ARG_TYPE The "position" argument must be of type bigint or integer. Received type boolean (true)
+read: position "" TypeError ERR_INVALID_ARG_TYPE The "position" argument must be of type bigint or integer. Received type string ('')
+read: position 0.5 RangeError ERR_OUT_OF_RANGE The value of "position" is out of range. It must be an integer. Received 0.5
+read: position 2**53 RangeError ERR_OUT_OF_RANGE The value of "position" is out of range. It must be >= -1 && <= 9007199254740991. Received 9_007_199_254_740_992
+read: position 2n**63n RangeError ERR_OUT_OF_RANGE The value of "position" is out of range. It must be >= -1 && <= 9223372036854775803. Received 9_223_372_036_854_775_808n
+readSync: number for buffer TypeError ERR_INVALID_ARG_TYPE The "buffer" argument must be an instance of Buffer, TypedArray, or DataView. Received type number (4)
+readSync: length -1 RangeError ERR_OUT_OF_RANGE The value of "length" is out of range. It must be >= 0. Received -1
+readSync: position {} TypeError ERR_INVALID_ARG_TYPE The "position" argument must be of type bigint or integer. Received an instance of Object
+readSync: empty buffer TypeError ERR_INVALID_ARG_VALUE The argument 'buffer' is empty and cannot be written. Received <Buffer >
+readSync length 0: 0
+readSync 0n: 4
+read 0n: null 4 'use

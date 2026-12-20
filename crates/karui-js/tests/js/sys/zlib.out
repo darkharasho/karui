@@ -1,0 +1,44 @@
+true true
+true
+true
+true
+true "hello\n"
+héllo
+hi
+1f8b08000000000000 2 4
+0 7801
+1 7801
+4 785e
+6 789c
+9 78da
+-1 789c
+5.5 785e
+-0.5 7801
+ab
+a
+Error Z_DATA_ERROR -3 incorrect header check
+Error Z_DATA_ERROR -3 incorrect header check
+Error Z_DATA_ERROR -3 invalid block type
+Error Z_DATA_ERROR -3 incorrect header check
+Error Z_BUF_ERROR -5 unexpected end of file
+Error Z_BUF_ERROR -5 unexpected end of file
+Error Z_BUF_ERROR -5 unexpected end of file
+Error Z_BUF_ERROR -5 unexpected end of file
+Error Z_DATA_ERROR -3 incorrect data check
+Error Z_DATA_ERROR -3 incorrect data check
+Error Z_DATA_ERROR -3 incorrect length check
+Error Z_NEED_DICT 2 Missing dictionary
+Error Z_DATA_ERROR -3 incorrect header check
+Error Z_DATA_ERROR -3 unknown compression method
+Error Z_DATA_ERROR -3 unknown header flags set
+RangeError ERR_OUT_OF_RANGE undefined The value of "options.level" is out of range. It must be >= -1 and <= 9. Received 10
+TypeError ERR_INVALID_ARG_TYPE undefined The "options.level" property must be of type number. Received type string ('1')
+RangeError ERR_OUT_OF_RANGE undefined The value of "options.level" is out of range. It must be a finite number. Received Infinity
+TypeError ERR_INVALID_ARG_TYPE undefined The "buffer" argument must be of type string or an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received type number (5)
+nan
+-3 9 Infinity null
+TypeError ERR_INVALID_ARG_TYPE undefined The "callback" argument must be of type function. Received undefined
+sync code ends
+gzip callback null
+gunzip callback null callback
+inflate callback Z_DATA_ERROR incorrect header check

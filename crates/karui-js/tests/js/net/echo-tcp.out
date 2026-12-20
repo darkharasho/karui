@@ -1,0 +1,10 @@
+listening before listen false null
+server: listening event true
+server: address 127.0.0.1 IPv4 true
+client: connecting true true
+client: connect 127.0.0.1 true
+server: data ping 127.0.0.1 true
+client: end pong:ping
+client: close false
+server: closed false
+exit 0

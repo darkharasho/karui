@@ -1,0 +1,4 @@
+path {} ERR_INVALID_ARG_TYPE
+connecting true
+write callback Error ERR_SOCKET_CLOSED_BEFORE_CONNECTION Socket closed before the connection was established
+close

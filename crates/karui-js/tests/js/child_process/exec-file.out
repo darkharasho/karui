@@ -1,0 +1,15 @@
+promisify {"stdout":"out","stderr":"err"}
+promisify rejects 3 false null "partial" ""
+buffer null true [ 1, 2, 3 ] 0
+maxBuffer ERR_CHILD_PROCESS_STDIO_MAXBUFFER stdout maxBuffer length exceeded "xxxxxxxxxx"
+timeout true null SIGTERM true
+exec null "2\n" ""
+exec promisified {"stdout":"shell","stderr":""}
+execFileSync "sync"
+threw true 2 null o bad
+message true true
+spawnSync 4 null true x y 3 null number undefined
+spawnSync missing ENOENT spawnSync definitely-not-a-program-xyz null undefined
+spawnSync timeout null SIGTERM ETIMEDOUT
+spawnSync grandchild 0 null ETIMEDOUT "hi" true
+execSync "42\n"

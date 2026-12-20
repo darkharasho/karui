@@ -1,0 +1,16 @@
+false undefined
+abort event abort true
+onabort
+true true AbortError
+thrown AbortError
+true why
+any aborted b reason
+true b reason
+false
+once listener
+handleEvent ping
+true
+handleEvent ping
+false true
+20 Error
+timeout TimeoutError true The operation was aborted due to timeout

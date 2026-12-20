@@ -1,0 +1,146 @@
+{ a: { b: { c: [Object] } }, arr: [ [ [Array] ] ] }
+{ a: [Object], arr: [Array] } {
+  a: { b: { c: { d: 1 } } },
+  arr: [
+    [ [ [ 1 ] ] ]
+  ]
+}
+{ a: { b: { c: [Object] } }, arr: [ [ [Array] ] ] }
+<ref *1> {
+  name: 'root',
+  list: <ref *2> [ [Circular *1], { back: [Circular *2] } ],
+  self: [Circular *1]
+}
+<ref *1> [ 1, [Circular *1] ]
+Map(2) { 'a' => 1, 'b' => 2 } Set(3) { 1, 'x', [ 2 ] } Map(0) {} Set(0) {}
+Map(1) { { k: 1 } => Set(1) { 1 } }
+Foo { x: 1 } Bar { x: 1 } [ Foo { x: 1 } ] [Object: null prototype] {} [Object: null prototype] { q: 1 }
+Empty {} { inner: Empty {} }
+[Function: named] [Function (anonymous)] [class Foo] [class Bar extends Foo] [class (anonymous)] [AsyncFunction: af] [GeneratorFunction: gen] [Function: max]
+[Function: named] { extra: 1 } { fn: [Function: named] { extra: 1 } }
+1970-01-01T00:00:00.000Z [ 1970-01-02T00:00:00.000Z ] /ab+c/gi { re: /x/ }
+Symbol(s) Symbol() { s: Symbol(Symbol.iterator), Symbol(k): 1 }
+[Number: 3] [String: 'str'] [Boolean: false] [BigInt: 1n] [ [Symbol: Symbol(b)] ]
+{ g: [Getter], s: [Setter], gs: [Getter/Setter] }
+{ g: [Getter] { n: 1 } }
+Invalid Date
+<Buffer 68 65 6c 6c 6f> Uint8Array(3) [ 1, 2, 3 ] Float64Array(2) [ 0, 0 ] ArrayBuffer { [Uint8Contents]: <00 00 00>, [byteLength]: 3 }
+<Buffer 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ... 10 more bytes>
+[ Uint8Array(0) [] ] DataView {
+  [byteLength]: 2,
+  [byteOffset]: 0,
+  [buffer]: ArrayBuffer { [Uint8Contents]: <00 00>, [byteLength]: 2 }
+}
+[Error: boom] { code: 'E_BOOM', info: { n: 1 } }
+{ e: [Error: boom] { code: 'E_BOOM', info: { n: 1 } } }
+[ [TypeError: bad type] ]
+[MyError: mine]
+[RangeError: r]
+{
+  alpha: 'aaaaaaaaaaaaaaa',
+  beta: 'bbbbbbbbbbbbbbbb',
+  gamma: 'ccccccccccccccc',
+  delta: 'ddddd'
+}
+[
+   0,  3,  6,  9, 12, 15, 18, 21, 24,
+  27, 30, 33, 36, 39, 42, 45, 48, 51,
+  54, 57, 60, 63, 66, 69, 72, 75, 78,
+  81, 84, 87
+]
+[
+   0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,
+  12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+  24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+  36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+  48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+  60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+  72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+  84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+  96, 97, 98, 99,
+  ... 20 more items
+]
+[
+  'apple',      'banana',
+  'cherry',     'date',
+  'elderberry', 'fig',
+  'grape',      'honeydew',
+  'kiwi',       'lemon'
+]
+{
+  list: [
+    { id: 1, name: 'one', tags: [Array] },
+    { id: 2, name: 'two', tags: [] }
+  ],
+  ok: true,
+  count: 2
+}
+[ 1, <1 empty item>, 3, <2 empty items>, 6 ] [ <5 empty items> ] [ 1, 2, extra: 'x' ]
+[
+  "it's",         'say "hi"',
+  `both ' and "`, 'all \'"`',
+  'tab\there',    '\x01\x7F',
+  '\x85\x9F',     '\ud800',
+  'a\udc00b',     '😀'
+]
+'xxxxxxxxxxxxxxxxxxxx' 'line1\nline2\nline3 and more'
+{
+  long: 'word word word word word word word word word word word word word word word word word word word word '
+}
+[ "'a\\nb'", 'multi\nline' ]
+{ 'a-b': 1, '1x': 2, valid_key: 3, '': 4, Symbol(reg): 5 }
+Custom<2,function,true> [ Custom<1,function,true> ] Custom<2,function,true>
+{ inner: { replaced: true } }
+{
+  a: 1,
+  b: [
+    1,
+    2
+  ]
+}
+{
+  a: 1,
+  b: 'two'
+}
+Map(1) { 1 => [Object] } [ 1, 2, ... 1 more item ]
+'abc'... 3 more characters { a: 2, b: 1 }
+123_456_789.123 -0 [ 0, -0 ]
+Foo {} {} Object <[Object: null prototype] {}> {}
+{ own: 2 }
+{ v: 1, Symbol(Symbol.toStringTag): 'Tagged' }
+Promise { 4 } Promise { [ 1 ] } Promise { <pending> }
+WeakMap { <items unknown> } WeakSet { <items unknown> } [ true ]
+[Arguments] { '0': 1, '1': 'two' }
+str 42 {"j":[1]} { o: [ 1, { deep: 2 }, [length]: 2 ] }
+1.5|-0|10n|Symbol(q) { a: [Object] } [ 1, [Array] ]
+42 1500 16 10n 7n { a: { b: { c: [Object] } } }
+100% sure  done only extra 1 two { three: 3 } 1 2 %z %s
+[Circular] null undefined 
+in format class Q {} function f() {}
+[
+  1,
+  [length]: 1
+] red
+URL {
+  href: 'https://a.b/c?d#e',
+  origin: 'https://a.b',
+  protocol: 'https:',
+  username: '',
+  password: '',
+  host: 'a.b',
+  hostname: 'a.b',
+  port: '',
+  pathname: '/c',
+  search: '?d',
+  searchParams: URLSearchParams { 'd' => '' },
+  hash: '#e'
+} URLSearchParams { 'a' => '1', 'b' => '2' }
+{ [hidden]: 1 }
+EventEmitter {
+  _events: [Object: null prototype] {},
+  _eventsCount: 0,
+  _maxListeners: undefined,
+  Symbol(shapeMode): false,
+  Symbol(kCapture): false
+}
+Map(1) { 1 => 2 } Q(2) [ 1, 2 ] [Function (null prototype): f]

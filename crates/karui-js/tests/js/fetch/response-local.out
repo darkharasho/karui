@@ -1,0 +1,40 @@
+status 201 true "" default ""
+x-a 1 text/plain;charset=UTF-8
+bodyUsed before false true
+json {"a":1}
+bodyUsed after true
+read twice: true
+Response.json 202 application/json
+clone {"b":2} {"b":2} true true
+empty body null "" 200
+error error 0 false
+redirect 301 http://example.com/next
+bad redirect status: RangeError
+bad status: RangeError
+stream body alpha beta
+reader chunked text
+bytes true 1,2,3
+arrayBuffer true 3
+blob true 5 text/x-test blob!
+headers [["a","1"],["b","2, 3"],["set-cookie","x=1"],["set-cookie","y=2"]]
+get b 2, 3 true null
+getSetCookie ["x=1","y=2"]
+keys ["b","c","set-cookie","set-cookie"]
+bad header name: TypeError
+request POST http://example.com/path?q=1 application/json follow
+request signal true false
+request json {"hello":"world"} {"hello":"world"}
+GET with body: TypeError
+string body type text/plain;charset=UTF-8
+Blob 11 text/plain hello world wo rld
+Blob stream true
+File true a.txt 9 42 file body
+FormData value ["value","second"] true
+FormData file true d.bin data
+FormData entries [["name","only"]]
+form content-type true
+form round trip [["name","only"]]
+params application/x-www-form-urlencoded;charset=UTF-8 x=1&y=two+words
+pipeline ["SOME TEXT"]
+TextEncoderStream 195,169
+async iteration [7]

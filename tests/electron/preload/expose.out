@@ -1,0 +1,11 @@
+[renderer] typeof api: object
+[renderer] f(2): 4
+[renderer] n: 1 g: g deep: str
+[renderer] list: [1,"two",{three:3}]
+[renderer] frozen: true
+[renderer] assignment replaced it: false
+[renderer] configurable: false
+[renderer] writable: false
+[renderer] typeof ipcRenderer: undefined typeof require: undefined typeof process: undefined
+[renderer] second expose: Cannot bind an API on top of an existing property on the window object
+[renderer] f is function: function

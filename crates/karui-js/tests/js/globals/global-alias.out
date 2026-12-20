@@ -1,0 +1,4 @@
+true function true
+ping { n: 1 } true true
+null [object CustomEvent]
+TypeError ERR_MISSING_ARGS

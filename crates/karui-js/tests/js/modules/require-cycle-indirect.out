@@ -1,0 +1,3 @@
+b: ERR_REQUIRE_CYCLE_MODULE Cannot import Module ./a.mjs in a cycle. (from <dir>/c.mjs)
+a eval B
+main done

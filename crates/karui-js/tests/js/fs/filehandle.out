@@ -1,0 +1,19 @@
+fd: number true
+write: 11 hello world
+write Buffer: 1 true
+positional write: 1
+read: 5 true ..World...
+read options: 4 rldW
+stat: 12
+readFile: 
+close: undefined -1
+content: hello
+open cb: null number
+read cb: null 5 true hello
+write cb: null 2 XY
+close cb: null hXYlo
+writeSync: 2
+readSync: 7 hXYlo!!
+fstatSync: 7
+closeSync twice: EBADF close
+openSync missing: ENOENT open

@@ -1,0 +1,11 @@
+function true true
+Readable Writable Duplex Transform PassThrough
+true true true
+collected AB
+pipeline done undefined
+pipeline error boom
+promises PQ
+finished undefined
+async iterator [ 1, 2, 3 ]
+data one
+end

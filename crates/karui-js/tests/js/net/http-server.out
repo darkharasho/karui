@@ -1,0 +1,14 @@
+listening 127.0.0.1 IPv4
+server: GET /cb?code=x /cb x
+server: headers true string
+server: request is readable true
+server: headersSent true true 200
+client: 200 text/html; charset=utf-8 yes
+client: body <!doctype html><p>Signed in. You can close this tab.</p>
+server: GET /other /other null
+server: headers true string
+server: request is readable true
+server: before write false
+client: 404 not found
+server: closed
+exit 0

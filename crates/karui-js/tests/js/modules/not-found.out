@@ -1,0 +1,6 @@
+MODULE_NOT_FOUND Cannot find module './nope'
+MODULE_NOT_FOUND Cannot find module 'no-such-package'
+ERR_UNKNOWN_BUILTIN_MODULE No such built-in module: node:nope
+MODULE_NOT_FOUND Cannot find module './fixtures/cjs'
+1 true
+ERR_MODULE_NOT_FOUND true true

@@ -1,0 +1,757 @@
+# Candidates from Node v24.22.3 test/parallel that are not in list.txt, one per line:
+#   <file>  <reason>
+#
+# Reasons:
+#   internals          uses --expose-internals or internalBinding
+#   common: <helper>   needs a test/common helper (or common/ module) that common/ doesn't have
+#   out of scope: <api> uses an API M2 doesn't provide
+#   engine: <what>     needs V8-only behaviour (an error message or class, or internal state)
+#                      that SpiderMonkey does not have; no runtime but V8 can pass it
+#   layout: <what>     depends on where the file sits in Node's source tree
+#   platform: <what>   runs a program Windows doesn't have; fails under Node on Windows too
+#
+# Only the files in list.txt are vendored (in parallel/).
+
+test-buffer-alloc-unsafe-is-initialized-with-zero-fill-flag.js                 internals
+test-buffer-alloc-unsafe-is-uninitialized.js                                   internals
+test-buffer-alloc.js                                                           common: hasCrypto
+test-buffer-backing-arraybuffer.js                                             internals
+test-buffer-bytelength.js                                                      common: invalidArgTypeHelper
+test-buffer-concat.js                                                          common: invalidArgTypeHelper
+test-buffer-constants.js                                                       engine: SpiderMonkey's string-length RangeError message differs from V8's
+test-buffer-constructor-deprecation-error.js                                   common: expectWarning
+test-buffer-constructor-node-modules-paths.js                                  out of scope: karui-node -p (print) CLI option
+test-buffer-constructor-node-modules.js                                        common: child_process
+test-buffer-constructor-outside-node-modules.js                                common: expectWarning
+test-buffer-fill.js                                                            internals
+test-buffer-from.js                                                            common: invalidArgTypeHelper
+test-buffer-generic-methods.js                                                 out of scope: Buffer.prototype asciiSlice/latin1Write and the other internal slice/write methods
+test-buffer-includes.js                                                        common: invalidArgTypeHelper
+test-buffer-indexof.js                                                         common: invalidArgTypeHelper
+test-buffer-isascii.js                                                         out of scope: buffer.isAscii
+test-buffer-isutf8-isascii-fast.js                                             internals
+test-buffer-isutf8.js                                                          out of scope: buffer.isUtf8
+test-buffer-pending-deprecation.js                                             common: expectWarning
+test-buffer-pool-untransferable.js                                             out of scope: worker_threads module
+test-buffer-resizable.js                                                       out of scope: node:test module
+test-buffer-set-inspect-max-bytes.js                                           out of scope: buffer.INSPECT_MAX_BYTES setter checks
+test-buffer-slow.js                                                            common: expectWarning
+test-buffer-swap-fast.js                                                       internals
+test-buffer-tostring-4gb.js                                                    common: skipIf32Bits
+test-buffer-tostring-rangeerror.js                                             common: enoughTestMem
+test-buffer-write-fast.js                                                      internals
+test-buffer-write.js                                                           out of scope: Buffer.prototype asciiSlice/latin1Write and the other internal slice/write methods
+test-child-process-execfile-maxbuf.js                                          platform: runs 'echo', which Windows has only as a cmd.exe builtin (fails under Node on Windows too)
+test-child-process-execfile.js                                                 common: expectWarning
+test-child-process-execfilesync-maxbuf.js                                      out of scope: util.getSystemErrorName
+test-child-process-spawn-args.mjs                                              common: index.mjs
+test-child-process-spawn-argv0.js                                              common: invalidArgTypeHelper
+test-child-process-spawn-error.js                                              out of scope: util.getSystemErrorName
+test-child-process-spawn-event.js                                              platform: spawns 'echo', which Windows has only as a cmd.exe builtin (fails under Node on Windows too)
+test-child-process-spawn-shell.js                                              common: expectWarning
+test-child-process-spawn-timeout-clear-on-error.js                             common: child_process
+test-child-process-spawn-typeerror.js                                          out of scope: child_process.fork
+test-child-process-spawnsync-input.js                                          common: getArrayBufferViews
+test-child-process-spawnsync-kill-signal.js                                    internals
+test-child-process-spawnsync-maxbuf.js                                         out of scope: util.getSystemErrorName
+test-child-process-spawnsync-shell.js                                          internals
+test-child-process-spawnsync-timeout.js                                        common: platformTimeout
+test-child-process-spawnsync-validation-errors.js                              common: isIBMi
+test-child-process-spawnsync.js                                                common: pwdCommand
+test-crypto-hash-stream-error.js                                               internals
+test-crypto-hash-stream-pipe.js                                                common: crypto
+test-crypto-hash.js                                                            common: crypto
+test-crypto-hmac.js                                                            common: hasCrypto
+test-crypto-random-cache-snapshot.js                                           common: hasCrypto
+test-crypto-random.js                                                          common: hasCrypto
+test-crypto-randomfillsync-regression.js                                       common: hasCrypto
+test-crypto-randomuuid.js                                                      common: hasCrypto
+test-crypto-randomuuidv7.js                                                    common: hasCrypto
+test-event-emitter-no-error-provided-to-error-event.js                         out of scope: domain module
+test-fs-access.js                                                              internals
+test-fs-append-file-flush.js                                                   common: tmpdir.resolve
+test-fs-append-file-sync.js                                                    common: fixtures.utf8TestText
+test-fs-append-file.js                                                         common: fixtures.utf8TestText
+test-fs-assert-encoding-error.js                                               common: tmpdir.resolve
+test-fs-buffer.js                                                              common: tmpdir.resolve
+test-fs-chmod-mask.js                                                          common: tmpdir.resolve
+test-fs-chmod.js                                                               common: tmpdir.resolve
+test-fs-chown-negative-one.js                                                  out of scope: fs.chown/fchown/lchown
+test-fs-chown-type-check.js                                                    out of scope: fs.chown/fchown/lchown
+test-fs-close-errors.js                                                        common: invalidArgTypeHelper
+test-fs-constants.js                                                           common: expectWarning
+test-fs-copyfile-respect-permissions.js                                        common: isIBMi
+test-fs-copyfile.js                                                            internals
+test-fs-cp-async-async-filter-function.mjs                                     common: index.mjs
+test-fs-cp-async-copy-non-directory-symlink.mjs                                common: index.mjs
+test-fs-cp-async-dereference-force-false-silent-fail.mjs                       common: index.mjs
+test-fs-cp-async-dereference-symlink.mjs                                       common: index.mjs
+test-fs-cp-async-dest-symlink-points-to-src-error.mjs                          common: index.mjs
+test-fs-cp-async-dir-exists-error-on-exist.mjs                                 common: index.mjs
+test-fs-cp-async-dir-to-file.mjs                                               common: index.mjs
+test-fs-cp-async-error-on-exist.mjs                                            common: index.mjs
+test-fs-cp-async-file-to-dir.mjs                                               common: index.mjs
+test-fs-cp-async-file-to-file.mjs                                              common: index.mjs
+test-fs-cp-async-file-url.mjs                                                  common: index.mjs
+test-fs-cp-async-filter-child-folder.mjs                                       common: index.mjs
+test-fs-cp-async-filter-function.mjs                                           common: index.mjs
+test-fs-cp-async-identical-src-dest.mjs                                        common: index.mjs
+test-fs-cp-async-invalid-mode-range.mjs                                        common: index.mjs
+test-fs-cp-async-invalid-options-type.mjs                                      common: index.mjs
+test-fs-cp-async-nested-files-folders.mjs                                      common: index.mjs
+test-fs-cp-async-no-errors-force-false.mjs                                     common: index.mjs
+test-fs-cp-async-no-recursive.mjs                                              common: index.mjs
+test-fs-cp-async-overwrites-force-true.mjs                                     common: index.mjs
+test-fs-cp-async-preserve-timestamps-dir.mjs                                   common: index.mjs
+test-fs-cp-async-preserve-timestamps-readonly-file.mjs                         common: index.mjs
+test-fs-cp-async-preserve-timestamps.mjs                                       common: index.mjs
+test-fs-cp-async-same-dir-twice.mjs                                            common: index.mjs
+test-fs-cp-async-skip-validation-when-filtered.mjs                             common: index.mjs
+test-fs-cp-async-socket.mjs                                                    common: index.mjs
+test-fs-cp-async-subdirectory-of-self.mjs                                      common: index.mjs
+test-fs-cp-async-symlink-dest-points-to-src.mjs                                common: index.mjs
+test-fs-cp-async-symlink-over-file.mjs                                         common: index.mjs
+test-fs-cp-async-symlink-points-to-dest.mjs                                    common: index.mjs
+test-fs-cp-async-verbatim-dir-symlinks-with-filter.mjs                         common: index.mjs
+test-fs-cp-async-with-mode-flags.mjs                                           common: index.mjs
+test-fs-cp-promises-async-error.mjs                                            common: index.mjs
+test-fs-cp-promises-file-url.mjs                                               common: index.mjs
+test-fs-cp-promises-invalid-mode.mjs                                           common: index.mjs
+test-fs-cp-promises-mode-flags.mjs                                             common: index.mjs
+test-fs-cp-promises-nested-folder-recursive.mjs                                common: index.mjs
+test-fs-cp-promises-options-validation.mjs                                     common: index.mjs
+test-fs-cp-sync-apply-filter-function.mjs                                      common: index.mjs
+test-fs-cp-sync-async-filter-error.mjs                                         common: index.mjs
+test-fs-cp-sync-copy-directory-to-file-error.mjs                               common: index.mjs
+test-fs-cp-sync-copy-directory-without-recursive-error.mjs                     common: index.mjs
+test-fs-cp-sync-copy-file-to-directory-error.mjs                               common: index.mjs
+test-fs-cp-sync-copy-file-to-file-path.mjs                                     common: index.mjs
+test-fs-cp-sync-copy-socket-error.mjs                                          common: index.mjs
+test-fs-cp-sync-copy-symlink-not-pointing-to-folder.mjs                        common: index.mjs
+test-fs-cp-sync-copy-symlink-over-file-error.mjs                               common: index.mjs
+test-fs-cp-sync-copy-symlinks-to-existing-symlinks.mjs                         common: index.mjs
+test-fs-cp-sync-copy-to-subdirectory-error.mjs                                 common: index.mjs
+test-fs-cp-sync-dereference-directory.mjs                                      common: index.mjs
+test-fs-cp-sync-dereference-file.mjs                                           common: index.mjs
+test-fs-cp-sync-dereference-twice.mjs                                          common: index.mjs
+test-fs-cp-sync-dest-name-prefix-match.mjs                                     common: index.mjs
+test-fs-cp-sync-dest-parent-name-prefix-match.mjs                              common: index.mjs
+test-fs-cp-sync-dir-exists-error-on-exist.mjs                                  common: index.mjs
+test-fs-cp-sync-directory-mode.mjs                                             common: index.mjs
+test-fs-cp-sync-directory-not-exist-error.mjs                                  common: index.mjs
+test-fs-cp-sync-error-on-exist.mjs                                             common: index.mjs
+test-fs-cp-sync-file-url.mjs                                                   common: index.mjs
+test-fs-cp-sync-filename-too-long-error.mjs                                    common: index.mjs
+test-fs-cp-sync-incompatible-options-error.mjs                                 common: index.mjs
+test-fs-cp-sync-mode-flags.mjs                                                 common: index.mjs
+test-fs-cp-sync-mode-invalid.mjs                                               common: index.mjs
+test-fs-cp-sync-nested-files-folders.mjs                                       common: index.mjs
+test-fs-cp-sync-no-overwrite-force-false.mjs                                   common: index.mjs
+test-fs-cp-sync-options-invalid-type-error.mjs                                 common: index.mjs
+test-fs-cp-sync-overwrite-force-true.mjs                                       common: index.mjs
+test-fs-cp-sync-parent-symlink-dest-points-to-src-error.mjs                    common: index.mjs
+test-fs-cp-sync-preserve-timestamps-dir.mjs                                    common: index.mjs
+test-fs-cp-sync-preserve-timestamps-readonly.mjs                               common: index.mjs
+test-fs-cp-sync-preserve-timestamps.mjs                                        common: index.mjs
+test-fs-cp-sync-resolve-relative-symlinks-default.mjs                          common: index.mjs
+test-fs-cp-sync-resolve-relative-symlinks-false.mjs                            common: index.mjs
+test-fs-cp-sync-src-dest-identical-error.mjs                                   common: index.mjs
+test-fs-cp-sync-src-parent-of-dest-error.mjs                                   common: index.mjs
+test-fs-cp-sync-symlink-dest-points-to-src-error.mjs                           common: index.mjs
+test-fs-cp-sync-symlink-points-to-dest-error.mjs                               common: index.mjs
+test-fs-cp-sync-unicode-dest.mjs                                               common: index.mjs
+test-fs-cp-sync-unicode-folder-names.mjs                                       common: index.mjs
+test-fs-cp-sync-verbatim-dir-symlinks-with-filter.mjs                          common: index.mjs
+test-fs-cp-sync-verbatim-symlinks-invalid.mjs                                  common: index.mjs
+test-fs-cp-sync-verbatim-symlinks-true.mjs                                     common: index.mjs
+test-fs-empty-readStream.js                                                    common: platformTimeout
+test-fs-error-messages.js                                                      internals
+test-fs-exists.js                                                              common: expectWarning
+test-fs-existssync-memleak-longpath.js                                         internals
+test-fs-fchmod.js                                                              common: invalidArgTypeHelper
+test-fs-fchown-negative-one.js                                                 out of scope: fs.chown/fchown/lchown
+test-fs-fchown.js                                                              out of scope: fs.chown/fchown/lchown
+test-fs-filehandle.js                                                          internals
+test-fs-fmap.js                                                                common: tmpdir.resolve
+test-fs-fsync.js                                                               common: tmpdir.resolve
+test-fs-glob-no-follow-symlink-globstar.mjs                                    common: index.mjs
+test-fs-glob-throw.mjs                                                         common: index.mjs
+test-fs-glob.mjs                                                               common: index.mjs
+test-fs-internal-assertencoding.js                                             out of scope: fs.opendir/Dir
+test-fs-lchmod.js                                                              common: isMacOS
+test-fs-lchown-negative-one.js                                                 out of scope: fs.chown/fchown/lchown
+test-fs-lchown.js                                                              common: tmpdir.resolve
+test-fs-link.js                                                                common: tmpdir.resolve
+test-fs-long-path.js                                                           common: skip
+test-fs-mkdir-mode-mask.js                                                     common: tmpdir.resolve
+test-fs-mkdir-recursive-eaccess.js                                             common: isIBMi
+test-fs-mkdir-rmdir.js                                                         common: tmpdir.resolve
+test-fs-mkdir.js                                                               common: tmpdir.resolve
+test-fs-mkdtemp.js                                                             common: tmpdir.resolve
+test-fs-mkdtempDisposableSync.js                                               common: tmpdir.resolve
+test-fs-negative-zero.js                                                       out of scope: fs.watch/watchFile
+test-fs-non-number-arguments-throw.js                                          common: tmpdir.resolve
+test-fs-open-flags.js                                                          internals
+test-fs-open-mode-mask.js                                                      common: tmpdir.resolve
+test-fs-open-numeric-flags.js                                                  common: tmpdir.resolve
+test-fs-opendir.js                                                             common: mustNotMutateObjectDeep
+test-fs-operations-with-surrogate-pairs.js                                     common: tmpdir.resolve
+test-fs-options-immutable.js                                                   common: mustNotMutateObjectDeep
+test-fs-promises-appendfile.js                                                 out of scope: fs.promises.appendFile with a stream (Readable) as data
+test-fs-promises-file-handle-aggregate-errors.js                               internals
+test-fs-promises-file-handle-append-file.js                                    out of scope: filehandle.appendFile with a stream (Readable) as data
+test-fs-promises-file-handle-chmod.js                                          out of scope: filehandle.chmod
+test-fs-promises-file-handle-close-errors.js                                   internals
+test-fs-promises-file-handle-close.js                                          common: expectWarning
+test-fs-promises-file-handle-dispose.js                                        out of scope: fs.opendir/Dir
+test-fs-promises-file-handle-op-errors.js                                      internals
+test-fs-promises-file-handle-pull.js                                           out of scope: stream/iter (--experimental-stream-iter)
+test-fs-promises-file-handle-pullsync.js                                       out of scope: stream/iter (--experimental-stream-iter)
+test-fs-promises-file-handle-read-worker.js                                    common: tmpdir.resolve
+test-fs-promises-file-handle-read.js                                           out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-promises-file-handle-readFile.js                                       common: tick
+test-fs-promises-file-handle-readLines.mjs                                     common: index.mjs
+test-fs-promises-file-handle-stat.js                                           common: tmpdir.resolve
+test-fs-promises-file-handle-stream.js                                         out of scope: stream/consumers module
+test-fs-promises-file-handle-sync.js                                           common: tmpdir.resolve
+test-fs-promises-file-handle-truncate.js                                       common: tmpdir.resolve
+test-fs-promises-file-handle-writeFile.js                                      out of scope: filehandle.writeFile with a stream (Readable) as data
+test-fs-promises-file-handle-writer.js                                         out of scope: stream/iter (--experimental-stream-iter)
+test-fs-promises-mkdtempDisposable.js                                          common: tmpdir.resolve
+test-fs-promises-readfile-buffer-option.js                                     internals
+test-fs-promises-readfile-with-fd.js                                           common: tmpdir.resolve
+test-fs-promises-readfile.js                                                   internals
+test-fs-promises-statfs-validate-path.js                                       out of scope: fs.statfs
+test-fs-promises-watch-ignore-function.mjs                                     common: index.mjs
+test-fs-promises-watch-ignore-glob.mjs                                         common: index.mjs
+test-fs-promises-watch-ignore-invalid.mjs                                      common: index.mjs
+test-fs-promises-watch-ignore-mixed.mjs                                        common: index.mjs
+test-fs-promises-watch-ignore-regexp.mjs                                       common: index.mjs
+test-fs-promises-watch-iterator.js                                             common: watch
+test-fs-promises-watch.js                                                      common: isIBMi
+test-fs-promises-write-optional-params.js                                      common: tmpdir.resolve
+test-fs-promises-writefile.js                                                  out of scope: fs.promises.writeFile with a stream (Readable) as data
+test-fs-promises.js                                                            common: canCreateSymLink
+test-fs-promisified.js                                                         common: tmpdir.resolve
+test-fs-read-file-sync-hostname.js                                             common: skip (on Windows)
+test-fs-read-file-sync.js                                                      common: tmpdir.resolve
+test-fs-read-optional-params.js                                                common: mustNotMutateObjectDeep
+test-fs-read-position-validation.mjs                                           common: index.mjs
+test-fs-read-promises-optional-params.js                                       common: mustNotMutateObjectDeep
+test-fs-read-promises-position-validation.mjs                                  common: index.mjs
+test-fs-read-stream-autoClose.js                                               common: tmpdir.resolve
+test-fs-read-stream-concurrent-reads.js                                        out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-double-close.js                                            out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-encoding.js                                                out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-err.js                                                     out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-fd-leak.js                                                 out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-fd.js                                                      common: tmpdir.resolve
+test-fs-read-stream-file-handle.js                                             common: tmpdir.resolve
+test-fs-read-stream-inherit.js                                                 out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-patch-open.js                                              common: expectWarning
+test-fs-read-stream-pos.js                                                     common: tmpdir.resolve
+test-fs-read-stream-resume.js                                                  out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream-throw-type-error.js                                        out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-read-stream.js                                                         common: mustNotMutateObjectDeep
+test-fs-read.js                                                                out of scope: fs.opendir/Dir
+test-fs-readSync-optional-params.js                                            common: mustNotMutateObjectDeep
+test-fs-readSync-position-validation.mjs                                       common: index.mjs
+test-fs-readdir-buffer.js                                                      common: isMacOS
+test-fs-readdir-pipe.js                                                        common: skip
+test-fs-readdir-recursive.js                                                   common: PIPE
+test-fs-readdir-stack-overflow.js                                              engine: SpiderMonkey reports stack overflow as InternalError, not RangeError
+test-fs-readdir-types-symlinks.js                                              common: canCreateSymLink
+test-fs-readdir-types.js                                                       internals
+test-fs-readdir-ucs2.js                                                        out of scope: Buffer file names that are not valid UTF-8/UTF-16
+test-fs-readfile-buffer-option.js                                              internals
+test-fs-readfile-eof.js                                                        common: isAIX
+test-fs-readfile-error.js                                                      common: isAIX
+test-fs-readfile-fd.js                                                         common: tmpdir.resolve
+test-fs-readfile-flags.js                                                      common: tmpdir.resolve
+test-fs-readfile-pipe-large.js                                                 common: isAIX
+test-fs-readfile-pipe.js                                                       common: isAIX
+test-fs-readfile-unlink.js                                                     common: tmpdir.resolve
+test-fs-readfile.js                                                            common: tmpdir
+test-fs-readfilesync-enoent.js                                                 common: skip
+test-fs-readfilesync-pipe-large.js                                             common: isAIX
+test-fs-readfilesync-utf8-sizes.js                                             common: tmpdir.resolve
+test-fs-readv-promises.js                                                      common: tmpdir.resolve
+test-fs-readv-promisify.js                                                     out of scope: fs.readv
+test-fs-readv-sync.js                                                          common: tmpdir.resolve
+test-fs-readv.js                                                               common: tmpdir.resolve
+test-fs-ready-event-stream.js                                                  common: tmpdir.resolve
+test-fs-realpath-async-stale-stat-values.js                                    common: tmpdir.resolve
+test-fs-realpath-buffer-encoding.js                                            common: fixtures.fixturesDir
+test-fs-realpath-namespaced-drive-win.js                                       common: skip
+test-fs-realpath-native.js                                                     layout: reads './test/parallel/…' relative to Node's source tree
+test-fs-realpath-on-substed-drive.js                                           common: skip
+test-fs-realpath-pipe.js                                                       common: isAIX
+test-fs-realpath-stale-stat-values.js                                          internals
+test-fs-realpath.js                                                            common: canCreateSymLink
+test-fs-rename-type-check.js                                                   common: invalidArgTypeHelper
+test-fs-rm.js                                                                  internals
+test-fs-rmSync-eperm-retries.js                                                common: skip
+test-fs-rmSync-special-char-additional-error.js                                common: isMacOS
+test-fs-rmdir-recursive-sync-warns-not-found.js                                common: expectWarning
+test-fs-rmdir-recursive-sync-warns-on-file.js                                  common: expectWarning
+test-fs-rmdir-recursive-throws-not-found.js                                    common: tmpdir.resolve
+test-fs-rmdir-recursive-throws-on-file.js                                      common: tmpdir.resolve
+test-fs-rmdir-recursive-warns-not-found.js                                     common: expectWarning
+test-fs-rmdir-recursive-warns-on-file.js                                       common: expectWarning
+test-fs-rmdir-recursive.js                                                     internals
+test-fs-sir-writes-alot.js                                                     common: tmpdir.resolve
+test-fs-stat-abort-test.js                                                     common: tmpdir.resolve
+test-fs-stat-bigint.js                                                         common: tmpdir.resolve
+test-fs-stat-date.mjs                                                          common: index.mjs
+test-fs-stat.js                                                                common: expectWarning
+test-fs-statfs.js                                                              out of scope: fs.statfs
+test-fs-stream-construct-compat-error-read.js                                  out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-stream-construct-compat-error-write.js                                 out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-stream-construct-compat-graceful-fs.js                                 out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-stream-construct-compat-old-node.js                                    out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-stream-destroy-emit-error.js                                           out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-stream-double-close.js                                                 out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-stream-fs-options.js                                                   common: tmpdir.resolve
+test-fs-stream-options.js                                                      common: mustNotMutateObjectDeep
+test-fs-stream-windows-handle.js                                               out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-symlink-buffer-path.js                                                 common: canCreateSymLink
+test-fs-symlink-dir-junction-relative.js                                       common: tmpdir.resolve
+test-fs-symlink-dir-junction.js                                                common: tmpdir.resolve
+test-fs-symlink-dir.js                                                         common: canCreateSymLink
+test-fs-symlink.js                                                             common: canCreateSymLink
+test-fs-sync-fd-leak.js                                                        internals
+test-fs-syncwritestream.js                                                     common: tmpdir.resolve
+test-fs-timestamp-parsing-error.js                                             out of scope: fs._toUnixTimestamp
+test-fs-truncate.js                                                            common: invalidArgTypeHelper
+test-fs-util-validateoffsetlength.js                                           internals
+test-fs-utils-get-dirents.js                                                   internals
+test-fs-utimes.js                                                              common: isAIX
+test-fs-watch-abort-signal.js                                                  internals
+test-fs-watch-close-when-destroyed.js                                          common: isAIX
+test-fs-watch-encoding.js                                                      common: isAIX
+test-fs-watch-enoent.js                                                        internals
+test-fs-watch-file-enoent-after-deletion.js                                    common: tmpdir.resolve
+test-fs-watch-ignore-function.js                                               common: watch.js
+test-fs-watch-ignore-glob.js                                                   common: watch.js
+test-fs-watch-ignore-invalid.js                                                common: watch.js
+test-fs-watch-ignore-mixed.js                                                  common: watch.js
+test-fs-watch-ignore-recursive-glob-subdirectories.js                          common: watch.js
+test-fs-watch-ignore-recursive-glob.js                                         common: watch.js
+test-fs-watch-ignore-recursive-mixed.js                                        common: watch.js
+test-fs-watch-ignore-recursive-regexp.js                                       common: watch.js
+test-fs-watch-ignore-regexp.js                                                 common: watch.js
+test-fs-watch-recursive-add-file-to-existing-subfolder.js                      common: isIBMi
+test-fs-watch-recursive-add-file-to-new-folder.js                              common: isIBMi
+test-fs-watch-recursive-add-file-with-url.js                                   common: isIBMi
+test-fs-watch-recursive-add-file.js                                            common: isIBMi
+test-fs-watch-recursive-add-folder.js                                          common: isIBMi
+test-fs-watch-recursive-aix-preserve-watch-error.js                            internals
+test-fs-watch-recursive-assert-leaks.js                                        common: isIBMi
+test-fs-watch-recursive-delete-race.js                                         internals
+test-fs-watch-recursive-delete.js                                              common: isSunOS
+test-fs-watch-recursive-linux-directory-watchers.js                            common: tmpdir.resolve
+test-fs-watch-recursive-linux-parallel-remove.js                               out of scope: fs.watch/watchFile
+test-fs-watch-recursive-prefix-sibling.js                                      common: isIBMi
+test-fs-watch-recursive-promise.js                                             common: isIBMi
+test-fs-watch-recursive-retry-directory-disappears-before-read.js              internals
+test-fs-watch-recursive-retry-directory-disappears-before-watch.js             internals
+test-fs-watch-recursive-root-disappears-before-read.js                         internals
+test-fs-watch-recursive-root-disappears-before-watch-no-throw.js               internals
+test-fs-watch-recursive-root-disappears-before-watch.js                        internals
+test-fs-watch-recursive-symlink.js                                             common: isIBMi
+test-fs-watch-recursive-sync-write.js                                          common: isIBMi
+test-fs-watch-recursive-update-file.js                                         common: isIBMi
+test-fs-watch-recursive-validate.js                                            common: isIBMi
+test-fs-watch-recursive-watch-before-read.js                                   internals
+test-fs-watch-recursive-watch-file.js                                          common: isIBMi
+test-fs-watch-ref-unref.js                                                     common: isIBMi
+test-fs-watch-stop-async.js                                                    out of scope: fs.watch/watchFile
+test-fs-watch-stop-sync.js                                                     out of scope: fs.watch/watchFile
+test-fs-watch.js                                                               common: isIBMi
+test-fs-watchfile-bigint.js                                                    internals
+test-fs-watchfile-ref-unref.js                                                 common: platformTimeout
+test-fs-watchfile.js                                                           common: tmpdir.resolve
+test-fs-whatwg-url.js                                                          common: fixtures.fileURL
+test-fs-write-buffer-large.js                                                  common: skipIf32Bits
+test-fs-write-buffer.js                                                        common: tmpdir.resolve
+test-fs-write-file-buffer.js                                                   common: tmpdir.resolve
+test-fs-write-file-flush.js                                                    common: tmpdir.resolve
+test-fs-write-file-invalid-path.js                                             common: skip
+test-fs-write-file-sync.js                                                     common: tmpdir.resolve
+test-fs-write-file-typedarrays.js                                              common: tmpdir.resolve
+test-fs-write-file.js                                                          common: tmpdir.resolve
+test-fs-write-negativeoffset.js                                                common: tmpdir.resolve
+test-fs-write-optional-params.js                                               common: tmpdir.resolve
+test-fs-write-reuse-callback.js                                                common: tmpdir.resolve
+test-fs-write-sigxfsz.js                                                       common: escapePOSIXShell
+test-fs-write-stream-autoclose-option.js                                       common: tmpdir.resolve
+test-fs-write-stream-change-open.js                                            common: tmpdir.resolve
+test-fs-write-stream-close-without-callback.js                                 common: tmpdir.resolve
+test-fs-write-stream-double-close.js                                           common: tmpdir.resolve
+test-fs-write-stream-eagain.mjs                                                common: index.mjs
+test-fs-write-stream-encoding.js                                               common: tmpdir.resolve
+test-fs-write-stream-end.js                                                    common: tmpdir.resolve
+test-fs-write-stream-err.js                                                    out of scope: fs streams (createReadStream/createWriteStream)
+test-fs-write-stream-file-handle-2.js                                          common: tmpdir.resolve
+test-fs-write-stream-file-handle.js                                            common: tmpdir.resolve
+test-fs-write-stream-flush.js                                                  common: tmpdir.resolve
+test-fs-write-stream-fs.js                                                     common: tmpdir.resolve
+test-fs-write-stream-patch-open.js                                             common: expectWarning
+test-fs-write-stream-throw-type-error.js                                       common: tmpdir.resolve
+test-fs-write-stream.js                                                        common: tmpdir.resolve
+test-fs-write-sync-optional-params.js                                          common: tmpdir.resolve
+test-fs-write-sync.js                                                          common: tmpdir.resolve
+test-fs-write.js                                                               common: tmpdir.resolve
+test-fs-writefile-with-fd.js                                                   common: tmpdir.resolve
+test-fs-writestream-open-write.js                                              common: tmpdir.resolve
+test-fs-writev-promises.js                                                     common: tmpdir.resolve
+test-fs-writev-sync.js                                                         common: tmpdir.resolve
+test-fs-writev.js                                                              common: tmpdir.resolve
+test-http-server-async-dispose.js                                              out of scope: _http_server module
+test-http-server-capture-rejections.js                                         out of scope: http client (http.request/http.get)
+test-http-server-clear-timer.js                                                out of scope: _http_server module
+test-http-server-client-error.js                                               out of scope: http client (http.request/http.get)
+test-http-server-close-all.js                                                  common: platformTimeout
+test-http-server-close-destroy-timeout.js                                      out of scope: _http_server module
+test-http-server-close-idle-wait-response.js                                   common: platformTimeout
+test-http-server-close-idle.js                                                 common: platformTimeout
+test-http-server-connection-list-when-close-deferred.js                        out of scope: http client (http.request/http.get)
+test-http-server-connection-list-when-close.js                                 out of scope: http client (http.request/http.get)
+test-http-server-connections-checking-leak.js                                  common: gc
+test-http-server-consumed-timeout.js                                           common: platformTimeout
+test-http-server-de-chunked-trailer.js                                         out of scope: http client (http.request/http.get)
+test-http-server-delete-parser.js                                              out of scope: http client (http.request/http.get)
+test-http-server-destroy-socket-on-client-error.js                             out of scope: http.Server 'clientError' event
+test-http-server-drop-connections-in-cluster.js                                out of scope: cluster module
+test-http-server-headers-timeout-delayed-headers.js                            common: platformTimeout
+test-http-server-headers-timeout-interrupted-headers.js                        common: platformTimeout
+test-http-server-headers-timeout-keepalive.js                                  common: platformTimeout
+test-http-server-headers-timeout-pipelining.js                                 common: platformTimeout
+test-http-server-incomingmessage-destroy.js                                    out of scope: http client (http.request/http.get)
+test-http-server-invalid-headers-timeout-no-abort.js                           common: platformTimeout
+test-http-server-keep-alive-defaults.js                                        out of scope: server.maxRequestsPerSocket and the Keep-Alive response header
+test-http-server-keep-alive-timeout.js                                         out of scope: server.keepAliveTimeout
+test-http-server-keepalive-end.js                                              out of scope: req.socket
+test-http-server-keepalive-req-gc.js                                           common: gc
+test-http-server-method.query.js                                               out of scope: http client (http.request/http.get)
+test-http-server-multiheaders.js                                               out of scope: http client (http.request/http.get)
+test-http-server-multiheaders2.js                                              out of scope: http client (http.request/http.get)
+test-http-server-multiple-client-error.js                                      out of scope: http.Server 'clientError' event
+test-http-server-non-utf8-header.js                                            out of scope: http client (http.request/http.get)
+test-http-server-optimize-empty-requests.js                                    out of scope: server.optimizeEmptyRequests
+test-http-server-options-highwatermark.js                                      internals
+test-http-server-options-incoming-message.js                                   out of scope: http client (http.request/http.get)
+test-http-server-options-server-response.js                                    out of scope: http client (http.request/http.get)
+test-http-server-reject-chunked-with-content-length.js                         out of scope: http.Server 'clientError' event (llhttp parse errors)
+test-http-server-reject-cr-no-lf.js                                            out of scope: http.Server 'clientError' event (llhttp parse errors)
+test-http-server-request-timeout-delayed-body.js                               common: platformTimeout
+test-http-server-request-timeout-delayed-headers.js                            common: platformTimeout
+test-http-server-request-timeout-interrupted-body.js                           common: platformTimeout
+test-http-server-request-timeout-interrupted-headers.js                        common: platformTimeout
+test-http-server-request-timeout-keepalive.js                                  common: platformTimeout
+test-http-server-request-timeout-pipelining.js                                 common: platformTimeout
+test-http-server-request-timeout-upgrade.js                                    common: platformTimeout
+test-http-server-response-standalone.js                                        out of scope: res.assignSocket
+test-http-server-stale-close.js                                                out of scope: child_process.fork
+test-http-server-timeouts-validation.js                                        out of scope: server.headersTimeout and server.requestTimeout
+test-http-server-unconsume-consume.js                                          out of scope: http client (http.request/http.get)
+test-http-server-unconsume.js                                                  out of scope: req.socket
+test-http-server-write-after-end.js                                            out of scope: http client (http.request/http.get)
+test-http-server-write-end-after-end.js                                        out of scope: http client (http.request/http.get)
+test-http-server.js                                                            out of scope: server.httpAllowHalfOpen (pipelined requests after the client half-closes)
+test-net-access-byteswritten.js                                                common: hasCrypto
+test-net-after-close.js                                                        out of scope: socket._handle
+test-net-allow-half-open-async-iter.js                                         common: localhostIPv4
+test-net-autoselectfamily-attempt-timeout-cli-option.js                        common: platformTimeout
+test-net-autoselectfamily-attempt-timeout-default-value.js                     common: platformTimeout
+test-net-autoselectfamily-commandline-option.js                                common: dns
+test-net-autoselectfamily-default.js                                           common: dns
+test-net-autoselectfamily-ipv4first.js                                         common: dns
+test-net-autoselectfamily.js                                                   common: dns
+test-net-better-error-messages-port-hostname.js                                common: internet
+test-net-blocklist.js                                                          out of scope: net.BlockList
+test-net-boundsocket-transfer-worker.js                                        out of scope: worker_threads module
+test-net-boundsocket.js                                                        common: PIPE
+test-net-buffersize.js                                                         out of scope: socket.bufferSize
+test-net-bytes-read.js                                                         out of scope: socket.bytesRead
+test-net-bytes-stats.js                                                        out of scope: socket.bytesRead and bytesWritten
+test-net-bytes-written-large.js                                                out of scope: socket.bytesWritten
+test-net-can-reset-timeout.js                                                  out of scope: socket.setTimeout
+test-net-child-process-connect-reset.js                                        out of scope: child_process 'ipc' stdio
+test-net-client-bind-twice.js                                                  common: localhostIPv4
+test-net-connect-abort-controller.js                                           out of scope: net.connect signal option
+test-net-connect-buffer.js                                                     out of scope: socket.bytesWritten
+test-net-connect-buffer2.js                                                    out of scope: socket.bytesWritten
+test-net-connect-custom-lookup-non-string-address.mjs                          common: index.mjs
+test-net-connect-immediate-destroy.js                                          common: localhostIPv4
+test-net-connect-immediate-finish.js                                           common: internet
+test-net-connect-keepalive.js                                                  out of scope: socket.setKeepAlive / keepAlive option
+test-net-connect-memleak.js                                                    common: gc
+test-net-connect-nodelay.js                                                    out of scope: socket.setNoDelay / noDelay option
+test-net-connect-options-allowhalfopen.js                                      common: localhostIPv4
+test-net-connect-options-fd.js                                                 internals
+test-net-connect-options-invalid.js                                            out of scope: net.createConnection unsupported-option checks
+test-net-connect-options-ipv6.js                                               common: hasIPv6
+test-net-connect-options-path.js                                               common: PIPE
+test-net-connect-options-port.js                                               common: localhostIPv4
+test-net-connect-reset-after-destroy.js                                        out of scope: socket.resetAndDestroy
+test-net-connect-reset-before-connected.js                                     common: localhostIPv4
+test-net-connect-reset-until-connected.js                                      out of scope: socket.resetAndDestroy
+test-net-connect-reset.js                                                      out of scope: socket.resetAndDestroy
+test-net-dns-custom-lookup.js                                                  common: localhostIPv4
+test-net-dns-error.js                                                          out of scope: socket 'lookup' event
+test-net-dns-lookup-skip.js                                                    common: hasIPv6
+test-net-dns-lookup.js                                                         out of scope: socket 'lookup' event
+test-net-end-close.js                                                          internals
+test-net-isip.js                                                               out of scope: net.isIP/isIPv4/isIPv6
+test-net-isipv4.js                                                             out of scope: net.isIP/isIPv4/isIPv6
+test-net-isipv6.js                                                             out of scope: net.isIP/isIPv4/isIPv6
+test-net-keepalive-interval-count.js                                           out of scope: socket.setKeepAlive / keepAlive option
+test-net-keepalive.js                                                          common: platformTimeout
+test-net-listen-after-destroying-stdin.js                                      out of scope: process.stdin
+test-net-listen-exclusive-random-ports.js                                      out of scope: cluster module
+test-net-listen-fd0.js                                                         out of scope: server.listen({ fd })
+test-net-listen-handle-in-cluster-1.js                                         out of scope: cluster module
+test-net-listen-handle-in-cluster-2.js                                         internals
+test-net-listen-invalid-port.js                                                out of scope: server._connectionKey
+test-net-listen-twice.js                                                       out of scope: cluster module
+test-net-local-address-port.js                                                 common: localhostIPv4
+test-net-localerror.js                                                         out of scope: net.connect localAddress/localPort options
+test-net-negative-zero.js                                                      out of scope: net.BlockList
+test-net-normalize-args.js                                                     internals
+test-net-onread-static-buffer.js                                               out of scope: net.connect onread option
+test-net-options-lookup.js                                                     out of scope: net.connect lookup option
+test-net-perf_hooks.js                                                         common: PIPE
+test-net-persistent-keepalive.js                                               out of scope: socket.setTimeout
+test-net-persistent-nodelay.js                                                 internals
+test-net-persistent-ref-unref.js                                               internals
+test-net-pingpong.js                                                           common: PIPE
+test-net-pipe-connect-errors.js                                                common: isIBMi
+test-net-pipe-with-long-path.js                                                common: skip (on Windows)
+test-net-remote-address-port.js                                                common: localhostIPv4
+test-net-reuseport.js                                                          common: net
+test-net-server-async-dispose.mjs                                              common: index.mjs
+test-net-server-blocklist.js                                                   common: localhostIPv4
+test-net-server-capture-rejection.js                                           out of scope: net.createServer captureRejections option
+test-net-server-close-before-ipc-response.js                                   out of scope: cluster module
+test-net-server-drop-connections.js                                            out of scope: server.maxConnections
+test-net-server-keepalive.js                                                   out of scope: socket.setKeepAlive / keepAlive option
+test-net-server-listen-handle.js                                               internals
+test-net-server-listen-options-signal.js                                       out of scope: server.listen signal option
+test-net-server-listen-options.js                                              common: PIPE
+test-net-server-listen-path.js                                                 common: PIPE
+test-net-server-max-connections-close-makes-more-available.js                  out of scope: server.maxConnections
+test-net-server-max-connections.js                                             out of scope: server.maxConnections
+test-net-server-nodelay.js                                                     out of scope: socket.setNoDelay / noDelay option
+test-net-server-pause-on-connect.js                                            out of scope: socket.bytesRead
+test-net-server-reset.js                                                       out of scope: socket.resetAndDestroy
+test-net-server-transfer-worker.js                                             out of scope: worker_threads module
+test-net-settimeout.js                                                         out of scope: socket.setTimeout
+test-net-socket-byteswritten.js                                                out of scope: socket.bytesWritten
+test-net-socket-close-after-end.js                                             common: platformTimeout
+test-net-socket-connect-invalid-autoselectfamily.js                            out of scope: net.connect autoSelectFamily option
+test-net-socket-connect-invalid-autoselectfamilyattempttimeout.js              out of scope: net.connect autoSelectFamilyAttemptTimeout option
+test-net-socket-connect-without-cb.js                                          common: hasIPv6
+test-net-socket-connecting.js                                                  out of scope: socket._connecting
+test-net-socket-constructor.js                                                 out of scope: cluster module
+test-net-socket-local-address.js                                               common: inFreeBSDJail
+test-net-socket-reset-send.js                                                  out of scope: socket.resetAndDestroy
+test-net-socket-reset-twice.js                                                 out of scope: socket.resetAndDestroy
+test-net-socket-setnodelay.js                                                  out of scope: socket.setNoDelay / noDelay option
+test-net-socket-timeout-unref.js                                               out of scope: socket.setTimeout
+test-net-socket-timeout.js                                                     out of scope: socket.setTimeout
+test-net-socket-tos.js                                                         out of scope: socket.setTypeOfService
+test-net-socket-transfer-worker-http.js                                        out of scope: worker_threads module
+test-net-socket-transfer-worker.js                                             out of scope: worker_threads module
+test-net-socket-unref-timer-parent-chain.js                                    out of scope: socket._unrefTimer
+test-net-socket-write-after-close.js                                           out of scope: socket._handle
+test-net-throttle.js                                                           out of scope: socket.bufferSize
+test-net-timeout-no-handle.js                                                  common: platformTimeout
+test-net-transfer-guards.js                                                    common: PIPE
+test-net-unref-timer-parent-undefined.js                                       common: hasCrypto
+test-net-write-arguments.js                                                    common: invalidArgTypeHelper
+test-net-write-fully-async-buffer.js                                           out of scope: global gc() (--expose-gc)
+test-net-write-fully-async-hex-string.js                                       out of scope: global gc() (--expose-gc)
+test-net-write-slow.js                                                         out of scope: socket.setTimeout
+test-path-dirname.js                                                           layout: expects its own directory to end in 'test/parallel'
+test-path-glob.js                                                              out of scope: path.matchesGlob
+test-path-parse-format.js                                                      common: invalidArgTypeHelper
+test-path-win32-normalize-device-names.js                                      common: skip
+test-process-abort.js                                                          out of scope: worker_threads module
+test-process-available-memory.js                                               out of scope: process.availableMemory
+test-process-beforeexit-throw-exit.js                                          out of scope: worker_threads module
+test-process-binding-internalbinding-allowlist.js                              common: hasIntl
+test-process-binding-util.js                                                   out of scope: process.binding
+test-process-binding.js                                                        internals
+test-process-chdir-errormessage.js                                             out of scope: worker_threads module
+test-process-chdir.js                                                          common: tmpdir.resolve
+test-process-config.js                                                         common: skip
+test-process-constrained-memory.js                                             out of scope: process.constrainedMemory
+test-process-cpuUsage.js                                                       common: invalidArgTypeHelper
+test-process-dlopen-error-message-crash.js                                     common: isAIX
+test-process-env-allowed-flags-are-documented.js                               common: crypto
+test-process-env-allowed-flags.js                                              out of scope: process.allowedNodeEnvironmentFlags
+test-process-env-deprecation.js                                                common: expectWarning
+test-process-env-ignore-getter-setter.js                                       out of scope: process.env defineProperty checks
+test-process-env-sideeffects.js                                                common: skipIfInspectorDisabled
+test-process-env-tz.js                                                         out of scope: worker_threads module
+test-process-env.js                                                            out of scope: structuredClone(process.env)
+test-process-euid-egid.js                                                      common: isIBMi
+test-process-exception-capture-errors.js                                       out of scope: process.setUncaughtExceptionCaptureCallback
+test-process-exception-capture-should-abort-on-uncaught-setflagsfromstring.js  out of scope: v8 module
+test-process-exception-capture-should-abort-on-uncaught.js                     out of scope: process.hasUncaughtExceptionCaptureCallback
+test-process-exception-capture.js                                              out of scope: process.hasUncaughtExceptionCaptureCallback
+test-process-exec-argv.js                                                      out of scope: worker_threads module
+test-process-execpath.js                                                       common: child_process
+test-process-execve-abort.js                                                   common: skip
+test-process-execve-no-args.js                                                 common: skip
+test-process-execve-on-exit.js                                                 common: skip
+test-process-execve-permission-fail.js                                         common: skip
+test-process-execve-permission-granted.js                                      common: skip
+test-process-execve-socket.js                                                  common: skip
+test-process-execve-validation.js                                              common: skip
+test-process-execve-worker-threads.js                                          common: isIBMi
+test-process-execve.js                                                         common: isIBMi
+test-process-exit-code-validation.js                                           engine: SpiderMonkey's error message for deleting a non-configurable property differs from V8's
+test-process-exit-code.js                                                      common: process-exit-code-cases
+test-process-exit-handler.js                                                   out of scope: worker_threads module
+test-process-external-stdio-close-spawn.js                                     out of scope: child_process 'ipc' stdio
+test-process-external-stdio-close.js                                           out of scope: child_process.fork
+test-process-features.js                                                       out of scope: process.features
+test-process-finalization.mjs                                                  common: index.mjs
+test-process-get-builtin.mjs                                                   common: index.mjs
+test-process-getactivehandles.js                                               out of scope: process._getActiveHandles
+test-process-getactiverequests.js                                              out of scope: process._getActiveRequests
+test-process-getactiveresources-track-active-handles.js                        out of scope: process.getActiveResourcesInfo
+test-process-getactiveresources-track-active-requests.js                       out of scope: process.getActiveResourcesInfo
+test-process-getactiveresources-track-interval-lifetime.js                     out of scope: process.getActiveResourcesInfo
+test-process-getactiveresources-track-multiple-timers.js                       out of scope: process.getActiveResourcesInfo
+test-process-getactiveresources-track-timer-lifetime.js                        out of scope: process.getActiveResourcesInfo
+test-process-getactiveresources.js                                             out of scope: process.getActiveResourcesInfo
+test-process-getgroups.js                                                      common: isMacOS
+test-process-hrtime-bigint.js                                                  internals
+test-process-hrtime.js                                                         internals
+test-process-initgroups.js                                                     common: invalidArgTypeHelper
+test-process-kill-null.js                                                      out of scope: process.kill
+test-process-kill-pid.js                                                       common: invalidArgTypeHelper
+test-process-load-env-file.js                                                  common: fixtures
+test-process-raw-debug.js                                                      common: hijackstdio
+test-process-really-exit.js                                                    out of scope: process.reallyExit
+test-process-redirect-warnings-env.js                                          common: tmpdir.resolve
+test-process-redirect-warnings.js                                              common: tmpdir.resolve
+test-process-ref-unref.js                                                      out of scope: node:test module
+test-process-release.js                                                        out of scope: process.release
+test-process-remove-all-signal-listeners.js                                    out of scope: process signal events
+test-process-setgroups.js                                                      common: invalidArgTypeHelper
+test-process-setsourcemapsenabled.js                                           out of scope: process.setSourceMapsEnabled
+test-process-threadCpuUsage-main-thread.js                                     common: isSunOS
+test-process-threadCpuUsage-worker-threads.js                                  common: platformTimeout
+test-process-title-cli.js                                                      common: isSunOS
+test-process-uid-gid.js                                                        out of scope: worker_threads module
+test-process-umask-mask.js                                                     out of scope: worker_threads module
+test-process-umask.js                                                          out of scope: worker_threads module
+test-process-uncaught-exception-monitor.js                                     out of scope: process.setUncaughtExceptionCaptureCallback
+test-process-versions.js                                                       layout: reads Node's deps/ directory
+test-process-warning.js                                                        common: hijackstdio
+test-process-warnings.mjs                                                      common: index.mjs
+test-timers-api-refs.js                                                        out of scope: timers module
+test-timers-async-store-leak.js                                                internals
+test-timers-clearImmediate-als.js                                              out of scope: async_hooks module
+test-timers-destroyed.js                                                       out of scope: Timeout._destroyed
+test-timers-dispose.js                                                         out of scope: Timeout[Symbol.dispose]
+test-timers-fast-calls.js                                                      internals
+test-timers-immediate-promisified.js                                           internals
+test-timers-immediate-queue-throw.js                                           out of scope: domain module
+test-timers-immediate-queue.js                                                 internals
+test-timers-immediate-unref-simple.js                                          out of scope: worker_threads module
+test-timers-interval-promisified.js                                            internals
+test-timers-linked-list.js                                                     internals
+test-timers-nan-duration-warning-promises.js                                   out of scope: timers/promises module
+test-timers-nested.js                                                          internals
+test-timers-next-tick.js                                                       internals
+test-timers-now.js                                                             internals
+test-timers-ordering.js                                                        internals
+test-timers-process-tampering.js                                               common: allowGlobals
+test-timers-promises-scheduler.js                                              out of scope: timers/promises module
+test-timers-promises.js                                                        out of scope: timers module
+test-timers-refresh.js                                                         internals
+test-timers-reset-process-domain-on-throw.js                                   out of scope: domain module
+test-timers-same-timeout-wrong-list-deleted.js                                 common: platformTimeout
+test-timers-socket-timeout-removes-other-socket-unref-timer.js                 common: countdown
+test-timers-timeout-promisified.js                                             internals
+test-timers-timeout-to-interval.js                                             out of scope: Timeout._repeat
+test-timers-unenroll-unref-interval.js                                         out of scope: Timeout._idleTimeout and _onTimeout
+test-timers-unrefd-interval-still-fires.js                                     common: platformTimeout
+test-url-domain-ascii-unicode.js                                               common: hasIntl
+test-url-fileurltopath.js                                                      out of scope: node:test module
+test-url-format-invalid-input.js                                               out of scope: node:test module
+test-url-format-whatwg.js                                                      common: hasIntl
+test-url-format.js                                                             common: hasIntl
+test-url-is-url-internal.js                                                    internals
+test-url-parse-deprecation.js                                                  common: expectWarning
+test-url-parse-format.js                                                       common: hasIntl
+test-url-parse-invalid-input.js                                                common: invalidArgTypeHelper
+test-url-revokeobjecturl.js                                                    out of scope: URL.createObjectURL/revokeObjectURL
+test-util-format.js                                                            engine: one assertion needs V8's memory of a null-prototype object's constructor ('[Foo: null prototype] {}'); SpiderMonkey objects keep none (every other assertion passes)
+test-util-promisify-custom-names.mjs                                           common: index.mjs
+test-util-promisify.js                                                         internals
+test-zlib-brotli-16GB.js                                                       common: platformTimeout
+test-zlib-brotli-dictionary.js                                                 out of scope: zlib brotli
+test-zlib-brotli-flush-invalid-kind.js                                         out of scope: zlib brotli
+test-zlib-brotli-flush.js                                                      common: fixtures.readSync
+test-zlib-brotli-from-brotli.js                                                common: tmpdir.resolve
+test-zlib-brotli-from-string.js                                                out of scope: zlib brotli
+test-zlib-brotli-kmaxlength-rangeerror.js                                      out of scope: zlib brotli
+test-zlib-brotli.js                                                            common: fixtures.readSync
+test-zlib-close-after-error.js                                                 out of scope: zlib streams (createGzip and the other classes)
+test-zlib-close-after-write.js                                                 out of scope: zlib streams (createGzip and the other classes)
+test-zlib-close-in-ondata.js                                                   out of scope: zlib streams (createGzip and the other classes)
+test-zlib-convenience-methods.js                                               common: getBufferSources
+test-zlib-crc32.js                                                             out of scope: zlib.crc32
+test-zlib-create-raw.js                                                        out of scope: zlib streams (createGzip and the other classes)
+test-zlib-deflate-constructors.js                                              out of scope: zlib streams (createGzip and the other classes)
+test-zlib-deflate-raw-inherits.js                                              out of scope: zlib streams (createGzip and the other classes)
+test-zlib-destroy-pipe.js                                                      out of scope: zlib streams (createGzip and the other classes)
+test-zlib-destroy.js                                                           out of scope: zlib streams (createGzip and the other classes)
+test-zlib-dictionary-fail.js                                                   out of scope: zlib streams (createGzip and the other classes)
+test-zlib-dictionary.js                                                        common: getBufferSources
+test-zlib-empty-buffer.js                                                      out of scope: zlib brotli and zstd
+test-zlib-failed-init.js                                                       out of scope: zlib streams (createGzip and the other classes)
+test-zlib-flush-drain-longblock.js                                             out of scope: zlib streams (createGzip and the other classes)
+test-zlib-flush-drain.js                                                       out of scope: zlib streams (createGzip and the other classes)
+test-zlib-flush-flags.js                                                       out of scope: zlib streams (createGzip and the other classes)
+test-zlib-flush-write-sync-interleaved.js                                      out of scope: zlib streams (createGzip and the other classes)
+test-zlib-flush.js                                                             out of scope: node:test module
+test-zlib-from-concatenated-gzip.js                                            out of scope: zlib streams (createGzip and the other classes)
+test-zlib-from-gzip.js                                                         common: tmpdir.resolve
+test-zlib-invalid-arg-value-brotli-compress.js                                 out of scope: zlib brotli
+test-zlib-invalid-input-memory.js                                              common: gc
+test-zlib-invalid-input.js                                                     out of scope: zlib streams (createGzip and the other classes)
+test-zlib-maxOutputLength.js                                                   out of scope: zlib brotli
+test-zlib-negative-zero.js                                                     out of scope: zlib.crc32
+test-zlib-not-string-or-buffer.js                                              common: invalidArgTypeHelper
+test-zlib-object-write.js                                                      out of scope: zlib streams (createGzip and the other classes)
+test-zlib-params.js                                                            common: fixtures.readSync
+test-zlib-premature-end.js                                                     out of scope: zlib streams (createGzip and the other classes)
+test-zlib-random-byte-pipes.js                                                 common: hasCrypto
+test-zlib-reject-garbage-after-end.js                                          out of scope: node:test module
+test-zlib-reset-before-write.js                                                out of scope: zlib streams (createGzip and the other classes)
+test-zlib-reset-during-write.js                                                out of scope: zlib streams (createGzip and the other classes)
+test-zlib-sync-no-event.js                                                     out of scope: zlib streams (createGzip and the other classes)
+test-zlib-truncated.js                                                         out of scope: zlib streams (createGzip and the other classes)
+test-zlib-type-error.js                                                        out of scope: node:test module
+test-zlib-unused-weak.js                                                       out of scope: global gc() (--expose-gc)
+test-zlib-unzip-one-byte-chunks.js                                             out of scope: zlib streams (createGzip and the other classes)
+test-zlib-write-after-close.js                                                 out of scope: zlib streams (createGzip and the other classes)
+test-zlib-write-after-end.js                                                   out of scope: node:test module
+test-zlib-write-after-flush.js                                                 out of scope: zlib streams (createGzip and the other classes)
+test-zlib-zero-byte.js                                                         out of scope: zlib streams (createGzip and the other classes)
+test-zlib-zero-windowBits.js                                                   out of scope: node:test module
+test-zlib-zstd-dictionary.js                                                   out of scope: zlib zstd
+test-zlib-zstd-flush.js                                                        common: fixtures.readSync
+test-zlib-zstd-from-string.js                                                  out of scope: zlib zstd
+test-zlib-zstd-from-zstd.js                                                    common: tmpdir.resolve
+test-zlib-zstd-kmaxlength-rangeerror.js                                        out of scope: zlib zstd
+test-zlib-zstd-pledged-src-size.js                                             out of scope: zlib zstd
+test-zlib-zstd-reset.js                                                        out of scope: node:test module
+test-zlib-zstd.js                                                              common: fixtures.readSync

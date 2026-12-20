@@ -1,0 +1,49 @@
+function true true true
+ok passed
+ok falsy AssertionError ERR_ASSERTION true == true
+equal loose passed
+equal AssertionError ERR_ASSERTION true == true
+strictEqual AssertionError ERR_ASSERTION true strictEqual true
+strictEqual msg AssertionError ERR_ASSERTION true strictEqual false
+notStrictEqual AssertionError ERR_ASSERTION true notStrictEqual true
+deepEqual loose passed
+deepStrictEqual loose AssertionError ERR_ASSERTION true deepStrictEqual true
+maps passed
+maps differ AssertionError ERR_ASSERTION true deepStrictEqual true
+sets passed
+buffers passed
+buffers differ AssertionError ERR_ASSERTION true deepStrictEqual true
+buffer vs uint8 AssertionError ERR_ASSERTION true deepStrictEqual true
+buffer vs uint8 loose passed
+-0 AssertionError ERR_ASSERTION true deepStrictEqual true
+-0 loose passed
+NaN passed
+dates AssertionError ERR_ASSERTION true deepStrictEqual true
+regexps passed
+regexp lastIndex AssertionError ERR_ASSERTION true deepStrictEqual true
+prototype AssertionError ERR_ASSERTION true deepStrictEqual true
+prototype loose passed
+boxed AssertionError ERR_ASSERTION true deepStrictEqual true
+errors AssertionError ERR_ASSERTION true deepStrictEqual true
+symbols AssertionError ERR_ASSERTION true deepStrictEqual true
+notDeepStrictEqual AssertionError ERR_ASSERTION true notDeepStrictEqual true
+throws regex passed
+throws regex mismatch AssertionError ERR_ASSERTION true throws true
+throws object passed
+throws object mismatch AssertionError ERR_ASSERTION true throws true
+throws class passed
+throws validator passed
+throws none AssertionError ERR_ASSERTION true throws false
+doesNotThrow AssertionError ERR_ASSERTION true doesNotThrow false
+match passed
+match fails AssertionError ERR_ASSERTION true match true
+fail AssertionError ERR_ASSERTION true fail false
+ifError passed
+strict.deepEqual AssertionError ERR_ASSERTION true deepStrictEqual true
+AssertionError ERR_ASSERTION 1 2 strictEqual true
+a b
+rejects passed
+rejects fn passed
+rejects ERR_ASSERTION rejects
+rejects ERR_INVALID_RETURN_VALUE
+doesNotReject passed

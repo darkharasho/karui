@@ -1,0 +1,4 @@
+ERR_REQUIRE_CYCLE_MODULE Cannot require() ES Module <dir>/a.mjs in a cycle.
+a eval B
+main x
+ERR_REQUIRE_CYCLE_MODULE true

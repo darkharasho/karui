@@ -1,0 +1,7 @@
+close 1
+after first close(); isDestroyed: false
+close 2
+closed; isDestroyed: true
+isDestroyed: true
+getTitle: Object has been destroyed
+webContents.getURL: Object has been destroyed

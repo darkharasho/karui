@@ -1,0 +1,6 @@
+[ 'Error: foo', '    at make (<dir>/error-stack.js:11:10)' ]
+true true
+CustomError: bar true
+true true
+TypeError [ERR_INVALID_ARG_TYPE]: The "path" argument must be of type string or an instance of Buffer or URL. Received type number (123.5)
+Error true

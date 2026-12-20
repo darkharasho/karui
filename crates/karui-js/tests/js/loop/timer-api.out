@@ -1,0 +1,19 @@
+setTimeout function true true true
+setInterval function true true true
+setImmediate function true true true
+clearTimeout function true true true
+clearInterval function true true true
+clearImmediate function true true true
+queueMicrotask function true true true
+hasRef true true false true true
+id is a number true true
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type string ('code')
+TypeError ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received type number (1)
+microtask
+args x 2 true
+immediate hasRef true true false true
+immediate arg true
+order 1
+order 2
+order 3
+refreshed ran after >= 50ms

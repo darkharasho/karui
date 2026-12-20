@@ -1,0 +1,9 @@
+instance true number null null
+stdio 3 true true
+spawnfile true 7
+spawn
+exit 0 null
+close 0 null
+["a b","c\"d","","e\\\\f"]
+1 undefined PATH as on this platform
+after 0 null false

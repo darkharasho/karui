@@ -1,0 +1,14 @@
+number true true true
+16 true
+true
+true
+TypeMismatchError
+QuotaExceededError
+Buffer function false
+process object false
+URL function false
+TextEncoder function false
+structuredClone function true
+AbortController function false
+atob function true
+"|€|"

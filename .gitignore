@@ -1,1 +1,5 @@
 .superpowers/
+target/
+node_modules/
+/results/
+tests/node-parallel/.tmp.*

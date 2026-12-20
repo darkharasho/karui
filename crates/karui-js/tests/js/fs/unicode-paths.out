@@ -1,0 +1,9 @@
+readdir: [ '日本 dir' ] [ 'naïve.txt' ]
+read: ünïcödé 日本
+realpath: é/日本 dir/naïve.txt
+realpath native: é/日本 dir/naïve.txt
+realpath cb: null true
+realpath promise: true
+rename: [ 'café ☕.txt' ] false ünïcödé 日本
+rename cb: null [ 'naïve.txt' ]
+stat: 18

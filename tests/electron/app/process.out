@@ -1,0 +1,6 @@
+type browser
+electron true
+argv0 is execPath true
+resourcesPath string
+dock undefined
+locale string

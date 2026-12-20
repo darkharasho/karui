@@ -1,0 +1,7 @@
+[ '__esModule', 'default', 'x' ] true sync default x from value
+[object Module]
+[ 'z' ] undefined
+true
+ERR_REQUIRE_ASYNC_MODULE require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.
+ERR_REQUIRE_ASYNC_MODULE require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, use --experimental-print-required-tla.
+sync throw in an ES module

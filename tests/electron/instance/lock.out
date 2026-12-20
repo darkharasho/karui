@@ -1,0 +1,6 @@
+lock: true
+hasSingleInstanceLock: true
+child lock: false
+second-instance: nxm://test/1 string {"from":"second"}
+child exit: 0
+hasSingleInstanceLock after release: false

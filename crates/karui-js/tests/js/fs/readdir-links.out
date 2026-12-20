@@ -1,0 +1,6 @@
+sync names: link link/sub link/sub/f.txt
+sync dirents: <tmp>/top/link/sub/f.txt:file <tmp>/top/link/sub:dir <tmp>/top/link:link
+cb names: null link link/sub link/sub/f.txt
+cb dirents: null <tmp>/top/link/sub/f.txt:file <tmp>/top/link/sub:dir <tmp>/top/link:link
+promise names: link link/sub link/sub/f.txt
+promise dirents: <tmp>/top/link:link

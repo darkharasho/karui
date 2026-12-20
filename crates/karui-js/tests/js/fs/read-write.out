@@ -1,0 +1,19 @@
+fs.promises is fs/promises: true true
+sync utf8: héllo wörld
+sync base64: aMOpbGxvIHfDtnJsZA==
+sync null: true 13 true
+sync Uint8Array: <Buffer 00 01 fe ff>
+sync written as base64: hi there
+sync flags: replaced!
+sync empty: "" 0
+cb write: null
+cb append: null
+cb utf8: null callback appended
+cb base64: null Y2FsbGJhY2sgYXBwZW5kZWQ=
+cb null: null true callback appended
+promise write: undefined
+promise append: undefined
+promise utf8: promise appended
+promise base64: cHJvbWlzZSBhcHBlbmRlZA==
+promise null: true 16
+promise Uint8Array: hi

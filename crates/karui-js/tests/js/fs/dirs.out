@@ -1,0 +1,26 @@
+mkdir recursive: true <tmp>/a
+mkdir recursive again: undefined
+mkdir plain: undefined
+withFileTypes: b:true:false d:true:false z.txt:false:true
+dirent: true <tmp>/a
+names: b d z.txt
+recursive: b b/c b/c/x.txt b/y.txt d z.txt
+recursive dirents: <tmp>/a/b <tmp>/a/b/c <tmp>/a/b/c/x.txt <tmp>/a/b/y.txt <tmp>/a/d <tmp>/a/z.txt
+mkdtemp: true true
+rmdir: false
+rm missing with force: ok
+rm dir without recursive: ERR_FS_EISDIR SystemError
+cpSync: b b/c b/c/x.txt b/y.txt d z.txt
+cpSync content: x
+cpSync filter: b b/c b/c/x.txt d z.txt
+rm recursive: false
+cb readdir: null b d z.txt
+cb mkdir: null true <tmp>/cb
+cb cp: null b d z.txt
+cb rm: null false
+promise mkdir: true <tmp>/pr
+promise readdir: b:true d:true z.txt:false
+promise cp: b b/c b/c/x.txt b/y.txt d
+promise rm: undefined false
+promise rm missing: undefined
+promise mkdtemp: 11 undefined

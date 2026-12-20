@@ -1,0 +1,5 @@
+handler: GET x/1.png
+[renderer] good: 200 image/png 3
+handler: GET x/boom
+[renderer] boom ok: false
+[renderer] page done

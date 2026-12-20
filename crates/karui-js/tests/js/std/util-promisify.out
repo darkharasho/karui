@@ -1,0 +1,15 @@
+symbol true
+true
+true
+3
+rejected: negative
+from custom
+callbackify: null ok
+callbackify: ERR_FALSY_VALUE_REJECTION null
+ERR_INVALID_ARG_TYPE
+sound true true
+still works still works
+true false true
+true false true true
+true true true false
+true true true

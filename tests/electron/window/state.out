@@ -1,0 +1,12 @@
+event maximize
+maximize -> true
+event unmaximize
+unmaximize -> false
+event enter-full-screen
+setFullScreen(true) -> true
+event leave-full-screen
+setFullScreen(false) -> false
+event minimize
+minimize -> true
+event restore
+restore -> false

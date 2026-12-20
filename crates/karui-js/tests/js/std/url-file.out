@@ -1,0 +1,19 @@
+true true
+/dir/with%20space/a%25b%23c.txt true true
+/x/%3F.txt true true
+file:///C:/Program%20Files/a%231.txt C:\Program Files\a#1.txt
+file:///a%5Bb%5D%5E%7C%7E file:///C:/a%5Bb%5D%5E%7C%7E
+/a[b]^|~
+C:\a b\c \\server\share\x
+/tmp/a b
+ERR_INVALID_URL_SCHEME
+ERR_INVALID_FILE_URL_PATH
+https://example.com/a b?x=1&y=2&y=3
+https://example.com/p
+http: user:pass host.com:8080 8080 host.com #hash ?query=string /p/a/t/h /p/a/t/h?query=string http://user:pass@host.com:8080/p/a/t/h?query=string#hash
+[Object: null prototype] { query: 'string' }
+/relative h
+http://a/d /one/three
+http://user:pw@ζβειΰνζ.com/a?q#h http://ζβειΰνζ.com/a http://user:pw@xn--lxadjcdq3a.com/a?q#h
+/tmp/a b
+ERR_INVALID_ARG_TYPE

@@ -1,0 +1,10 @@
+constants TypeError
+false 0 Z_DATA_ERROR
+codes.Z_OK TypeError
+codes TypeError
+true
+sync RangeError ERR_BUFFER_TOO_LARGE Cannot create a Buffer larger than 64 bytes
+option RangeError ERR_BUFFER_TOO_LARGE Cannot create a Buffer larger than 5 bytes
+hello world
+range ERR_OUT_OF_RANGE
+async RangeError ERR_BUFFER_TOO_LARGE
