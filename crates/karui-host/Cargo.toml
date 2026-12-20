@@ -1,0 +1,28 @@
+[package]
+name = "karui-host"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "The karui binary: GPUI and SpiderMonkey in one process"
+
+[lib]
+name = "karui_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "karui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+async-channel = "2"
+anyhow = "1"
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+ureq = "2"
+karui-js = { path = "../karui-js" }
+karui-electron = { path = "../karui-electron" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
