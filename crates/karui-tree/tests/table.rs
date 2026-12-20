@@ -91,3 +91,18 @@ fn decl_json_contract() {
     assert_eq!(d, back);
     assert!(serde_json::from_str::<Decl>(r#"{"nope":1}"#).is_err());
 }
+
+#[test]
+fn hml_grid_table_parses() {
+    // Compiled by packages/vite-plugin (scripts/dump.mjs) from HML's grid-screen classes.
+    let json = include_str!("fixtures/hml-grid.json");
+    let mut t = StyleTable::from_json(json).expect("the JS compiler's output loads as a StyleTable");
+    let r = t.resolve("grid size-full place-items-center");
+    assert_eq!(r.base.display, Some(karui_tree::Display::Grid));
+    assert_eq!(r.base.width, Some(Len::Pct(100.0)));
+    assert_eq!(r.base.height, Some(Len::Pct(100.0)));
+    assert_eq!(r.base.align_items, Some(karui_tree::Align::Center));
+    assert!(t.take_unknown().is_empty());
+    assert!(t.root().font_size.is_some());
+    assert_eq!(t.root().font_size, Some(14.0));
+}
