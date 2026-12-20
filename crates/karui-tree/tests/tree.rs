@@ -1,0 +1,243 @@
+use karui_tree::{BODY, NodeKind, ROOT, Tag, Tree, decode_batch};
+
+fn apply(t: &mut Tree, json: &str) -> karui_tree::Applied {
+    t.apply(decode_batch(json).expect("decode")).expect("apply")
+}
+
+fn apply_err(t: &mut Tree, json: &str) -> karui_tree::TreeError {
+    t.apply(decode_batch(json).expect("decode")).expect_err("batch should fail")
+}
+
+fn props(t: &Tree, id: u64) -> &karui_tree::Props {
+    match &t.node(id).expect("node").kind {
+        NodeKind::Element { props, .. } => props,
+        NodeKind::Text(_) => panic!("text node"),
+    }
+}
+
+fn text(t: &Tree, id: u64) -> &str {
+    match &t.node(id).expect("node").kind {
+        NodeKind::Text(s) => s,
+        NodeKind::Element { .. } => panic!("element"),
+    }
+}
+
+/// The exact batch from react-dom's `first_render_is_one_batch`.
+const FIRST_RENDER: &str = r#"[["c",4,"div",{"className":"flex"}],["c",3,"span",{}],["t",2,"hi"],["a",3,2],["a",4,3],["a",0,4]]"#;
+
+#[test]
+fn applies_create_append() {
+    let mut t = Tree::new();
+    apply(&mut t, FIRST_RENDER);
+    assert_eq!(t.children(ROOT), &[4]);
+    assert_eq!(t.children(4), &[3]);
+    assert_eq!(t.children(3), &[2]);
+    assert_eq!(t.parent(2), Some(3));
+    assert_eq!(t.parent(4), Some(ROOT));
+    assert!(matches!(&t.node(4).unwrap().kind, NodeKind::Element { tag: Tag::Div, .. }));
+    assert!(matches!(&t.node(3).unwrap().kind, NodeKind::Element { tag: Tag::Span, .. }));
+    assert_eq!(text(&t, 2), "hi");
+    assert_eq!(props(&t, 4).class_name.as_deref(), Some("flex"));
+}
+
+#[test]
+fn remove_frees_subtree() {
+    let mut t = Tree::new();
+    apply(&mut t, FIRST_RENDER);
+    let a = apply(&mut t, r#"[["r",0,4]]"#);
+    assert!(t.node(2).is_none());
+    assert!(t.node(3).is_none());
+    assert!(t.node(4).is_none());
+    assert_eq!(a.removed, vec![4, 3, 2]);
+    assert!(t.children(ROOT).is_empty());
+}
+
+#[test]
+fn insert_before_orders_children() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{}],["c",3,"div",{}],["c",4,"div",{}],["a",1,2],["a",1,4],["i",1,3,4]]"#);
+    assert_eq!(t.children(BODY), &[2, 3, 4]);
+}
+
+#[test]
+fn set_props_merges_and_unsets() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"input",{"className":"a","value":"x","placeholder":"p","onClick":true}]]"#);
+    apply(&mut t, r#"[["p",2,{"className":"b","disabled":true,"onChange":true},["placeholder"]]]"#);
+    let p = props(&t, 2);
+    assert_eq!(p.class_name.as_deref(), Some("b"));
+    assert_eq!(p.value.as_deref(), Some("x"));
+    assert_eq!(p.placeholder, None);
+    assert!(p.disabled);
+    assert!(p.events.contains(karui_tree::EventMask::CLICK));
+    assert!(p.events.contains(karui_tree::EventMask::CHANGE));
+    apply(&mut t, r#"[["p",2,{},["onClick","disabled"]]]"#);
+    let p = props(&t, 2);
+    assert!(!p.disabled);
+    assert!(!p.events.contains(karui_tree::EventMask::CLICK));
+}
+
+#[test]
+fn focus_pseudo_prop_is_reported_not_stored() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"input",{}]]"#);
+    let before = props(&t, 2).clone();
+    let a = apply(&mut t, r#"[["p",2,{"__focus":true},[]]]"#);
+    assert_eq!(a.focus, Some(2));
+    assert_eq!(a.blur, None);
+    assert_eq!(props(&t, 2), &before);
+    let a = apply(&mut t, r#"[["p",2,{"__blur":true},[]],["p",2,{"__select":true},[]]]"#);
+    assert_eq!((a.blur, a.select, a.focus), (Some(2), Some(2), None));
+}
+
+#[test]
+fn count_reachable_ignores_detached() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{}],["c",3,"span",{}],["c",4,"span",{}],["a",1,2],["a",2,3]]"#);
+    assert_eq!(t.count_reachable(Tag::Span), 1); // 4 was created but never attached
+    assert_eq!(t.count_reachable(Tag::Div), 1);
+    apply(&mut t, r#"[["r",1,2]]"#);
+    assert_eq!(t.count_reachable(Tag::Span), 0);
+}
+
+#[test]
+fn unknown_tag_parses_as_unknown() {
+    assert_eq!(Tag::parse("marquee"), Tag::Unknown("marquee".into()));
+    assert_eq!(Tag::parse("dialog"), Tag::Dialog);
+}
+
+#[test]
+fn bad_parent_is_error_not_panic() {
+    let mut t = Tree::new();
+    let e = apply_err(&mut t, r#"[["c",2,"div",{}],["a",999,2]]"#);
+    assert!(matches!(e, karui_tree::TreeError::UnknownNode { id: 999, .. }), "{e}");
+    assert!(t.node(2).is_none());
+}
+
+#[test]
+fn append_of_attached_child_moves_it() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{}],["c",3,"div",{}],["c",4,"span",{}],["t",5,"x"],["a",4,5],["a",2,4],["a",1,2],["a",1,3]]"#);
+    apply(&mut t, r#"[["a",3,4]]"#);
+    assert_eq!(t.children(2), &[] as &[u64]);
+    assert_eq!(t.children(3), &[4]);
+    assert_eq!(t.parent(4), Some(3));
+    assert_eq!(t.children(4), &[5], "subtree is kept, not freed");
+    assert_eq!(text(&t, 5), "x");
+}
+
+#[test]
+fn insert_of_attached_child_moves_it() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{}],["c",3,"div",{}],["c",4,"div",{}],["c",5,"div",{}],["a",1,2],["a",1,3],["a",1,4],["a",5,2],["a",1,5]]"#);
+    // 2 now lives under 5; move it back in front of 3.
+    let a = apply(&mut t, r#"[["i",1,2,3]]"#);
+    assert_eq!(t.children(BODY), &[2, 3, 4, 5]);
+    assert!(t.children(5).is_empty());
+    assert!(a.removed.is_empty());
+    // Reordering within one parent.
+    apply(&mut t, r#"[["i",1,5,2]]"#);
+    assert_eq!(t.children(BODY), &[5, 2, 3, 4]);
+}
+
+#[test]
+fn hidden_pseudo_prop_is_stored_and_silent() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{}],["a",1,2]]"#);
+    apply(&mut t, r#"[["p",2,{"__hidden":true},[]]]"#);
+    assert!(props(&t, 2).hidden);
+    apply(&mut t, r#"[["p",2,{},["__hidden"]]]"#);
+    assert!(!props(&t, 2).hidden);
+}
+
+#[test]
+fn text_hide_unhide_is_a_plain_text_update() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["t",2,"orig"],["a",1,2]]"#);
+    apply(&mut t, r#"[["x",2,""]]"#);
+    assert_eq!(text(&t, 2), "");
+    apply(&mut t, r#"[["x",2,"orig"]]"#);
+    assert_eq!(text(&t, 2), "orig");
+}
+
+#[test]
+fn unknown_prop_keys_never_fail_the_batch() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{"data-x":1,"__weird":true,"aria-label":"a"}],["p",2,{"zzz":[1],"__other":1},["nope"]]]"#);
+    assert!(t.node(2).is_some());
+}
+
+#[test]
+fn sparse_ids_are_fine() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",10,"div",{}],["c",500,"span",{}],["a",10,500],["a",0,10]]"#);
+    assert_eq!(t.children(10), &[500]);
+    assert!(t.node(11).is_none());
+}
+
+#[test]
+fn style_replaces_whole_inline_style() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{"style":{"width":{"px":10},"opacity":0.5}}]]"#);
+    assert_eq!(props(&t, 2).style.as_ref().unwrap().opacity, Some(0.5));
+    apply(&mut t, r#"[["p",2,{"style":{"width":{"px":20}}},[]]]"#);
+    let s = props(&t, 2).style.as_ref().unwrap();
+    assert_eq!(s.width, Some(karui_tree::Len::Px(20.0)));
+    assert_eq!(s.opacity, None, "style is replaced, not merged");
+    apply(&mut t, r#"[["p",2,{},["style"]]]"#);
+    assert!(props(&t, 2).style.is_none());
+}
+
+#[test]
+fn clear_empties_a_container_and_frees_children() {
+    let mut t = Tree::new();
+    apply(&mut t, FIRST_RENDER);
+    let a = apply(&mut t, r#"[["clear",0]]"#);
+    assert!(t.children(ROOT).is_empty());
+    assert!(t.node(2).is_none() && t.node(3).is_none() && t.node(4).is_none());
+    assert_eq!(a.removed, vec![4, 3, 2]);
+    assert!(t.node(ROOT).is_some(), "the container survives");
+}
+
+#[test]
+fn failed_batch_leaves_tree_unchanged() {
+    let mut t = Tree::new();
+    apply(&mut t, FIRST_RENDER);
+    // Mutates existing nodes (move, remove, prop and text change), then fails on the last op.
+    let batch = r#"[["c",9,"div",{}],["a",9,4],["p",4,{"className":"changed"},[]],["c",8,"span",{}],["a",1,3],["r",1,3],["clear",0],["a",404,9]]"#;
+    let e = apply_err(&mut t, batch);
+    assert!(matches!(e, karui_tree::TreeError::UnknownNode { id: 404, .. }));
+    let mut fresh = Tree::new();
+    apply(&mut fresh, FIRST_RENDER);
+    for id in [0, 1, 2, 3, 4, 8, 9] {
+        assert_eq!(t.node(id), fresh.node(id), "node {id}");
+    }
+    assert_eq!(props(&t, 4).class_name.as_deref(), Some("flex"));
+}
+
+#[test]
+fn duplicate_cycle_and_wrong_parent_are_errors() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"div",{}],["c",3,"div",{}],["a",2,3],["a",0,2]]"#);
+    assert!(matches!(apply_err(&mut t, r#"[["c",2,"div",{}]]"#), karui_tree::TreeError::DuplicateId { id: 2, .. }));
+    assert!(matches!(apply_err(&mut t, r#"[["a",3,2]]"#), karui_tree::TreeError::Invalid { .. }));
+    assert!(matches!(apply_err(&mut t, r#"[["r",1,3]]"#), karui_tree::TreeError::Invalid { .. }));
+    assert!(matches!(apply_err(&mut t, r#"[["t",7,"x"],["a",7,2]]"#), karui_tree::TreeError::Invalid { .. }));
+    assert!(t.node(7).is_none());
+    assert_eq!(t.children(2), &[3]);
+}
+
+#[test]
+fn bad_batches_fail_to_decode() {
+    for j in ["{}", "[[]]", r#"[["q",1]]"#, r#"[["a",1]]"#, r#"[["c","x","div",{}]]"#, "not json"] {
+        assert!(decode_batch(j).is_err(), "{j}");
+    }
+}
+
+#[test]
+fn bad_style_fails_the_batch_atomically() {
+    let mut t = Tree::new();
+    let e = apply_err(&mut t, r#"[["c",2,"div",{}],["c",3,"div",{"style":{"bogus":1}}]]"#);
+    assert!(matches!(e, karui_tree::TreeError::Invalid { index: 1, .. }));
+    assert!(t.node(2).is_none());
+}

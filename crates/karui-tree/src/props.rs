@@ -1,0 +1,175 @@
+//! Element props: the typed subset the spike renders. Unknown keys are ignored.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::{Map, Value};
+
+use crate::Decl;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventMask(u32);
+
+impl EventMask {
+    pub const CLICK: EventMask = EventMask(1 << 0);
+    pub const CONTEXT_MENU: EventMask = EventMask(1 << 1);
+    pub const MOUSE_DOWN: EventMask = EventMask(1 << 2);
+    pub const MOUSE_UP: EventMask = EventMask(1 << 3);
+    pub const MOUSE_ENTER: EventMask = EventMask(1 << 4);
+    pub const MOUSE_LEAVE: EventMask = EventMask(1 << 5);
+    pub const CHANGE: EventMask = EventMask(1 << 6);
+    pub const KEY_DOWN: EventMask = EventMask(1 << 7);
+    pub const ERROR: EventMask = EventMask(1 << 8);
+    pub const LOAD: EventMask = EventMask(1 << 9);
+    pub const FOCUS: EventMask = EventMask(1 << 10);
+    pub const BLUR: EventMask = EventMask(1 << 11);
+
+    pub fn contains(self, other: EventMask) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn insert(&mut self, other: EventMask) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: EventMask) {
+        self.0 &= !other.0;
+    }
+
+    fn for_prop(key: &str) -> Option<EventMask> {
+        Some(match key {
+            "onClick" => Self::CLICK,
+            "onContextMenu" => Self::CONTEXT_MENU,
+            "onMouseDown" => Self::MOUSE_DOWN,
+            "onMouseUp" => Self::MOUSE_UP,
+            "onMouseEnter" => Self::MOUSE_ENTER,
+            "onMouseLeave" => Self::MOUSE_LEAVE,
+            "onChange" => Self::CHANGE,
+            "onKeyDown" => Self::KEY_DOWN,
+            "onError" => Self::ERROR,
+            "onLoad" => Self::LOAD,
+            "onFocus" => Self::FOCUS,
+            "onBlur" => Self::BLUR,
+            _ => return None,
+        })
+    }
+}
+
+const SVG_KEYS: [&str; 17] = [
+    "viewBox", "d", "fill", "fillRule", "stroke", "strokeWidth", "strokeLinejoin", "strokeLinecap",
+    "strokeOpacity", "rx", "width", "height", "cx", "cy", "r", "x", "y",
+];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Props {
+    pub class_name: Option<Arc<str>>,
+    pub style: Option<Decl>,
+    pub src: Option<String>,
+    pub value: Option<String>,
+    pub placeholder: Option<String>,
+    pub input_type: Option<String>,
+    pub disabled: bool,
+    pub auto_focus: bool,
+    pub title: Option<String>,
+    pub lazy: bool,
+    pub events: EventMask,
+    pub svg: BTreeMap<String, String>,
+    /// The `__hidden` pseudo-prop (React Suspense hiding): the view skips hidden nodes.
+    pub hidden: bool,
+}
+
+fn text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn is_svg_key(k: &str) -> bool {
+    SVG_KEYS.contains(&k)
+}
+
+impl Props {
+    /// Applies a props diff, ignoring a malformed `style` (use `try_merge` to see it as an error).
+    pub fn merge(&mut self, set: &Map<String, Value>, unset: &[String]) {
+        let _ = self.try_merge(set, unset);
+    }
+
+    /// Like `merge`, but a `style` that is not a valid `Decl` is an error. On error `self` may be
+    /// partially updated; callers needing atomicity merge into a copy.
+    pub fn try_merge(&mut self, set: &Map<String, Value>, unset: &[String]) -> Result<(), String> {
+        for k in unset {
+            self.unset_key(k);
+        }
+        for (k, v) in set {
+            self.set_key(k, v)?;
+        }
+        Ok(())
+    }
+
+    fn unset_key(&mut self, k: &str) {
+        match k {
+            "className" => self.class_name = None,
+            "style" => self.style = None,
+            "src" => self.src = None,
+            "value" => self.value = None,
+            "placeholder" => self.placeholder = None,
+            "type" => self.input_type = None,
+            "disabled" => self.disabled = false,
+            "autoFocus" => self.auto_focus = false,
+            "title" => self.title = None,
+            "loading" => self.lazy = false,
+            "__hidden" => self.hidden = false,
+            _ => {
+                if let Some(ev) = EventMask::for_prop(k) {
+                    self.events.remove(ev);
+                } else if is_svg_key(k) {
+                    self.svg.remove(k);
+                }
+            }
+        }
+    }
+
+    fn set_key(&mut self, k: &str, v: &Value) -> Result<(), String> {
+        let truthy = |v: &Value| v.as_bool().unwrap_or(false);
+        match k {
+            "className" => self.class_name = v.as_str().map(Arc::from),
+            // `style` replaces the whole inline style; it is never merged.
+            "style" => {
+                self.style = match v {
+                    Value::Null => None,
+                    _ => Some(
+                        serde_json::from_value(v.clone())
+                            .map_err(|e| format!("bad style: {e}"))?,
+                    ),
+                }
+            }
+            "src" => self.src = text_of(v),
+            "value" => self.value = text_of(v),
+            "placeholder" => self.placeholder = text_of(v),
+            "type" => self.input_type = text_of(v),
+            "disabled" => self.disabled = truthy(v),
+            "autoFocus" => self.auto_focus = truthy(v),
+            "title" => self.title = text_of(v),
+            "loading" => self.lazy = v.as_str() == Some("lazy"),
+            "__hidden" => self.hidden = truthy(v),
+            _ => {
+                if let Some(ev) = EventMask::for_prop(k) {
+                    if truthy(v) { self.events.insert(ev) } else { self.events.remove(ev) }
+                } else if is_svg_key(k) {
+                    match text_of(v) {
+                        Some(s) => {
+                            self.svg.insert(k.to_owned(), s);
+                        }
+                        None => {
+                            self.svg.remove(k);
+                        }
+                    }
+                }
+                // Anything else (including `__` pseudo-props) is ignored.
+            }
+        }
+        Ok(())
+    }
+}

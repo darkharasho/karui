@@ -114,6 +114,14 @@ jobs:
         if: runner.os == 'Windows'
         run: npm ci && npx vitest run --maxWorkers=2 packages/react-dom
 
+      - name: Test karui-tree (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-tree -j 4
+
+      - name: Test karui-tree (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-tree
+
       # Release throughout, so SpiderMonkey is compiled once and shared by every step.
       # KARUI_REQUIRE_NODE=1 makes a missing or wrong Node a failure instead of a skip.
       - name: Test karui-js (Linux)

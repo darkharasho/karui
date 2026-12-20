@@ -1,0 +1,328 @@
+//! The node tree and atomic batch application (spec §5.3).
+
+use std::collections::HashMap;
+
+use crate::{Op, Props, TreeError};
+
+/// Container ids: the window root and the body layer.
+pub const ROOT: u64 = 0;
+pub const BODY: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tag {
+    Div,
+    Span,
+    P,
+    H1,
+    H2,
+    H3,
+    Header,
+    Main,
+    Section,
+    Ul,
+    Li,
+    Label,
+    Button,
+    Input,
+    Img,
+    Svg,
+    Path,
+    Rect,
+    Circle,
+    Dialog,
+    Unknown(String),
+}
+
+impl Tag {
+    pub fn parse(s: &str) -> Tag {
+        match s {
+            "div" => Tag::Div,
+            "span" => Tag::Span,
+            "p" => Tag::P,
+            "h1" => Tag::H1,
+            "h2" => Tag::H2,
+            "h3" => Tag::H3,
+            "header" => Tag::Header,
+            "main" => Tag::Main,
+            "section" => Tag::Section,
+            "ul" => Tag::Ul,
+            "li" => Tag::Li,
+            "label" => Tag::Label,
+            "button" => Tag::Button,
+            "input" => Tag::Input,
+            "img" => Tag::Img,
+            "svg" => Tag::Svg,
+            "path" => Tag::Path,
+            "rect" => Tag::Rect,
+            "circle" => Tag::Circle,
+            "dialog" => Tag::Dialog,
+            other => Tag::Unknown(other.to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeKind {
+    Element { tag: Tag, props: Props },
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+/// What a batch asked of the view, besides the tree edits themselves.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// From the `__focus` / `__blur` / `__select` pseudo-props (never stored); the last one wins.
+    pub focus: Option<u64>,
+    pub blur: Option<u64>,
+    pub select: Option<u64>,
+    /// Every node id freed by the batch (whole subtrees, parents first).
+    pub removed: Vec<u64>,
+}
+
+#[derive(Debug)]
+pub struct Tree {
+    nodes: HashMap<u64, Node>,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Before-images of every node a batch touched (`None` = did not exist), to undo a failed batch.
+type Journal = HashMap<u64, Option<Node>>;
+
+fn container() -> Node {
+    Node {
+        kind: NodeKind::Element { tag: Tag::Div, props: Props::default() },
+        parent: None,
+        children: Vec::new(),
+    }
+}
+
+impl Tree {
+    pub fn new() -> Tree {
+        let mut nodes = HashMap::new();
+        nodes.insert(ROOT, container());
+        nodes.insert(BODY, container());
+        Tree { nodes }
+    }
+
+    pub fn node(&self, id: u64) -> Option<&Node> {
+        self.nodes.get(&id)
+    }
+
+    pub fn children(&self, id: u64) -> &[u64] {
+        self.nodes.get(&id).map_or(&[], |n| n.children.as_slice())
+    }
+
+    pub fn parent(&self, id: u64) -> Option<u64> {
+        self.nodes.get(&id).and_then(|n| n.parent)
+    }
+
+    /// Elements with `tag` reachable from the containers (the containers themselves excluded).
+    pub fn count_reachable(&self, tag: Tag) -> usize {
+        let mut count = 0;
+        let mut stack: Vec<u64> = vec![ROOT, BODY];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(&id) else { continue };
+            if id > BODY && matches!(&n.kind, NodeKind::Element { tag: t, .. } if *t == tag) {
+                count += 1;
+            }
+            stack.extend(n.children.iter().copied());
+        }
+        count
+    }
+
+    /// Applies a batch atomically: on `Err` the tree is exactly as it was before the call.
+    pub fn apply(&mut self, ops: Vec<Op>) -> Result<Applied, TreeError> {
+        let mut journal = Journal::new();
+        let mut applied = Applied::default();
+        for (index, op) in ops.into_iter().enumerate() {
+            if let Err(e) = self.apply_op(index, op, &mut journal, &mut applied) {
+                for (id, before) in journal {
+                    match before {
+                        Some(n) => {
+                            self.nodes.insert(id, n);
+                        }
+                        None => {
+                            self.nodes.remove(&id);
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        }
+        Ok(applied)
+    }
+
+    fn touch(&self, id: u64, journal: &mut Journal) {
+        journal.entry(id).or_insert_with(|| self.nodes.get(&id).cloned());
+    }
+
+    fn invalid(index: usize, reason: impl Into<String>) -> TreeError {
+        TreeError::Invalid { index, reason: reason.into() }
+    }
+
+    fn require(&self, index: usize, id: u64) -> Result<&Node, TreeError> {
+        self.nodes.get(&id).ok_or(TreeError::UnknownNode { index, id })
+    }
+
+    fn require_parent(&self, index: usize, id: u64) -> Result<(), TreeError> {
+        match self.require(index, id)?.kind {
+            NodeKind::Element { .. } => Ok(()),
+            NodeKind::Text(_) => Err(Self::invalid(index, format!("text node {id} cannot have children"))),
+        }
+    }
+
+    fn create(&mut self, index: usize, id: u64, kind: NodeKind, journal: &mut Journal) -> Result<(), TreeError> {
+        if self.nodes.contains_key(&id) {
+            return Err(TreeError::DuplicateId { index, id });
+        }
+        self.touch(id, journal);
+        self.nodes.insert(id, Node { kind, parent: None, children: Vec::new() });
+        Ok(())
+    }
+
+    /// Takes `child` out of its current parent's children, if it has one.
+    fn detach(&mut self, child: u64, journal: &mut Journal) {
+        let Some(p) = self.nodes.get(&child).and_then(|n| n.parent) else { return };
+        self.touch(p, journal);
+        self.touch(child, journal);
+        if let Some(pn) = self.nodes.get_mut(&p) {
+            pn.children.retain(|&c| c != child);
+        }
+        if let Some(n) = self.nodes.get_mut(&child) {
+            n.parent = None;
+        }
+    }
+
+    /// Frees `id` and its whole subtree (the node must already be detached).
+    fn free_subtree(&mut self, id: u64, journal: &mut Journal, applied: &mut Applied) {
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            self.touch(n, journal);
+            if let Some(node) = self.nodes.remove(&n) {
+                applied.removed.push(n);
+                // Reverse so children pop in order (parents first, siblings left to right).
+                stack.extend(node.children.iter().rev().copied());
+            }
+        }
+    }
+
+    fn check_attachable(&self, index: usize, parent: u64, child: u64) -> Result<(), TreeError> {
+        self.require_parent(index, parent)?;
+        self.require(index, child)?;
+        if child == ROOT || child == BODY {
+            return Err(Self::invalid(index, format!("container {child} cannot be a child")));
+        }
+        // Reject a cycle: `parent` must not be `child` or inside child's subtree.
+        let mut cur = Some(parent);
+        while let Some(id) = cur {
+            if id == child {
+                return Err(Self::invalid(index, format!("cannot attach node {child} inside itself")));
+            }
+            cur = self.nodes.get(&id).and_then(|n| n.parent);
+        }
+        Ok(())
+    }
+
+    fn apply_op(&mut self, index: usize, op: Op, journal: &mut Journal, applied: &mut Applied) -> Result<(), TreeError> {
+        match op {
+            Op::Create { id, tag, props } => {
+                let mut p = Props::default();
+                p.try_merge(&props, &[]).map_err(|e| Self::invalid(index, e))?;
+                self.create(index, id, NodeKind::Element { tag: Tag::parse(&tag), props: p }, journal)?;
+                Self::pull_pseudo(id, &props, applied);
+            }
+            Op::Text { id, text } => self.create(index, id, NodeKind::Text(text), journal)?,
+            Op::SetProps { id, set, unset } => {
+                let NodeKind::Element { props, .. } = &self.require(index, id)?.kind else {
+                    return Err(Self::invalid(index, format!("node {id} is a text node and has no props")));
+                };
+                let mut merged = props.clone();
+                merged.try_merge(&set, &unset).map_err(|e| Self::invalid(index, e))?;
+                self.touch(id, journal);
+                if let Some(Node { kind: NodeKind::Element { props, .. }, .. }) = self.nodes.get_mut(&id) {
+                    *props = merged;
+                }
+                Self::pull_pseudo(id, &set, applied);
+            }
+            Op::SetText { id, text } => {
+                if !matches!(self.require(index, id)?.kind, NodeKind::Text(_)) {
+                    return Err(Self::invalid(index, format!("node {id} is not a text node")));
+                }
+                self.touch(id, journal);
+                if let Some(Node { kind: NodeKind::Text(t), .. }) = self.nodes.get_mut(&id) {
+                    *t = text;
+                }
+            }
+            Op::Append { parent, child } => {
+                self.check_attachable(index, parent, child)?;
+                self.detach(child, journal);
+                self.touch(parent, journal);
+                self.touch(child, journal);
+                self.nodes.get_mut(&parent).expect("checked").children.push(child);
+                self.nodes.get_mut(&child).expect("checked").parent = Some(parent);
+            }
+            Op::Insert { parent, child, before } => {
+                self.check_attachable(index, parent, child)?;
+                if before == child {
+                    return Err(Self::invalid(index, format!("cannot insert node {child} before itself")));
+                }
+                if self.require(index, before)?.parent != Some(parent) {
+                    return Err(Self::invalid(index, format!("node {before} is not a child of {parent}")));
+                }
+                self.detach(child, journal);
+                self.touch(parent, journal);
+                self.touch(child, journal);
+                let p = self.nodes.get_mut(&parent).expect("checked");
+                let at = p.children.iter().position(|&c| c == before).expect("before is a child");
+                p.children.insert(at, child);
+                self.nodes.get_mut(&child).expect("checked").parent = Some(parent);
+            }
+            Op::Remove { parent, child } => {
+                self.require_parent(index, parent)?;
+                if self.require(index, child)?.parent != Some(parent) {
+                    return Err(Self::invalid(index, format!("node {child} is not a child of {parent}")));
+                }
+                self.detach(child, journal);
+                self.free_subtree(child, journal, applied);
+            }
+            Op::Clear { container } => {
+                self.require_parent(index, container)?;
+                let kids = self.nodes[&container].children.clone();
+                self.touch(container, journal);
+                self.nodes.get_mut(&container).expect("checked").children.clear();
+                for k in kids {
+                    self.touch(k, journal);
+                    if let Some(n) = self.nodes.get_mut(&k) {
+                        n.parent = None;
+                    }
+                    self.free_subtree(k, journal, applied);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pull_pseudo(id: u64, set: &serde_json::Map<String, serde_json::Value>, applied: &mut Applied) {
+        let on = |k: &str| set.get(k).and_then(serde_json::Value::as_bool) == Some(true);
+        if on("__focus") {
+            applied.focus = Some(id);
+        }
+        if on("__blur") {
+            applied.blur = Some(id);
+        }
+        if on("__select") {
+            applied.select = Some(id);
+        }
+    }
+}
