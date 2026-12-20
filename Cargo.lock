@@ -3683,6 +3683,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tokio",
+ "unicode-segmentation",
  "windows-sys 0.61.2",
 ]
 

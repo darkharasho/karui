@@ -209,9 +209,7 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         s.box_shadow = Some(shadows);
     }
     s.opacity = decl.opacity;
-    if decl.visibility_hidden == Some(true) {
-        s.visibility = Some(Visibility::Hidden);
-    }
+    s.visibility = decl.visibility_hidden.map(|hidden| if hidden { Visibility::Hidden } else { Visibility::Visible });
     s.mouse_cursor = decl.cursor.map(|c| match c {
         kt::Cursor::Default => CursorStyle::Arrow,
         kt::Cursor::Pointer => CursorStyle::PointingHand,

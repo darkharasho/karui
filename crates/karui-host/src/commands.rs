@@ -22,6 +22,14 @@ use karui_tree::{decode_batch, StyleTable, Tree};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+/// A focus change the page asked for (`el.focus()`, `el.blur()`, `el.select()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeFocus {
+    Focus(u64),
+    Blur(u64),
+    Select(u64),
+}
+
 /// What a host window system does for [`HostCore`].
 pub trait WindowBackend {
     /// A window was created (`options` are the `BrowserWindow` options).
@@ -30,6 +38,8 @@ pub trait WindowBackend {
     /// The tree of web contents `wc` changed.
     fn batch_applied(&mut self, wc: u32);
     fn quit(&mut self, code: i32);
+    /// The page of `wc` asked to focus, blur or select a node. The node may be gone by now.
+    fn node_focus(&mut self, _wc: u32, _op: NodeFocus) {}
 }
 
 /// Who asked for a protocol request.
@@ -208,6 +218,28 @@ impl HostCore {
         if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
             page.send(RendererInput::Event(json));
         }
+    }
+
+    /// The window's real state changed (the user resized or maximized it, or focus moved): tells
+    /// the main process, and the page when the size changed. Returns whether anything changed.
+    pub fn window_changed(&mut self, id: u32, width: i32, height: i32, maximized: bool, focused: bool) -> bool {
+        let Some(window) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        let resized = window.bounds.width != width || window.bounds.height != height;
+        if !resized && window.maximized == maximized && window.focused == focused {
+            return false;
+        }
+        window.bounds.width = width;
+        window.bounds.height = height;
+        window.maximized = maximized;
+        window.focused = focused;
+        let (wc, state) = (window.web_contents_id, state_of(id, window));
+        let _ = self.events.send(state);
+        if resized {
+            self.send_event(wc, format!(r#"{{"type":"resize","width":{width},"height":{height}}}"#));
+        }
+        true
     }
 
     /// The window that shows web contents `wc`.
@@ -520,7 +552,18 @@ impl HostCore {
                 };
                 let applied = decode_batch(&json).and_then(|ops| page.tree.apply(ops));
                 match applied {
-                    Ok(_) => ui.batch_applied(wc),
+                    Ok(applied) => {
+                        ui.batch_applied(wc);
+                        if let Some(id) = applied.blur {
+                            ui.node_focus(wc, NodeFocus::Blur(id));
+                        }
+                        if let Some(id) = applied.focus {
+                            ui.node_focus(wc, NodeFocus::Focus(id));
+                        }
+                        if let Some(id) = applied.select {
+                            ui.node_focus(wc, NodeFocus::Select(id));
+                        }
+                    }
                     Err(err) => {
                         self.errors += 1;
                         eprintln!("karui: rejected a batch from web contents {wc}: {err}");

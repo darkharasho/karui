@@ -78,6 +78,55 @@ pub struct Props {
     pub hidden: bool,
 }
 
+/// The `Decl` keys that hold a length.
+const LEN_KEYS: [&str; 22] = [
+    "top", "right", "bottom", "left", "columnGap", "rowGap", "width", "height", "minWidth", "minHeight",
+    "maxWidth", "maxHeight", "marginTop", "marginRight", "marginBottom", "marginLeft", "paddingTop",
+    "paddingRight", "paddingBottom", "paddingLeft", "lineHeight", "leading",
+];
+
+/// A React `style` value as a length: `12` and `"12px"` are px (as in React DOM), `"50%"` is a
+/// percentage, `"2rem"` is 16 px a rem, `"auto"` is auto. Anything else is left for `Decl` to
+/// reject.
+fn len_of(v: &Value) -> Option<Value> {
+    use serde_json::json;
+    let text = match v {
+        Value::Number(n) => return Some(json!({ "px": n })),
+        Value::String(s) => s.trim(),
+        _ => return None,
+    };
+    if text == "auto" {
+        return Some(json!("auto"));
+    }
+    let number = |t: &str| t.trim().parse::<f64>().ok();
+    if let Some(p) = text.strip_suffix('%') {
+        return Some(json!({ "pct": number(p)? }));
+    }
+    if let Some(r) = text.strip_suffix("rem") {
+        return Some(json!({ "px": number(r)? * 16.0 }));
+    }
+    Some(json!({ "px": number(text.strip_suffix("px").unwrap_or(text))? }))
+}
+
+/// Turns a React-form `style` object (what a component writes: numbers for px, `visibility`)
+/// into the `Decl` JSON form. Values already in `Decl` form pass through unchanged.
+fn react_style(v: &Value) -> Value {
+    let Value::Object(map) = v else { return v.clone() };
+    let mut out = Map::new();
+    for (key, value) in map {
+        if key == "visibility" {
+            out.insert("visibilityHidden".into(), Value::Bool(value.as_str() == Some("hidden")));
+        } else if LEN_KEYS.contains(&key.as_str())
+            && let Some(len) = len_of(value)
+        {
+            out.insert(key.clone(), len);
+        } else {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 fn text_of(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
@@ -140,7 +189,7 @@ impl Props {
                 self.style = match v {
                     Value::Null => None,
                     _ => Some(
-                        serde_json::from_value(v.clone())
+                        serde_json::from_value(react_style(v))
                             .map_err(|e| format!("bad style: {e}"))?,
                     ),
                 }

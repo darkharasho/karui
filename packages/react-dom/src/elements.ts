@@ -5,6 +5,9 @@ export interface Container {
   __karuiContainer: number;
 }
 
+/** Elements the host knows (created and not freed), by node id: where host events land. */
+export const instances = new Map<number, KarElement>();
+
 export class KarText {
   id: number;
   text: string;
@@ -24,6 +27,8 @@ export class KarElement {
   children: (KarElement | KarText)[] = [];
   sent = false; // true once its create op was emitted in a commit
   isContentEditable: false = false;
+  /** What the user typed, set while an `input` event is dispatched (see `dispatchHostEvent`). */
+  typed: string | null = null;
 
   constructor(id: number, tagName: string, props: Record<string, unknown>) {
     this.id = id;
@@ -65,6 +70,7 @@ export class KarElement {
 
 class KarValueElement extends KarElement {
   get value(): string {
+    if (this.typed !== null) return this.typed;
     const v = this.props.value;
     return v == null ? '' : String(v);
   }

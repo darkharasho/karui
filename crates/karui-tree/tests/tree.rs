@@ -1,4 +1,4 @@
-use karui_tree::{BODY, NodeKind, ROOT, Tag, Tree, decode_batch};
+use karui_tree::{BODY, Len, NodeKind, ROOT, Tag, Tree, decode_batch};
 
 fn apply(t: &mut Tree, json: &str) -> karui_tree::Applied {
     t.apply(decode_batch(json).expect("decode")).expect("apply")
@@ -240,4 +240,18 @@ fn bad_style_fails_the_batch_atomically() {
     let e = apply_err(&mut t, r#"[["c",2,"div",{}],["c",3,"div",{"style":{"bogus":1}}]]"#);
     assert!(matches!(e, karui_tree::TreeError::Invalid { index: 1, .. }));
     assert!(t.node(2).is_none());
+}
+
+#[test]
+fn react_style_values_become_a_decl() {
+    let mut t = Tree::new();
+    apply(
+        &mut t,
+        r#"[["c",2,"div",{"style":{"left":99.5,"top":"12px","width":"40%","visibility":"hidden"}}]]"#,
+    );
+    let style = props(&t, 2).style.as_ref().expect("a style");
+    assert_eq!(style.left, Some(Len::Px(99.5)));
+    assert_eq!(style.top, Some(Len::Px(12.0)));
+    assert_eq!(style.width, Some(Len::Pct(40.0)));
+    assert_eq!(style.visibility_hidden, Some(true));
 }

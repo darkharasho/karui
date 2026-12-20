@@ -3,7 +3,7 @@
 import * as React from 'react';
 import ReactReconciler from 'react-reconciler';
 import { DefaultEventPriority } from 'react-reconciler/constants';
-import { createElementFor, KarElement, KarText, type Container } from './elements';
+import { createElementFor, instances, KarElement, KarText, type Container } from './elements';
 import { beginBatch, containerChildren, diffProps, emit, encodeProps, endBatch, nextId, type Props } from './ops';
 
 type Node = KarElement | KarText;
@@ -22,6 +22,7 @@ function emitSubtree(node: Node): void {
     emit(['t', node.id, node.text]);
     return;
   }
+  instances.set(node.id, node);
   emit(['c', node.id, node.tagName, encodeProps(node.props)]);
   for (const child of node.children) {
     emitSubtree(child);
@@ -32,7 +33,10 @@ function emitSubtree(node: Node): void {
 function markFreed(node: Node): void {
   node.sent = false;
   node.parent = null;
-  if (node instanceof KarElement) node.children.forEach(markFreed);
+  if (node instanceof KarElement) {
+    instances.delete(node.id);
+    node.children.forEach(markFreed);
+  }
 }
 
 // Children attached per container id. React calls clearContainer on a root's first commit to wipe

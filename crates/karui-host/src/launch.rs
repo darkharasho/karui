@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, EntityId, Hsla, IntoElement, Render, Rgba,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Hsla, IntoElement, Render, Rgba,
     TitlebarOptions, Window, WindowDecorations, WindowOptions, div, px, size,
 };
 use gpui::{Bounds, QuitMode, WindowBounds};
@@ -17,7 +17,7 @@ use karui_js::{MainEntry, Runtime, RuntimeOptions};
 use karui_renderer::RendererOutput;
 use serde_json::Value;
 
-use crate::commands::{HostCore, WindowBackend, join_retired};
+use crate::commands::{HostCore, NodeFocus, WindowBackend, join_retired};
 use crate::view::WindowView;
 
 /// Exit code when no usable GPU was found.
@@ -150,6 +150,7 @@ struct Effects {
     create: Vec<(u32, u32, Value)>,
     ops: Vec<(u32, WindowOp)>,
     dirty: HashSet<u32>,
+    focus: Vec<(u32, NodeFocus)>,
     quit: Option<i32>,
 }
 
@@ -166,13 +167,16 @@ impl WindowBackend for Effects {
     fn quit(&mut self, code: i32) {
         self.quit = Some(code);
     }
+    fn node_focus(&mut self, wc: u32, op: NodeFocus) {
+        self.focus.push((wc, op));
+    }
 }
 
 /// The GPUI side of one web contents.
 struct Shown {
     window_id: u32,
     handle: AnyWindowHandle,
-    view: EntityId,
+    view: Entity<WindowView>,
 }
 
 /// Everything the loop owns on the UI thread.
@@ -255,13 +259,20 @@ impl Ui {
             let shown = self.shown.borrow();
             for wc in &effects.dirty {
                 if let Some(s) = shown.get(wc) {
-                    cx.notify(s.view);
+                    cx.notify(s.view.entity_id());
                 }
             }
         }
+        for (wc, op) in effects.focus {
+            let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
+            if let Some((handle, view)) = view {
+                let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.node_focus(op, window, cx)));
+            }
+        }
         for (id, op) in effects.ops {
-            if matches!(op, WindowOp::Close | WindowOp::Destroy) {
-                self.close(id, cx);
+            match op {
+                WindowOp::Close | WindowOp::Destroy => self.close(id, cx),
+                op => self.window_op(id, op, cx),
             }
         }
         if let Some(code) = effects.quit {
@@ -279,8 +290,12 @@ impl Ui {
                 let _ = events.send(UiEvent::CloseRequested { id });
                 false
             });
-            let view = cx.new(|_| WindowView::new(core, wc).with_background(background));
-            shown.borrow_mut().insert(wc, Shown { window_id: id, handle: window.window_handle(), view: view.entity_id() });
+            let view = cx.new(|cx| {
+                let mut view = WindowView::new(core, wc).with_background(background);
+                view.attach(window, cx);
+                view
+            });
+            shown.borrow_mut().insert(wc, Shown { window_id: id, handle: window.window_handle(), view: view.clone() });
             view
         });
         let closed = self.closed.clone();
@@ -293,6 +308,20 @@ impl Ui {
             Err(e) => exit_no_gpu(&format!("{e:#}")),
         })
         .detach();
+    }
+
+    /// What the main process asked a window to do (the core already counted it; the window's
+    /// real state comes back through the view's `sync_window`).
+    fn window_op(&self, id: u32, op: WindowOp, cx: &mut App) {
+        let handle = self.shown.borrow().values().find(|s| s.window_id == id).map(|s| s.handle);
+        let Some(handle) = handle else { return };
+        let _ = handle.update(cx, |_, window, _| match op {
+            WindowOp::Minimize => window.minimize_window(),
+            WindowOp::Maximize if !window.is_maximized() => window.zoom_window(),
+            WindowOp::Unmaximize | WindowOp::Restore if window.is_maximized() => window.zoom_window(),
+            WindowOp::Show | WindowOp::Focus => window.activate_window(),
+            _ => {}
+        });
     }
 
     fn close(&self, id: u32, cx: &mut App) {
@@ -397,6 +426,7 @@ impl Host {
     }
 
     fn pump(ui: Rc<Ui>, inbox: async_channel::Receiver<Msg>, cx: &mut App) {
+        crate::text_input::bind_keys(cx);
         cx.spawn(async move |cx| {
             // Everything queued since the last turn is applied in one update.
             while let Ok(first) = inbox.recv().await {

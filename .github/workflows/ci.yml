@@ -175,6 +175,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test style_map --test view
 
+      # Pointer, key and focus events, hover styles and the text field on GPUI's test platform.
+      - name: Test karui-host events (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test events -j 4
+
+      - name: Test karui-host events (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test events
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4
