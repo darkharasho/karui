@@ -54,9 +54,9 @@ fn first_screen_png() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let window = *host.windows().first().expect("a window is open");
-    cx.update_window(window, |_, window, _| window.refresh()).unwrap();
+    cx.update_window(window, |_, window, app| window.simulate_next_frame(app)).unwrap();
     cx.run_until_parked();
-    cx.update_window(window, |_, window, _| window.refresh()).unwrap();
+    cx.update_window(window, |_, window, app| window.simulate_next_frame(app)).unwrap();
     cx.run_until_parked();
     let image = cx.capture_screenshot(window).expect("rendering the window");
     std::fs::create_dir_all(&out).unwrap();

@@ -100,11 +100,64 @@ fn autofill_grid_follows_the_window_width(cx: &mut TestAppContext) {
     // Narrower: the count drops to 5 (5 x 148 + 4 x 16 = 804 <= 812).
     cx.simulate_resize(gpui::size(px(812.), px(600.)));
     cx.run_until_parked();
-    // The resize frame found the column count stale and asked for another one (the real
-    // window draws it on the next vsync; the test platform needs the nudge).
-    cx.update(|window, _| window.refresh());
+    // The resize frame found the column count stale and asked for another frame with
+    // `on_next_frame`; the test platform has no frame loop, so deliver that frame here.
+    let scheduled = cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(scheduled, 1, "the stale column count must schedule one next-frame callback");
     cx.run_until_parked();
     let (got, want, cols) = track(cx, 812.0);
     assert_eq!(cols, 5);
     assert!((got - want).abs() < 0.5, "812px: cell is {got}, want {want}");
+}
+
+fn flow_styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "block":{"variant":"base","order":1,"decl":{"display":"block"}},
+            "text-center":{"variant":"base","order":2,"decl":{"textAlign":"center"}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap()
+}
+
+/// Draws `batch` and returns each asked node's bounds.
+fn laid_out(cx: &mut TestAppContext, batch: &str, ids: &[u64]) -> Vec<Bounds<Pixels>> {
+    let core = core_with(flow_styles(), batch);
+    let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
+    cx.run_until_parked();
+    ids.iter()
+        .map(|id| view.read_with(cx, |v, _| v.bounds_of(*id)).unwrap_or_else(|| panic!("node {id} not laid out")))
+        .collect()
+}
+
+#[gpui::test]
+fn block_spans_stack(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{}],["c",4,"span",{"className":"block"}],["t",5,"one"],["c",6,"span",{"className":"block"}],["t",7,"two"],["a",4,5],["a",6,7],["a",3,4],["a",3,6],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[4, 6]);
+    assert_eq!(b[0].origin.x, b[1].origin.x);
+    assert!(b[1].origin.y >= b[0].origin.y + b[0].size.height, "second block span sits below the first");
+}
+
+#[gpui::test]
+fn text_and_button_share_a_row(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{}],["t",4,"Saved"],["c",5,"button",{}],["t",6,"Undo"],["a",5,6],["a",3,4],["a",3,5],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[4, 5]);
+    assert!(b[1].origin.x >= b[0].origin.x + b[0].size.width, "button is right of the text");
+    assert!(b[1].origin.y < b[0].origin.y + b[0].size.height, "same line");
+}
+
+#[gpui::test]
+fn lone_button_is_shrink_wrapped(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{}],["c",4,"button",{}],["t",5,"Undo"],["a",4,5],["a",3,4],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[3, 4]);
+    assert!(b[1].size.width < b[0].size.width / 2.0, "button is {:?} in a {:?} parent", b[1].size, b[0].size);
+}
+
+#[gpui::test]
+fn text_center_centres_the_row(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"text-center"}],["t",4,"a"],["c",5,"span",{}],["t",6,"b"],["a",5,6],["a",3,4],["a",3,5],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[3, 4, 5]);
+    let left = b[1].origin.x - b[0].origin.x;
+    let right = (b[0].origin.x + b[0].size.width) - (b[2].origin.x + b[2].size.width);
+    assert!(left > px(50.) && (left - right).abs() < px(1.), "left gap {left:?}, right gap {right:?}");
 }
