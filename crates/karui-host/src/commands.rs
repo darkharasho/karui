@@ -18,7 +18,7 @@ use karui_electron::{
 use karui_renderer::{
     page_scripts_from_html, spawn, RendererBoot, RendererHandle, RendererInput, RendererOutput,
 };
-use karui_tree::{decode_batch, Tree};
+use karui_tree::{decode_batch, StyleTable, Tree};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -51,6 +51,13 @@ pub struct ImageResponse {
 struct Page {
     renderer: Option<RendererHandle>,
     tree: Tree,
+    /// Tailwind classes -> decls, from `karui-styles.json` next to the page's `index.html`.
+    styles: StyleTable,
+}
+
+/// A table with no classes: pages without a `karui-styles.json` draw unstyled.
+fn empty_styles() -> StyleTable {
+    StyleTable::from_json(r#"{"classes":{}}"#).expect("an empty table parses")
 }
 
 impl Page {
@@ -176,6 +183,26 @@ impl HostCore {
         self.contents.get(&wc)?.page.as_ref().map(|p| &p.tree)
     }
 
+    /// The tree and style table of `wc`'s page, for the view to draw.
+    pub fn page_mut(&mut self, wc: u32) -> Option<(&Tree, &mut StyleTable)> {
+        let page = self.contents.get_mut(&wc)?.page.as_mut()?;
+        Some((&page.tree, &mut page.styles))
+    }
+
+    /// Gives `wc` (shown in window `window_id`) a page that has no renderer, holding `tree`.
+    /// For tests and tools that draw a tree without running a page.
+    pub fn attach_static_page(&mut self, wc: u32, window_id: u32, tree: Tree, styles: StyleTable) {
+        self.contents.insert(
+            wc,
+            Contents {
+                window_id,
+                preload: None,
+                page: Some(Page { renderer: None, tree, styles }),
+                queue: Vec::new(),
+            },
+        );
+    }
+
     /// Sends a host event (JSON) to the page of `wc`.
     pub fn send_event(&self, wc: u32, json: String) {
         if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
@@ -186,6 +213,12 @@ impl HostCore {
     /// The window that shows web contents `wc`.
     pub fn window_of(&self, wc: u32) -> Option<u32> {
         self.contents.get(&wc).map(|c| c.window_id)
+    }
+
+    /// Closes every window and page (the renderer threads are retired, not joined).
+    pub fn close_all(&mut self) {
+        self.windows.clear();
+        self.contents.clear();
     }
 
     /// Renderer errors and rejected batches so far.
@@ -455,10 +488,22 @@ impl HostCore {
         for payload in c.queue.drain(..) {
             let _ = renderer.inputs.send(RendererInput::Ipc(payload));
         }
+        let styles = match std::fs::read_to_string(base.join("karui-styles.json")) {
+            Ok(json) => StyleTable::from_json(&json).unwrap_or_else(|err| {
+                eprintln!("karui: {}: {err}", base.join("karui-styles.json").display());
+                self.errors += 1;
+                empty_styles()
+            }),
+            Err(err) => {
+                eprintln!("karui: no karui-styles.json next to {}: {err}", path.display());
+                empty_styles()
+            }
+        };
         // A new page replaces the old one.
         c.page = Some(Page {
             renderer: Some(renderer),
             tree: Tree::new(),
+            styles,
         });
         events
     }

@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use karui_host::headless::{self, HeadlessOptions};
+use karui_host::launch::{self, AppOptions};
 
-const USAGE: &str = "usage: karui --smoke\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
+const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir>\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +28,8 @@ fn main() {
                 leave(2);
             }
         }
+    } else if let Some(dir) = value("--app-dir") {
+        launch::run(AppOptions { app_dir: PathBuf::from(dir) })
     } else {
         eprintln!("{USAGE}");
         leave(2);

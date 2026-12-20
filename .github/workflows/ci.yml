@@ -166,6 +166,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test headless_hml
 
+      # The GPUI view on GPUI's test platform (no GPU needed).
+      - name: Test karui-host view (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test style_map --test view -j 4
+
+      - name: Test karui-host view (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test style_map --test view
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4

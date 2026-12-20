@@ -3,5 +3,7 @@
 pub mod commands;
 pub mod headless;
 pub mod launch;
+pub mod style_map;
+pub mod view;
 
 pub use launch::{EXIT_NO_GPU, gpu_error_message};

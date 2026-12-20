@@ -31,3 +31,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "test-support"] }
+gpui_renderer_wgpu = "=0.3.0"

@@ -1,11 +1,24 @@
 //! Starting GPUI, and what happens when there is no GPU.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-use gpui::{App, AppContext as _, Context, IntoElement, Render, Window, WindowOptions, div, px, size};
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, Context, EntityId, Hsla, IntoElement, Render, Rgba,
+    TitlebarOptions, Window, WindowDecorations, WindowOptions, div, px, size,
+};
 use gpui::{Bounds, QuitMode, WindowBounds};
+use karui_electron::{AppSpec, UiEvent, WindowOp, channel, run_main_process};
 use karui_js::{MainEntry, Runtime, RuntimeOptions};
+use karui_renderer::RendererOutput;
+use serde_json::Value;
+
+use crate::commands::{HostCore, WindowBackend, join_retired};
+use crate::view::WindowView;
 
 /// Exit code when no usable GPU was found.
 pub const EXIT_NO_GPU: i32 = 3;
@@ -111,4 +124,340 @@ pub fn smoke() -> anyhow::Result<i32> {
             .detach();
         });
     Ok(0)
+}
+
+/// How long quitting waits for the main process and the renderer threads.
+const SHUTDOWN: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, Default)]
+pub struct AppOptions {
+    pub app_dir: PathBuf,
+}
+
+/// What reaches the GPUI loop from other threads.
+enum Msg {
+    /// The main process queued a command.
+    Wake,
+    Output(u32, RendererOutput),
+    /// `run_main_process` returned.
+    MainExited(i32),
+}
+
+/// What `HostCore` asked the windows to do. It is applied after `HostCore`'s borrow ends, so a
+/// window that draws while opening can borrow the core again.
+#[derive(Default)]
+struct Effects {
+    create: Vec<(u32, u32, Value)>,
+    ops: Vec<(u32, WindowOp)>,
+    dirty: HashSet<u32>,
+    quit: Option<i32>,
+}
+
+impl WindowBackend for Effects {
+    fn create(&mut self, id: u32, wc: u32, options: &Value) {
+        self.create.push((id, wc, options.clone()));
+    }
+    fn op(&mut self, id: u32, op: WindowOp) {
+        self.ops.push((id, op));
+    }
+    fn batch_applied(&mut self, wc: u32) {
+        self.dirty.insert(wc);
+    }
+    fn quit(&mut self, code: i32) {
+        self.quit = Some(code);
+    }
+}
+
+/// The GPUI side of one web contents.
+struct Shown {
+    window_id: u32,
+    handle: AnyWindowHandle,
+    view: EntityId,
+}
+
+/// Everything the loop owns on the UI thread.
+struct Ui {
+    core: Rc<RefCell<HostCore>>,
+    events: tokio::sync::mpsc::UnboundedSender<UiEvent>,
+    commands: mpsc::Receiver<karui_electron::UiCommand>,
+    /// By web contents id; filled when the window's first frame is built.
+    shown: Rc<RefCell<HashMap<u32, Shown>>>,
+    /// Windows closed before they finished opening.
+    closed: Rc<RefCell<HashSet<u32>>>,
+    exit: Rc<Cell<Option<i32>>>,
+}
+
+fn hex_color(text: &str) -> Option<Hsla> {
+    let hex = text.strip_prefix('#')?;
+    let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok().map(|b| f32::from(b) / 255.0);
+    let nibble = |i: usize| u8::from_str_radix(hex.get(i..i + 1)?, 16).ok().map(|b| f32::from(b * 17) / 255.0);
+    let (r, g, b, a) = match hex.len() {
+        3 => (nibble(0)?, nibble(1)?, nibble(2)?, 1.0),
+        6 => (byte(0)?, byte(2)?, byte(4)?, 1.0),
+        8 => (byte(0)?, byte(2)?, byte(4)?, byte(6)?),
+        _ => return None,
+    };
+    Some(Rgba { r, g, b, a }.into())
+}
+
+/// `BrowserWindow` options -> GPUI window options.
+fn window_options(options: &Value, cx: &App) -> WindowOptions {
+    let number = |key: &str| options.get(key).and_then(Value::as_f64).map(|v| v as f32);
+    let flag = |key: &str| options.get(key).and_then(Value::as_bool);
+    let content = size(px(number("width").unwrap_or(800.0)), px(number("height").unwrap_or(600.0)));
+    let frameless = flag("frame") == Some(false)
+        || matches!(options.get("titleBarStyle").and_then(Value::as_str), Some("hidden" | "hiddenInset"));
+    let title = options.get("title").and_then(Value::as_str).map(|t| t.to_owned().into());
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, content, cx))),
+        titlebar: Some(TitlebarOptions {
+            title,
+            appears_transparent: frameless,
+            traffic_light_position: None,
+        }),
+        window_min_size: match (number("minWidth"), number("minHeight")) {
+            (None, None) => None,
+            (w, h) => Some(size(px(w.unwrap_or(0.0)), px(h.unwrap_or(0.0)))),
+        },
+        window_decorations: frameless.then_some(WindowDecorations::Client),
+        app_id: Some("karui".into()),
+        ..Default::default()
+    }
+}
+
+impl Ui {
+    /// Runs everything that is waiting, then updates the windows once.
+    fn drain(&self, inbox: Vec<Msg>, cx: &mut App) {
+        let mut effects = Effects::default();
+        {
+            let mut core = self.core.borrow_mut();
+            for msg in inbox {
+                match msg {
+                    Msg::Output(wc, out) => core.on_renderer_output(wc, out, &mut effects),
+                    Msg::Wake => {
+                        while let Ok(cmd) = self.commands.try_recv() {
+                            if std::env::var_os("KARUI_TRACE").is_some() {
+                                eprintln!("cmd: {}", format!("{cmd:?}").chars().take(200).collect::<String>());
+                            }
+                            for event in core.handle(cmd, &mut effects) {
+                                let _ = self.events.send(event);
+                            }
+                        }
+                    }
+                    Msg::MainExited(_) => {}
+                }
+            }
+        }
+        for (id, wc, options) in effects.create {
+            self.open(id, wc, &options, cx);
+        }
+        {
+            let shown = self.shown.borrow();
+            for wc in &effects.dirty {
+                if let Some(s) = shown.get(wc) {
+                    cx.notify(s.view);
+                }
+            }
+        }
+        for (id, op) in effects.ops {
+            if matches!(op, WindowOp::Close | WindowOp::Destroy) {
+                self.close(id, cx);
+            }
+        }
+        if let Some(code) = effects.quit {
+            self.exit.set(Some(code));
+            cx.quit();
+        }
+    }
+
+    fn open(&self, id: u32, wc: u32, options: &Value, cx: &mut App) {
+        let background = options.get("backgroundColor").and_then(Value::as_str).and_then(hex_color);
+        let (core, shown, events) = (self.core.clone(), self.shown.clone(), self.events.clone());
+        let opening = cx.open_window(window_options(options, cx), move |window, cx| {
+            // A close request asks the main process; it decides, as in Electron.
+            window.on_window_should_close(cx, move |_, _| {
+                let _ = events.send(UiEvent::CloseRequested { id });
+                false
+            });
+            let view = cx.new(|_| WindowView::new(core, wc).with_background(background));
+            shown.borrow_mut().insert(wc, Shown { window_id: id, handle: window.window_handle(), view: view.entity_id() });
+            view
+        });
+        let closed = self.closed.clone();
+        cx.spawn(async move |cx| match opening.await {
+            Ok(handle) => {
+                if closed.borrow_mut().remove(&id) {
+                    let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
+                }
+            }
+            Err(e) => exit_no_gpu(&format!("{e:#}")),
+        })
+        .detach();
+    }
+
+    fn close(&self, id: u32, cx: &mut App) {
+        let found = {
+            let mut shown = self.shown.borrow_mut();
+            let wc = shown.iter().find(|(_, s)| s.window_id == id).map(|(wc, _)| *wc);
+            wc.and_then(|wc| shown.remove(&wc))
+        };
+        match found {
+            Some(s) => {
+                let _ = s.handle.update(cx, |_, window, _| window.remove_window());
+            }
+            None => {
+                self.closed.borrow_mut().insert(id);
+            }
+        }
+    }
+}
+
+/// The running app: the main process on its thread, the host core, and the queue the GPUI
+/// loop drains. Built by [`Host::start`]; [`Host::attach`] connects it to a GPUI `App`.
+pub struct Host {
+    ui: Rc<Ui>,
+    inbox: async_channel::Receiver<Msg>,
+    main_thread: std::thread::JoinHandle<()>,
+    exit: Rc<Cell<Option<i32>>>,
+}
+
+impl Host {
+    /// Starts the main process on its own thread. No window opens until [`Host::attach`].
+    pub fn start(options: AppOptions) -> anyhow::Result<Host> {
+        let (msgs, inbox) = async_channel::unbounded::<Msg>();
+        let waker = {
+            let msgs = msgs.clone();
+            Box::new(move || {
+                let _ = msgs.try_send(Msg::Wake);
+            })
+        };
+        let (port, handle) = channel(waker);
+        let spec = AppSpec {
+            app_dir: options.app_dir.canonicalize()?,
+            argv: Vec::new(),
+            exec_path: std::env::current_exe()?,
+            cwd: std::env::current_dir()?,
+        };
+        let exited = msgs.clone();
+        let main_thread = std::thread::Builder::new().name("main-js".into()).spawn(move || {
+            let code = match run_main_process(spec, port) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("karui: {err:#}");
+                    1
+                }
+            };
+            let _ = exited.try_send(Msg::MainExited(code));
+        })?;
+
+        let outputs = msgs.clone();
+        let core = Rc::new(RefCell::new(HostCore::new(
+            handle.events.clone(),
+            Arc::new(move |wc, out| {
+                let _ = outputs.try_send(Msg::Output(wc, out));
+            }),
+        )));
+        let exit = Rc::new(Cell::new(None));
+        let ui = Rc::new(Ui {
+            core,
+            events: handle.events,
+            commands: handle.commands,
+            shown: Rc::default(),
+            closed: Rc::default(),
+            exit: exit.clone(),
+        });
+        Ok(Host { ui, inbox, main_thread, exit })
+    }
+
+    /// The core, for tools that look at the trees.
+    pub fn core(&self) -> Rc<RefCell<HostCore>> {
+        self.ui.core.clone()
+    }
+
+    /// The open windows' handles.
+    pub fn windows(&self) -> Vec<AnyWindowHandle> {
+        self.ui.shown.borrow().values().map(|s| s.handle).collect()
+    }
+
+    /// Asks the main process to close every window, as the close button would.
+    pub fn request_close(&self) {
+        for shown in self.ui.shown.borrow().values() {
+            let _ = self.ui.events.send(UiEvent::CloseRequested { id: shown.window_id });
+        }
+    }
+
+    /// The exit code, once the app has quit.
+    pub fn exited(&self) -> Option<i32> {
+        self.exit.get()
+    }
+
+    /// Starts the command pump on `cx`: from now on the app's windows open and draw there.
+    pub fn attach(&self, cx: &mut App) {
+        Host::pump(self.ui.clone(), self.inbox.clone(), cx);
+    }
+
+    fn pump(ui: Rc<Ui>, inbox: async_channel::Receiver<Msg>, cx: &mut App) {
+        cx.spawn(async move |cx| {
+            // Everything queued since the last turn is applied in one update.
+            while let Ok(first) = inbox.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = inbox.try_recv() {
+                    batch.push(more);
+                }
+                let main_exit = batch.iter().find_map(|m| match m {
+                    Msg::MainExited(code) => Some(*code),
+                    _ => None,
+                });
+                let _ = cx.update(|cx| {
+                    ui.drain(batch, cx);
+                    if let Some(code) = main_exit {
+                        ui.exit.set(Some(ui.exit.get().unwrap_or(code)));
+                        cx.quit();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// After the window loop ended: lets the main process and the renderer threads finish and
+    /// returns the exit code. This blocks, so it is only for exit, never for the event loop.
+    pub fn finish(self) -> i32 {
+        let Host { ui, main_thread, exit, .. } = self;
+        ui.core.borrow_mut().close_all();
+        drop(ui);
+        let deadline = Instant::now() + SHUTDOWN;
+        while !main_thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let main_finished = main_thread.is_finished();
+        if main_finished {
+            let _ = main_thread.join();
+        }
+        let renderers_joined = join_retired(SHUTDOWN);
+        if !main_finished {
+            eprintln!("karui: the main process did not exit within {SHUTDOWN:?} of quitting");
+            return 1;
+        }
+        if !renderers_joined {
+            eprintln!("karui: a renderer thread did not finish within {SHUTDOWN:?}");
+            return 1;
+        }
+        exit.get().unwrap_or(0)
+    }
+}
+
+/// `karui --app-dir <dir>`: HML's main process and renderer, drawn in GPUI windows. Returns
+/// the process exit code.
+pub fn run(options: AppOptions) -> anyhow::Result<i32> {
+    let host = Host::start(options)?;
+    install_gpu_panic_hook();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run({
+            // `run` wants 'static; the pump only needs the shared parts.
+            let (ui, inbox) = (host.ui.clone(), host.inbox.clone());
+            move |cx: &mut App| Host::pump(ui, inbox, cx)
+        });
+    Ok(host.finish())
 }
