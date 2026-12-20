@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use karui_host::headless::{self, HeadlessOptions};
+use karui_host::bench::BenchOptions;
 use karui_host::launch::{self, AppOptions};
 
-const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir>\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
+const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms>]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,7 +30,21 @@ fn main() {
             }
         }
     } else if let Some(dir) = value("--app-dir") {
-        launch::run(AppOptions { app_dir: PathBuf::from(dir) })
+        let bench = match (value("--bench-report"), value("--bench-t0")) {
+            (Some(report_url), Some(t0)) => match t0.parse() {
+                Ok(t0_ms) => Some(BenchOptions { report_url, t0_ms }),
+                Err(_) => {
+                    eprintln!("karui: --bench-t0 wants a number of milliseconds since the Unix epoch, got {t0:?}");
+                    leave(2);
+                }
+            },
+            (None, None) => None,
+            _ => {
+                eprintln!("karui: --bench-report and --bench-t0 go together");
+                leave(2);
+            }
+        };
+        launch::run(AppOptions { app_dir: PathBuf::from(dir), no_renderer: flag("--no-renderer"), bench })
     } else {
         eprintln!("{USAGE}");
         leave(2);

@@ -29,7 +29,7 @@ fn first_screen_png() {
     let Some(stage) = stage() else {
         panic!("no stage; run node scripts/stage-hml.mjs");
     };
-    let host = Host::start(AppOptions { app_dir: stage }).expect("starting the host");
+    let host = Host::start(AppOptions { app_dir: stage, ..Default::default() }).expect("starting the host");
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans")),
         Arc::new(()),

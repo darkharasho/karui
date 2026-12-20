@@ -3649,7 +3649,6 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "ureq",
- "url",
  "win32job",
  "windows 0.61.3",
 ]

@@ -17,6 +17,7 @@ use karui_js::{MainEntry, Runtime, RuntimeOptions};
 use karui_renderer::RendererOutput;
 use serde_json::Value;
 
+use crate::bench::{self, BenchOptions};
 use crate::commands::{HostCore, NodeFocus, WindowBackend, join_retired};
 use crate::view::WindowView;
 
@@ -132,6 +133,11 @@ const SHUTDOWN: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default)]
 pub struct AppOptions {
     pub app_dir: PathBuf,
+    /// Run the main process and open windows, but never start a renderer runtime (the bench's
+    /// renderer-cost baseline).
+    pub no_renderer: bool,
+    /// Tell the bench when the first screen was drawn.
+    pub bench: Option<BenchOptions>,
 }
 
 /// What reaches the GPUI loop from other threads.
@@ -189,6 +195,8 @@ struct Ui {
     /// Windows closed before they finished opening.
     closed: Rc<RefCell<HashSet<u32>>>,
     exit: Rc<Cell<Option<i32>>>,
+    /// Waiting for the first screen; taken (and so reported once) when it arrives.
+    bench: RefCell<Option<BenchOptions>>,
 }
 
 fn hex_color(text: &str) -> Option<Hsla> {
@@ -263,6 +271,9 @@ impl Ui {
                 }
             }
         }
+        if self.bench.borrow().is_some() {
+            self.report_first_screen(&effects.dirty, cx);
+        }
         for (wc, op) in effects.focus {
             let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
             if let Some((handle, view)) = view {
@@ -279,6 +290,27 @@ impl Ui {
             self.exit.set(Some(code));
             cx.quit();
         }
+    }
+
+    /// After a batch was applied: once the page has its first screen of images, waits for the
+    /// window's next frame and tells the bench how long the launch took.
+    fn report_first_screen(&self, dirty: &HashSet<u32>, cx: &mut App) {
+        let ready = {
+            let (core, shown) = (self.core.borrow(), self.shown.borrow());
+            dirty.iter().find_map(|wc| {
+                let imgs = core.tree(*wc)?.count_reachable(karui_tree::Tag::Img);
+                (imgs >= bench::FIRST_SCREEN_IMGS).then(|| shown.get(wc).map(|s| s.handle))?
+            })
+        };
+        let Some(handle) = ready else { return };
+        let Some(options) = self.bench.borrow_mut().take() else { return };
+        let errors = self.core.borrow().error_count();
+        let _ = handle.update(cx, |_, window, _| {
+            window.on_next_frame(move |_, _| {
+                let since = bench::unix_ms().saturating_sub(options.t0_ms);
+                bench::post_report_in_background(options.report_url, bench::report_body(since, errors));
+            });
+        });
     }
 
     fn open(&self, id: u32, wc: u32, options: &Value, cx: &mut App) {
@@ -380,12 +412,14 @@ impl Host {
         })?;
 
         let outputs = msgs.clone();
-        let core = Rc::new(RefCell::new(HostCore::new(
+        let mut host_core = HostCore::new(
             handle.events.clone(),
             Arc::new(move |wc, out| {
                 let _ = outputs.try_send(Msg::Output(wc, out));
             }),
-        )));
+        );
+        host_core.set_no_renderer(options.no_renderer);
+        let core = Rc::new(RefCell::new(host_core));
         let exit = Rc::new(Cell::new(None));
         let ui = Rc::new(Ui {
             core,
@@ -394,6 +428,7 @@ impl Host {
             shown: Rc::default(),
             closed: Rc::default(),
             exit: exit.clone(),
+            bench: RefCell::new(options.bench),
         });
         Ok(Host { ui, inbox, main_thread, exit })
     }

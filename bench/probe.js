@@ -1,13 +1,23 @@
-// Bench probe: time-to-grid, JS speed, scroll smoothness, typing latency. Posts raw results to the report URL.
+// Bench probe. With firstScreenOnly (the KarUI spike gate) it only posts the time to the first
+// screen and the error count; otherwise it also runs JS speed, scroll smoothness and typing latency.
+// Config: window.__KARUI_PROBE = { t0, report, firstScreenOnly, engine } (written into this file by
+// the bench, because HML's main uses loadFile and so has no query string), else the query string.
 (() => {
   const q = new URLSearchParams(location.search)
-  const t0 = +q.get('t0'), report = q.get('report')
-  const R = { engine: q.get('engine') || 'unknown' }
+  const cfg = window.__KARUI_PROBE || {}
+  const t0 = +(cfg.t0 ?? q.get('t0')), report = cfg.report ?? q.get('report')
+  const firstScreenOnly = cfg.firstScreenOnly === true
+  const R = { engine: cfg.engine || q.get('engine') || 'unknown' }
+  // Counted from the first script on: this classic script runs before the module bundle does.
+  let errorCount = 0
+  window.addEventListener('error', () => { errorCount++ })
+  window.addEventListener('unhandledrejection', () => { errorCount++ })
   const raf = () => new Promise(r => requestAnimationFrame(r)), sleep = ms => new Promise(r => setTimeout(r, ms))
   const send = body => fetch(report, { method: 'POST', mode: 'no-cors', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(body) })
   async function run() {
     for (;;) { await raf(); if (document.querySelectorAll('img').length >= 10) break }
     R.gridSinceLaunch = Date.now() - t0; R.gridSinceNav = Math.round(performance.now())
+    if (firstScreenOnly) { R.errors = errorCount + (window.__ERR || []).length; await send(R); return }
     await sleep(2000)
     // JS speed
     let a = performance.now(); for (let i = 0; i < 10; i++) JSON.parse(JSON.stringify(window.__FIX)); R.jsonMs = +(performance.now() - a).toFixed(1)
@@ -33,7 +43,7 @@
       for (const ch of 'lethal company') { v += ch; await raf(); const s = performance.now(); set.call(inp, v); inp.dispatchEvent(new Event('input', { bubbles: true })); await raf(); await raf(); lat.push(+(performance.now() - s).toFixed(2)); await sleep(60) }
     }
     R.typeMs = lat
-    R.errors = (window.__ERR || []).length
+    R.errors = errorCount + (window.__ERR || []).length
     await send(R)
   }
   run().catch(e => send({ gridSinceLaunch: 0, gridSinceNav: 0, jsonMs: 0, sortMs: 0, loopMs: 0, frameMs: [], typeMs: [], errors: 0, ...R, fail: String(e && e.stack || e) }))

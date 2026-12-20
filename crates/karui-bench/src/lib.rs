@@ -1,4 +1,4 @@
-//! Bench statistics and parity-gate rules for comparing Rustron with Electron.
+//! Bench statistics and gate rules for comparing KarUI with Electron.
 pub mod gate;
 pub mod prepare;
 pub mod proc_tree;
@@ -10,19 +10,22 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
-    Rustron,
+    Karui,
     Electron,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// What an engine posts at the first screen. The spike gate only needs the launch time and the
+/// error count; the scroll, typing and JS-speed fields come from the full parity probe, so they
+/// are optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProbeReport {
     pub engine: String,
     pub grid_since_launch: f64,
-    pub grid_since_nav: f64,
-    pub json_ms: f64,
-    pub sort_ms: f64,
-    pub loop_ms: f64,
+    pub grid_since_nav: Option<f64>,
+    pub json_ms: Option<f64>,
+    pub sort_ms: Option<f64>,
+    pub loop_ms: Option<f64>,
     pub frame_ms: Vec<f64>,
     pub type_ms: Vec<f64>,
     pub errors: u32,
@@ -35,6 +38,14 @@ pub struct RunResult {
     pub report: Option<ProbeReport>,
     pub mem_mb: Option<f64>,
     pub timed_out: bool,
+    /// False when the engine did not use the prepared profile (`fetchedAt` changed), so the run
+    /// measured something other than the fixture.
+    #[serde(default = "yes")]
+    pub fixture_used: bool,
 }
 
-pub use gate::{evaluate, render_markdown, summarize, GateRow, Summary};
+fn yes() -> bool {
+    true
+}
+
+pub use gate::{evaluate, render_markdown, summarize, verdict, GateKind, Outcome, Row, Summary, Verdict};

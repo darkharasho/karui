@@ -1,5 +1,6 @@
 use crate::stats::{median, p95};
 use crate::RunResult;
+use std::fmt;
 
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
@@ -20,11 +21,14 @@ pub struct Summary {
 pub fn summarize(runs: &[RunResult]) -> Summary {
     let done: Vec<&RunResult> = runs
         .iter()
-        .filter(|r| !r.timed_out && r.report.as_ref().is_some_and(|p| p.fail.is_none()))
+        .filter(|r| !r.timed_out && r.fixture_used && r.report.as_ref().is_some_and(|p| p.fail.is_none()))
         .collect();
     let reports: Vec<_> = done.iter().filter_map(|r| r.report.as_ref()).collect();
     let med = |f: &dyn Fn(&crate::ProbeReport) -> f64| {
         median(&reports.iter().map(|p| f(p)).collect::<Vec<_>>())
+    };
+    let med_opt = |f: &dyn Fn(&crate::ProbeReport) -> Option<f64>| {
+        median(&reports.iter().filter_map(|p| f(p)).collect::<Vec<_>>())
     };
     let frames: Vec<f64> = reports.iter().flat_map(|p| p.frame_ms.iter().copied()).collect();
     let types: Vec<f64> = reports.iter().flat_map(|p| p.type_ms.iter().copied()).collect();
@@ -40,9 +44,9 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
         runs: runs.len(),
         completed: done.len(),
         launch_ms: med(&|p| p.grid_since_launch),
-        json_ms: med(&|p| p.json_ms),
-        sort_ms: med(&|p| p.sort_ms),
-        loop_ms: med(&|p| p.loop_ms),
+        json_ms: med_opt(&|p| p.json_ms),
+        sort_ms: med_opt(&|p| p.sort_ms),
+        loop_ms: med_opt(&|p| p.loop_ms),
         frame_median_ms: median(&frames),
         long_frames,
         type_median_ms: median(&types),
@@ -52,63 +56,175 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
     }
 }
 
+/// Which gate to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateKind {
+    /// Rustron's full parity gate: every measure.
+    Parity,
+    /// The spike gate (spec section 6): only launch and memory decide.
+    Spike,
+}
+
+/// The spike needs this many completed runs per engine for its verdict to count.
+pub const SPIKE_RUNS: usize = 6;
+/// The spike's memory bound: KarUI at most this fraction of Electron.
+pub const SPIKE_MEMORY_FRACTION: f64 = 0.5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Fail,
+    /// Reported, does not gate.
+    Info,
+}
+
 #[derive(Debug, Clone)]
-pub struct GateRow {
+pub struct Row {
     pub name: &'static str,
-    pub rustron: Option<f64>,
+    pub karui: Option<f64>,
     pub electron: Option<f64>,
-    pub pass: bool,
+    pub outcome: Outcome,
+    /// Not measured in this gate: shown as `n/a`.
+    pub na: bool,
+    /// Raw `karui / electron`, shown beside the result of the two gating rows.
+    pub ratio: Option<f64>,
 }
 
-pub fn evaluate(r: &Summary, e: &Summary, tolerance: f64) -> Vec<GateRow> {
-    let time = |name, rv: Option<f64>, ev: Option<f64>| GateRow {
-        name,
-        rustron: rv,
-        electron: ev,
-        pass: matches!((rv, ev), (Some(a), Some(b)) if a <= b * (1.0 + tolerance)),
-    };
-    let le = |name, rv: f64, ev: f64| GateRow {
-        name,
-        rustron: Some(rv),
-        electron: Some(ev),
-        pass: rv <= ev,
-    };
-    vec![
-        GateRow {
-            name: "completed runs",
-            rustron: Some(r.completed as f64),
-            electron: Some(e.completed as f64),
-            pass: r.completed == r.runs && r.completed >= e.completed,
-        },
-        time("launch to first screen (ms)", r.launch_ms, e.launch_ms),
-        time("scroll frame median (ms)", r.frame_median_ms, e.frame_median_ms),
-        le("long frames", r.long_frames as f64, e.long_frames as f64),
-        time("typing median (ms)", r.type_median_ms, e.type_median_ms),
-        time("typing p95 (ms)", r.type_p95_ms, e.type_p95_ms),
-        time("JSON round trip (ms)", r.json_ms, e.json_ms),
-        time("sort with localeCompare (ms)", r.sort_ms, e.sort_ms),
-        time("plain loop (ms)", r.loop_ms, e.loop_ms),
-        GateRow {
-            name: "memory (MB)",
-            rustron: r.mem_mb,
-            electron: e.mem_mb,
-            pass: matches!((r.mem_mb, e.mem_mb), (Some(a), Some(b)) if a < b),
-        },
-        le("JS errors", r.errors as f64, e.errors as f64),
-    ]
-}
-
-pub fn render_markdown(rows: &[GateRow], header: &str) -> String {
-    let fmt = |v: Option<f64>| v.map_or("missing".to_string(), |x| format!("{x:.1}"));
-    let mut s = format!("{header}\n\n| Measure | Rustron | Electron | Result |\n|---|---|---|---|\n");
-    for row in rows {
-        s.push_str(&format!(
-            "| {} | {} | {} | {} |\n",
-            row.name,
-            fmt(row.rustron),
-            fmt(row.electron),
-            if row.pass { "PASS" } else { "FAIL" }
-        ));
+impl Row {
+    pub fn pass(&self) -> bool {
+        self.outcome == Outcome::Pass
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Go,
+    NoGo,
+    Incomplete,
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Verdict::Go => "GO",
+            Verdict::NoGo => "NO-GO",
+            Verdict::Incomplete => "INCOMPLETE (rerun)",
+        })
+    }
+}
+
+fn ratio(k: Option<f64>, e: Option<f64>) -> Option<f64> {
+    match (k, e) {
+        (Some(k), Some(e)) if e > 0.0 => Some(k / e),
+        _ => None,
+    }
+}
+
+fn launch_ok(k: &Summary, e: &Summary, tol: f64) -> bool {
+    matches!((k.launch_ms, e.launch_ms), (Some(a), Some(b)) if a <= b * (1.0 + tol))
+}
+
+fn memory_ok(k: &Summary, e: &Summary) -> bool {
+    matches!((k.mem_mb, e.mem_mb), (Some(a), Some(b)) if a <= SPIKE_MEMORY_FRACTION * b)
+}
+
+fn spike_complete(k: &Summary, e: &Summary) -> bool {
+    k.completed == SPIKE_RUNS && e.completed == SPIKE_RUNS
+}
+
+/// The verdict. For the spike (spec section 6): `GO` only if the runs are complete and both
+/// launch and memory pass. Incomplete runs make the numbers meaningless, so they are a rerun,
+/// not a `NO-GO`.
+pub fn verdict(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Verdict {
+    match kind {
+        GateKind::Spike if !spike_complete(k, e) => Verdict::Incomplete,
+        GateKind::Spike if launch_ok(k, e, tol) && memory_ok(k, e) => Verdict::Go,
+        GateKind::Spike => Verdict::NoGo,
+        GateKind::Parity => {
+            let all = evaluate(kind, k, e, tol).iter().all(|r| r.outcome != Outcome::Fail);
+            if all { Verdict::Go } else { Verdict::NoGo }
+        }
+    }
+}
+
+pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> {
+    let row = |name, kv: Option<f64>, ev: Option<f64>, pass: bool| Row {
+        name,
+        karui: kv,
+        electron: ev,
+        outcome: if pass { Outcome::Pass } else { Outcome::Fail },
+        na: false,
+        ratio: None,
+    };
+    let time = |name, kv: Option<f64>, ev: Option<f64>| {
+        row(name, kv, ev, matches!((kv, ev), (Some(a), Some(b)) if a <= b * (1.0 + tol)))
+    };
+    let le = |name, kv: f64, ev: f64| row(name, Some(kv), Some(ev), kv <= ev);
+    let completed = |pass: bool| row("completed runs", Some(k.completed as f64), Some(e.completed as f64), pass);
+    match kind {
+        GateKind::Parity => vec![
+            completed(k.completed == k.runs && k.completed >= e.completed),
+            time("launch to first screen (ms)", k.launch_ms, e.launch_ms),
+            time("scroll frame median (ms)", k.frame_median_ms, e.frame_median_ms),
+            le("long frames", k.long_frames as f64, e.long_frames as f64),
+            time("typing median (ms)", k.type_median_ms, e.type_median_ms),
+            time("typing p95 (ms)", k.type_p95_ms, e.type_p95_ms),
+            time("JSON round trip (ms)", k.json_ms, e.json_ms),
+            time("sort with localeCompare (ms)", k.sort_ms, e.sort_ms),
+            time("plain loop (ms)", k.loop_ms, e.loop_ms),
+            row(
+                "memory (MB)",
+                k.mem_mb,
+                e.mem_mb,
+                matches!((k.mem_mb, e.mem_mb), (Some(a), Some(b)) if a < b),
+            ),
+            le("JS errors", k.errors as f64, e.errors as f64),
+        ],
+        GateKind::Spike => {
+            let na = |name| Row { name, karui: None, electron: None, outcome: Outcome::Info, na: true, ratio: None };
+            vec![
+                completed(spike_complete(k, e)),
+                Row {
+                    ratio: ratio(k.launch_ms, e.launch_ms),
+                    ..row("launch to first screen (ms)", k.launch_ms, e.launch_ms, launch_ok(k, e, tol))
+                },
+                Row {
+                    ratio: ratio(k.mem_mb, e.mem_mb),
+                    ..row("memory (MB)", k.mem_mb, e.mem_mb, memory_ok(k, e))
+                },
+                Row {
+                    outcome: Outcome::Info,
+                    ..row("JS errors", Some(k.errors as f64), Some(e.errors as f64), true)
+                },
+                na("scroll frame median (ms)"),
+                na("long frames"),
+                na("typing median (ms)"),
+                na("typing p95 (ms)"),
+                na("JSON round trip (ms)"),
+                na("sort with localeCompare (ms)"),
+                na("plain loop (ms)"),
+            ]
+        }
+    }
+}
+
+pub fn render_markdown(rows: &[Row], header: &str, verdict: Verdict) -> String {
+    let fmt = |v: Option<f64>| v.map_or("missing".to_string(), |x| format!("{x:.1}"));
+    let mut s = format!("{header}\n\n| Measure | KarUI | Electron | Result |\n|---|---|---|---|\n");
+    for row in rows {
+        let (k, e) = if row.na { ("n/a".to_string(), "n/a".to_string()) } else { (fmt(row.karui), fmt(row.electron)) };
+        let result = match (row.outcome, row.ratio) {
+            (Outcome::Info, _) => "\u{2014}".to_string(),
+            (o, r) => {
+                let word = if o == Outcome::Pass { "PASS" } else { "FAIL" };
+                match r {
+                    Some(r) => format!("{word} (raw ratio {r:.3})"),
+                    None => word.to_string(),
+                }
+            }
+        };
+        s.push_str(&format!("| {} | {k} | {e} | {result} |\n", row.name));
+    }
+    s.push_str(&format!("\n**Verdict: {verdict}**\n"));
     s
 }

@@ -17,40 +17,78 @@ fn inject_bare_fragment_prepends() {
     assert_eq!(inject_script("<div></div>", "p.js"), "<script src=\"p.js\"></script><div></div>");
 }
 
-#[test]
-fn run_dir_probe_after_last_script() {
-    let fx = tempfile::tempdir().unwrap();
+fn fake_stage() -> tempfile::TempDir {
+    let st = tempfile::tempdir().unwrap();
+    let renderer = st.path().join("out/renderer");
+    std::fs::create_dir_all(renderer.join("assets")).unwrap();
     std::fs::write(
-        fx.path().join("index.html"),
-        "<html><head><script src=\"./a.js\"></script><script type=\"module\" src=\"./b.js\"></script></head><body></body></html>",
+        renderer.join("index.html"),
+        format!("<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><script type=\"module\" src=\"./assets/a.js\"></script></head><body></body></html>"),
     )
     .unwrap();
-    std::fs::create_dir(fx.path().join("assets")).unwrap();
-    std::fs::write(fx.path().join("assets/x.txt"), "x").unwrap();
-    let run = prepare_run_dir(fx.path(), "// probe").unwrap();
-    let html = std::fs::read_to_string(run.path().join("index.html")).unwrap();
-    let probe = html.find("__rustron_probe.js").unwrap();
-    assert!(probe > html.find("b.js").unwrap(), "{html}");
-    assert_eq!(std::fs::read_to_string(run.path().join("__rustron_probe.js")).unwrap(), "// probe");
-    assert!(run.path().join("assets/x.txt").exists());
-    // original untouched
-    assert!(!std::fs::read_to_string(fx.path().join("index.html")).unwrap().contains("__rustron_probe"));
+    std::fs::write(renderer.join("assets/a.js"), "//app").unwrap();
+    std::fs::write(st.path().join("package.json"), "{}").unwrap();
+    st
+}
+
+#[test]
+fn probe_config_injected() {
+    let st = fake_stage();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("stage");
+    let config = ProbeConfig { t0_ms: 1766275200123, report_url: "http://127.0.0.1:4242/report" };
+    prepare_electron_stage(st.path(), &dest, "// probe body", &config).unwrap();
+    let html = std::fs::read_to_string(dest.join("out/renderer/index.html")).unwrap();
+    assert!(html.find("__karui_probe.js").unwrap() > html.find("a.js").unwrap(), "{html}");
+    let probe = std::fs::read_to_string(dest.join("out/renderer/__karui_probe.js")).unwrap();
+    assert!(probe.contains("t0: 1766275200123"), "{probe}");
+    assert!(probe.contains("\"http://127.0.0.1:4242/report\""), "{probe}");
+    assert!(probe.contains("firstScreenOnly: true"), "{probe}");
+    assert!(probe.ends_with("// probe body"), "{probe}");
+    // the app's own files came along, and the stage it was copied from is untouched
+    assert!(dest.join("out/renderer/assets/a.js").exists() && dest.join("package.json").exists());
+    assert!(!std::fs::read_to_string(st.path().join("out/renderer/index.html")).unwrap().contains("__karui_probe"));
+    assert!(!st.path().join("out/renderer/__karui_probe.js").exists());
+}
+
+#[test]
+fn csp_relaxed() {
+    let st = fake_stage();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("stage");
+    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r" }).unwrap();
+    let html = std::fs::read_to_string(dest.join("out/renderer/index.html")).unwrap();
+    assert!(html.contains("http://127.0.0.1:*"), "{html}");
+    assert!(html.contains("img-src 'self' data: hml-art: https:"), "the rest of the CSP is unchanged: {html}");
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_copy_keeps_symlinks_as_links() {
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("big.js"), "x").unwrap();
+    let st = fake_stage();
+    std::os::unix::fs::symlink(shared.path(), st.path().join("node_modules")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    prepare_karui_stage(st.path(), &out.path().join("s")).unwrap();
+    let link = out.path().join("s/node_modules");
+    assert_eq!(std::fs::read_link(&link).unwrap(), shared.path());
 }
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: hml-art: https:";
 
 #[test]
-fn run_dir_csp_allows_app_and_report() {
+fn csp_without_connect_src_gets_one() {
     let html = format!("<meta http-equiv=\"Content-Security-Policy\"\n content=\"{CSP}\" />");
     let out = relax_csp(&html);
-    let want = "default-src 'self' app:; script-src 'self' app:; style-src 'self' app: 'unsafe-inline'; img-src 'self' app: data: hml-art: https:; connect-src 'self' app: http://127.0.0.1:*";
+    let want = format!("{CSP}; connect-src 'self' http://127.0.0.1:*");
     assert!(out.contains(&format!("content=\"{want}\"")), "{out}");
 }
 
 #[test]
 fn csp_existing_connect_src_is_extended() {
     let out = relax_csp("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; connect-src 'self'; img-src 'self'\">");
-    assert!(out.contains("connect-src 'self' app: http://127.0.0.1:*; img-src"), "{out}");
+    assert!(out.contains("connect-src 'self' http://127.0.0.1:*; img-src"), "{out}");
 }
 
 #[test]

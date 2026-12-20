@@ -186,6 +186,8 @@ pub struct HostCore {
     /// `take_image_responses`.
     image_loaders: Vec<Weak<ImageLoader>>,
     errors: usize,
+    /// Pages load without a renderer runtime (the bench's baseline).
+    no_renderer: bool,
 }
 
 impl HostCore {
@@ -225,7 +227,14 @@ impl HostCore {
             schemes: Vec::new(),
             image_loaders: Vec::new(),
             errors: 0,
+            no_renderer: false,
         }
+    }
+
+    /// With `true`, `loadURL` and `loadFile` finish without starting a renderer runtime: the main
+    /// process runs and the window opens, but nothing runs the page.
+    pub fn set_no_renderer(&mut self, on: bool) {
+        self.no_renderer = on;
     }
 
     pub fn tree(&self, wc: u32) -> Option<&Tree> {
@@ -537,7 +546,7 @@ impl HostCore {
                 },
             ]);
         };
-        let Some(path) = file_url_path(url) else {
+        let Some(path) = file_url_path(url).filter(|_| !self.no_renderer) else {
             loaded_without_page(&mut events);
             return events;
         };

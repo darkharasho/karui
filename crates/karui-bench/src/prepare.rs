@@ -1,4 +1,4 @@
-//! Builds a throwaway copy of the fixture with the probe injected and the CSP relaxed.
+//! Builds a throwaway copy of the stage dir for each run, with the probe injected for Electron.
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -21,7 +21,7 @@ fn inject_after_last_script(html: &str, src: &str) -> String {
     }
 }
 
-/// Rewrites the CSP meta so `app:` content and the probe's report POST are allowed.
+/// Rewrites the CSP meta so the probe's report POST to the bench's loopback server is allowed.
 /// Html without a CSP meta is returned unchanged.
 pub fn relax_csp(html: &str) -> String {
     let Some(meta_at) = html.find("Content-Security-Policy") else {
@@ -36,23 +36,27 @@ pub fn relax_csp(html: &str) -> String {
         eprintln!("warning: CSP meta content attribute is unterminated; leaving it unrewritten");
         return html.to_string();
     };
-    let csp = &html[start..start + len];
-    let mut csp = csp.replace("'self'", "'self' app:");
+    let mut csp = html[start..start + len].to_string();
     if let Some(i) = csp.find("connect-src") {
         let end = csp[i..].find(';').map_or(csp.len(), |e| i + e);
         csp.insert_str(end, " http://127.0.0.1:*");
     } else {
-        csp = format!("{}; connect-src 'self' app: http://127.0.0.1:*", csp.trim_end().trim_end_matches(';'));
+        csp = format!("{}; connect-src 'self' http://127.0.0.1:*", csp.trim_end().trim_end_matches(';'));
     }
     format!("{}{}{}", &html[..start], csp, &html[start + len..])
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+/// Copies a directory tree. Symlinks are recreated, not followed (the stage's `node_modules` is a
+/// link into HML's checkout, which must neither be copied nor written).
+pub fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            copy_link(&entry.path(), &dest)?;
+        } else if kind.is_dir() {
             copy_dir(&entry.path(), &dest)?;
         } else {
             std::fs::copy(entry.path(), &dest)?;
@@ -61,13 +65,60 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn prepare_run_dir(fixture: &Path, probe_js: &str) -> Result<tempfile::TempDir> {
-    let dir = tempfile::tempdir()?;
-    copy_dir(fixture, dir.path()).with_context(|| format!("copying fixture {}", fixture.display()))?;
-    std::fs::write(dir.path().join("__rustron_probe.js"), probe_js)?;
-    let index = dir.path().join("index.html");
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_link(from: &Path, to: &Path) -> Result<()> {
+    let target = std::fs::read_link(from)?;
+    if std::fs::metadata(from)?.is_dir() {
+        std::os::windows::fs::symlink_dir(&target, to)?;
+    } else {
+        std::os::windows::fs::symlink_file(&target, to)?;
+    }
+    Ok(())
+}
+
+/// What the Electron probe is told. HML's main uses `loadFile`, so there is no query string; the
+/// config is written into the probe file itself.
+pub struct ProbeConfig<'a> {
+    pub t0_ms: u128,
+    pub report_url: &'a str,
+}
+
+/// The probe file's text: a config line, then the probe.
+pub fn probe_with_config(probe_js: &str, config: &ProbeConfig) -> String {
+    format!(
+        "window.__KARUI_PROBE = {{ t0: {}, report: {}, firstScreenOnly: true, engine: \"electron\" }};\n{probe_js}",
+        config.t0_ms,
+        serde_json::to_string(config.report_url).expect("a string serializes"),
+    )
+}
+
+/// Writes (or rewrites) the probe file in a stage copy made by [`prepare_electron_stage`]. The bench
+/// rewrites it with the real `t0` just before launching, so the clock starts after the slow setup.
+pub fn write_probe(stage: &Path, probe_js: &str, config: &ProbeConfig) -> Result<()> {
+    let file = stage.join("out").join("renderer").join("__karui_probe.js");
+    std::fs::write(&file, probe_with_config(probe_js, config)).with_context(|| format!("writing {}", file.display()))
+}
+
+/// Copies the stage dir to `dest` (a fresh copy for this run, so nothing the app writes leaks into
+/// the next one), then injects the probe into the copy's `out/renderer/index.html` and relaxes
+/// its CSP.
+pub fn prepare_electron_stage(stage: &Path, dest: &Path, probe_js: &str, config: &ProbeConfig) -> Result<()> {
+    copy_dir(stage, dest).with_context(|| format!("copying stage {}", stage.display()))?;
+    write_probe(dest, probe_js, config)?;
+    let renderer = dest.join("out").join("renderer");
+    let index = renderer.join("index.html");
     let html = std::fs::read_to_string(&index).with_context(|| format!("reading {}", index.display()))?;
-    let html = inject_after_last_script(&relax_csp(&html), "./__rustron_probe.js");
-    std::fs::write(&index, html)?;
-    Ok(dir)
+    std::fs::write(&index, inject_after_last_script(&relax_csp(&html), "./__karui_probe.js"))?;
+    Ok(())
+}
+
+/// A fresh copy of the stage dir for KarUI (it needs no probe: it reports from inside the host).
+pub fn prepare_karui_stage(stage: &Path, dest: &Path) -> Result<()> {
+    copy_dir(stage, dest).with_context(|| format!("copying stage {}", stage.display()))
 }
