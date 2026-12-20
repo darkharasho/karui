@@ -1,0 +1,20 @@
+{
+  "name": "@karui/react-dom",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-reconciler": "0.34.0",
+    "scheduler": "0.28.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "name": "karui",
+  "private": true,
+  "workspaces": ["packages/*", "apps/*"]
+}

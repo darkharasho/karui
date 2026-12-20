@@ -1,0 +1,180 @@
+// react-reconciler 0.34.0 host config (mutation mode). Render-phase hooks only build JS objects;
+// ops are emitted by commit-phase mutations, so renders that never commit never reach the host.
+import * as React from 'react';
+import ReactReconciler from 'react-reconciler';
+import { DefaultEventPriority } from 'react-reconciler/constants';
+import { createElementFor, KarElement, KarText, type Container } from './elements';
+import { beginBatch, containerChildren, diffProps, emit, encodeProps, endBatch, nextId, type Props } from './ops';
+
+type Node = KarElement | KarText;
+type Parent = KarElement | Container;
+
+const isElement = (p: Parent | Node): p is KarElement => p instanceof KarElement;
+const parentId = (p: Parent): number => (isElement(p) ? p.id : p.__karuiContainer);
+/** Containers are always live in the host; elements only once their create op was sent. */
+const isLive = (p: Parent): boolean => !isElement(p) || p.sent;
+
+/** Emit a not-yet-sent subtree pre-order: create the node, then each child's subtree and its append. */
+function emitSubtree(node: Node): void {
+  if (node.sent) return;
+  node.sent = true;
+  if (node instanceof KarText) {
+    emit(['t', node.id, node.text]);
+    return;
+  }
+  emit(['c', node.id, node.tagName, encodeProps(node.props)]);
+  for (const child of node.children) {
+    emitSubtree(child);
+    emit(['a', node.id, child.id]);
+  }
+}
+
+function markFreed(node: Node): void {
+  node.sent = false;
+  node.parent = null;
+  if (node instanceof KarElement) node.children.forEach(markFreed);
+}
+
+// Children attached per container id. React calls clearContainer on a root's first commit to wipe
+// pre-existing content; that must not become a "clear" op when the container holds nothing.
+const bump = (c: Container, by: number) =>
+  containerChildren.set(c.__karuiContainer, (containerChildren.get(c.__karuiContainer) ?? 0) + by);
+
+function detach(child: Node): void {
+  const old = child.parent;
+  if (!old) return;
+  if (isElement(old)) {
+    const i = old.children.indexOf(child);
+    if (i >= 0) old.children.splice(i, 1);
+  } else bump(old, -1);
+}
+
+function attach(parent: Parent, child: Node, before: Node | null): void {
+  detach(child); // an attached child moves
+  child.parent = parent;
+  if (!isElement(parent)) bump(parent, 1);
+  if (isElement(parent)) {
+    const i = before ? parent.children.indexOf(before) : -1;
+    if (i >= 0) parent.children.splice(i, 0, child);
+    else parent.children.push(child);
+  }
+  if (!isLive(parent)) return; // emitted later with the parent's subtree
+  emitSubtree(child);
+  emit(before ? ['i', parentId(parent), child.id, before.id] : ['a', parentId(parent), child.id]);
+}
+
+function remove(parent: Parent, child: Node): void {
+  detach(child);
+  if (isLive(parent) && child.sent) emit(['r', parentId(parent), child.id]);
+  markFreed(child);
+}
+
+let currentUpdatePriority: number = DefaultEventPriority;
+
+const noop = () => {};
+
+export const hostConfig = {
+  supportsMutation: true,
+  supportsPersistence: false,
+  supportsHydration: false,
+  supportsResources: false,
+  supportsSingletons: false,
+  supportsTestSelectors: false,
+  isPrimaryRenderer: true,
+
+  rendererVersion: '0.0.0',
+  rendererPackageName: '@karui/react-dom',
+
+  getRootHostContext: () => null,
+  getChildHostContext: (parent: unknown) => parent,
+  getPublicInstance: (instance: unknown) => instance,
+  prepareForCommit: () => {
+    beginBatch();
+    return null;
+  },
+  resetAfterCommit: () => endBatch(),
+
+  createInstance: (type: string, props: Props) => createElementFor(nextId(), type, props),
+  createTextInstance: (text: string) => new KarText(nextId(), text),
+  appendInitialChild: (parent: KarElement, child: Node) => {
+    child.parent = parent;
+    parent.children.push(child);
+  },
+  finalizeInitialChildren: () => false,
+  shouldSetTextContent: () => false,
+
+  appendChild: (parent: KarElement, child: Node) => attach(parent, child, null),
+  appendChildToContainer: (container: Container, child: Node) => attach(container, child, null),
+  insertBefore: (parent: KarElement, child: Node, before: Node) => attach(parent, child, before),
+  insertInContainerBefore: (container: Container, child: Node, before: Node) => attach(container, child, before),
+  removeChild: (parent: KarElement, child: Node) => remove(parent, child),
+  removeChildFromContainer: (container: Container, child: Node) => remove(container, child),
+  clearContainer: (container: Container) => {
+    if (!containerChildren.get(container.__karuiContainer)) return;
+    containerChildren.set(container.__karuiContainer, 0);
+    emit(['clear', container.__karuiContainer]);
+  },
+
+  commitUpdate: (instance: KarElement, _type: string, oldProps: Props, newProps: Props) => {
+    instance.props = newProps;
+    if (!instance.sent) return;
+    const d = diffProps(oldProps, newProps);
+    if (d) emit(['p', instance.id, d.set, d.unset]);
+  },
+  commitTextUpdate: (text: KarText, _old: string, next: string) => {
+    text.text = next;
+    if (text.sent) emit(['x', text.id, next]);
+  },
+  commitMount: noop,
+  resetTextContent: noop,
+
+  // Suspense hide/unhide of already-committed content: spike approximation with a __hidden prop
+  // (elements) and empty text (text nodes). The Rust side may ignore these.
+  hideInstance: (i: KarElement) => i.sent && emit(['p', i.id, { __hidden: true }, []]),
+  unhideInstance: (i: KarElement) => i.sent && emit(['p', i.id, {}, ['__hidden']]),
+  hideTextInstance: (t: KarText) => t.sent && emit(['x', t.id, '']),
+  unhideTextInstance: (t: KarText, text: string) => t.sent && emit(['x', t.id, text]),
+
+  setCurrentUpdatePriority: (p: number) => {
+    currentUpdatePriority = p;
+  },
+  getCurrentUpdatePriority: () => currentUpdatePriority,
+  resolveUpdatePriority: () => currentUpdatePriority,
+
+  // Required no-ops: transition commits call these.
+  trackSchedulerEvent: noop,
+  resolveEventType: () => null,
+  resolveEventTimeStamp: () => -1.1,
+  shouldAttemptEagerTransition: () => false,
+  maySuspendCommit: noop,
+  maySuspendCommitOnUpdate: noop,
+  maySuspendCommitInSyncRender: () => false,
+  preloadInstance: () => true,
+  startSuspendingCommit: () => null,
+  suspendInstance: noop,
+  suspendOnActiveViewTransition: noop,
+  waitForCommitToBeReady: () => null,
+  getSuspendedCommitReason: () => null,
+  NotPendingTransition: null,
+  HostTransitionContext: React.createContext<unknown>(null),
+  resetFormInstance: noop,
+  detachDeletedInstance: noop,
+  preparePortalMount: noop,
+  requestPostPaintCallback: noop,
+  getInstanceFromNode: () => null,
+  beforeActiveInstanceBlur: noop,
+  afterActiveInstanceBlur: noop,
+  prepareScopeUpdate: noop,
+  getInstanceFromScope: () => null,
+  bindToConsole: (methodName: string, args: unknown[]) =>
+    (console as unknown as Record<string, (...a: unknown[]) => void>)[methodName]!.bind(console, ...args),
+
+  scheduleTimeout: setTimeout,
+  cancelTimeout: clearTimeout,
+  noTimeout: -1,
+  supportsMicrotasks: true,
+  scheduleMicrotask:
+    typeof queueMicrotask === 'function' ? queueMicrotask : (fn: () => void) => void Promise.resolve().then(fn),
+};
+
+export const reconciler = ReactReconciler(hostConfig as never) as any;

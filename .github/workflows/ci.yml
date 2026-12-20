@@ -106,6 +106,14 @@ jobs:
         with:
           node-version: 24.22.3
 
+      - name: Test @karui/react-dom (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 npm ci && nice -n 19 npx vitest run --maxWorkers=2 packages/react-dom
+
+      - name: Test @karui/react-dom (Windows)
+        if: runner.os == 'Windows'
+        run: npm ci && npx vitest run --maxWorkers=2 packages/react-dom
+
       # Release throughout, so SpiderMonkey is compiled once and shared by every step.
       # KARUI_REQUIRE_NODE=1 makes a missing or wrong Node a failure instead of a skip.
       - name: Test karui-js (Linux)
