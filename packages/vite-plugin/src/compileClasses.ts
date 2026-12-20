@@ -437,6 +437,14 @@ function declare(
     try {
       const fields = mapDeclaration(prop, raw, ctx)
       if (fields !== 'ignore') Object.assign(decl, fields)
+      if (prop === 'flex') {
+        // Decl has no flex-basis: `flex: 1` means a 0% basis, which is lost; say so.
+        const t = splitTop(resolveVars(raw, theme).trim().toLowerCase(), ' ')
+        const basis = t[0] === 'none' || t[0] === 'auto' ? undefined : t.length === 1 ? '0%' : t[2]
+        if (basis !== undefined && basis !== 'auto') {
+          dropped.push(`flex-basis: ${basis} (from flex: ${raw})`)
+        }
+      }
     } catch (e) {
       if (!(e instanceof UnsupportedValue)) throw e
       dropped.push(`${prop}: ${raw}`)
@@ -479,6 +487,9 @@ function declarationsOf(css: string): [string, string][] {
   return collectDeclarations(parseBlocks(flat))
 }
 
+/** At-rules that configure Tailwind rather than style anything. */
+const CONFIG_AT_RULES = /^@(?:theme|import|source|plugin|config|utility|custom-variant|variant)\b/
+
 /** Lowers `@apply` and plain declarations of the entry's `body` / `#root` rules to a Decl. */
 function compileRoot(
   cssText: string,
@@ -489,10 +500,21 @@ function compileRoot(
   const rules: Block[] = []
   const walk = (blocks: Block[]): void => {
     for (const b of blocks) {
-      if (!b.children) continue
-      if (b.prelude.startsWith('@layer')) walk(b.children)
-      else if (!b.prelude.startsWith('@') && splitTop(b.prelude, ',').some((s) => s === 'body' || s === '#root')) {
+      if (b.prelude.startsWith('@layer') && b.children) walk(b.children)
+      else if (!b.children || CONFIG_AT_RULES.test(b.prelude)) continue
+      else if (b.prelude.startsWith('@')) {
+        dropped.push({ candidate: b.prelude.replace(/\s+/g, ' '), declaration: '(at-rule block)' })
+      } else if (splitTop(b.prelude, ',').some((s) => s === 'body' || s === '#root')) {
         rules.push(b)
+      } else {
+        // A rule outside body/#root is not in the subset: list each declaration under its selector.
+        const selector = b.prelude.replace(/\s+/g, ' ')
+        for (const item of b.children) {
+          dropped.push({
+            candidate: selector,
+            declaration: item.children ? `${item.prelude} { ... } (nested rule)` : item.prelude
+          })
+        }
       }
     }
   }

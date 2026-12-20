@@ -153,6 +153,15 @@ describe('compileClasses (HML main.css)', () => {
     const snap = JSON.parse(readFileSync(join(import.meta.dirname, '__snapshots__/hml-grid.json'), 'utf8'))
     expect(r.table).toEqual(snap)
   })
+  hmlIt('rules outside the subset and lossy flex are reported in dropped', () => {
+    const d = out.dropped
+    expect(d.filter((x) => x.candidate === '::-webkit-scrollbar').map((x) => x.declaration)).toContain('width: 10px')
+    expect(d.some((x) => x.candidate === '::-webkit-scrollbar-thumb')).toBe(true)
+    expect(d.some((x) => x.candidate === ':focus-visible')).toBe(true)
+    expect(d.some((x) => x.candidate === 'input, textarea')).toBe(true)
+    expect(d.some((x) => x.candidate.startsWith('@media') || x.candidate.startsWith('@keyframes'))).toBe(true)
+    expect(d).toContainEqual({ candidate: 'flex-1', declaration: 'flex-basis: 0% (from flex: 1)' })
+  })
   hmlIt('unsupported variants are dropped, not tabled', async () => {
     const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['md:flex', 'flex'])
     expect(r.table.classes['md:flex']).toBeUndefined()
