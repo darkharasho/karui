@@ -11,10 +11,13 @@ use karui_renderer::RendererOutput;
 use karui_tree::Tag;
 use serde_json::Value;
 
-use crate::commands::{HostCore, WindowBackend};
+use crate::commands::{HostCore, WindowBackend, join_retired};
 
 /// The first screen has this many images.
 pub const FIRST_SCREEN_IMGS: usize = 10;
+
+/// How long shutdown waits for the main process and the renderer threads.
+const SHUTDOWN: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Default)]
 pub struct HeadlessOptions {
@@ -65,7 +68,7 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
         cwd: std::env::current_dir()?,
     };
     let exited = msgs.clone();
-    std::thread::Builder::new()
+    let main_thread = std::thread::Builder::new()
         .name("main-js".into())
         .spawn(move || {
             let result = run_main_process(spec, port);
@@ -82,9 +85,10 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
     let mut backend = Backend::default();
     let mut printed = false;
 
-    let code = loop {
+    let mut main_code = None;
+    loop {
         let Ok(msg) = inbox.recv() else {
-            break 1;
+            break;
         };
         match msg {
             Msg::Wake => {
@@ -99,50 +103,68 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
             }
             Msg::Output(wc, out) => core.on_renderer_output(wc, out, &mut backend),
             Msg::MainExited(result) => {
-                break match result {
-                    Ok(code) => code,
-                    Err(err) => {
-                        eprintln!("karui: {err:#}");
-                        1
-                    }
-                };
+                main_code = Some(exit_code(result));
+                break;
             }
         }
-        if !printed {
-            if let Some(wc) = backend.batches.drain(..).last() {
-                let imgs = core.tree(wc).map_or(0, |t| t.count_reachable(Tag::Img));
-                if imgs >= FIRST_SCREEN_IMGS {
-                    printed = true;
-                    println!(
-                        "first-screen imgs={imgs} errors={} channels={}",
-                        core.error_count(),
-                        core.ipc_channels().join(",")
-                    );
-                    if options.exit_after_first_screen {
-                        break 0;
-                    }
-                    if options.close_after_first_screen {
-                        if let Some(id) = core.window_of(wc) {
-                            let _ = handle.events.send(UiEvent::CloseRequested { id });
-                        }
-                    }
+        if !printed && let Some(wc) = backend.batches.last().copied() {
+            let imgs = core.tree(wc).map_or(0, |t| t.count_reachable(Tag::Img));
+            if imgs >= FIRST_SCREEN_IMGS {
+                printed = true;
+                println!(
+                    "first-screen imgs={imgs} errors={} channels={}",
+                    core.error_count(),
+                    core.ipc_channels().join(",")
+                );
+                // Both flags end the run the way a user would: close the window and let the
+                // app quit, so the main process is never cut off mid-write.
+                if (options.exit_after_first_screen || options.close_after_first_screen)
+                    && let Some(id) = core.window_of(wc)
+                {
+                    let _ = handle.events.send(UiEvent::CloseRequested { id });
                 }
             }
         }
         backend.batches.clear();
-        if let Some(code) = backend.quit {
-            // The app quit: let its main process finish, briefly.
-            drop(core);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            drop(handle.events);
-            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                match inbox.recv_timeout(left) {
-                    Ok(Msg::MainExited(_)) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            return Ok(code);
+        if backend.quit.is_some() {
+            break;
         }
-    };
-    Ok(code)
+    }
+    // The app quit (or its main process ended): let the main process finish, then every thread.
+    drop(core);
+    drop(handle.events);
+    let deadline = Instant::now() + SHUTDOWN;
+    while main_code.is_none() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match inbox.recv_timeout(left) {
+            Ok(Msg::MainExited(result)) => main_code = Some(exit_code(result)),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let renderers_joined = join_retired(SHUTDOWN);
+    match main_code {
+        Some(code) => {
+            let _ = main_thread.join();
+            println!("main-exited code={code}");
+            if !renderers_joined {
+                eprintln!("karui: a renderer thread did not finish within {SHUTDOWN:?}");
+                return Ok(1);
+            }
+            Ok(code)
+        }
+        None => {
+            eprintln!("karui: the main process did not exit within {SHUTDOWN:?} of quitting");
+            Ok(1)
+        }
+    }
+}
+
+fn exit_code(result: anyhow::Result<i32>) -> i32 {
+    result.unwrap_or_else(|err| {
+        eprintln!("karui: {err:#}");
+        1
+    })
 }

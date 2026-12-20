@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use karui_electron::{
@@ -61,20 +62,41 @@ impl Page {
 }
 
 impl Drop for Page {
-    /// Closes the renderer's inputs, which ends its runtime, and waits (briefly) for its thread:
-    /// a runtime still unwinding when the process exits crashes SpiderMonkey's static destructors.
+    /// Closes the renderer's inputs, which ends its runtime, and retires its thread. Nothing
+    /// waits here (the UI thread never blocks on JS); `join_retired` does, at shutdown.
     fn drop(&mut self) {
         let Some(RendererHandle { inputs, thread }) = self.renderer.take() else {
             return;
         };
         drop(inputs);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !thread.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        if thread.is_finished() {
+        RETIRED.lock().unwrap().push(thread);
+    }
+}
+
+/// Renderer threads whose pages are gone, until `join_retired` joins them.
+static RETIRED: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits (up to `timeout`) for every retired renderer thread to finish and joins it. A runtime
+/// still unwinding when the process exits crashes SpiderMonkey's static destructors, so a host
+/// calls this before it leaves. Returns false if some thread outlived the timeout.
+pub fn join_retired(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut retired = RETIRED.lock().unwrap();
+        let (done, running): (Vec<_>, Vec<_>) = retired.drain(..).partition(|t| t.is_finished());
+        *retired = running;
+        let left = retired.len();
+        drop(retired);
+        for thread in done {
             let _ = thread.join();
         }
+        if left == 0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -122,12 +144,12 @@ impl HostCore {
             .name("karui-ipc-tap".into())
             .spawn(move || {
                 while let Some(event) = tapped.blocking_recv() {
-                    if let UiEvent::Ipc { payload, .. } = &event {
-                        if let Some(channel) = ipc_channel(payload) {
-                            let mut seen = seen.lock().unwrap();
-                            if !seen.contains(&channel) {
-                                seen.push(channel);
-                            }
+                    if let UiEvent::Ipc { payload, .. } = &event
+                        && let Some(channel) = ipc_channel(payload)
+                    {
+                        let mut seen = seen.lock().unwrap();
+                        if !seen.contains(&channel) {
+                            seen.push(channel);
                         }
                     }
                     if out.send(event).is_err() {
@@ -584,10 +606,10 @@ pub fn ipc_channel(payload: &str) -> Option<String> {
         }
         for member in entry.get(1)?.as_array()? {
             let member = member.as_array()?;
-            if member.first()?.as_str() == Some("channel") {
-                if let Some(channel) = member.get(1)?.as_str() {
-                    return Some(channel.to_owned());
-                }
+            if member.first()?.as_str() == Some("channel")
+                && let Some(channel) = member.get(1)?.as_str()
+            {
+                return Some(channel.to_owned());
             }
         }
     }

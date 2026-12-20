@@ -46,6 +46,7 @@ fn main() {
 /// process's runtime often is.
 fn leave(code: i32) -> ! {
     use std::io::Write;
+    karui_host::commands::join_retired(std::time::Duration::from_secs(3));
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     #[cfg(unix)]

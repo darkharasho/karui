@@ -9,7 +9,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use karui_electron::{UiCommand, UiEvent};
-use karui_host::commands::{HostCore, WindowBackend};
+use karui_host::commands::{HostCore, WindowBackend, join_retired};
 use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -138,6 +138,11 @@ fn window_close_quits_app() {
     let run = run_karui(&stage, &profile, "--close-after-first-screen");
     let (shown, _) = first_screen(&run);
     assert_eq!(run.exit, Some(0));
+    assert!(
+        run.lines.iter().any(|(_, l)| l == "main-exited code=0"),
+        "no main-exited marker in {:?}",
+        run.lines
+    );
     let took = run.finished_at.duration_since(shown);
     assert!(took < Duration::from_secs(5), "took {took:?} to exit after the window closed");
     let _ = std::fs::remove_dir_all(&profile);
@@ -247,6 +252,8 @@ fn protocol_answer_reaches_asking_renderer() {
     let images = core.take_image_responses();
     assert_eq!(images.len(), 1);
     assert_eq!((images[0].request_id, images[0].body.as_slice()), (image_id, &b"IMAGE"[..]));
+    drop(core);
+    assert!(join_retired(Duration::from_secs(10)), "a renderer thread did not finish");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -254,3 +261,49 @@ fn url_is_page(requests: &[(u32, String)]) -> bool {
     requests.iter().any(|(_, u)| u == "karui-test://page")
 }
 
+
+#[test]
+fn closing_a_window_does_not_wait_for_its_renderer() {
+    let dir = std::env::temp_dir().join(format!("karui-stuck-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = dir.join("index.html");
+    // A renderer stuck in synchronous JS for 2.5 s.
+    std::fs::write(
+        &page,
+        "<html><body><script>const end = Date.now() + 2500; while (Date.now() < end) {}</script></body></html>",
+    )
+    .unwrap();
+    let (events_tx, _events) = unbounded_channel();
+    let mut core = HostCore::new(events_tx, std::sync::Arc::new(|_, _| {}));
+    let mut ui = NoWindows;
+    core.handle(
+        UiCommand::CreateWindow {
+            id: 1,
+            web_contents_id: 5,
+            options: json!({}),
+            preload: None,
+        },
+        &mut ui,
+    );
+    core.handle(
+        UiCommand::LoadUrl {
+            web_contents_id: 5,
+            url: format!("file://{}", page.display()),
+        },
+        &mut ui,
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    let start = Instant::now();
+    core.handle(
+        UiCommand::WindowOp {
+            id: 1,
+            op: karui_electron::WindowOp::Close,
+        },
+        &mut ui,
+    );
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(50), "closing took {took:?}");
+    drop(core);
+    assert!(join_retired(Duration::from_secs(20)), "the renderer thread never finished");
+    let _ = std::fs::remove_dir_all(&dir);
+}
