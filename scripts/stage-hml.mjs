@@ -7,7 +7,7 @@
 // so it builds a copy of HML's sources (target/stage/.src) with HML's node_modules linked, and
 // the KarUI build writes through KARUI_OUT. A guard fails the script if HML changed.
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, statSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readdirSync, statSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
@@ -28,8 +28,7 @@ if (!existsSync(join(hml, 'package.json'))) {
 function run(cmd, cmdArgs, opts = {}) {
   const r = spawnSync(cmd, cmdArgs, { stdio: 'inherit', ...opts })
   if (r.status !== 0) {
-    console.error(`stage-hml: ${cmd} ${cmdArgs.join(' ')} failed (${r.status ?? r.signal})`)
-    process.exit(1)
+    throw new Error(`${cmd} ${cmdArgs.join(' ')} failed (${r.status ?? r.signal})`)
   }
   return r
 }
@@ -44,10 +43,19 @@ if (inside(hml, stage)) {
   process.exit(2)
 }
 
-/** What a write to HML would change: tracked/untracked/ignored state and the root's mtime. */
+/**
+ * What a write to HML would change: git's view (tracked, untracked, ignored), plus the mtimes of
+ * the root and of node_modules and its cache dirs, which `git status --ignored` collapses.
+ */
 function hmlFingerprint() {
   const s = spawnSync('git', ['-C', hml, 'status', '--porcelain', '--ignored'], { encoding: 'utf8' })
-  return `${s.stdout}\n${statSync(hml).mtimeMs}`
+  if (s.status !== 0) {
+    console.error(`stage-hml: git status failed in ${hml}: ${s.stderr || s.error}`)
+    process.exit(1)
+  }
+  const mtimes = ['', 'node_modules', 'node_modules/.vite', 'node_modules/.vite-temp', 'node_modules/.cache']
+    .map((p) => (existsSync(join(hml, p)) ? statSync(join(hml, p)).mtimeMs : 'absent'))
+  return `${s.stdout}\n${mtimes.join(' ')}`
 }
 const before = hmlFingerprint()
 
@@ -68,36 +76,49 @@ function prepare(name) {
   return dir
 }
 
-const electron = prepare('electron')
 const src = join(stage, '.src')
-rmSync(src, { recursive: true, force: true })
-mkdirSync(src, { recursive: true })
-// worker/src is imported by src/shared (a relative ../../worker path).
-for (const name of ['src', 'worker/src', 'resources', 'electron.vite.config.ts', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json']) {
-  if (existsSync(join(hml, name))) mkdirSync(dirname(join(src, name)), { recursive: true })
-  if (existsSync(join(hml, name))) cpSync(join(hml, name), join(src, name), { recursive: true })
+let electron, karui
+try {
+  electron = prepare('electron')
+  rmSync(src, { recursive: true, force: true })
+  mkdirSync(src, { recursive: true })
+  // worker/src is imported by src/shared (a relative ../../worker path).
+  for (const name of ['src', 'worker/src', 'resources', 'electron.vite.config.ts', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json']) {
+    if (existsSync(join(hml, name))) mkdirSync(dirname(join(src, name)), { recursive: true })
+    if (existsSync(join(hml, name))) cpSync(join(hml, name), join(src, name), { recursive: true })
+  }
+  // A real node_modules of per-entry links, so Vite's cache (node_modules/.vite) and temp config
+  // files land in the copy and never reach HML through a directory link.
+  mkdirSync(join(src, 'node_modules'))
+  for (const entry of readdirSync(join(hml, 'node_modules'))) {
+    if (entry === '.vite' || entry === '.vite-temp' || entry === '.cache') continue
+    symlinkSync(join(hml, 'node_modules', entry), join(src, 'node_modules', entry), 'junction')
+  }
+  run(join(src, 'node_modules/.bin/electron-vite'), ['build', '--outDir', join(electron, 'out')], {
+    cwd: src,
+    shell: process.platform === 'win32'
+  })
+
+  karui = prepare('karui')
+  // Main and preload are the same build; only the renderer differs.
+  cpSync(join(electron, 'out'), join(karui, 'out'), { recursive: true })
+  rmSync(join(karui, 'out/renderer'), { recursive: true, force: true })
+  run(
+    process.execPath,
+    [join(repo, 'apps/hml/node_modules/vite/bin/vite.js'), 'build', '--config', join(repo, 'apps/hml/vite.config.ts')],
+    { cwd: repo, env: { ...process.env, HML_DIR: hml, KARUI_OUT: join(karui, 'out/renderer') } }
+  )
+} catch (e) {
+  console.error(`stage-hml: ${e.message}`)
+  process.exitCode = 1
+} finally {
+  rmSync(src, { recursive: true, force: true })
 }
-symlinkSync(join(hml, 'node_modules'), join(src, 'node_modules'), 'junction')
-run(join(src, 'node_modules/.bin/electron-vite'), ['build', '--outDir', join(electron, 'out')], {
-  cwd: src,
-  shell: process.platform === 'win32'
-})
-rmSync(src, { recursive: true, force: true })
-
-const karui = prepare('karui')
-// Main and preload are the same build; only the renderer differs.
-cpSync(join(electron, 'out'), join(karui, 'out'), { recursive: true })
-rmSync(join(karui, 'out/renderer'), { recursive: true, force: true })
-run(
-  process.execPath,
-  [join(repo, 'apps/hml/node_modules/vite/bin/vite.js'), 'build', '--config', join(repo, 'apps/hml/vite.config.ts')],
-  { cwd: repo, env: { ...process.env, HML_DIR: hml, KARUI_OUT: join(karui, 'out/renderer') } }
-)
-
 if (hmlFingerprint() !== before) {
-  console.error('stage-hml: HML changed during staging (git status --ignored or root mtime); it must stay read-only')
+  console.error('stage-hml: HML changed during staging (git status --ignored or node_modules mtimes); it must stay read-only')
   process.exit(1)
 }
+if (process.exitCode) process.exit()
 
 const builtAt = new Date().toISOString()
 for (const dir of [electron, karui]) {
