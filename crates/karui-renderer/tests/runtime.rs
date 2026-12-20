@@ -1,0 +1,244 @@
+//! The renderer runtime thread: a page's scripts run against the DOM shims, batches reach the sink
+//! and host events reach the page.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+use karui_electron::{renderer_user_script, RendererConfig, UiEvent};
+use karui_renderer::{
+    page_scripts_from_html, spawn, RendererBoot, RendererHandle, RendererInput, RendererOutput,
+};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Page {
+    handle: RendererHandle,
+    outputs: Receiver<RendererOutput>,
+    main_events: UnboundedReceiver<UiEvent>,
+}
+
+impl Page {
+    fn start(page_script: &str, preload: Option<&str>) -> Page {
+        let nonce = "n0nce".to_owned();
+        let user_script = renderer_user_script(&RendererConfig {
+            nonce: nonce.clone(),
+            web_contents_id: 7,
+            preload: preload.map(|src| (PathBuf::from("preload.js"), src.to_owned())),
+            platform: "linux",
+            frameless: false,
+        });
+        let boot = RendererBoot {
+            web_contents_id: 7,
+            nonce,
+            user_script,
+            page_scripts: vec![page_script.to_owned()],
+            title: None,
+            viewport: (1280.0, 720.0),
+            platform: "linux",
+        };
+        let (tx, outputs) = channel();
+        let (events, main_events) = unbounded_channel();
+        let tx = std::sync::Mutex::new(tx);
+        let handle = spawn(
+            boot,
+            events,
+            Box::new(move |out| {
+                let _ = tx.lock().unwrap().send(out);
+            }),
+        );
+        Page {
+            handle,
+            outputs,
+            main_events,
+        }
+    }
+
+    /// The next output that is not `Loaded` or a `Console` line.
+    fn next_output(&self) -> RendererOutput {
+        loop {
+            match self.outputs.recv_timeout(TIMEOUT).expect("no output in 10 s") {
+                RendererOutput::Loaded | RendererOutput::Console { .. } => {}
+                other => return other,
+            }
+        }
+    }
+
+    fn send(&self, input: RendererInput) {
+        self.handle.inputs.send(input).expect("renderer is gone");
+    }
+
+    fn finish(self) {
+        drop(self.handle.inputs);
+        self.handle.thread.join().expect("renderer thread panicked");
+    }
+}
+
+#[test]
+fn page_commit_reaches_sink() {
+    let page = Page::start(r#"__karui.commit('[["c",2,"div",{}]]')"#, None);
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch(r#"[["c",2,"div",{}]]"#.into())
+    );
+    page.finish();
+}
+
+#[test]
+fn event_reaches_dispatcher() {
+    let page = Page::start("__karui.setDispatcher((json) => __karui.commit(json))", None);
+    let event = r#"{"type":"click","target":2}"#;
+    page.send(RendererInput::Event(event.into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch(event.into()));
+    page.finish();
+}
+
+#[test]
+fn invoke_goes_to_main_as_ipc() {
+    let preload = "const { contextBridge, ipcRenderer } = require('electron');\n\
+        contextBridge.exposeInMainWorld('api', { invoke: (c, ...a) => ipcRenderer.invoke(c, ...a) });";
+    let mut page = Page::start("api.invoke('ping', 1);", Some(preload));
+    // The runtime greets the main process first; the invoke follows.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let payload = loop {
+        match page.main_events.try_recv() {
+            Ok(UiEvent::Ipc {
+                web_contents_id,
+                payload,
+            }) => {
+                assert_eq!(web_contents_id, 7);
+                if payload.contains("invoke") {
+                    break payload;
+                }
+            }
+            Ok(_) => {}
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(_) => panic!("no invoke on main_events in 10 s"),
+        }
+    };
+    assert!(payload.contains("ping"), "{payload}");
+    page.finish();
+}
+
+#[test]
+fn no_node_globals() {
+    let page = Page::start(
+        "__karui.commit([typeof process, typeof require, typeof Buffer].join(','))",
+        None,
+    );
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch("undefined,undefined,undefined".into())
+    );
+    page.finish();
+}
+
+#[test]
+fn throwing_handler_keeps_runtime_alive() {
+    let page = Page::start(
+        "let n = 0; __karui.setDispatcher(() => { if (n++ === 0) throw new Error('boom'); __karui.commit('alive'); });",
+        None,
+    );
+    page.send(RendererInput::Event(r#"{"type":"a","target":2}"#.into()));
+    page.send(RendererInput::Event(r#"{"type":"b","target":2}"#.into()));
+    match page.next_output() {
+        RendererOutput::Error(text) => assert!(text.contains("boom"), "{text}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(page.next_output(), RendererOutput::Batch("alive".into()));
+    page.finish();
+}
+
+#[test]
+fn resize_updates_window_size() {
+    let page = Page::start(
+        "let n = 0; window.addEventListener('resize', () => { n++; \
+         __karui.commit(JSON.stringify([innerWidth, innerHeight, n])); });",
+        None,
+    );
+    page.send(RendererInput::Event(
+        r#"{"type":"resize","width":800,"height":600}"#.into(),
+    ));
+    assert_eq!(page.next_output(), RendererOutput::Batch("[800,600,1]".into()));
+    page.finish();
+}
+
+#[test]
+fn undispatched_events_with_null_target_reach_document_then_window() {
+    let page = Page::start(
+        "document.addEventListener('keydown', () => __karui.commit('document'));\
+         window.addEventListener('keydown', () => __karui.commit('window'));",
+        None,
+    );
+    page.send(RendererInput::Event(r#"{"type":"keydown","target":null}"#.into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch("document".into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch("window".into()));
+    page.finish();
+}
+
+#[test]
+fn dom_shims_have_the_documented_shape() {
+    let page = Page::start(
+        "document.documentElement.style.setProperty('--a', 'b');\
+         localStorage.setItem('k', 1);\
+         __karui.commit(JSON.stringify([\
+           document.body.__karuiContainer, document.getElementById('root').__karuiContainer,\
+           document.getElementById('other'), document.documentElement.style.getPropertyValue('--a'),\
+           localStorage.getItem('k'), navigator.platform, getSelection(), typeof querySelector,\
+           typeof MutationObserver, document.visibilityState]))",
+        None,
+    );
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch(
+            r#"[1,0,null,"b","1","linux",null,"undefined","undefined","visible"]"#.into()
+        )
+    );
+    page.finish();
+}
+
+fn stage_html() -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stage/karui/out/renderer/index.html");
+    if path.exists() {
+        return Some(path);
+    }
+    if std::env::var("KARUI_REQUIRE_STAGE").as_deref() == Ok("1") {
+        panic!("no stage at {} (KARUI_REQUIRE_STAGE=1)", path.display());
+    }
+    println!("SKIPPED: no stage");
+    None
+}
+
+#[test]
+fn scripts_from_hml_index() {
+    let Some(index) = stage_html() else { return };
+    let dir = index.parent().unwrap();
+    let (scripts, title) =
+        page_scripts_from_html(&std::fs::read_to_string(&index).unwrap(), dir).unwrap();
+    assert_eq!(scripts.len(), 1);
+    let bundle = std::fs::read_dir(dir.join("assets"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "js"))
+        .unwrap();
+    assert_eq!(scripts[0], std::fs::read_to_string(bundle).unwrap());
+    assert_eq!(title.as_deref(), Some("HML"));
+}
+
+#[test]
+fn inline_script_is_kept() {
+    let dir = std::env::temp_dir().join(format!("karui-renderer-html-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("b.js"), "b()").unwrap();
+    let (scripts, title) = page_scripts_from_html(
+        "<html><head><title>T</title></head><script>a()</script><script src=\"b.js\"></script>",
+        &dir,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(scripts, ["a()", "b()"]);
+    assert_eq!(title.as_deref(), Some("T"));
+}

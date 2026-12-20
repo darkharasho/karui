@@ -148,6 +148,14 @@ jobs:
           KARUI_REQUIRE_NODE: "1"
         run: cargo test -p karui-electron --release
 
+      - name: Test karui-renderer (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-renderer -j 4
+
+      - name: Test karui-renderer (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-renderer
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4

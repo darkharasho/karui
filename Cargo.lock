@@ -3522,6 +3522,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "karui-renderer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "karui-electron",
+ "karui-js",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "karui-tree"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,92 @@
+'use strict';
+// Runs in a renderer's runtime before anything else: turns the runtime into a page. `window` is
+// the global object, `console` posts to the host, Node's `process` and `Buffer` are removed from
+// the global scope, then the renderer user script and the page's scripts run, and a loop hands the
+// messages the host sends to the page (`__rustronDeliver` for IPC, `__karuiDispatch` for events).
+
+const { ops } = internal;
+const util = require('internal/loader').requireBuiltin('util');
+const dom = require('dom');
+
+const boot = ops.rendererBoot();
+const nodeProcess = process;
+
+const levels = { log: 'info', info: 'info', debug: 'debug', warn: 'warning', error: 'error', trace: 'debug' };
+const pageConsole = {};
+for (const [name, level] of Object.entries(levels)) {
+  pageConsole[name] = (...args) => ops.rendererConsole(level, util.format(...args));
+}
+const define = (key, value) =>
+  Object.defineProperty(globalThis, key, { value, writable: true, enumerable: true, configurable: true });
+define('console', pageConsole);
+define('window', globalThis);
+define('self', globalThis);
+define('top', globalThis);
+dom.install({
+  viewport: boot.viewport,
+  platform: boot.platform,
+  title: boot.title === null ? '' : boot.title,
+  commit: (text) => ops.karuiCommit(text),
+  setTitle: (title) => ops.rendererTitle(title),
+});
+// The page stays on its own document: there is no navigation in the spike.
+define('location', {
+  protocol: 'data:',
+  get href() {
+    return 'data:text/html';
+  },
+});
+// A page never gets a window back.
+define('open', () => null);
+
+// A page has no Node.
+delete globalThis.process;
+delete globalThis.Buffer;
+delete globalThis.global;
+
+// fetch() of a scheme only the host knows (a protocol the app handles) goes through the host.
+const pendingProtocol = new Map();
+const realFetch = globalThis.fetch;
+define('fetch', async function fetch(input, init) {
+  const url = String(input && input.url !== undefined ? input.url : input);
+  const scheme = url.slice(0, Math.max(url.indexOf(':'), 0)).toLowerCase();
+  if (['', 'http', 'https', 'data', 'blob', 'file'].includes(scheme)) return realFetch(input, init);
+  const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+  const id = ops.rendererProtocol(url, method);
+  return new Promise((resolve) => pendingProtocol.set(id, resolve));
+});
+
+const uncaught = (err) => ops.rendererConsole('error', `Uncaught ${err && err.stack ? err.stack : String(err)}`);
+
+function run(source, name) {
+  try {
+    ops.compileFunction(source, name, []).call(globalThis);
+  } catch (err) {
+    uncaught(err);
+  }
+}
+
+run(boot.userScript, 'karui:renderer-runtime');
+for (const [index, script] of boot.pageScripts.entries()) run(script, `page-script-${index}`);
+ops.rendererLoaded();
+
+(async () => {
+  for (;;) {
+    const next = await ops.rendererNext();
+    if (next === null) return;
+    try {
+      if (next.kind === 'ipc') {
+        globalThis.__rustronDeliver(boot.nonce, next.text);
+      } else if (next.kind === 'event') {
+        globalThis.__karuiDispatch(next.text);
+      } else {
+        const resolve = pendingProtocol.get(next.localId);
+        pendingProtocol.delete(next.localId);
+        if (resolve) resolve(new Response(next.body, { status: next.status, headers: next.headers }));
+      }
+    } catch (err) {
+      uncaught(err);
+    }
+  }
+})();
+void nodeProcess;

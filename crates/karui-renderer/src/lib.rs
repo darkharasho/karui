@@ -1,0 +1,297 @@
+//! A KarUI window's renderer: React (`@karui/react-dom`) runs in a `karui_js::Runtime` on its own
+//! thread, with `window`, `document` and friends from `js/dom.js`. Batches of ops leave through
+//! `__karui.commit` as [`RendererOutput::Batch`]; host events and IPC enter as [`RendererInput`].
+//!
+//! Console lines that [`transport_text`] recognises are IPC and go straight to `main_events`; the
+//! rest, and everything else the page reports, go to the `sink`.
+
+#![allow(clippy::result_large_err)]
+
+mod html;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::thread::JoinHandle;
+
+use karui_electron::{transport_text, UiEvent};
+use karui_js::{
+    ErrorPolicy, Extension, LocalBoxFuture, MainEntry, OpError, OpRegistry, OpState, OpValue,
+    Runtime, RuntimeOptions,
+};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+pub use html::page_scripts_from_html;
+
+include!(concat!(env!("OUT_DIR"), "/js_sources.rs"));
+
+/// What a renderer starts with.
+pub struct RendererBoot {
+    pub web_contents_id: u32,
+    pub nonce: String,
+    /// The renderer runtime (`karui_electron::renderer_user_script`).
+    pub user_script: String,
+    /// Script sources, run in order after the user script.
+    pub page_scripts: Vec<String>,
+    pub title: Option<String>,
+    /// `(innerWidth, innerHeight)`.
+    pub viewport: (f32, f32),
+    /// `navigator.platform`.
+    pub platform: &'static str,
+}
+
+/// What the host hands a renderer.
+pub enum RendererInput {
+    /// IPC message text for the page's runtime.
+    Ipc(String),
+    /// The answer to a protocol request the page made; `local_id` is the page's own counter.
+    Protocol {
+        local_id: u32,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    /// A host event (JSON) for `__karuiDispatch`.
+    Event(String),
+}
+
+/// What a renderer reports to the host.
+#[derive(Debug, PartialEq)]
+pub enum RendererOutput {
+    /// A batch of ops from `__karui.commit`.
+    Batch(String),
+    Console {
+        level: String,
+        message: String,
+    },
+    /// The page's scripts have run.
+    Loaded,
+    Title(String),
+    /// The page fetched a URL the host must answer. The host picks the request id.
+    ProtocolRequest {
+        local_id: u32,
+        url: String,
+        method: String,
+    },
+    /// An `error` console line or an uncaught exception.
+    Error(String),
+}
+
+/// A running renderer. Dropping `inputs` ends it.
+pub struct RendererHandle {
+    pub inputs: UnboundedSender<RendererInput>,
+    pub thread: JoinHandle<()>,
+}
+
+struct Link {
+    boot: RendererBoot,
+    main_events: UnboundedSender<UiEvent>,
+    sink: Box<dyn Fn(RendererOutput) + Send>,
+    next_local_id: u32,
+}
+
+struct Incoming(UnboundedReceiver<RendererInput>);
+
+/// Starts the renderer's thread. `sink` runs on that thread.
+pub fn spawn(
+    boot: RendererBoot,
+    main_events: UnboundedSender<UiEvent>,
+    sink: Box<dyn Fn(RendererOutput) + Send>,
+) -> RendererHandle {
+    let (tx, rx) = unbounded_channel();
+    let thread = std::thread::Builder::new()
+        .name(format!("karui-renderer-{}", boot.web_contents_id))
+        .spawn(move || {
+            let options = RuntimeOptions {
+                argv: Vec::new(),
+                exec_path: std::env::current_exe().unwrap_or_default(),
+                cwd: std::env::current_dir().unwrap_or_default(),
+                errors: ErrorPolicy::Electron,
+            };
+            let result = Runtime::with_extensions(options, vec![extension()]).and_then(|mut rt| {
+                rt.put_state(Link {
+                    boot,
+                    main_events,
+                    sink,
+                    next_local_id: 1,
+                });
+                rt.put_state(Incoming(rx));
+                rt.run_main(MainEntry::Eval(String::new()))
+            });
+            if let Err(err) = result {
+                eprintln!("karui renderer: {err:#}");
+            }
+        })
+        .expect("spawning a renderer thread");
+    RendererHandle { inputs: tx, thread }
+}
+
+fn extension() -> Extension {
+    let mut ops = OpRegistry::new();
+    ops.sync("rendererBoot", boot);
+    ops.sync("rendererConsole", console);
+    ops.sync("rendererLoaded", loaded);
+    ops.sync("rendererTitle", title);
+    ops.sync("rendererProtocol", protocol);
+    ops.sync("karuiCommit", commit);
+    ops.async_op("rendererNext", next);
+    Extension {
+        ops,
+        sources: JS_SOURCES,
+        builtins: &[],
+        setup: Some("renderer_setup.js"),
+    }
+}
+
+fn link(state: &mut OpState) -> Result<&mut Link, OpError> {
+    state
+        .extra::<Link>()
+        .ok_or_else(|| OpError::with_code("ERR_KARUI_NO_HOST", "no host is attached"))
+}
+
+fn text(value: &str) -> OpValue {
+    OpValue::String(value.to_owned())
+}
+
+fn string_arg(args: &[OpValue], i: usize) -> String {
+    match args.get(i) {
+        Some(OpValue::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn boot(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let link = link(state)?;
+    let b = &link.boot;
+    Ok(OpValue::Object(vec![
+        ("nonce".into(), text(&b.nonce)),
+        (
+            "webContentsId".into(),
+            OpValue::Number(f64::from(b.web_contents_id)),
+        ),
+        ("userScript".into(), text(&b.user_script)),
+        (
+            "pageScripts".into(),
+            OpValue::Array(b.page_scripts.iter().map(|s| text(s)).collect()),
+        ),
+        (
+            "title".into(),
+            b.title.as_deref().map_or(OpValue::Null, text),
+        ),
+        (
+            "viewport".into(),
+            OpValue::Array(vec![
+                OpValue::Number(f64::from(b.viewport.0)),
+                OpValue::Number(f64::from(b.viewport.1)),
+            ]),
+        ),
+        ("platform".into(), text(b.platform)),
+    ]))
+}
+
+/// `rendererConsole(level, message)`: IPC lines go to the main process, the rest to the sink.
+fn console(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let (level, message) = (string_arg(&args, 0), string_arg(&args, 1));
+    let link = link(state)?;
+    if let Some(payload) = transport_text(&message, &link.boot.nonce) {
+        let _ = link.main_events.send(UiEvent::Ipc {
+            web_contents_id: link.boot.web_contents_id,
+            payload: payload.to_owned(),
+        });
+        return Ok(OpValue::Undefined);
+    }
+    (link.sink)(RendererOutput::Console {
+        level: level.clone(),
+        message: message.clone(),
+    });
+    if level == "error" {
+        (link.sink)(RendererOutput::Error(message));
+    }
+    Ok(OpValue::Undefined)
+}
+
+/// `rendererLoaded()`: the page's scripts have run.
+fn loaded(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let link = link(state)?;
+    if let Some(title) = &link.boot.title {
+        (link.sink)(RendererOutput::Title(title.clone()));
+    }
+    (link.sink)(RendererOutput::Loaded);
+    Ok(OpValue::Undefined)
+}
+
+/// `rendererTitle(title)`: the page set `document.title`.
+fn title(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let title = string_arg(&args, 0);
+    (link(state)?.sink)(RendererOutput::Title(title));
+    Ok(OpValue::Undefined)
+}
+
+/// `karuiCommit(text)`: a batch of ops from `__karui.commit`.
+fn commit(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let batch = string_arg(&args, 0);
+    (link(state)?.sink)(RendererOutput::Batch(batch));
+    Ok(OpValue::Undefined)
+}
+
+/// `rendererProtocol(url, method)`: the page fetched a URL the host must answer; returns the
+/// page's own id for the request.
+fn protocol(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let (url, method) = (string_arg(&args, 0), string_arg(&args, 1));
+    let link = link(state)?;
+    let local_id = link.next_local_id;
+    link.next_local_id += 1;
+    (link.sink)(RendererOutput::ProtocolRequest {
+        local_id,
+        url,
+        method,
+    });
+    Ok(OpValue::Number(f64::from(local_id)))
+}
+
+/// `rendererNext()`: the next input for the page, or `null` when the window is gone.
+fn next(
+    state: Rc<RefCell<OpState>>,
+    _: Vec<OpValue>,
+) -> LocalBoxFuture<'static, Result<OpValue, OpError>> {
+    Box::pin(async move {
+        let incoming = state.borrow_mut().take_extra::<Incoming>();
+        let Some(Incoming(mut rx)) = incoming else {
+            return Ok(OpValue::Null);
+        };
+        let next = rx.recv().await;
+        state.borrow_mut().put_extra(Incoming(rx));
+        let message = |kind: &str, text: String| {
+            OpValue::Object(vec![
+                ("kind".into(), OpValue::String(kind.into())),
+                ("text".into(), OpValue::String(text)),
+            ])
+        };
+        Ok(match next {
+            Some(RendererInput::Ipc(text)) => message("ipc", text),
+            Some(RendererInput::Event(text)) => message("event", text),
+            Some(RendererInput::Protocol {
+                local_id,
+                status,
+                headers,
+                body,
+            }) => OpValue::Object(vec![
+                ("kind".into(), OpValue::String("protocol".into())),
+                ("localId".into(), OpValue::Number(f64::from(local_id))),
+                ("status".into(), OpValue::Number(f64::from(status))),
+                (
+                    "headers".into(),
+                    OpValue::Array(
+                        headers
+                            .into_iter()
+                            .map(|(k, v)| {
+                                OpValue::Array(vec![OpValue::String(k), OpValue::String(v)])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("body".into(), OpValue::Bytes(body)),
+            ]),
+            None => OpValue::Null,
+        })
+    })
+}
