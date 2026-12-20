@@ -7,7 +7,7 @@
 const define = (target, key, value) =>
   Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 
-function listeners() {
+function listeners(report) {
   const byType = new Map();
   return {
     add(type, fn) {
@@ -24,8 +24,13 @@ function listeners() {
       const set = byType.get(event && event.type);
       if (set) {
         for (const fn of [...set]) {
-          if (typeof fn === 'function') fn.call(undefined, event);
-          else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event);
+          try {
+            if (typeof fn === 'function') fn.call(undefined, event);
+            else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event);
+          } catch (err) {
+            // One listener's error must not stop the others.
+            report(err);
+          }
         }
       }
       return true;
@@ -33,17 +38,17 @@ function listeners() {
   };
 }
 
-function eventTarget(target) {
-  const store = listeners();
+function eventTarget(target, report) {
+  const store = listeners(report);
   define(target, 'addEventListener', (type, fn) => store.add(String(type), fn));
   define(target, 'removeEventListener', (type, fn) => store.remove(String(type), fn));
   define(target, 'dispatchEvent', (event) => store.dispatch(event));
   return target;
 }
 
-function install({ viewport, platform, title, commit, setTitle }) {
+function install({ viewport, platform, title, commit, setTitle, report }) {
   const win = globalThis;
-  eventTarget(win);
+  eventTarget(win, report);
   define(win, 'innerWidth', viewport[0]);
   define(win, 'innerHeight', viewport[1]);
 
@@ -51,24 +56,27 @@ function install({ viewport, platform, title, commit, setTitle }) {
   const body = { __karuiContainer: 1 };
   const root = { __karuiContainer: 0 };
   let documentTitle = title;
-  const doc = eventTarget({
-    body,
-    documentElement: {
-      style: {
-        setProperty: (name, value) => void properties.set(String(name), String(value)),
-        removeProperty(name) {
-          const old = properties.get(String(name)) ?? '';
-          properties.delete(String(name));
-          return old;
+  const doc = eventTarget(
+    {
+      body,
+      documentElement: {
+        style: {
+          setProperty: (name, value) => void properties.set(String(name), String(value)),
+          removeProperty(name) {
+            const old = properties.get(String(name)) ?? '';
+            properties.delete(String(name));
+            return old;
+          },
+          getPropertyValue: (name) => properties.get(String(name)) ?? '',
         },
-        getPropertyValue: (name) => properties.get(String(name)) ?? '',
+        dataset: {},
       },
-      dataset: {},
-    },
-    getElementById: (id) => (id === 'root' ? root : null),
+      getElementById: (id) => (id === 'root' ? root : null),
     activeElement: null,
     visibilityState: 'visible',
-  });
+    },
+    report,
+  );
   Object.defineProperty(doc, 'title', {
     get: () => documentTitle,
     set(value) {

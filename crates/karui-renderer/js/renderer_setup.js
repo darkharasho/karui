@@ -28,6 +28,7 @@ dom.install({
   title: boot.title === null ? '' : boot.title,
   commit: (text) => ops.karuiCommit(text),
   setTitle: (title) => ops.rendererTitle(title),
+  report: (err) => ops.rendererConsole('error', `Uncaught ${err && err.stack ? err.stack : String(err)}`),
 });
 // The page stays on its own document: there is no navigation in the spike.
 define('location', {
@@ -57,6 +58,9 @@ define('fetch', async function fetch(input, init) {
 });
 
 const uncaught = (err) => ops.rendererConsole('error', `Uncaught ${err && err.stack ? err.stack : String(err)}`);
+// A throw out of a timer or animation frame callback is reported like any other uncaught error and
+// the runtime carries on.
+nodeProcess.on('uncaughtException', uncaught);
 
 function run(source, name) {
   try {
@@ -73,7 +77,8 @@ ops.rendererLoaded();
 (async () => {
   for (;;) {
     const next = await ops.rendererNext();
-    if (next === null) return;
+    // The window is gone: end this runtime even with timers still pending.
+    if (next === null) nodeProcess.exit(0);
     try {
       if (next.kind === 'ipc') {
         globalThis.__rustronDeliver(boot.nonce, next.text);
@@ -89,4 +94,3 @@ ops.rendererLoaded();
     }
   }
 })();
-void nodeProcess;

@@ -85,7 +85,7 @@ pub struct RendererHandle {
 struct Link {
     boot: RendererBoot,
     main_events: UnboundedSender<UiEvent>,
-    sink: Box<dyn Fn(RendererOutput) + Send>,
+    sink: Rc<dyn Fn(RendererOutput)>,
     next_local_id: u32,
 }
 
@@ -107,18 +107,22 @@ pub fn spawn(
                 cwd: std::env::current_dir().unwrap_or_default(),
                 errors: ErrorPolicy::Electron,
             };
+            // The sink is shared with `Link` (inside the runtime) so that a failure to start or
+            // run the runtime can still reach the host.
+            let sink: Rc<dyn Fn(RendererOutput)> = Rc::from(sink as Box<dyn Fn(RendererOutput)>);
+            let link_sink = Rc::clone(&sink);
             let result = Runtime::with_extensions(options, vec![extension()]).and_then(|mut rt| {
                 rt.put_state(Link {
                     boot,
                     main_events,
-                    sink,
+                    sink: link_sink,
                     next_local_id: 1,
                 });
                 rt.put_state(Incoming(rx));
                 rt.run_main(MainEntry::Eval(String::new()))
             });
             if let Err(err) = result {
-                eprintln!("karui renderer: {err:#}");
+                sink(RendererOutput::Error(format!("{err:#}")));
             }
         })
         .expect("spawning a renderer thread");

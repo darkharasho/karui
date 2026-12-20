@@ -242,3 +242,88 @@ fn inline_script_is_kept() {
     assert_eq!(scripts, ["a()", "b()"]);
     assert_eq!(title.as_deref(), Some("T"));
 }
+
+fn expect_error_then_batch(page: &Page, needle: &str, batch: &str) {
+    match page.next_output() {
+        RendererOutput::Error(text) => assert!(text.contains(needle), "{text}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(page.next_output(), RendererOutput::Batch(batch.into()));
+}
+
+#[test]
+fn absent_dom_api_in_dispatcher_is_an_error_and_runtime_survives() {
+    let page = Page::start(
+        "let n = 0; __karui.setDispatcher(() => { if (n++ === 0) document.querySelector('x'); \
+         __karui.commit('alive'); });",
+        None,
+    );
+    page.send(RendererInput::Event(r#"{"type":"a","target":2}"#.into()));
+    page.send(RendererInput::Event(r#"{"type":"b","target":2}"#.into()));
+    expect_error_then_batch(&page, "querySelector", "alive");
+    page.finish();
+}
+
+#[test]
+fn throwing_timer_callback_is_an_error_and_runtime_survives() {
+    let page = Page::start(
+        "setTimeout(() => { throw new Error('timer boom'); }, 1);\
+         setTimeout(() => __karui.commit('alive'), 100);",
+        None,
+    );
+    expect_error_then_batch(&page, "timer boom", "alive");
+    page.finish();
+}
+
+#[test]
+fn throwing_animation_frame_is_an_error_and_runtime_survives() {
+    let page = Page::start(
+        "requestAnimationFrame(() => { throw new Error('raf boom'); });\
+         setTimeout(() => __karui.commit('alive'), 100);",
+        None,
+    );
+    expect_error_then_batch(&page, "raf boom", "alive");
+    page.finish();
+}
+
+#[test]
+fn one_throwing_listener_does_not_stop_the_others() {
+    let page = Page::start(
+        "window.addEventListener('x', () => { throw new Error('first'); });\
+         window.addEventListener('x', () => __karui.commit('second'));\
+         __karui.setDispatcher(() => window.dispatchEvent({ type: 'x' }));",
+        None,
+    );
+    page.send(RendererInput::Event(r#"{"type":"go","target":2}"#.into()));
+    expect_error_then_batch(&page, "first", "second");
+    page.finish();
+}
+
+#[test]
+fn setup_failure_reaches_the_sink() {
+    // The error's `stack` getter throws, so the setup script's own error handling fails.
+    let page = Page::start("throw { get stack() { throw new Error('inner'); } };", None);
+    match page.next_output() {
+        RendererOutput::Error(text) => assert!(text.contains("inner"), "{text}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    page.finish();
+}
+
+#[test]
+fn live_timers_do_not_keep_the_thread_after_inputs_close() {
+    let page = Page::start(
+        "setInterval(() => {}, 50); requestAnimationFrame(function f() { requestAnimationFrame(f); });\
+         __karui.commit('up');",
+        None,
+    );
+    assert_eq!(page.next_output(), RendererOutput::Batch("up".into()));
+    let Page { handle, .. } = page;
+    drop(handle.inputs);
+    let (done, joined) = channel();
+    std::thread::spawn(move || {
+        let _ = handle.thread.join();
+        let _ = done.send(());
+    });
+    joined.recv_timeout(TIMEOUT).expect("renderer thread still running 10 s after inputs closed");
+}
