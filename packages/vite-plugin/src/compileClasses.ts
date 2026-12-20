@@ -440,7 +440,7 @@ function declare(
       if (prop === 'flex') {
         // Decl has no flex-basis: `flex: 1` means a 0% basis, which is lost; say so.
         const t = splitTop(resolveVars(raw, theme).trim().toLowerCase(), ' ')
-        const basis = t[0] === 'none' || t[0] === 'auto' ? undefined : t.length === 1 ? '0%' : t[2]
+        const basis = t[0] === 'none' || t[0] === 'auto' ? undefined : t.length <= 2 && /^[\d.]+$/.test(t[t.length - 1]) ? '0%' : t[2]
         if (basis !== undefined && basis !== 'auto') {
           dropped.push(`flex-basis: ${basis} (from flex: ${raw})`)
         }
@@ -506,6 +506,12 @@ function compileRoot(
         dropped.push({ candidate: b.prelude.replace(/\s+/g, ' '), declaration: '(at-rule block)' })
       } else if (splitTop(b.prelude, ',').some((s) => s === 'body' || s === '#root')) {
         rules.push(b)
+        // The other selectors of the list (`html` in `html, body, #root`) are not compiled.
+        for (const sel of splitTop(b.prelude, ',').filter((x) => x !== 'body' && x !== '#root')) {
+          for (const item of b.children) {
+            if (!item.children) dropped.push({ candidate: sel, declaration: item.prelude })
+          }
+        }
       } else {
         // A rule outside body/#root is not in the subset: list each declaration under its selector.
         const selector = b.prelude.replace(/\s+/g, ' ')

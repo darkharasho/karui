@@ -162,6 +162,14 @@ describe('compileClasses (HML main.css)', () => {
     expect(d.some((x) => x.candidate.startsWith('@media') || x.candidate.startsWith('@keyframes'))).toBe(true)
     expect(d).toContainEqual({ candidate: 'flex-1', declaration: 'flex-basis: 0% (from flex: 1)' })
   })
+  hmlIt('the html selector of a shared body/#root rule is reported', () => {
+    expect(out.dropped).toContainEqual({ candidate: 'html', declaration: 'height: 100%' })
+  })
+  hmlIt('two-token flex implies a lost 0% basis', async () => {
+    const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['[flex:1_1]'])
+    expect(r.table.classes['[flex:1_1]'].decl).toEqual({ flexGrow: 1, flexShrink: 1 })
+    expect(r.dropped).toContainEqual({ candidate: '[flex:1_1]', declaration: 'flex-basis: 0% (from flex: 1 1)' })
+  })
   hmlIt('unsupported variants are dropped, not tabled', async () => {
     const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['md:flex', 'flex'])
     expect(r.table.classes['md:flex']).toBeUndefined()
