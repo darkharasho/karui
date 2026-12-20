@@ -3,11 +3,12 @@
 //   karui/     the same, but out/renderer/ is the KarUI build (apps/hml)
 // Usage: node scripts/stage-hml.mjs --hml <dir>
 //
-// HML is only ever read. Its `electron-vite build` runs with cwd in the checkout but `--outDir`
-// sends every output file into the stage, and the KarUI build writes through KARUI_OUT.
+// HML is only ever read. electron-vite writes a temp copy of its config next to the config file,
+// so it builds a copy of HML's sources (target/stage/.src) with HML's node_modules linked, and
+// the KarUI build writes through KARUI_OUT. A guard fails the script if HML changed.
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { cpSync, existsSync, statSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 
@@ -33,13 +34,29 @@ function run(cmd, cmdArgs, opts = {}) {
   return r
 }
 
+const stage = join(repo, 'target/stage')
+const inside = (parent, child) => {
+  const rel = relative(parent, child)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+if (inside(hml, stage)) {
+  console.error(`stage-hml: the stage dir (${stage}) is inside HML (${hml}); HML is read-only`)
+  process.exit(2)
+}
+
+/** What a write to HML would change: tracked/untracked/ignored state and the root's mtime. */
+function hmlFingerprint() {
+  const s = spawnSync('git', ['-C', hml, 'status', '--porcelain', '--ignored'], { encoding: 'utf8' })
+  return `${s.stdout}\n${statSync(hml).mtimeMs}`
+}
+const before = hmlFingerprint()
+
 const commit = spawnSync('git', ['-C', hml, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
 if (commit.status !== 0) {
   console.error('stage-hml: cannot read the HML commit')
   process.exit(1)
 }
 const hmlCommit = commit.stdout.trim()
-const stage = join(repo, 'target/stage')
 
 function prepare(name) {
   const dir = join(stage, name)
@@ -52,10 +69,20 @@ function prepare(name) {
 }
 
 const electron = prepare('electron')
-run(join(hml, 'node_modules/.bin/electron-vite'), ['build', '--outDir', join(electron, 'out')], {
-  cwd: hml,
+const src = join(stage, '.src')
+rmSync(src, { recursive: true, force: true })
+mkdirSync(src, { recursive: true })
+// worker/src is imported by src/shared (a relative ../../worker path).
+for (const name of ['src', 'worker/src', 'resources', 'electron.vite.config.ts', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json']) {
+  if (existsSync(join(hml, name))) mkdirSync(dirname(join(src, name)), { recursive: true })
+  if (existsSync(join(hml, name))) cpSync(join(hml, name), join(src, name), { recursive: true })
+}
+symlinkSync(join(hml, 'node_modules'), join(src, 'node_modules'), 'junction')
+run(join(src, 'node_modules/.bin/electron-vite'), ['build', '--outDir', join(electron, 'out')], {
+  cwd: src,
   shell: process.platform === 'win32'
 })
+rmSync(src, { recursive: true, force: true })
 
 const karui = prepare('karui')
 // Main and preload are the same build; only the renderer differs.
@@ -66,6 +93,11 @@ run(
   [join(repo, 'apps/hml/node_modules/vite/bin/vite.js'), 'build', '--config', join(repo, 'apps/hml/vite.config.ts')],
   { cwd: repo, env: { ...process.env, HML_DIR: hml, KARUI_OUT: join(karui, 'out/renderer') } }
 )
+
+if (hmlFingerprint() !== before) {
+  console.error('stage-hml: HML changed during staging (git status --ignored or root mtime); it must stay read-only')
+  process.exit(1)
+}
 
 const builtAt = new Date().toISOString()
 for (const dir of [electron, karui]) {

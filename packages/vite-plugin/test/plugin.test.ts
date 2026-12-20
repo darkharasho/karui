@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
-import { build } from 'vite'
+import { spawnSync } from 'node:child_process'
+import { build, loadConfigFromFile } from 'vite'
 import { hmlGridClasses } from './hmlGridClasses.ts'
 
 const HML_DIR = process.env.HML_DIR
@@ -38,5 +39,28 @@ describe('karui vite plugin', () => {
     }
     expect(Object.keys(styles.root).length).toBeGreaterThan(0)
     expect(readdirSync(out)).toContain('karui-styles.report.txt')
+  })
+})
+
+describe('read-only HML guards', () => {
+  it('refuses_out_dir_inside_hml', async () => {
+    const hml = mkdtempSync(join(tmpdir(), 'karui-fakehml-'))
+    process.env.HML_DIR = hml
+    process.env.KARUI_OUT = join(hml, 'out/renderer')
+    try {
+      await expect(loadConfigFromFile({ command: 'build', mode: 'production' }, config)).rejects.toThrow(/inside HML_DIR/)
+    } finally {
+      rmSync(hml, { recursive: true, force: true })
+      delete process.env.HML_DIR
+      delete process.env.KARUI_OUT
+    }
+  })
+
+  it('stage_script_refuses_hml_containing_the_stage', () => {
+    // The repo root has a package.json, so as --hml it contains target/stage.
+    const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const r = spawnSync(process.execPath, [join(repo, 'scripts/stage-hml.mjs'), '--hml', repo], { encoding: 'utf8' })
+    expect(r.status).toBe(2)
+    expect(r.stderr).toMatch(/inside HML/)
   })
 })
