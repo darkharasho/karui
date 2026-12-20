@@ -200,6 +200,23 @@ fn dom_shims_have_the_documented_shape() {
     page.finish();
 }
 
+#[test]
+fn shims_for_hml_renderer_startup() {
+    // DOMPurify needs a document node and `Element`; the runtime's app-region handler needs
+    // `getComputedStyle`.
+    let page = Page::start(
+        "__karui.commit(JSON.stringify([document.nodeType, typeof Element,\
+         getComputedStyle(document.body).getPropertyValue('--x'),\
+         document.createElement('form').tagName]))",
+        None,
+    );
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch(r#"[9,"function","","FORM"]"#.into())
+    );
+    page.finish();
+}
+
 fn stage_html() -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stage/karui/out/renderer/index.html");
     if path.exists() {

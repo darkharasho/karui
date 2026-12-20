@@ -1,0 +1,571 @@
+//! `HostCore`: what the host does with the main process's `UiCommand`s and with what the
+//! renderers report. GPUI mode and headless mode share it; each supplies a [`WindowBackend`].
+//!
+//! Everything here runs on the host's UI thread. Renderers run on their own threads; their
+//! output comes back through the `deliver` function given to [`HostCore::new`], which the host
+//! must route to [`HostCore::on_renderer_output`] on the UI thread.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use karui_electron::{
+    renderer_user_script, Bounds, RendererConfig, UiCommand, UiEvent, WindowOp,
+};
+use karui_renderer::{
+    page_scripts_from_html, spawn, RendererBoot, RendererHandle, RendererInput, RendererOutput,
+};
+use karui_tree::{decode_batch, Tree};
+use serde_json::Value;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+/// What a host window system does for [`HostCore`].
+pub trait WindowBackend {
+    /// A window was created (`options` are the `BrowserWindow` options).
+    fn create(&mut self, id: u32, wc: u32, options: &Value);
+    fn op(&mut self, id: u32, op: WindowOp);
+    /// The tree of web contents `wc` changed.
+    fn batch_applied(&mut self, wc: u32);
+    fn quit(&mut self, code: i32);
+}
+
+/// Who asked for a protocol request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asker {
+    Renderer { wc: u32, local_id: u32 },
+    Image,
+}
+
+/// A protocol answer for an image request (`next_protocol_request`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImageResponse {
+    pub request_id: u32,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+struct Page {
+    renderer: RendererHandle,
+    tree: Tree,
+}
+
+struct Contents {
+    window_id: u32,
+    preload: Option<String>,
+    page: Option<Page>,
+    /// `IpcSend` payloads that arrived before the renderer existed, oldest first.
+    queue: Vec<String>,
+}
+
+struct Window {
+    web_contents_id: u32,
+    bounds: Bounds,
+    visible: bool,
+    focused: bool,
+    maximized: bool,
+    minimized: bool,
+    full_screen: bool,
+}
+
+type Deliver = Arc<dyn Fn(u32, RendererOutput) + Send + Sync>;
+
+pub struct HostCore {
+    events: UnboundedSender<UiEvent>,
+    deliver: Deliver,
+    /// Renderers' own events (IPC) pass through a tap that records channel names.
+    ipc_tap: UnboundedSender<UiEvent>,
+    channels: Arc<Mutex<Vec<String>>>,
+    windows: HashMap<u32, Window>,
+    contents: HashMap<u32, Contents>,
+    next_request: u32,
+    requests: HashMap<u32, Asker>,
+    image_responses: Vec<ImageResponse>,
+    errors: usize,
+}
+
+impl HostCore {
+    /// `events` goes to the main process. `deliver(wc, output)` is called from renderer threads.
+    pub fn new(events: UnboundedSender<UiEvent>, deliver: Deliver) -> HostCore {
+        let (ipc_tap, mut tapped) = unbounded_channel::<UiEvent>();
+        let channels = Arc::new(Mutex::new(Vec::new()));
+        let (out, seen) = (events.clone(), Arc::clone(&channels));
+        std::thread::Builder::new()
+            .name("karui-ipc-tap".into())
+            .spawn(move || {
+                while let Some(event) = tapped.blocking_recv() {
+                    if let UiEvent::Ipc { payload, .. } = &event {
+                        if let Some(channel) = ipc_channel(payload) {
+                            let mut seen = seen.lock().unwrap();
+                            if !seen.contains(&channel) {
+                                seen.push(channel);
+                            }
+                        }
+                    }
+                    if out.send(event).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawning the IPC tap thread");
+        HostCore {
+            events,
+            deliver,
+            ipc_tap,
+            channels,
+            windows: HashMap::new(),
+            contents: HashMap::new(),
+            next_request: 1,
+            requests: HashMap::new(),
+            image_responses: Vec::new(),
+            errors: 0,
+        }
+    }
+
+    pub fn tree(&self, wc: u32) -> Option<&Tree> {
+        self.contents.get(&wc)?.page.as_ref().map(|p| &p.tree)
+    }
+
+    /// Sends a host event (JSON) to the page of `wc`.
+    pub fn send_event(&self, wc: u32, json: String) {
+        if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
+            let _ = page.renderer.inputs.send(RendererInput::Event(json));
+        }
+    }
+
+    /// The window that shows web contents `wc`.
+    pub fn window_of(&self, wc: u32) -> Option<u32> {
+        self.contents.get(&wc).map(|c| c.window_id)
+    }
+
+    /// Renderer errors and rejected batches so far.
+    pub fn error_count(&self) -> usize {
+        self.errors
+    }
+
+    /// The IPC channels the pages used, first use first.
+    pub fn ipc_channels(&self) -> Vec<String> {
+        self.channels.lock().unwrap().clone()
+    }
+
+    /// A protocol request of the host's own (an image): the id its `ProtocolResponse` carries.
+    /// The request goes to the main process.
+    pub fn next_protocol_request(&mut self, url: String) -> u32 {
+        let request_id = self.new_request(Asker::Image);
+        let _ = self.events.send(UiEvent::ProtocolRequest {
+            request_id,
+            url,
+            method: "GET".into(),
+            headers: Vec::new(),
+        });
+        request_id
+    }
+
+    /// Answers to `next_protocol_request`s that have arrived, oldest first.
+    pub fn take_image_responses(&mut self) -> Vec<ImageResponse> {
+        std::mem::take(&mut self.image_responses)
+    }
+
+    fn new_request(&mut self, asker: Asker) -> u32 {
+        let id = self.next_request;
+        self.next_request += 1;
+        self.requests.insert(id, asker);
+        id
+    }
+
+    /// Runs a command from the main process; returns the events to send back at once.
+    pub fn handle(&mut self, cmd: UiCommand, ui: &mut dyn WindowBackend) -> Vec<UiEvent> {
+        match cmd {
+            UiCommand::Start {} => vec![UiEvent::Ready {}],
+            UiCommand::CreateWindow {
+                id,
+                web_contents_id,
+                options,
+                preload,
+            } => {
+                self.contents.insert(
+                    web_contents_id,
+                    Contents {
+                        window_id: id,
+                        preload,
+                        page: None,
+                        queue: Vec::new(),
+                    },
+                );
+                let number = |key: &str, default: i64| {
+                    options.get(key).and_then(Value::as_i64).unwrap_or(default) as i32
+                };
+                let window = Window {
+                    web_contents_id,
+                    bounds: Bounds {
+                        x: number("x", 0),
+                        y: number("y", 0),
+                        width: number("width", 800),
+                        height: number("height", 600),
+                    },
+                    visible: options.get("show").and_then(Value::as_bool) != Some(false),
+                    focused: false,
+                    maximized: false,
+                    minimized: false,
+                    full_screen: false,
+                };
+                let state = state_of(id, &window);
+                self.windows.insert(id, window);
+                ui.create(id, web_contents_id, &options);
+                vec![state]
+            }
+            UiCommand::LoadUrl {
+                web_contents_id,
+                url,
+            } => self.load_url(web_contents_id, &url),
+            UiCommand::IpcSend {
+                web_contents_id,
+                payload,
+            } => {
+                if let Some(c) = self.contents.get_mut(&web_contents_id) {
+                    match &c.page {
+                        Some(page) => {
+                            let _ = page.renderer.inputs.send(RendererInput::Ipc(payload));
+                        }
+                        None => c.queue.push(payload),
+                    }
+                }
+                Vec::new()
+            }
+            UiCommand::WindowOp {
+                id,
+                op: op @ (WindowOp::Destroy | WindowOp::Close),
+            } => {
+                if let Some(window) = self.windows.remove(&id) {
+                    // Dropping the page drops the renderer's inputs, which ends its thread.
+                    self.contents.remove(&window.web_contents_id);
+                }
+                ui.op(id, op);
+                vec![UiEvent::Closed { id }]
+            }
+            UiCommand::WindowOp { id, op } => {
+                let Some(window) = self.windows.get_mut(&id) else {
+                    return Vec::new();
+                };
+                match op {
+                    WindowOp::Show => {
+                        window.visible = true;
+                        window.focused = true;
+                    }
+                    WindowOp::Hide => {
+                        window.visible = false;
+                        window.focused = false;
+                    }
+                    WindowOp::Focus => window.focused = true,
+                    WindowOp::Blur => window.focused = false,
+                    WindowOp::Minimize => window.minimized = true,
+                    WindowOp::Maximize => window.maximized = true,
+                    WindowOp::Unmaximize => window.maximized = false,
+                    WindowOp::Restore => {
+                        if window.minimized {
+                            window.minimized = false;
+                        } else {
+                            window.maximized = false;
+                        }
+                    }
+                    WindowOp::Close | WindowOp::Destroy => {}
+                }
+                let state = state_of(id, window);
+                ui.op(id, op);
+                vec![state]
+            }
+            UiCommand::SetFullScreen { id, on } => match self.windows.get_mut(&id) {
+                Some(window) => {
+                    window.full_screen = on;
+                    vec![state_of(id, window)]
+                }
+                None => Vec::new(),
+            },
+            UiCommand::SetBounds { id, bounds } => match self.windows.get_mut(&id) {
+                Some(window) => {
+                    window.bounds = bounds;
+                    vec![state_of(id, window)]
+                }
+                None => Vec::new(),
+            },
+            UiCommand::ProtocolResponse {
+                request_id,
+                status,
+                headers,
+                body,
+            } => {
+                match self.requests.remove(&request_id) {
+                    Some(Asker::Renderer { wc, local_id }) => {
+                        if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
+                            let _ = page.renderer.inputs.send(RendererInput::Protocol {
+                                local_id,
+                                status,
+                                headers,
+                                body,
+                            });
+                        }
+                    }
+                    Some(Asker::Image) => self.image_responses.push(ImageResponse {
+                        request_id,
+                        status,
+                        headers,
+                        body,
+                    }),
+                    None => {}
+                }
+                Vec::new()
+            }
+            UiCommand::ShowDialog { request_id, .. } => vec![UiEvent::DialogResult {
+                request_id,
+                canceled: true,
+                file_paths: Vec::new(),
+                file_path: None,
+            }],
+            UiCommand::Quit { code } => {
+                ui.quit(code);
+                Vec::new()
+            }
+            UiCommand::RegisterSchemes { .. }
+            | UiCommand::SetTitle { .. }
+            | UiCommand::SetMinimumSize { .. }
+            | UiCommand::EditCommand { .. }
+            | UiCommand::NavigationReply { .. }
+            | UiCommand::WindowOpenReply { .. } => Vec::new(),
+        }
+    }
+
+    fn load_url(&mut self, wc: u32, url: &str) -> Vec<UiEvent> {
+        let mut events = vec![UiEvent::DidStartLoading {
+            web_contents_id: wc,
+        }];
+        let loaded_without_page = |events: &mut Vec<UiEvent>| {
+            events.extend([
+                UiEvent::DomReady {
+                    web_contents_id: wc,
+                },
+                UiEvent::DidFinishLoad {
+                    web_contents_id: wc,
+                },
+                UiEvent::FirstFrame {
+                    web_contents_id: wc,
+                },
+            ]);
+        };
+        let Some(path) = file_url_path(url) else {
+            loaded_without_page(&mut events);
+            return events;
+        };
+        let Some(c) = self.contents.get_mut(&wc) else {
+            loaded_without_page(&mut events);
+            return events;
+        };
+        let html = match std::fs::read_to_string(&path) {
+            Ok(html) => html,
+            Err(err) => {
+                eprintln!("karui: loading {}: {err}", path.display());
+                self.errors += 1;
+                return events;
+            }
+        };
+        let base = path.parent().unwrap_or(Path::new("."));
+        let (page_scripts, title) = match page_scripts_from_html(&html, base) {
+            Ok(found) => found,
+            Err(err) => {
+                eprintln!("karui: loading {}: {err:#}", path.display());
+                self.errors += 1;
+                return events;
+            }
+        };
+        let window = self.windows.get(&c.window_id);
+        let viewport = window.map_or((1280.0, 720.0), |w| {
+            (w.bounds.width as f32, w.bounds.height as f32)
+        });
+        let preload = c.preload.as_deref().and_then(read_preload);
+        let nonce = nonce();
+        let boot = RendererBoot {
+            web_contents_id: wc,
+            user_script: renderer_user_script(&RendererConfig {
+                nonce: nonce.clone(),
+                web_contents_id: wc,
+                preload,
+                platform: platform(),
+                frameless: true,
+            }),
+            nonce,
+            page_scripts,
+            title,
+            viewport,
+            platform: platform(),
+        };
+        let deliver = Arc::clone(&self.deliver);
+        let renderer = spawn(
+            boot,
+            self.ipc_tap.clone(),
+            Box::new(move |out| deliver(wc, out)),
+        );
+        // What was sent before the renderer existed is delivered first, in order.
+        for payload in c.queue.drain(..) {
+            let _ = renderer.inputs.send(RendererInput::Ipc(payload));
+        }
+        // A new page replaces the old one.
+        c.page = Some(Page {
+            renderer,
+            tree: Tree::new(),
+        });
+        events
+    }
+
+    /// Handles what renderer `wc` reported. Events for the main process go out directly.
+    pub fn on_renderer_output(&mut self, wc: u32, out: RendererOutput, ui: &mut dyn WindowBackend) {
+        let send = |event: UiEvent| {
+            let _ = self.events.send(event);
+        };
+        match out {
+            RendererOutput::Batch(json) => {
+                let Some(page) = self.contents.get_mut(&wc).and_then(|c| c.page.as_mut()) else {
+                    return;
+                };
+                let applied = decode_batch(&json).and_then(|ops| page.tree.apply(ops));
+                match applied {
+                    Ok(_) => ui.batch_applied(wc),
+                    Err(err) => {
+                        self.errors += 1;
+                        eprintln!("karui: rejected a batch from web contents {wc}: {err}");
+                    }
+                }
+            }
+            RendererOutput::Console { level, message } => send(UiEvent::ConsoleMessage {
+                web_contents_id: wc,
+                level,
+                message,
+            }),
+            RendererOutput::Loaded => {
+                for event in [
+                    UiEvent::DomReady {
+                        web_contents_id: wc,
+                    },
+                    UiEvent::DidFinishLoad {
+                        web_contents_id: wc,
+                    },
+                    UiEvent::FirstFrame {
+                        web_contents_id: wc,
+                    },
+                ] {
+                    send(event);
+                }
+            }
+            RendererOutput::Title(title) => send(UiEvent::TitleChanged {
+                web_contents_id: wc,
+                title,
+            }),
+            RendererOutput::ProtocolRequest {
+                local_id,
+                url,
+                method,
+            } => {
+                let request_id = self.new_request(Asker::Renderer { wc, local_id });
+                let _ = self.events.send(UiEvent::ProtocolRequest {
+                    request_id,
+                    url,
+                    method,
+                    headers: Vec::new(),
+                });
+            }
+            RendererOutput::Error(message) => {
+                self.errors += 1;
+                eprintln!("karui: renderer {wc} error: {message}");
+            }
+        }
+    }
+}
+
+fn state_of(id: u32, window: &Window) -> UiEvent {
+    UiEvent::WindowState {
+        id,
+        bounds: window.bounds,
+        maximized: window.maximized,
+        minimized: window.minimized,
+        full_screen: window.full_screen,
+        focused: window.focused,
+        visible: window.visible,
+    }
+}
+
+fn platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+fn nonce() -> String {
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u8(1);
+    format!("{:016x}", hasher.finish())
+}
+
+fn read_preload(path: &str) -> Option<(PathBuf, String)> {
+    match std::fs::read_to_string(path) {
+        Ok(source) => Some((PathBuf::from(path), source)),
+        Err(err) => {
+            eprintln!("Unable to load preload script: {path}: {err}");
+            None
+        }
+    }
+}
+
+/// The file a `file://` URL names (query and fragment dropped, `%XX` decoded).
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    // `file:///C:/x` names `C:/x` on Windows.
+    if cfg!(windows) {
+        let b = text.as_bytes();
+        if b.len() > 2 && b[0] == b'/' && b[2] == b':' {
+            text.remove(0);
+        }
+    }
+    Some(PathBuf::from(text))
+}
+
+/// The channel an IPC payload (codec text) names, if it has one: the `channel` member of an
+/// object in the codec's reference table.
+pub fn ipc_channel(payload: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(payload).ok()?;
+    for entry in value.get("refs")?.as_array()? {
+        let entry = entry.as_array()?;
+        if entry.first()?.as_str() != Some("o") {
+            continue;
+        }
+        for member in entry.get(1)?.as_array()? {
+            let member = member.as_array()?;
+            if member.first()?.as_str() == Some("channel") {
+                if let Some(channel) = member.get(1)?.as_str() {
+                    return Some(channel.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+

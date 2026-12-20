@@ -1,16 +1,57 @@
+use std::path::PathBuf;
+
+use karui_host::headless::{self, HeadlessOptions};
+
+const USAGE: &str = "usage: karui --smoke\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
+
 fn main() {
-    let code = match std::env::args().nth(1).as_deref() {
-        Some("--smoke") => match karui_host::launch::smoke() {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("karui: {e:#}");
-                1
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let result = if flag("--smoke") {
+        karui_host::launch::smoke()
+    } else if flag("--headless") {
+        match value("--app-dir") {
+            Some(dir) => headless::run(HeadlessOptions {
+                app_dir: PathBuf::from(dir),
+                exit_after_first_screen: flag("--exit-after-first-screen"),
+                close_after_first_screen: flag("--close-after-first-screen"),
+            }),
+            None => {
+                eprintln!("{USAGE}");
+                leave(2);
             }
-        },
-        _ => {
-            eprintln!("usage: karui --smoke");
-            2
+        }
+    } else {
+        eprintln!("{USAGE}");
+        leave(2);
+    };
+    let code = match result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("karui: {e:#}");
+            1
         }
     };
-    std::process::exit(code);
+    leave(code);
+}
+
+/// Ends the process without running exit handlers: SpiderMonkey's static destructors crash
+/// (`MutexImpl::~MutexImpl`) while a runtime on another thread is still alive, and the main
+/// process's runtime often is.
+fn leave(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }

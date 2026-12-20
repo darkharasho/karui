@@ -58,6 +58,11 @@ function install({ viewport, platform, title, commit, setTitle, report }) {
   let documentTitle = title;
   const doc = eventTarget(
     {
+      // DOMPurify (HML's renderer) only registers its hooks when it sees a document and an
+      // `Element`; it then reports itself unsupported (no `implementation`), which the grid
+      // screen never reaches.
+      nodeType: 9,
+      createElement: (tag) => ({ tagName: String(tag).toUpperCase(), nodeType: 1 }),
       body,
       documentElement: {
         style: {
@@ -100,6 +105,9 @@ function install({ viewport, platform, title, commit, setTitle, report }) {
     },
   });
   define(win, 'navigator', { platform });
+  define(win, 'Element', function Element() {});
+  // The renderer runtime's frameless-window handling asks for the computed app region.
+  define(win, 'getComputedStyle', () => ({ getPropertyValue: () => '' }));
   define(win, 'requestAnimationFrame', (callback) =>
     setTimeout(() => callback(typeof performance !== 'undefined' ? performance.now() : Date.now()), 16),
   );

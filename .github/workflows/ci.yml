@@ -156,6 +156,16 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-renderer
 
+      # HML's real main and renderer on the headless host. CI has no HML stage yet, so the tests
+      # print SKIPPED there.
+      - name: Test karui-host headless HML (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test headless_hml -j 4
+
+      - name: Test karui-host headless HML (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test headless_hml
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4
