@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use karui_electron::{
     renderer_user_script, Bounds, RendererConfig, UiCommand, UiEvent, WindowOp,
@@ -47,8 +48,34 @@ pub struct ImageResponse {
 }
 
 struct Page {
-    renderer: RendererHandle,
+    renderer: Option<RendererHandle>,
     tree: Tree,
+}
+
+impl Page {
+    fn send(&self, input: RendererInput) {
+        if let Some(renderer) = &self.renderer {
+            let _ = renderer.inputs.send(input);
+        }
+    }
+}
+
+impl Drop for Page {
+    /// Closes the renderer's inputs, which ends its runtime, and waits (briefly) for its thread:
+    /// a runtime still unwinding when the process exits crashes SpiderMonkey's static destructors.
+    fn drop(&mut self) {
+        let Some(RendererHandle { inputs, thread }) = self.renderer.take() else {
+            return;
+        };
+        drop(inputs);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
+        }
+    }
 }
 
 struct Contents {
@@ -130,7 +157,7 @@ impl HostCore {
     /// Sends a host event (JSON) to the page of `wc`.
     pub fn send_event(&self, wc: u32, json: String) {
         if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
-            let _ = page.renderer.inputs.send(RendererInput::Event(json));
+            page.send(RendererInput::Event(json));
         }
     }
 
@@ -225,9 +252,7 @@ impl HostCore {
             } => {
                 if let Some(c) = self.contents.get_mut(&web_contents_id) {
                     match &c.page {
-                        Some(page) => {
-                            let _ = page.renderer.inputs.send(RendererInput::Ipc(payload));
-                        }
+                        Some(page) => page.send(RendererInput::Ipc(payload)),
                         None => c.queue.push(payload),
                     }
                 }
@@ -298,7 +323,7 @@ impl HostCore {
                 match self.requests.remove(&request_id) {
                     Some(Asker::Renderer { wc, local_id }) => {
                         if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
-                            let _ = page.renderer.inputs.send(RendererInput::Protocol {
+                            page.send(RendererInput::Protocol {
                                 local_id,
                                 status,
                                 headers,
@@ -410,7 +435,7 @@ impl HostCore {
         }
         // A new page replaces the old one.
         c.page = Some(Page {
-            renderer,
+            renderer: Some(renderer),
             tree: Tree::new(),
         });
         events
