@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/compileClasses.ts"
+    ".": "./src/index.ts",
+    "./compileClasses": "./src/compileClasses.ts"
   },
   "dependencies": {
     "@tailwindcss/node": "4.3.3",
@@ -15,6 +16,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^7.1.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "vite": "8.3.4"
   }
 }
