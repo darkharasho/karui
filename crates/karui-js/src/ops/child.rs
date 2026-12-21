@@ -379,6 +379,11 @@ fn build_command(options: &SpawnOptions) -> Result<Command, OpError> {
             }
         }
     }
+    // The host's GPU pin is for the host alone: a game started with it would be stuck on
+    // KarUI's GPU. Applied after `envs`, so an explicit `env: { ...process.env }` is scrubbed too.
+    for name in child_env_scrub(&|k| std::env::var(k).ok()) {
+        command.env_remove(name);
+    }
     for (i, slot) in options.stdio.iter().enumerate() {
         let stdio = match slot {
             Slot::Pipe => Stdio::piped(),
@@ -395,6 +400,27 @@ fn build_command(options: &SpawnOptions) -> Result<Command, OpError> {
         };
     }
     Ok(command)
+}
+
+/// Variables the host sets for its own GPU handling that children must not inherit.
+pub const CHILD_ENV_SCRUB: &[&str] = &[
+    "VK_LOADER_DRIVERS_SELECT",
+    "KARUI_GPU_PINNED",
+    "KARUI_GPU_UNPINNED",
+    "GPUI_ADAPTER_HINT_FILE",
+    "GPUI_PIPELINE_CACHE_DIR",
+];
+
+/// The names to remove from a child's environment: the whole list when the host pinned the GPU
+/// (`KARUI_GPU_PINNED=1`, so `VK_LOADER_DRIVERS_SELECT` is ours); otherwise the list without
+/// `VK_LOADER_DRIVERS_SELECT`, which is then the user's own and children keep it.
+pub fn child_env_scrub(get: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let pinned = get("KARUI_GPU_PINNED").as_deref() == Some("1");
+    CHILD_ENV_SCRUB
+        .iter()
+        .copied()
+        .filter(|name| pinned || *name != "VK_LOADER_DRIVERS_SELECT")
+        .collect()
 }
 
 fn spawn_error(err: &io::Error) -> OpError {
@@ -879,6 +905,35 @@ mod tests {
             assert_eq!(signal_name(6), "SIGABRT", "not SIGIOT");
             assert_eq!(signal_name(29), "SIGIO", "not SIGPOLL");
         }
+    }
+
+    /// A child never inherits the host's GPU pin, not even through an explicit `env`.
+    #[cfg(unix)]
+    #[test]
+    fn children_do_not_get_the_gpu_pin() {
+        // SAFETY: only this test touches these two names, and it is the only one that sets them.
+        unsafe {
+            std::env::set_var("KARUI_GPU_PINNED", "1");
+            std::env::set_var("VK_LOADER_DRIVERS_SELECT", "*nvidia*");
+        }
+        let options = SpawnOptions {
+            file: "sh".into(),
+            args: vec!["sh".into(), "-c".into(), "echo \"[${VK_LOADER_DRIVERS_SELECT-}][${KARUI_GPU_PINNED-}][$KEEP]\"".into()],
+            cwd: None,
+            env: Some(vec![
+                ("VK_LOADER_DRIVERS_SELECT".into(), "*nvidia*".into()),
+                ("KARUI_GPU_PINNED".into(), "1".into()),
+                ("KEEP".into(), "yes".into()),
+            ]),
+            stdio: [Slot::Ignore, Slot::Pipe, Slot::Ignore],
+            detached: false,
+            windows_hide: false,
+            verbatim: false,
+            uid: None,
+            gid: None,
+        };
+        let out = build_command(&options).unwrap().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[][][yes]");
     }
 
     #[cfg(windows)]

@@ -35,11 +35,44 @@ pub fn gpu_error_message(detail: &str) -> String {
 /// Prints the GPU message to stderr, shows it in a message box on Windows (GUI apps have no
 /// console), and exits with `EXIT_NO_GPU`.
 fn exit_no_gpu(detail: &str) -> ! {
+    #[cfg(target_os = "linux")]
+    retry_unpinned();
     let message = gpu_error_message(detail);
     eprintln!("{message}");
     #[cfg(windows)]
     show_message_box(&message);
     exit_now(EXIT_NO_GPU)
+}
+
+/// Linux: when this launch pinned the Vulkan driver from a remembered adapter, the pin may be
+/// stale (the GPU is gone or was swapped). Forget it and start over without it, once.
+///
+/// This replaces the process (`exec`) and does not spawn a child to wait for: HML takes a
+/// single-instance lock before it opens its window, and a waiting parent would still hold it,
+/// so the child would hand over its argv and quit. `exec` keeps the pid, closes the lock's
+/// socket (Rust opens sockets close-on-exec), and the new image takes over the stale lock. It
+/// also runs no static destructors. `KARUI_GPU_UNPINNED` stops a second retry, so a machine with
+/// no GPU still ends in the message and exit code 3 (also when `exec` itself fails).
+#[cfg(target_os = "linux")]
+fn retry_unpinned() {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    if std::env::var("KARUI_GPU_PINNED").as_deref() != Ok("1") {
+        return;
+    }
+    if let Some(hint) = crate::gpu_pin::current_hint_path() {
+        let _ = std::fs::remove_file(hint);
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let err = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("KARUI_GPU_UNPINNED", "1")
+        .env_remove("VK_LOADER_DRIVERS_SELECT")
+        .env_remove("KARUI_GPU_PINNED")
+        .exec();
+    eprintln!("karui: couldn't restart without the GPU pin: {err}");
 }
 
 /// Ends the process at once, with no exit handlers and no CRT/DLL teardown. `std::process::exit`

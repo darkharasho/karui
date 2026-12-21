@@ -9,7 +9,7 @@
 //! the result, or rejects with the same plain error object, once the future completes. Futures
 //! run on the event loop's current-thread Tokio runtime, so they can use Tokio's I/O and timers.
 
-mod child;
+pub mod child;
 mod crypto;
 mod errno;
 mod fetch;

@@ -45,6 +45,7 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 18 | Native structured-clone IPC wire (v2), JS codec as fallback | -100 ms (1/3 = 33 ms) | 608.5 | -110.5 | 216.6 | +5.3 | 783.0 | -126.5 | 241.6 | +6.7 | yes (launch) | kept (controller ruling: launch is the binding gap) |
 | 19 | Start the page's renderer while the window and GPU are created (`karui-cmd` forwarder prestarts, UI adopts) | -50 ms (1/3 = 17 ms) | 534.5 | -74.0 | 211.9 | -4.7 | 772.0 | -11.0 | 235.3 | -6.3 | yes (warm launch) | kept |
+| 20 | Vulkan only, and load only the Vulkan driver GPUI chose (vendored `gpui_renderer_wgpu`, hint file + `VK_LOADER_DRIVERS_SELECT`) | -25 MB (1/3 = 8 MB) | 496.5 | -79.5 | 199.3 | -23.4 | 723.0 | -96.5 | 235.8 | -12.2 | yes (warm memory and launch) | kept |
 
 Task 18 notes (numbers in the row are after review fix round 1; load average 3-6 throughout, the owner's other apps, so treat single numbers with care).
 
@@ -61,3 +62,18 @@ Task 19 notes (load average 3-5 throughout, the owner's other apps; the bench wa
 - Hand check (headless cage, isolated dirs, `KARUI_TRACE=1`): `cmd: CreateWindow`, then `prestart: wc=1 file://.../index.html`, then `cmd: LoadUrl`, so the renderer started while the window and GPU were being created. Tests: 5 new prestart tests plus the whole karui-host suite pass.
 
 Task 19 review fix 1: a prestarted renderer's IPC is held by a per-page gate until the page is adopted (released after `did-start-loading`; dropped with a discarded prestart). Re-measured with the gate, same session as a fresh control (prestarter off; load 3-5): control warm 602.0 ms / 212.8 MB, cold 785.5 / 239.3; lever warm 560.5 and 571.5 ms / 212.7 MB, cold 756.0 and 763.5 / 236.1 and 237.9. Warm -30 to -41 ms vs control (the first measurement, without the gate, was -56 ms at lower load); still above 1/3 of the estimate; memory unchanged.
+
+Task 20 notes (load average 4-9 throughout; same-session runs back to back, 6 runs each, headless cage, isolated dirs). The row's "before" is the lever fully off (`WGPU_BACKEND=vulkan,gl`: the original Vulkan+GL instance, same session): warm 576.0 ms / 222.7 MB, cold 819.5 ms / 248.0 MB.
+
+| Variant | Warm launch (ms) | Warm PSS (MB) | Cold launch (ms) | Cold PSS (MB) |
+|---|---|---|---|---|
+| control: Vulkan+GL (`WGPU_BACKEND=vulkan,gl`) | 576.0 | 222.7 | 819.5 | 248.0 |
+| 20a: Vulkan only | 543.0 | 210.6 | 728.5 | 235.7 |
+| 20b: Vulkan only + `VK_LOADER_DRIVERS_SELECT='*nvidia*'` exported (hand pin) | 491.5 | 198.7 | 674.5 | 225.0 |
+| 20: the shipped code (pin from the hint) | 496.5 | 199.3 | 723.0 | 235.8 |
+| control 2: shipped code with `KARUI_GPU_UNPINNED=1` | 535.0 | 211.0 | 713.0 | 235.6 |
+
+- Which adapter GPUI picks here: inside headless cage there is no compositor GPU, so it takes the NVIDIA one (`0x10de 0x2782 DiscreteGpu NVIDIA`). 20b pinned `*nvidia*`, the adapter GPUI actually uses, so it measures the saving and not a GPU switch. On the owner's desktop the compositor may be on the AMD iGPU; the hint records whatever was chosen, so the pin follows it. This was not measured on a real desktop.
+- 20a - control: -33 ms / -12.1 MB warm, -91 ms / -12.3 MB cold (Mesa GL, EGL, NVIDIA EGL and gallium are no longer loaded). 20b - 20a: -51.5 ms / -11.9 MB warm, -54 ms / -10.7 MB cold, far above the 3 MB / 10 ms floor for keeping the pin. Maps (`results/.../20*/maps.txt`): the control loads libEGL, libgallium, libEGL_mesa and 8 NVIDIA EGL libraries; 20a still loads libLLVM, libvulkan_lvp and libvulkan_radeon; 20b loads only the NVIDIA GL/Vulkan libraries.
+- Cold runs never have a hint, so the shipped cold row is 20a's: the cold gain over control is Vulkan-only, and over control 2 it is nothing (713 vs 723 ms, 235.6 vs 235.8 MB, inside noise). Warm: shipped vs control 2 is -38.5 ms / -11.7 MB, and vs the original control -79.5 ms / -23.4 MB (estimate -25 MB). The gap to the 169.0 MB bar is now 30.3 MB (warm 199.3); warm launch 496.5 is under the 533.9 ms bar.
+- Hand checks (headless cage, isolated dirs): `--smoke` twice (second one pinned, maps show only libvulkan, no LLVM/radeon/lvp) both `js=2 frame=ok`; `VK_DRIVER_FILES=/nonexistent.json karui --smoke` prints the GPU message and exits 3; a stale hint naming Intel retries once and succeeds (hint rewritten to NVIDIA); the staged HML with the stale hint opens its window and keeps running after the `exec` retry. Tests: gpu_pin 8/8, whole karui-host suite (incl. smoke, no_gpu), karui-js 104 (incl. the new child-env test).
