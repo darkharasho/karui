@@ -327,7 +327,8 @@ impl Session {
         }
     }
 
-    /// Puts the app inside the session (cage's display variables replace the desktop's).
+    /// Puts the app inside the session (cage's display variables and the private D-Bus replace the
+    /// desktop's). With `--visible` the app keeps the owner's session and bus.
     fn apply(&self, cmd: &mut Command) {
         #[cfg(target_os = "linux")]
         if let Some(h) = &self.headless {
@@ -344,7 +345,7 @@ impl Session {
         if let Some(h) = &self.headless {
             let tree = proc.tree_processes();
             h.check_excluded(&tree)?;
-            eprintln!("  measured {} processes, none is cage (pid {}) or Xwayland", tree.len(), h.cage_pid());
+            eprintln!("  measured {} processes, none is cage (pid {}), Xwayland or the bus daemon (pid {})", tree.len(), h.cage_pid(), h.bus_pid());
         }
         #[cfg(not(target_os = "linux"))]
         let _ = proc;
