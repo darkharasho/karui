@@ -39,7 +39,31 @@ fn exit_no_gpu(detail: &str) -> ! {
     eprintln!("{message}");
     #[cfg(windows)]
     show_message_box(&message);
-    std::process::exit(EXIT_NO_GPU)
+    exit_now(EXIT_NO_GPU)
+}
+
+/// Ends the process at once, with no exit handlers and no CRT/DLL teardown. `std::process::exit`
+/// runs SpiderMonkey's static destructors, which crash (`MutexImpl::~MutexImpl`) while the main
+/// process's runtime (or a prestarted renderer's) is alive on another thread: exit 139, not 3.
+/// Unix: `_exit` after flushing. Windows: `TerminateProcess` on ourselves, because `ExitProcess`
+/// would still run the DLL detach teardown (the same static destructors).
+fn exit_now(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            code as u32,
+        );
+        // TerminateProcess on ourselves does not return; keep the type honest.
+        std::process::abort()
+    }
 }
 
 #[cfg(windows)]
