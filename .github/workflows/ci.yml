@@ -403,4 +403,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: karui-m1-windows-results
-          path: results/2026-12-m1-windows/
+          # Not warm/: it holds the staged app copies and userData the warm runs reuse.
+          path: |
+            results/2026-12-m1-windows/
+            !results/2026-12-m1-windows/warm/

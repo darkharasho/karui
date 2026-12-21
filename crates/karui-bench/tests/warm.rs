@@ -45,7 +45,7 @@ fn restore_then_save_round_trips_the_whole_user_data() {
     let store = WarmStore::new(store_dir.path()).unwrap();
     for engine in [Engine::Karui, Engine::Electron] {
         let ud = tempfile::tempdir().unwrap();
-        for f in ["GPUCache/a", "Code Cache/b", "Cache/c", "GPUPersistentCache/d", "Local Storage/e", "settings.json", "cache/ecosystem.json", "SingletonLock"] {
+        for f in ["GPUCache/a", "Code Cache/b", "Cache/c", "GPUPersistentCache/d", "Local Storage/e", "settings.json", "cache/ecosystem.json", "SingletonLock", "RustronSingleton"] {
             touch(&ud.path().join(f));
         }
         std::fs::write(ud.path().join("settings.json"), "old").unwrap();
@@ -62,6 +62,7 @@ fn restore_then_save_round_trips_the_whole_user_data() {
         assert_eq!(std::fs::read_to_string(fresh.path().join("settings.json")).unwrap(), "seeded");
         assert_eq!(std::fs::read_to_string(fresh.path().join("cache/ecosystem.json")).unwrap(), "seeded");
         assert!(!fresh.path().join("SingletonLock").exists());
+        assert!(!fresh.path().join("RustronSingleton").exists());
     }
 }
 
