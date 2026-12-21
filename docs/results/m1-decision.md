@@ -59,6 +59,9 @@ The lever deltas don't add up to the total: each was measured in its own session
 - **Memory while scrolling and typing is unmeasured.** KarUI can't be scripted to scroll or type yet, so the scroll and typing rows are empty for both engines. The gate measures memory at the first grid screen only.
 - **The allocator trim only runs after the page goes quiet.** It gives back 27-31 MB once nothing has drawn for 1 s (backing off to 8 s). A page that never goes quiet keeps about 177 MB warm, which is over the 171.75 MB bar of this run. The grid does go quiet.
 - **The cold rows of Tasks 20-23 were not truly cold for KarUI.** The lever bench used a relative output path, which KarUI ignores as a cache dir, so those runs read and wrote the real home cache. Warm rows are unaffected, and the gate run used absolute paths. The bench now makes the paths absolute.
+- **The interactive cost of the arena cap is unmeasured.** Capping glibc malloc at two arenas (`ARENA_MAX=2`) saves memory, but threads share arenas and may contend under scrolling and typing. The gate only measures the first grid screen.
+- **The quiet-time GC discards JIT code.** The shrinking GC that runs when the page goes quiet throws away compiled code each quiet period, so the next interaction may start slower. That cost is unmeasured.
+- **Electron ran through XWayland; KarUI ran native Wayland.** The bench used the same headless cage session for both, but Electron went through XWayland. An earlier check found Wayland slightly favours KarUI, so the comparison is a little tilted that way.
 - **Single machine, single GPU.** In the headless session GPUI picked the NVIDIA card. On a real desktop the compositor may sit on the AMD iGPU; not measured.
 - **A quiet-machine Linux re-run is recommended** before M2 is planned on these margins. The machine never fell below the 1.5 load threshold during the pass.
 
