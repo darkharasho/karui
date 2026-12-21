@@ -76,14 +76,8 @@ fn main() {
 /// (`MutexImpl::~MutexImpl`) while a runtime on another thread is still alive, and the main
 /// process's runtime often is.
 fn leave(code: i32) -> ! {
-    use std::io::Write;
     karui_host::commands::join_retired(std::time::Duration::from_secs(3));
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    #[cfg(unix)]
-    unsafe {
-        libc::_exit(code)
-    }
-    #[cfg(not(unix))]
-    std::process::exit(code)
+    // Same immediate exit (and flush) as the no-GPU exit: `std::process::exit` would run
+    // SpiderMonkey's static destructors, on Windows as on Unix.
+    launch::exit_now(code)
 }

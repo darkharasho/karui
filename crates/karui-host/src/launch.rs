@@ -91,7 +91,7 @@ fn retry_unpinned() {
 /// process's runtime (or a prestarted renderer's) is alive on another thread: exit 139, not 3.
 /// Unix: `_exit` after flushing. Windows: `TerminateProcess` on ourselves, because `ExitProcess`
 /// would still run the DLL detach teardown (the same static destructors).
-fn exit_now(code: i32) -> ! {
+pub fn exit_now(code: i32) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
