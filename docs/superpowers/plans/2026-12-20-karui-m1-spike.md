@@ -724,13 +724,17 @@ karui/
   - runs the same LLVM/MozTools env as `build`, then `cargo build --release -p karui-host -p karui-bench`
   - runs the stage- and HML-dependent tests with `KARUI_REQUIRE_STAGE=1`, `KARUI_REQUIRE_HML=1` and `HML_DIR=hml`: `cargo test --release -p karui-renderer`, `cargo test --release -p karui-host --test headless_hml`, and `npx vitest run --maxWorkers=2 packages/vite-plugin`, so none of them can pass by skipping
   - runs `target/release/karui.exe --smoke`
-  - runs `target/release/karui-bench.exe --karui target/release/karui.exe --karui-app target/stage/karui --electron hml/node_modules/electron/dist/electron.exe --electron-app target/stage/electron --profile bench/fixtures/hml-profile --runs 6 --gate spike --out results/2026-12-m1-windows`
-  - runs the IPC tool on both engines, plus `karui-bench.exe --measure-only -- target/release/karui.exe --app-dir bench/ipc` and the same with `--no-renderer`, saving the output into `results/2026-12-m1-windows/` (Task 16 needs them)
+  - runs `target/release/karui-bench.exe --karui target/release/karui.exe --karui-app target/stage/karui --electron hml/node_modules/electron/dist/electron.exe --electron-app target/stage/electron --profile bench/fixtures/hml-profile --runs 6 --gate spike --condition both --visible --out results/2026-12-m1-windows`
+    - `--condition both` runs cold and warm, and **the gate is evaluated on WARM** (controller ruling: warm is the installed app's second launch, with the whole caches and userData persisted). Cold is reported beside it.
+    - Every path argument is made absolute at parse time, and the bench refuses to launch unless each isolation variable it sets is absolute and outside the real profile dirs. `LOCALAPPDATA` (the driver shader caches) and `APPDATA` are isolated per run; Electron also gets `--user-data-dir`.
+    - The headless cage and the private D-Bus are Linux-only. On `windows-latest` the bench runs visibly on the CI VM's own desktop (no owner desktop is involved), so `--visible` (also the non-Linux default) applies.
+    - The Linux-only levers (Task 20 Vulkan pin, Task 23 pipeline cache, Task 22 glibc allocator) do not apply on Windows; the Windows numbers are KarUI without them. Say so in the results header.
+  - runs the IPC tool on both engines, and the empty-renderer and no-renderer baselines (the same IPC and baseline rows as the Linux run, per ruling C25), including `karui-bench.exe --measure-only -- target/release/karui.exe --app-dir bench/ipc` and the same with `--no-renderer`, saving the output into `results/2026-12-m1-windows/` (Task 16 needs them)
   - uploads the artifact
   - adds a step summary that prints `report.md` only. It never prints any signer or user name.
 - [ ] **Step 2: Lint it.** Same check as Task 3 Step 3.
 - [ ] **Step 3: Commit.** Message: `ci: Windows whole-app bench job (windows-latest)`.
-- [ ] **Step 4: Wait for the owner.** After the owner approves a push, trigger it with `gh workflow run CI -R darkharasho/karui --ref main`, download it with `gh run download <id> -n karui-m1-windows-results -D results/2026-12-m1-windows`, and confirm 6 completed runs per engine. windows-latest has no GPU: GPUI runs on the Basic Render Driver (WARP) and Electron on SwiftShader/WARP. Record this in the results header. Spec §3 says v1 requires a GPU, so this is a proxy (see Task 16).
+- [ ] **Step 4: Wait for the owner.** After the owner approves a push, trigger it with `gh workflow run CI -R darkharasho/karui --ref main`, download it with `gh run download <id> -n karui-m1-windows-results -D results/2026-12-m1-windows`, and confirm 6 completed runs per engine. windows-latest has no GPU: GPUI runs on the Basic Render Driver (WARP) and Electron on SwiftShader/WARP. Record this in the results header and label every Windows result "measured on WARP (no GPU)" (ruling C32). Spec §3 says v1 requires a GPU, so this is a proxy (see Task 16).
 
 ### Task 16: Results and the go/no-go verdict
 
@@ -738,9 +742,9 @@ karui/
 - Create: `docs/results/2026-12-m1-linux.md`, `docs/results/2026-12-m1-windows.md`, `docs/results/m1-decision.md`
 
 **Interfaces:**
-- Consumes: `results/2026-12-m1-linux/report.md` (Task 14) and `results/2026-12-m1-windows/report.md` (Task 15)
+- Consumes: the Linux results after the optimisation pass, `results/2026-12-m1-linux-opt/` and `docs/results/2026-12-m1-linux-opt.md` (the pre-optimisation `results/2026-12-m1-linux/` from Task 14 is the "before"), and `results/2026-12-m1-windows/report.md` (Task 15)
 
-- [ ] **Step 1: Write the two results docs.** Each is the pasted `report.md` (header: OS, CPU, RAM, memory kind, install sizes, HML commit `634a969`, Electron 44.8.0, the GPU or WARP note), plus:
+- [ ] **Step 1: Write the two results docs.** The Linux doc builds on `docs/results/2026-12-m1-linux-opt.md` and `results/2026-12-m1-linux-opt/`; the Windows doc on the Task 15 CI results. Each is the pasted `report.md` (header: OS, CPU, RAM, memory kind, install sizes, HML commit `634a969`, Electron 44.8.0, the GPU or WARP note), plus:
   - the IPC round-trip numbers (Linux from Task 14, Windows from the Task 15 artifact)
   - the empty-renderer memory baseline (`karui --app-dir bench/ipc`), the no-renderer run (`--no-renderer`), and their difference as the renderer-runtime cost
   - the list of style approximations from `karui-styles.report.txt`
@@ -757,6 +761,12 @@ karui/
     - the scroll and typing bench rows
     - the identifiers listed in `docs/notes/rename-later.md`
     - every `karui-electron` gap fixed in Task 10
+    - the MutationObserver finding: HML's modals (the Settings dialog among them) cannot open without `MutationObserver`, which the spec leaves out (§5.6), so M2 needs an adaptation there
+  - Record the **K1 spec deviation**: the IPC wire is SpiderMonkey's structured clone, not the M3 codec (spec §5.7). Behaviour is the same on the 51-value corpus. Two notes: an `Error` read from the native clone has no own `stack` property (the inherited accessor gives the same string; Electron's is an own property), and a Proxy is now refused like Electron (the earlier JS codec cloned it as a plain object).
+  - Flag **for the owner** (C30): the DOM stubs `getSelection` and `getElementById` do not match spec §5.6 as written; list the difference.
+  - Flag **for the owner** (C32): a real-GPU Windows run is needed before M2, since the CI result is from WARP.
+  - List the **open items** from `docs/results/2026-12-m1-linux-opt.md`: interactive memory (scroll and typing) is unmeasured; Task 22's trim runs only after render-quiet, so a page that never goes quiet keeps the pre-trim footprint; cold launch is +12% (ratio 1.117) and does not gate.
+  - Recommend a **quiet-machine gate re-run** (the Linux runs were taken under varying load), so the margins on the warm rows are confirmed before M2 is planned on them.
 - [ ] **Step 3: Check privacy.** Run `grep -rnE "/home/|/Users/|C:\\\\Users" docs/results` and a grep for the owner's real name. Expected: no output.
 - [ ] **Step 4: Commit.** Message: `docs: M1 spike results and go/no-go verdict`.
 
