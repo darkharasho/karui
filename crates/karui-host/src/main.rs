@@ -10,7 +10,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     #[cfg(target_os = "linux")]
-    if flag("--smoke") || flag("--headless") || args.iter().any(|a| a == "--app-dir") {
+    if flag("--smoke") || (!flag("--headless") && flag("--app-dir")) {
         // SAFETY: first thing in `main`: no other thread exists yet, so nothing can read the
         // environment while it is being changed.
         unsafe { karui_host::gpu_pin::apply_at_startup() };

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use karui_host::gpu_pin::{child_env_scrub, driver_glob, hint_path, pin_env};
+use karui_host::gpu_pin::{child_env_scrub, driver_glob, hint_path, is_known_bad, pin_env};
 
 const GOOD_HINT: &str = "0x10de 0x2782 DiscreteGpu NVIDIA";
 
@@ -14,13 +14,29 @@ fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
 }
 
 #[test]
-fn driver_glob_maps_known_vendors() {
-    assert_eq!(driver_glob(0x10de, "DiscreteGpu"), Some("*nvidia*"));
-    assert_eq!(driver_glob(0x1002, "IntegratedGpu"), Some("*radeon*"));
-    assert_eq!(driver_glob(0x8086, "IntegratedGpu"), Some("*intel*"));
-    assert_eq!(driver_glob(0x10005, "Cpu"), None);
-    assert_eq!(driver_glob(0x10de, "Cpu"), None);
-    assert_eq!(driver_glob(0x1234, "DiscreteGpu"), None);
+fn driver_glob_maps_known_drivers() {
+    assert_eq!(driver_glob(0x10de, "DiscreteGpu", "NVIDIA"), Some("*nvidia*"));
+    assert_eq!(driver_glob(0x1002, "IntegratedGpu", "radv"), Some("*radeon*"));
+    assert_eq!(driver_glob(0x8086, "IntegratedGpu", "Intel open-source Mesa driver"), Some("*intel*"));
+    assert_eq!(driver_glob(0x10005, "Cpu", "llvmpipe"), None);
+    assert_eq!(driver_glob(0x10de, "Cpu", "NVIDIA"), None);
+    assert_eq!(driver_glob(0x1234, "DiscreteGpu", "NVIDIA"), None);
+}
+
+#[test]
+fn nvk_and_amdvlk_do_not_pin() {
+    // Same vendors as the proprietary NVIDIA driver and RADV, but other ICDs.
+    assert_eq!(driver_glob(0x10de, "DiscreteGpu", "NVK"), None);
+    assert_eq!(driver_glob(0x1002, "DiscreteGpu", "AMD open-source driver"), None);
+    assert_eq!(pin_env(Some("0x10de 0x2782 DiscreteGpu NVK\n"), &env(&[])), None);
+    assert_eq!(pin_env(Some("0x1002 0x73bf DiscreteGpu AMD open-source driver"), &env(&[])), None);
+}
+
+#[test]
+fn a_hint_a_pin_failed_with_is_not_pinned_again() {
+    assert!(is_known_bad(GOOD_HINT, Some("0x10de 0x2782 DiscreteGpu NVIDIA\n")));
+    assert!(!is_known_bad(GOOD_HINT, Some("0x1002 0x1 IntegratedGpu radv")));
+    assert!(!is_known_bad(GOOD_HINT, None));
 }
 
 #[test]
@@ -31,14 +47,14 @@ fn pins_from_a_good_hint() {
     );
     // A trailing newline (the file ends with one) and a multi-word driver are fine.
     assert_eq!(
-        pin_env(Some("0x1002 0x73bf IntegratedGpu radv Mesa 26\n"), &env(&[])),
+        pin_env(Some("0x1002 0x73bf IntegratedGpu radv\n"), &env(&[])),
         Some(("VK_LOADER_DRIVERS_SELECT", "*radeon*".to_owned()))
     );
 }
 
 #[test]
 fn garbage_hint_does_not_pin() {
-    for hint in ["not a hint", "", "0x10de", "10de 2782 DiscreteGpu x", "0xzz 0x1 DiscreteGpu x"] {
+    for hint in ["not a hint", "", "0x10de", "10de 2782 DiscreteGpu NVIDIA", "0xzz 0x1 DiscreteGpu NVIDIA", "0x10de 0x1 DiscreteGpu"] {
         assert_eq!(pin_env(Some(hint), &env(&[])), None, "{hint:?}");
     }
     assert_eq!(pin_env(None, &env(&[])), None);
@@ -55,7 +71,7 @@ fn pin_respects_user_vulkan_env() {
 
 #[test]
 fn pin_respects_user_gpu_choice() {
-    for name in ["GPUI_DEVICE_ID", "DRI_PRIME", "__NV_PRIME_RENDER_OFFLOAD"] {
+    for name in ["GPUI_DEVICE_ID", "DRI_PRIME", "__NV_PRIME_RENDER_OFFLOAD", "MESA_VK_DEVICE_SELECT"] {
         assert_eq!(pin_env(Some(GOOD_HINT), &env(&[(name, "1")])), None, "{name}");
     }
 }

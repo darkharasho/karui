@@ -871,6 +871,9 @@ fn write_adapter_hint(info: &wgpu::AdapterInfo) {
         info.vendor, info.device, info.device_type, info.driver
     );
     let path = std::path::PathBuf::from(path);
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == line) {
+        return;
+    }
     let mut tmp = path.clone().into_os_string();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp);

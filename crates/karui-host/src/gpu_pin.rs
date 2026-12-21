@@ -20,32 +20,39 @@ const NO_PIN_IF_SET: &[&str] = &[
     "GPUI_DEVICE_ID",
     "DRI_PRIME",
     "__NV_PRIME_RENDER_OFFLOAD",
+    "MESA_VK_DEVICE_SELECT",
     // The retry after a stale pin.
     "KARUI_GPU_UNPINNED",
 ];
 
-/// The Vulkan loader driver glob for an adapter, matching the ICD manifest names in
-/// `/usr/share/vulkan/icd.d/` (`nvidia_icd.x86_64.json`, ...). Software (`Cpu`) and unknown
-/// vendors are not pinned.
-pub fn driver_glob(vendor: u32, device_type: &str) -> Option<&'static str> {
+/// The Vulkan loader driver glob for the driver GPUI used, matching the ICD manifest names in
+/// `/usr/share/vulkan/icd.d/` (`nvidia_icd.x86_64.json`, ...). It goes by the driver's reported
+/// name, not the vendor: the vendor alone can't tell NVIDIA's driver from NVK (Mesa nouveau),
+/// or RADV from AMDVLK, and a pin to the wrong one would fail or switch drivers. Only the three
+/// drivers whose ICD name is known are pinned: NVIDIA proprietary, RADV and Mesa's Intel driver.
+/// Software (`Cpu`) and anything else is not pinned.
+pub fn driver_glob(vendor: u32, device_type: &str, driver: &str) -> Option<&'static str> {
     if device_type == "Cpu" {
         return None;
     }
-    match vendor {
-        0x10de => Some("*nvidia*"),
-        0x1002 => Some("*radeon*"),
-        0x8086 => Some("*intel*"),
+    match (vendor, driver.trim()) {
+        (0x10de, "NVIDIA") => Some("*nvidia*"),
+        (0x1002, "radv") => Some("*radeon*"),
+        (0x8086, d) if d.starts_with("Intel open-source Mesa driver") => Some("*intel*"),
         _ => None,
     }
 }
 
-/// Parses `<vendor hex> <device hex> <device type> <driver>`; returns the vendor and the type.
-fn parse_hint(hint: &str) -> Option<(u32, &str)> {
-    let mut fields = hint.split_whitespace();
-    let vendor = fields.next()?.strip_prefix("0x")?;
-    let vendor = u32::from_str_radix(vendor, 16).ok()?;
-    fields.next()?.strip_prefix("0x")?;
-    Some((vendor, fields.next()?))
+/// Parses `<vendor hex> <device hex> <device type> <driver...>`; returns the vendor, the type and
+/// the driver name (the rest of the line).
+fn parse_hint(hint: &str) -> Option<(u32, &str, &str)> {
+    let hint = hint.trim();
+    let (vendor, rest) = hint.split_once(char::is_whitespace)?;
+    let vendor = u32::from_str_radix(vendor.strip_prefix("0x")?, 16).ok()?;
+    let (device, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    u32::from_str_radix(device.strip_prefix("0x")?, 16).ok()?;
+    let (device_type, driver) = rest.trim_start().split_once(char::is_whitespace)?;
+    Some((vendor, device_type, driver.trim_start()))
 }
 
 /// The variable to set for a pinned launch, or `None` to leave the loader alone.
@@ -56,9 +63,20 @@ pub fn pin_env(
     if NO_PIN_IF_SET.iter().any(|name| get(name).is_some()) {
         return None;
     }
-    let (vendor, device_type) = parse_hint(hint?)?;
-    let glob = driver_glob(vendor, device_type)?;
+    let (vendor, device_type, driver) = parse_hint(hint?)?;
+    let glob = driver_glob(vendor, device_type, driver)?;
     Some(("VK_LOADER_DRIVERS_SELECT", glob.to_owned()))
+}
+
+/// A hint a pinned launch already failed with (recorded by the retry): don't pin from it again,
+/// or every launch would fail once and retry. A different hint, written by a later launch, pins.
+pub fn is_known_bad(hint: &str, failed: Option<&str>) -> bool {
+    failed.is_some_and(|f| f.trim() == hint.trim())
+}
+
+/// Where the hint a pin failed with is kept.
+pub fn failed_path(hint: &Path) -> PathBuf {
+    hint.with_file_name("gpu-adapter.failed")
 }
 
 /// Where the chosen adapter is remembered.
@@ -66,11 +84,11 @@ pub fn hint_path(xdg_cache: &Path) -> PathBuf {
     xdg_cache.join("karui").join("gpu-adapter")
 }
 
-/// `$XDG_CACHE_HOME`, or `~/.cache` when unset or empty.
+/// `$XDG_CACHE_HOME`, or `~/.cache` when unset, empty or relative (the spec says to ignore it).
 #[cfg(target_os = "linux")]
 fn cache_root() -> Option<PathBuf> {
     match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
         _ => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
     }
 }
@@ -92,6 +110,8 @@ pub unsafe fn apply_at_startup() {
         let _ = std::fs::create_dir_all(dir);
     }
     let hint = std::fs::read_to_string(&path).ok();
+    let failed = std::fs::read_to_string(failed_path(&path)).ok();
+    let hint = hint.filter(|h| !is_known_bad(h, failed.as_deref()));
     let pin = pin_env(hint.as_deref(), &|k| std::env::var(k).ok());
     // SAFETY: the caller guarantees no other thread exists.
     unsafe {

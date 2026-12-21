@@ -53,6 +53,8 @@ fn exit_no_gpu(detail: &str) -> ! {
 /// socket (Rust opens sockets close-on-exec), and the new image takes over the stale lock. It
 /// also runs no static destructors. `KARUI_GPU_UNPINNED` stops a second retry, so a machine with
 /// no GPU still ends in the message and exit code 3 (also when `exec` itself fails).
+/// Note the retry can come after the main process's JS has run (the GPU is created after it
+/// starts), so that JS runs twice, and a child it spawned meanwhile is orphaned.
 #[cfg(target_os = "linux")]
 fn retry_unpinned() {
     use std::io::Write;
@@ -61,12 +63,20 @@ fn retry_unpinned() {
         return;
     }
     if let Some(hint) = crate::gpu_pin::current_hint_path() {
+        // Remember what failed, so the next launch doesn't pin from the same hint again.
+        if let Ok(text) = std::fs::read_to_string(&hint) {
+            let _ = std::fs::write(crate::gpu_pin::failed_path(&hint), text);
+        }
         let _ = std::fs::remove_file(hint);
     }
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    let err = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    if let Some(argv0) = std::env::args_os().next() {
+        command.arg0(argv0);
+    }
+    let err = command
         .args(std::env::args_os().skip(1))
         .env("KARUI_GPU_UNPINNED", "1")
         .env_remove("VK_LOADER_DRIVERS_SELECT")

@@ -305,6 +305,14 @@ fn is_batch_file(file: &str) -> bool {
 }
 
 fn build_command(options: &SpawnOptions) -> Result<Command, OpError> {
+    build_command_with(options, &|k| std::env::var(k).ok())
+}
+
+/// `build_command` with the host environment passed in (for the GPU-pin scrub).
+fn build_command_with(
+    options: &SpawnOptions,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Command, OpError> {
     #[cfg(windows)]
     if is_batch_file(&options.file) {
         return Err(OpError::sys("EINVAL", "spawn"));
@@ -381,9 +389,7 @@ fn build_command(options: &SpawnOptions) -> Result<Command, OpError> {
     }
     // The host's GPU pin is for the host alone: a game started with it would be stuck on
     // KarUI's GPU. Applied after `envs`, so an explicit `env: { ...process.env }` is scrubbed too.
-    for name in child_env_scrub(&|k| std::env::var(k).ok()) {
-        command.env_remove(name);
-    }
+    scrub_gpu_pin(&mut command, get);
     for (i, slot) in options.stdio.iter().enumerate() {
         let stdio = match slot {
             Slot::Pipe => Stdio::piped(),
@@ -400,6 +406,14 @@ fn build_command(options: &SpawnOptions) -> Result<Command, OpError> {
         };
     }
     Ok(command)
+}
+
+/// Removes the host's GPU-pin variables from a command's environment. Anything the host starts
+/// (children, `xdg-open`) goes through this.
+pub fn scrub_gpu_pin(command: &mut Command, get: &dyn Fn(&str) -> Option<String>) {
+    for name in child_env_scrub(get) {
+        command.env_remove(name);
+    }
 }
 
 /// Variables the host sets for its own GPU handling that children must not inherit.
@@ -911,11 +925,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn children_do_not_get_the_gpu_pin() {
-        // SAFETY: only this test touches these two names, and it is the only one that sets them.
-        unsafe {
-            std::env::set_var("KARUI_GPU_PINNED", "1");
-            std::env::set_var("VK_LOADER_DRIVERS_SELECT", "*nvidia*");
-        }
+        let host = |k: &str| (k == "KARUI_GPU_PINNED").then(|| "1".to_owned());
         let options = SpawnOptions {
             file: "sh".into(),
             args: vec!["sh".into(), "-c".into(), "echo \"[${VK_LOADER_DRIVERS_SELECT-}][${KARUI_GPU_PINNED-}][$KEEP]\"".into()],
@@ -932,7 +942,7 @@ mod tests {
             uid: None,
             gid: None,
         };
-        let out = build_command(&options).unwrap().output().unwrap();
+        let out = build_command_with(&options, &host).unwrap().output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[][][yes]");
     }
 

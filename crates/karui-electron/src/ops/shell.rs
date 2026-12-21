@@ -17,13 +17,20 @@ fn argument(args: &[OpValue]) -> String {
     }
 }
 
-/// Starts `command` detached from the app (its output is discarded, and it is reaped on its own
-/// thread). `Ok` means it started, not that it succeeded.
-fn launch(mut command: Command) -> Result<(), String> {
+/// No stdio, and no GPU pin in the environment: browsers and file managers started from here
+/// must not inherit the host's `VK_LOADER_DRIVERS_SELECT`.
+fn prepare(command: &mut Command, get: &dyn Fn(&str) -> Option<String>) {
+    karui_js::scrub_gpu_pin(command, get);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+}
+
+/// Starts `command` detached from the app (its output is discarded, and it is reaped on its own
+/// thread). `Ok` means it started, not that it succeeded.
+fn launch(mut command: Command) -> Result<(), String> {
+    prepare(&mut command, &|k| std::env::var(k).ok());
     match command.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
@@ -82,4 +89,24 @@ fn shell_show(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
         opener(&folder)
     };
     Ok(OpValue::String(launch(command).err().unwrap_or_default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_programs_do_not_get_the_gpu_pin() {
+        let host = |k: &str| (k == "KARUI_GPU_PINNED").then(|| "1".to_owned());
+        let mut command = Command::new("xdg-open");
+        prepare(&mut command, &host);
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for name in ["VK_LOADER_DRIVERS_SELECT", "KARUI_GPU_PINNED", "GPUI_ADAPTER_HINT_FILE"] {
+            assert!(removed.iter().any(|r| r == name), "{name} not removed: {removed:?}");
+        }
+    }
 }
