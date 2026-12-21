@@ -1,4 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
+use karui_bench::isolation::{absolutize, check_env, RealCacheWatch};
 use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_probe, ProbeConfig};
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
 use karui_bench::report_server::ReportServer;
@@ -76,7 +77,12 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
             other => bail!("unknown argument {other}"),
         }
     }
-    let need = |v: Option<PathBuf>, name: &str| v.ok_or_else(|| anyhow!("{name} is required"));
+    // Every path is made absolute here: a relative one would leak into the isolation env vars,
+    // and apps ignore a relative XDG_CACHE_HOME and use the owner's real ~/.cache.
+    let need = |v: Option<PathBuf>, name: &str| -> Result<PathBuf> {
+        absolutize(&v.ok_or_else(|| anyhow!("{name} is required"))?)
+    };
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("results/{}-{}", today(), std::env::consts::OS)));
     Ok(Args {
         karui: need(karui, "--karui")?,
         karui_app: need(karui_app, "--karui-app")?,
@@ -89,7 +95,7 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
         warm,
         only,
         visible,
-        out: out.unwrap_or_else(|| PathBuf::from(format!("results/{}-{}", today(), std::env::consts::OS))),
+        out: absolutize(&out)?,
     })
 }
 
@@ -224,6 +230,7 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
     // profile and caches are never touched.
     cmd.envs(env.iter().map(|(k, v)| (*k, v)));
     session.apply(&mut cmd);
+    guard_launch(&cmd)?;
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     let mut proc = spawn(cmd).with_context(|| format!("spawning {name}"))?;
     let body = server.wait_report(REPORT_TIMEOUT);
@@ -303,6 +310,26 @@ fn raw_table(all: &[RunResult]) -> String {
     s
 }
 
+/// Isolation variables the bench sets on a launch.
+const ISOLATION_VARS: &[&str] =
+    &["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR"];
+
+/// Before every launch: each isolation variable set on `cmd` is absolute and outside the owner's
+/// real config, cache and data dirs. Fails the run otherwise.
+fn guard_launch(cmd: &Command) -> Result<()> {
+    let set: Vec<(&str, PathBuf)> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?, PathBuf::from(v?))))
+        .filter(|(k, _)| ISOLATION_VARS.contains(k))
+        .collect();
+    for required in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"] {
+        if !set.iter().any(|(k, _)| *k == required) {
+            bail!("isolation: {required} is not set for the launch");
+        }
+    }
+    check_env(set.iter().map(|(k, v)| (*k, v.as_path())))
+}
+
 /// Where the apps open: a headless cage session, or the real desktop with `--visible`.
 struct Session {
     #[cfg(target_os = "linux")]
@@ -370,6 +397,7 @@ fn measure_launch(cmd: &[String], app_data: &Path, cache: &Path, session: &Sessi
     let mut command = Command::new(program);
     command.args(rest).envs(env.iter().map(|(k, v)| (*k, v))).stdin(Stdio::null()).stdout(Stdio::null());
     session.apply(&mut command);
+    guard_launch(&command)?;
     let mut proc = spawn(command).with_context(|| format!("spawning {program}"))?;
     std::thread::sleep(SETTLE);
     let mem = proc.tree_memory_mb();
@@ -387,7 +415,7 @@ fn measure_only(argv: &[String]) -> Result<()> {
     while i < argv.len() && argv[i] != "--" {
         match argv[i].as_str() {
             "--warm-root" => {
-                warm_root = Some(PathBuf::from(argv.get(i + 1).ok_or_else(|| anyhow!("--warm-root needs a value"))?));
+                warm_root = Some(absolutize(Path::new(argv.get(i + 1).ok_or_else(|| anyhow!("--warm-root needs a value"))?))?);
                 i += 2;
             }
             "--visible" => {
@@ -398,6 +426,7 @@ fn measure_only(argv: &[String]) -> Result<()> {
         }
     }
     let cmd = argv.get(i + 1..).unwrap_or_default();
+    let watch = RealCacheWatch::start();
     let mut session = Session::start(visible)?;
     let result = (|| -> Result<()> {
         // Cold: everything fresh. Warm: the second launch, so the cache dir and the config dir
@@ -415,6 +444,9 @@ fn measure_only(argv: &[String]) -> Result<()> {
         println!("condition={}", if warm_root.is_some() { "warm" } else { "cold" });
         println!("memory_mb={:.1}", mem.mb);
         eprintln!("({} over the process tree)", mem.kind);
+        if let Some(w) = &watch {
+            w.verify()?;
+        }
         Ok(())
     })();
     session.shutdown();
@@ -444,10 +476,13 @@ fn main() -> Result<()> {
         std::process::exit(2);
     });
     std::fs::create_dir_all(&args.out)?;
+    let watch = RealCacheWatch::start();
     let mut session = Session::start(args.visible)?;
     let outcome = run_bench(&args, &session);
     session.shutdown();
-    outcome
+    // A run that touched the owner's real cache dir is not a valid run, whatever else it did.
+    let touched = watch.as_ref().map_or(Ok(()), RealCacheWatch::verify);
+    outcome.and(touched)
 }
 
 fn run_bench(args: &Args, session: &Session) -> Result<()> {
@@ -512,4 +547,43 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
     std::fs::write(args.out.join("report.md"), &md)?;
     println!("{md}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(out: &str) -> Vec<String> {
+        ["--karui", "bin/karui", "--karui-app", "app", "--electron", "e/electron", "--electron-app", "eapp", "--profile", "p", "--out", out]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn relative_paths_become_absolute_and_so_do_env_values() {
+        let args = parse_args(argv("results/rel-out")).unwrap();
+        for p in [&args.out, &args.karui, &args.karui_app, &args.electron, &args.electron_app, &args.profile] {
+            assert!(p.is_absolute(), "{}", p.display());
+        }
+        let store = WarmStore::new(&args.out.join("warm")).unwrap();
+        let root = args.out.join("run");
+        let env = run_env(&root, Condition::Warm, Some((&store, Engine::Karui)));
+        assert!(env.iter().all(|(_, v)| v.is_absolute()));
+        let _ = std::fs::remove_dir_all(&args.out);
+        let mut cmd = Command::new("true");
+        cmd.envs(env.iter().map(|(k, v)| (*k, v)));
+        // The out dir sits under the repo, outside the owner's real dirs, so the guard passes.
+        guard_launch(&cmd).unwrap();
+    }
+
+    #[test]
+    fn a_relative_isolation_value_is_rejected_at_launch() {
+        let mut cmd = Command::new("true");
+        for (k, v) in [("XDG_CONFIG_HOME", "/tmp/x/c"), ("APPDATA", "/tmp/x/c"), ("LOCALAPPDATA", "/tmp/x/k"), ("XDG_CACHE_HOME", "rel/cache")] {
+            cmd.env(k, v);
+        }
+        let err = guard_launch(&cmd).unwrap_err();
+        assert!(err.to_string().contains("not absolute"), "{err}");
+    }
 }

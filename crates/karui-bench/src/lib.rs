@@ -2,6 +2,7 @@
 pub mod gate;
 #[cfg(target_os = "linux")]
 pub mod headless;
+pub mod isolation;
 pub mod prepare;
 pub mod proc_tree;
 pub mod report_server;
