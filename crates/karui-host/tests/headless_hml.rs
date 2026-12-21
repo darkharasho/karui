@@ -58,6 +58,10 @@ fn run_karui(stage: &Path, profile: &Path, flag: &str) -> Run {
         .args(["--headless", flag, "--app-dir"])
         .arg(stage)
         .env("XDG_CONFIG_HOME", profile)
+        // Windows keeps userData under %APPDATA%. Without this the parallel tests share the
+        // runner's real one, and HML's single-instance lock makes the second one quit at once.
+        .env("APPDATA", profile)
+        .env("LOCALAPPDATA", profile)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
