@@ -4,8 +4,9 @@
 # with the labels self-hosted, Linux, X64 and karui. It already has SpiderMonkey's build
 # prerequisites and keeps its target dir between runs, so no prerequisite or cache steps run there.
 #
-# The repo is public, so this workflow triggers on push only, never on pull_request: a pull
-# request from a fork must not be able to run code on the self-hosted machine.
+# The repo is public, so this workflow triggers on push and workflow_dispatch only, never on
+# pull_request: a pull request from a fork must not be able to run code on the self-hosted
+# machine. workflow_dispatch needs write access to the repo, so it is safe too.
 #
 # Windows prerequisites (for mozjs's SpiderMonkey build):
 #   - LLVM/clang 20.1 via KyleMayes/install-llvm-action and LIBCLANG_PATH (bin dir).
@@ -21,6 +22,7 @@ name: CI
 
 on:
   push:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -208,3 +210,197 @@ jobs:
         run: |
           target/release/karui.exe --smoke
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  # The whole-app gate on Windows: KarUI against Electron running HML, warm and cold. windows-latest
+  # has no GPU, so GPUI runs on the Basic Render Driver (WARP) and Electron on SwiftShader/WARP:
+  # every number from this job is "measured on WARP (no GPU)" (ruling C32). It runs on the CI VM's
+  # own desktop; no owner desktop is involved.
+  bench-windows:
+    name: bench-windows
+    needs: build
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RESULTS: results/2026-12-m1-windows
+      HML_SHA: 634a969c2c3463917f59b4aefc592306becb981e
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out HML at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: darkharasho/hml
+          ref: 634a969c2c3463917f59b4aefc592306becb981e
+          path: hml
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
+          directory: ${{ runner.temp }}/llvm
+
+      - name: Set LIBCLANG_PATH
+        shell: pwsh
+        run: |
+          $llvm_bin = Join-Path $env:LLVM_PATH "bin"
+          "LIBCLANG_PATH=$llvm_bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$llvm_bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install MozTools
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "moztools"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $dest "moztools-4.0.zip"
+          Invoke-WebRequest -Uri "https://github.com/servo/servo-build-deps/releases/download/msvc-deps/moztools-4.0.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $root = Join-Path $dest "moztools-4.0"
+          if (-not (Test-Path (Join-Path $root "msys2/usr/bin"))) { throw "moztools layout unexpected under $dest" }
+          "MOZTOOLS_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXX=clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXXFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CFLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cargo
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+
+      - name: Install HML dependencies
+        working-directory: hml
+        run: npm ci
+
+      - name: Install KarUI dependencies
+        run: npm ci
+
+      - name: Stage HML (Electron and KarUI builds)
+        run: node scripts/stage-hml.mjs --hml hml
+
+      - name: Build release
+        run: cargo build --release -p karui-host -p karui-bench
+
+      # KARUI_REQUIRE_STAGE and KARUI_REQUIRE_HML make a missing stage or HML a failure, so none of
+      # these can pass by skipping.
+      - name: Tests that need the stage and HML
+        env:
+          KARUI_REQUIRE_STAGE: "1"
+          KARUI_REQUIRE_HML: "1"
+          HML_DIR: hml
+        run: |
+          cargo test --release -p karui-renderer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release -p karui-host --test headless_hml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npx vitest run --maxWorkers=2 packages/vite-plugin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          target/release/karui.exe --smoke
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Bench header
+        shell: bash
+        run: |
+          mkdir -p "$RESULTS"
+          {
+            echo "Measured on WARP (no GPU): windows-latest has no GPU, so GPUI runs on the Basic Render Driver and Electron on SwiftShader/WARP."
+            echo "Linux-only levers do not apply here (Vulkan pin, wgpu pipeline cache, glibc allocator); these are KarUI numbers without them."
+            echo "Runs on the CI VM's own desktop (--visible). Gate evaluated on warm runs; cold reported beside it."
+            echo "karui commit: $(git rev-parse --short HEAD)"
+            echo "hml commit: $HML_SHA"
+            echo "os: $(cmd //c ver | tr -d '\r' | grep -v '^$')"
+            echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$RESULTS/conditions.txt"
+          cat "$RESULTS/conditions.txt"
+
+      - name: Whole-app bench (warm gate, cold beside it)
+        shell: bash
+        run: |
+          target/release/karui-bench.exe \
+            --karui target/release/karui.exe --karui-app target/stage/karui \
+            --electron hml/node_modules/electron/dist/electron.exe --electron-app target/stage/electron \
+            --profile bench/fixtures/hml-profile --runs 6 --gate spike --condition both --visible \
+            --out "$RESULTS"
+
+      # The same IPC and baseline rows as the Linux run (ruling C25). Each run gets fresh
+      # APPDATA/LOCALAPPDATA dirs; Electron also gets --user-data-dir.
+      - name: IPC latency, empty-renderer and no-renderer baselines
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RESULTS "ipc.txt"
+          $electron = (Resolve-Path "hml/node_modules/electron/dist/electron.exe").Path
+          function Isolated($name) {
+            $d = Join-Path $env:RUNNER_TEMP ("iso-" + $name + "-" + [guid]::NewGuid().ToString("N"))
+            foreach ($s in "appdata", "local", "config", "cache") { New-Item -ItemType Directory -Force -Path (Join-Path $d $s) | Out-Null }
+            $env:APPDATA = Join-Path $d "appdata"
+            $env:LOCALAPPDATA = Join-Path $d "local"
+            $env:XDG_CONFIG_HOME = Join-Path $d "config"
+            $env:XDG_CACHE_HOME = Join-Path $d "cache"
+            return $d
+          }
+          $saved = @{ A = $env:APPDATA; L = $env:LOCALAPPDATA }
+          for ($i = 0; $i -lt 3; $i++) {
+            Isolated "karui-ipc" | Out-Null
+            $r = & target/release/karui.exe --app-dir bench/ipc 2>&1 | Out-String
+            "karui: " + (($r -split "`n" | Where-Object { $_ -match "ipc invoke" }) -join "") | Add-Content $out
+            $d = Isolated "electron-ipc"
+            $r = & $electron bench/ipc "--user-data-dir=$(Join-Path $d 'userdata')" 2>&1 | Out-String
+            "electron: " + (($r -split "`n" | Where-Object { $_ -match "ipc invoke" }) -join "") | Add-Content $out
+          }
+          $env:APPDATA = $saved.A
+          $env:LOCALAPPDATA = $saved.L
+          Remove-Item Env:XDG_CONFIG_HOME, Env:XDG_CACHE_HOME -ErrorAction SilentlyContinue
+          Get-Content $out
+
+      - name: Baselines (measure-only)
+        shell: bash
+        run: |
+          B="$RESULTS/baselines.txt"
+          bench=target/release/karui-bench.exe
+          for i in 1 2 3; do
+            for mode in empty-renderer no-renderer; do
+              extra=""
+              [ "$mode" = no-renderer ] && extra="--no-renderer"
+              {
+                echo "karui-$mode cold: $($bench --measure-only --visible -- target/release/karui.exe --app-dir bench/empty $extra 2>/dev/null | grep memory_mb)"
+                echo "karui-$mode warm: $($bench --measure-only --visible --warm-root "$RUNNER_TEMP/warm-$mode-$i" -- target/release/karui.exe --app-dir bench/empty $extra 2>/dev/null | grep memory_mb)"
+              } >> "$B"
+            done
+          done
+          # The IPC page as the measure-only target too, as the brief asks.
+          {
+            echo "karui-ipc cold: $($bench --measure-only --visible -- target/release/karui.exe --app-dir bench/ipc 2>/dev/null | grep memory_mb)"
+            echo "karui-ipc no-renderer cold: $($bench --measure-only --visible -- target/release/karui.exe --app-dir bench/ipc --no-renderer 2>/dev/null | grep memory_mb)"
+          } >> "$B"
+          cat "$B"
+
+      - name: Step summary (report.md only)
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$RESULTS/report.md" ]; then
+            { echo '## Windows whole-app bench (measured on WARP, no GPU)'; cat "$RESULTS/report.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: karui-m1-windows-results
+          path: results/2026-12-m1-windows/
