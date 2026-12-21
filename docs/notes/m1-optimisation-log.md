@@ -146,3 +146,16 @@ The lever's own condition (warm, `__GL_SHADER_DISK_CACHE=0 MESA_SHADER_CACHE_DIS
 
 - Warm launch +4.0 ms and memory +1.4 MB: inside the 15 ms / 2 MB noise. Cold launch was +30 ms in the first pair, then +11.5 and -6.5 ms in two repeats (mean +11.7 ms, inside the noise); cold memory +3.4, +0.1, +0.4 MB. Every cold run builds the cache and writes it on a background thread after the first presented frame; the cold condition never reads it back (fresh cache dir each run).
 - Warm memory is 154-156 MB here against 149.5 MB in the row 22 session; the same-session control shows that is session drift, not this lever.
+
+## Task 24: the Linux gate after the optimisation pass (commit c19b6e6, headless cage with a private D-Bus, owner-approved run under load)
+
+Full results: `docs/results/2026-12-m1-linux-opt.md`. Load average (1 min) 10.9 at the start, 5.7-12.6 during the bench (mean 9.8), 5.0-7.5 at the end; the owner's game running. Both engines were measured in the same session, interleaved, 6 runs per engine per condition, all completed, 0 JS errors. Bars are recomputed from this run's Electron warm medians.
+
+| Condition | KarUI launch (ms) | KarUI PSS (MB) | Electron launch (ms) | Electron PSS (MB) | Launch ratio | Memory ratio |
+|---|---|---|---|---|---|---|
+| Warm (gating) | 554.5 | 146.5 | 694.5 | 343.5 | 0.798 | 0.427 |
+| Cold (reported) | 787.0 | 180.1 | 704.5 | 390.9 | 1.117 | 0.461 |
+
+Warm verdict: **GO** (memory bar 171.75 MB, launch bar 729.2 ms). Cold: NO-GO on launch only (47.3 ms over its bar). Against the baseline (719.0 ms / 211.3 MB warm, 909.5 / 234.9 cold): warm -164.5 ms / -64.8 MB, cold -122.5 ms / -54.8 MB. IPC median 0.122-0.134 ms (Electron 0.100). Task 15 (Windows) is next; Task 25 does not apply.
+
+Caveats: Electron's warm launch was slow and noisy this session (641-871 ms; 508.5 ms in the baseline session), so the launch margin depends on load; KarUI's absolute warm launch (554.5 ms) is over the baseline-session bar of 533.9 ms. A first attempt of this gate with a relative `--out` gave warm 515.0 / 146.2 vs 552.0 / 345.7 (ratios 0.933 / 0.423, GO) but KarUI then wrote to the real `~/.cache/karui` (a relative `XDG_CACHE_HOME` is ignored by KarUI), so it is superseded; the same flaw affects the cold rows of Tasks 20-23 for KarUI (their warm rows are unaffected in kind). The bench should absolutise the paths it exports.
