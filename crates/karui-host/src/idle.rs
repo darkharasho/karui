@@ -99,9 +99,11 @@ pub fn cap_malloc_arenas(n: i32) {
 
 /// Returns freed heap memory to the system, on a short-lived thread named `karui-trim` that
 /// first sleeps `after`. `malloc_trim` walks every arena under its lock, so it never runs on the
-/// UI thread. Does nothing where the allocator is not glibc's.
-pub fn trim_soon(after: Duration) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
+/// UI thread. Does nothing where the allocator is not glibc's. Best effort: if the thread can't be
+/// spawned, it logs once and returns `None`; trimming is an optimisation, never a reason to panic
+/// the UI thread.
+pub fn trim_soon(after: Duration) -> Option<std::thread::JoinHandle<()>> {
+    let spawned = std::thread::Builder::new()
         .name("karui-trim".into())
         .spawn(move || {
             std::thread::sleep(after);
@@ -110,6 +112,13 @@ pub fn trim_soon(after: Duration) -> std::thread::JoinHandle<()> {
             unsafe {
                 libc::malloc_trim(0);
             }
-        })
-        .expect("spawn the trim thread")
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| eprintln!("karui: skipping malloc_trim, the trim thread did not start: {err}"));
+            None
+        }
+    }
 }

@@ -110,7 +110,7 @@ fn a_forgotten_page_is_not_due() {
 
 #[test]
 fn trim_runs_off_the_ui_thread() {
-    let handle = trim_soon(Duration::ZERO);
+    let handle = trim_soon(Duration::ZERO).expect("the trim thread starts");
     assert_eq!(handle.thread().name(), Some("karui-trim"));
     assert_ne!(handle.thread().id(), std::thread::current().id());
     handle.join().expect("the trim thread finishes");
