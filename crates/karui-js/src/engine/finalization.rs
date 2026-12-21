@@ -4,18 +4,18 @@
 //! ([`Engine::run_cleanups`](super::Engine::run_cleanups)), as Node does. Queued cleanups do not
 //! keep the loop alive.
 //!
-//! Also the engine primitives `gcShrink()` (see below) and `gc()`: a full, non-incremental GC. The bootstrap exposes it as the
-//! global `gc` only when `RUSTRON_EXPOSE_GC=1` (Node's `--expose-gc`), for tests.
+//! Also the engine primitives `gc()`, a full, non-incremental GC, and `gcShrink()`, the same that
+//! also gives back empty chunks. The bootstrap exposes them as the globals `gc` and `gcShrink`
+//! only when `RUSTRON_EXPOSE_GC=1` (Node's `--expose-gc`), for tests.
 
 use std::ffi::c_void;
 use std::ptr;
 
 use mozjs::context::RawJSContext;
 use mozjs::jsapi::{
-    CallArgs, GCReason, Heap, JSFunction, JSObject, SetHostCleanupFinalizationRegistryCallback,
-    NonIncrementalGC, Value, JS_GC,
+    CallArgs, GCOptions, GCReason, Heap, JSFunction, JSObject, NonIncrementalGC,
+    SetHostCleanupFinalizationRegistryCallback, Value, JS_GC,
 };
-use mozjs::jsapi::GCOptions;
 use mozjs::jsval::UndefinedValue;
 
 use super::{guarded, NativeFn, Roots};

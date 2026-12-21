@@ -46,7 +46,7 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 | 18 | Native structured-clone IPC wire (v2), JS codec as fallback | -100 ms (1/3 = 33 ms) | 608.5 | -110.5 | 216.6 | +5.3 | 783.0 | -126.5 | 241.6 | +6.7 | yes (launch) | kept (controller ruling: launch is the binding gap) |
 | 19 | Start the page's renderer while the window and GPU are created (`karui-cmd` forwarder prestarts, UI adopts) | -50 ms (1/3 = 17 ms) | 534.5 | -74.0 | 211.9 | -4.7 | 772.0 | -11.0 | 235.3 | -6.3 | yes (warm launch) | kept |
 | 20 | Vulkan only, and load only the Vulkan driver GPUI chose (vendored `gpui_renderer_wgpu`, hint file + `VK_LOADER_DRIVERS_SELECT`) | -25 MB (1/3 = 8 MB) | 496.5 | -79.5 | 199.3 | -23.4 | 723.0 | -96.5 | 235.8 | -12.2 | yes (warm memory and launch) | kept |
-| 21 | SpiderMonkey GC tuning on both runtimes: 4 MiB max nursery, no cached empty chunks, shrinking GC once a page has been quiet for 1 s | -10 MB (1/3 = 3.3 MB) | 514.0 | +11.5 | 178.4 | -14.2 | 721.0 | -27.0 | 210.5 | -17.5 | yes (warm and cold memory) | kept (21b, 4 MiB) |
+| 21 | SpiderMonkey GC tuning on both runtimes: 1 MiB max nursery, no cached empty chunks, shrinking GC once a page has been quiet (1 s, backing off to 8 s) | -10 MB (1/3 = 3.3 MB) | 492.5 | -4.0 | 177.0 | -22.3 | 729.5 | +6.5 | 213.4 | -22.4 | yes (warm and cold memory) | kept (21a, 1 MiB; controller ruling) |
 
 Task 18 notes (numbers in the row are after review fix round 1; load average 3-6 throughout, the owner's other apps, so treat single numbers with care).
 
@@ -88,6 +88,15 @@ Task 21 notes (load average 4.7-5.3 throughout, the owner's other apps; the thre
 | 21b: 4 MiB nursery | 514.0 | 178.4 | 721.0 | 210.5 |
 
 - Both variants give about -14 MB warm and -14 to -17 MB cold against the control, above the -10 MB estimate. Warm launch: 21a +1.0 ms, 21b +11.5 ms (inside the 15 ms noise); cold launch is faster (-40 and -27 ms, likely noise on a loaded machine, not claimed).
-- Kept 21b: its warm PSS is lower (178.4 vs 178.5, a tie inside noise) and its warm launch is 10.5 ms worse than 21a, under the 15 ms limit. By the rule that is 4 MiB. The two variants are indistinguishable here; 1 MiB would be an equal choice.
+- Kept 21a (controller ruling, review round 1): its memory is tied with 21b (178.5 vs 178.4 MB, 0.1 MB, inside the 2 MB noise) and it costs 10.5 ms less warm launch, so the rule's "lower PSS" tiebreak is read as a tie and launch decides. The first pick (21b by the literal rule) is superseded.
 - Warm launch 514.0 ms is under the 533.9 ms bar. Warm memory is 178.4 MB, 9.4 MB above the 169.0 MB bar.
 - The quiet timer (`idle.rs`, armed from `Ui::drain`) and the `gcHint` hook (main runtime via `pump.js`, renderer via `renderer_setup.js`) are infrastructure Task 22 consumes after the shrinking GC; they stay even if the GC parameters are later reverted.
+
+Task 21 review fix round 1 re-bench of 21a (same session, back to back, load 4.6-6.3, 6 runs each, headless cage, isolated dirs; the row above is these numbers against the Task 20 row, 496.5 ms / 199.3 MB warm, 723.0 ms / 235.8 MB cold):
+
+| Variant | Warm launch (ms) | Warm PSS (MB) | Cold launch (ms) | Cold PSS (MB) |
+|---|---|---|---|---|
+| control (lever off) | 510.0 | 193.0 | 739.0 | 226.4 |
+| 21a: 1 MiB nursery (shipped) | 492.5 | 177.0 | 729.5 | 213.4 |
+
+Against the same-session control: warm -17.5 ms / -16.0 MB, cold -9.5 ms / -13.0 MB. The quiet timer now backs off (1 s, 2, 4, 8 s cap) for a page that draws again within three of its quiet periods after a hint, so a page updating about once a second gets no shrinking GC after every update; closed pages are forgotten.

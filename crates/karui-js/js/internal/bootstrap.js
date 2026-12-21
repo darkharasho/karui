@@ -179,7 +179,10 @@
   );
 
   // Node's --expose-gc, for tests: a full GC.
-  if (ops.envGet('RUSTRON_EXPOSE_GC') === '1') defineValue('gc', ops.gc, false);
+  if (ops.envGet('RUSTRON_EXPOSE_GC') === '1') {
+    defineValue('gc', ops.gc, false);
+    defineValue('gcShrink', ops.gcShrink, false);
+  }
 
   function runMain({ kind, filename, source, cwd, windows, builtins, setup, prefixes }) {
     loader.init({ sources, internalRequire, internalCached: (id) => cache.get(id), cwd, windows });

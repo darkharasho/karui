@@ -94,14 +94,30 @@ fn event_reaches_dispatcher() {
     page.finish();
 }
 
+/// A page that registers 1000 unreachable objects with a `FinalizationRegistry` that commits
+/// `cleaned` (once): that cleanup only happens when a GC runs, and the page runs none itself.
+const GARBAGE_PAGE: &str = "let seen = false;\n\
+    const reg = new FinalizationRegistry(() => { if (!seen) { seen = true; __karui.commit('cleaned'); } });\n\
+    (() => { for (let i = 0; i < 1000; i++) reg.register({ i }, i); })();\n\
+    __karui.setDispatcher((json) => __karui.commit('event'));";
+
 #[test]
-fn gc_hint_is_not_a_protocol_answer() {
-    let page = Page::start("__karui.setDispatcher((json) => __karui.commit(json))", None);
+fn gc_hint_runs_a_collection_and_the_loop_goes_on() {
+    let page = Page::start(GARBAGE_PAGE, None);
     page.send(RendererInput::GcHint);
-    let event = r#"{"type":"click","target":2}"#;
-    page.send(RendererInput::Event(event.into()));
-    // No error from the hint, and the loop is still reading after it.
-    assert_eq!(page.next_output(), RendererOutput::Batch(event.into()));
+    // The shrinking GC collected the garbage, so its cleanup ran; and the loop reads on after it.
+    assert_eq!(page.next_output(), RendererOutput::Batch("cleaned".into()));
+    page.send(RendererInput::Event(r#"{"type":"click","target":2}"#.into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch("event".into()));
+    page.finish();
+}
+
+#[test]
+fn without_a_gc_hint_nothing_is_collected() {
+    // The control for the test above: the cleanup does not come from some other GC.
+    let page = Page::start(GARBAGE_PAGE, None);
+    page.send(RendererInput::Event(r#"{"type":"click","target":2}"#.into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch("event".into()));
     page.finish();
 }
 

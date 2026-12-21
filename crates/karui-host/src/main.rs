@@ -5,7 +5,7 @@ use karui_host::bench::BenchOptions;
 use karui_host::launch::{self, AppOptions};
 
 /// The most the SpiderMonkey nursery grows to, in MiB.
-const NURSERY_MIB: u32 = 4;
+const NURSERY_MIB: u32 = 1;
 
 const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms>]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
 

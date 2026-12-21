@@ -389,9 +389,11 @@ impl Ui {
                 let Some(deadline) = ui.quiet.borrow().next_deadline() else { break };
                 cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
                 let due = ui.quiet.borrow_mut().due(Instant::now());
+                let core = ui.core.borrow();
+                // A page closed since it drew is not hinted (and `close` has forgotten it).
+                let due: Vec<u32> = due.into_iter().filter(|wc| core.window_of(*wc).is_some()).collect();
                 if !due.is_empty() {
                     let _ = ui.events.send(UiEvent::GcHint {});
-                    let core = ui.core.borrow();
                     for wc in due {
                         core.gc_hint(wc);
                     }
@@ -487,6 +489,9 @@ impl Ui {
         let found = {
             let mut shown = self.shown.borrow_mut();
             let wc = shown.iter().find(|(_, s)| s.window_id == id).map(|(wc, _)| *wc);
+            if let Some(wc) = wc {
+                self.quiet.borrow_mut().forget(wc);
+            }
             wc.and_then(|wc| shown.remove(&wc))
         };
         match found {
