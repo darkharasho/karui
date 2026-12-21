@@ -76,7 +76,8 @@ impl WarmStore {
             return Ok(());
         }
         copy_tree(&saved, user_data, Path::new(""), &|rel| {
-            RESEED_FILES.iter().any(|f| rel == Path::new(f))
+            // Compared as `/`-joined text, so a Windows `\` path matches the same way.
+            RESEED_FILES.contains(&rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/").as_str())
                 || rel.file_name().is_some_and(|n| LOCK_FILES.iter().any(|l| n == *l))
         })
     }
