@@ -299,7 +299,7 @@ jobs:
         env:
           KARUI_REQUIRE_STAGE: "1"
           KARUI_REQUIRE_HML: "1"
-          HML_DIR: hml
+          HML_DIR: ${{ github.workspace }}/hml
         run: |
           cargo test --release -p karui-renderer
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
