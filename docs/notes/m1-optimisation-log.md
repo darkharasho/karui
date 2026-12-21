@@ -43,3 +43,13 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 
 | Task | Lever | Estimate | Warm launch (ms) | Δ | Warm PSS (MB) | Δ | Cold launch (ms) | Δ | Cold PSS (MB) | Δ | ≥ ⅓ estimate | Kept |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 18 | Native structured-clone IPC wire (v2), JS codec as fallback | -100 ms (1/3 = 33 ms) | 616.0 | -103.0 | 225.1 | +13.8 | 795.5 | -114.0 | 253.6 | +18.7 | yes (launch) | no, reverted: memory regressed |
+
+Task 18 notes. Load average 3-5 throughout (the owner's other apps), so treat single numbers with care.
+
+- Launch: warm -103 ms and cold -114 ms against the baseline, about the estimate (the 113 ms of JS encoding of HML's 369-game reply is gone). The second bench run of the same build agreed: warm 632.0 / 224.8 MB, cold 804.0 / 249.6 MB (all 6 runs completed each time).
+- Memory: warm +13.8 MB and cold +18.7 MB against the baseline row, beyond the 2 MB noise threshold on both. A control bench on the same tree with the wire forced back to the JS codec (same session, load 2.8-4.8) read warm 733.5 ms / 220.3 MB and cold 937.5 ms / 245.1 MB, so about 9 MB of the gap is drift since the baseline and about +4.5 MB warm (+4.5 to +8 MB cold) is the lever itself: the 4.5 MB is probably the clone buffer and base64 copies of the large reply being held by the allocator. Measured against either reference, memory regresses beyond noise, so the rule says revert.
+- IPC (1000 invokes of a 966 B object, 3 runs, isolated, headless): median 0.383 ms before, 0.078 / 0.081 / 0.073 ms after (p95 0.132-0.134 ms), now under Electron's 0.100 ms.
+- The tests all passed (codec_suite incl. the 51-value corpus identical to the JS codec, electron_suite, karui-js, karui-renderer, headless_hml). The only semantic difference seen: an Error read from the native clone has no own `stack` property (its `stack` is SpiderMonkey's inherited accessor, same string), where the JS codec defined an own non-enumerable one.
+- Reverted per the lever rules; the work is kept as local branch `lever18-native-codec` (commit c783d12, not pushed) and `task-18-lever.patch` for the controller to apply if the +4.5 MB is accepted against -100 ms.
+
