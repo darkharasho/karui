@@ -181,6 +181,17 @@ impl Spawned {
         self.child.id()
     }
 
+    /// Every process the memory reading covers, with its name.
+    #[cfg(not(windows))]
+    pub fn tree_processes(&self) -> Vec<(u32, String)> {
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        descendants(&sys, self.pid())
+            .into_iter()
+            .map(|p| (p, sys.process(Pid::from_u32(p)).map_or(String::new(), |pr| pr.name().to_string_lossy().into_owned())))
+            .collect()
+    }
+
     #[cfg(windows)]
     pub fn tree_memory_mb(&self) -> MemReading {
         // Every process actually in the job, regardless of parentage.

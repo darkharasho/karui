@@ -40,43 +40,48 @@ fn warm_env_uses_engine_store() {
 }
 
 #[test]
-fn restore_then_save_round_trips_electron_dirs() {
+fn restore_then_save_round_trips_the_whole_user_data() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = WarmStore::new(store_dir.path()).unwrap();
+    for engine in [Engine::Karui, Engine::Electron] {
+        let ud = tempfile::tempdir().unwrap();
+        for f in ["GPUCache/a", "Code Cache/b", "Cache/c", "GPUPersistentCache/d", "Local Storage/e", "settings.json", "cache/ecosystem.json", "SingletonLock"] {
+            touch(&ud.path().join(f));
+        }
+        std::fs::write(ud.path().join("settings.json"), "old").unwrap();
+        store.save_from(engine, ud.path()).unwrap();
+        // A fresh run: HML's data files are freshly seeded and must not be overwritten.
+        let fresh = tempfile::tempdir().unwrap();
+        std::fs::write(fresh.path().join("settings.json"), "seeded").unwrap();
+        touch(&fresh.path().join("cache/ecosystem.json"));
+        std::fs::write(fresh.path().join("cache/ecosystem.json"), "seeded").unwrap();
+        store.restore_into(engine, fresh.path()).unwrap();
+        for f in ["GPUCache/a", "Code Cache/b", "Cache/c", "GPUPersistentCache/d", "Local Storage/e"] {
+            assert!(fresh.path().join(f).is_file(), "{engine:?} {f}");
+        }
+        assert_eq!(std::fs::read_to_string(fresh.path().join("settings.json")).unwrap(), "seeded");
+        assert_eq!(std::fs::read_to_string(fresh.path().join("cache/ecosystem.json")).unwrap(), "seeded");
+        assert!(!fresh.path().join("SingletonLock").exists());
+    }
+}
+
+#[test]
+fn engines_keep_separate_user_data() {
     let store_dir = tempfile::tempdir().unwrap();
     let store = WarmStore::new(store_dir.path()).unwrap();
     let ud = tempfile::tempdir().unwrap();
     touch(&ud.path().join("GPUCache/a"));
-    touch(&ud.path().join("Code Cache/b"));
-    touch(&ud.path().join("Cache/c"));
     store.save_from(Engine::Electron, ud.path()).unwrap();
     let fresh = tempfile::tempdir().unwrap();
-    store.restore_into(Engine::Electron, fresh.path()).unwrap();
-    assert!(fresh.path().join("GPUCache/a").is_file());
-    assert!(fresh.path().join("Code Cache/b").is_file());
-    assert!(!fresh.path().join("Cache").exists());
+    store.restore_into(Engine::Karui, fresh.path()).unwrap();
+    assert_eq!(std::fs::read_dir(fresh.path()).unwrap().count(), 0);
 }
 
 #[test]
-fn prune_keeps_only_gpu_and_code_caches() {
-    let store_dir = tempfile::tempdir().unwrap();
-    let store = WarmStore::new(store_dir.path()).unwrap();
-    let cache = store.xdg_cache(Engine::Electron);
-    for d in ["nvidia", "mesa_shader_cache", "radv_builtin_shaders64", "hml", "fontconfig"] {
-        touch(&cache.join(d).join("f"));
-    }
-    let mut removed = store.prune(Engine::Electron).unwrap();
-    removed.sort();
-    assert_eq!(removed, ["fontconfig", "hml"]);
-    for d in ["nvidia", "mesa_shader_cache", "radv_builtin_shaders64"] {
-        assert!(cache.join(d).exists(), "{d}");
-    }
-    assert!(!cache.join("hml").exists() && !cache.join("fontconfig").exists());
-}
-
-#[test]
-fn karui_restore_is_a_no_op() {
+fn restore_without_a_saved_copy_is_a_no_op() {
     let store_dir = tempfile::tempdir().unwrap();
     let store = WarmStore::new(store_dir.path()).unwrap();
     let ud = tempfile::tempdir().unwrap();
-    store.restore_into(Engine::Karui, ud.path()).unwrap();
+    store.restore_into(Engine::Electron, ud.path()).unwrap();
     assert_eq!(std::fs::read_dir(ud.path()).unwrap().count(), 0);
 }

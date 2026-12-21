@@ -1,7 +1,7 @@
-//! Warm and cold runs. A cold run starts with empty GPU, shader and code caches. A warm run starts
-//! with the caches the engine itself wrote in earlier runs, and nothing else: the HTTP cache, the
-//! profile and the stage are fresh every time, so both engines are warm in the same sense.
-use crate::prepare::copy_dir;
+//! Warm and cold runs. A cold run starts with everything fresh. A warm run is the installed app's
+//! second launch: the engine's whole cache dir (`XDG_CACHE_HOME`) and whole userData persist from
+//! the earlier runs, and only HML's data files are re-seeded, so both engines are warm in the same
+//! sense.
 use crate::Engine;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,20 +24,12 @@ impl Condition {
     }
 }
 
-/// Chromium's GPU, shader and V8 code caches under Electron's userData. The HTTP `Cache` is left
-/// out on purpose: covers come from the network for both engines.
-pub const ELECTRON_WARM_DIRS: &[&str] =
-    &["GPUCache", "Code Cache", "GrShaderCache", "ShaderCache", "DawnGraphiteCache", "DawnWebGPUCache"];
+/// What a warm run re-seeds from the fixture on top of the restored userData: HML's own data
+/// files, so every run starts from the same settings and ecosystem cache (with a fresh `fetchedAt`).
+pub const RESEED_FILES: &[&str] = &["settings.json", "cache/ecosystem.json"];
 
-/// The top-level entries of a warm `xdg-cache` that survive a run (case-insensitive prefix match,
-/// so `radv_builtin_shaders64` is kept). Everything else is deleted after each run.
-pub const XDG_CACHE_KEEP: &[&str] = &["nvidia", "mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "karui"];
-
-/// Windows' `LOCALAPPDATA` is the same directory; its driver caches have other names.
-#[cfg(windows)]
-const PLATFORM_CACHE_KEEP: &[&str] = &["d3dscache", "amd", "intel"];
-#[cfg(not(windows))]
-const PLATFORM_CACHE_KEEP: &[&str] = &[];
+/// Process-lock files a killed app leaves in userData; they are never carried to the next run.
+const LOCK_FILES: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"];
 
 fn engine_dir(engine: Engine) -> &'static str {
     match engine {
@@ -74,59 +66,53 @@ impl WarmStore {
         self.root.join(engine_dir(engine)).join("user-data")
     }
 
-    /// Puts the saved Electron caches into a fresh userData. KarUI keeps its caches in the XDG
-    /// cache dir, so there is nothing to restore.
+    /// Puts the userData the previous warm run left into a freshly seeded one. HML's data files
+    /// (`RESEED_FILES`) keep the fresh seed; everything else the engine wrote is restored.
     pub fn restore_into(&self, engine: Engine, user_data: &Path) -> Result<()> {
-        if engine == Engine::Karui {
+        let saved = self.saved(engine);
+        if !saved.is_dir() {
             return Ok(());
         }
-        copy_warm_dirs(&self.saved(engine), user_data)
+        copy_tree(&saved, user_data, Path::new(""), &|rel| {
+            RESEED_FILES.iter().any(|f| rel == Path::new(f))
+                || rel.file_name().is_some_and(|n| LOCK_FILES.iter().any(|l| n == *l))
+        })
     }
 
-    /// Keeps this run's Electron caches for the next one, replacing the previous ones.
+    /// Keeps this run's whole userData for the next one, replacing the previous copy.
     pub fn save_from(&self, engine: Engine, user_data: &Path) -> Result<()> {
-        if engine == Engine::Karui {
-            return Ok(());
-        }
         let saved = self.saved(engine);
         if saved.exists() {
             std::fs::remove_dir_all(&saved)?;
         }
-        copy_warm_dirs(user_data, &saved)
-    }
-
-    /// Deletes everything in the engine's warm `xdg-cache` that is not a GPU or shader cache, and
-    /// returns what it removed.
-    pub fn prune(&self, engine: Engine) -> Result<Vec<String>> {
-        let dir = self.xdg_cache(engine);
-        let mut removed = Vec::new();
-        for entry in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let lower = name.to_lowercase();
-            if XDG_CACHE_KEEP.iter().chain(PLATFORM_CACHE_KEEP).any(|k| lower.starts_with(k)) {
-                continue;
-            }
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(&path)?;
-            } else {
-                std::fs::remove_file(&path)?;
-            }
-            removed.push(name);
-        }
-        removed.sort();
-        Ok(removed)
+        copy_tree(user_data, &saved, Path::new(""), &|_| false)
     }
 }
 
-fn copy_warm_dirs(from: &Path, to: &Path) -> Result<()> {
+/// Copies `from` into `to`, recreating symlinks, leaving out every path (relative to the root of
+/// the copy) that `skip` names.
+fn copy_tree(from: &Path, to: &Path, rel: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<()> {
     std::fs::create_dir_all(to)?;
-    for dir in ELECTRON_WARM_DIRS {
-        let src = from.join(dir);
-        if src.is_dir() {
-            copy_dir(&src, &to.join(dir)).with_context(|| format!("copying {}", src.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        let rel = rel.join(entry.file_name());
+        if skip(&rel) {
+            continue;
         }
+        let dest = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&dest);
+                std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &dest)?;
+            }
+        } else if kind.is_dir() {
+            copy_tree(&entry.path(), &dest, &rel, skip)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &dest)?;
+        }
+        // Sockets and fifos are live-process state, not cache: never carried over.
     }
     Ok(())
 }
@@ -144,10 +130,14 @@ pub fn run_env(run_root: &Path, condition: Condition, warm: Option<(&WarmStore, 
 
 /// [`run_env`] with the cache dir given.
 pub fn env_with_cache(run_root: &Path, cache: &Path) -> Vec<(&'static str, PathBuf)> {
-    let app_data = run_root.join("appdata");
+    env_with_dirs(&run_root.join("appdata"), cache)
+}
+
+/// The four variables for a given config/app-data dir and cache dir.
+pub fn env_with_dirs(app_data: &Path, cache: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
-        ("XDG_CONFIG_HOME", app_data.clone()),
-        ("APPDATA", app_data),
+        ("XDG_CONFIG_HOME", app_data.to_path_buf()),
+        ("APPDATA", app_data.to_path_buf()),
         ("XDG_CACHE_HOME", cache.to_path_buf()),
         ("LOCALAPPDATA", cache.to_path_buf()),
     ]

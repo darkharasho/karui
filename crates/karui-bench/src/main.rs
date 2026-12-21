@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_probe, ProbeConfig};
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
 use karui_bench::report_server::ReportServer;
-use karui_bench::warm::{env_with_cache, run_env, WarmStore, ELECTRON_WARM_DIRS, XDG_CACHE_KEEP};
+use karui_bench::warm::{env_with_dirs, run_env, WarmStore};
 use karui_bench::{render_report, summarize, Condition, ConditionSummary, Engine, ProbeReport, RunResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,7 +16,7 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// A run that has not reported by now did not complete.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(45);
 
-const USAGE: &str = "usage: karui-bench --karui <bin> --karui-app <dir> --electron <bin> --electron-app <dir> --profile <dir> [--runs 6] [--tolerance 0.05] [--gate spike] [--condition cold|warm|both] [--only karui|electron] [--out <dir>]\n       karui-bench --measure-only [--warm-root <dir>] -- <cmd> [args...]";
+const USAGE: &str = "usage: karui-bench --karui <bin> --karui-app <dir> --electron <bin> --electron-app <dir> --profile <dir> [--runs 6] [--tolerance 0.05] [--gate spike] [--condition cold|warm|both] [--only karui|electron] [--visible] [--out <dir>]\n       karui-bench --measure-only [--visible] [--warm-root <dir>] -- <cmd> [args...]";
 
 struct Args {
     karui: PathBuf,
@@ -30,6 +30,7 @@ struct Args {
     cold: bool,
     warm: bool,
     only: Option<Engine>,
+    visible: bool,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args> {
@@ -37,7 +38,7 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
     let (mut karui, mut karui_app, mut electron, mut electron_app, mut profile, mut out) =
         (None, None, None, None, None, None);
     let (mut runs, mut tolerance) = (6usize, 0.05f64);
-    let (mut cold, mut warm, mut only) = (true, true, None);
+    let (mut cold, mut warm, mut only, mut visible) = (true, true, None, false);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| anyhow!("{a} needs a value"));
         match a.as_str() {
@@ -63,6 +64,7 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
                     other => bail!("--condition {other}: expected cold, warm or both"),
                 };
             }
+            "--visible" => visible = true,
             "--only" => {
                 only = Some(match val()?.as_str() {
                     "karui" => Engine::Karui,
@@ -86,6 +88,7 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
         cold,
         warm,
         only,
+        visible,
         out: out.unwrap_or_else(|| PathBuf::from(format!("results/{}-{}", today(), std::env::consts::OS))),
     })
 }
@@ -160,7 +163,7 @@ fn iso_utc(ms: u128) -> String {
 
 /// One launch. `warm` is the store when this is a warm run (the engine's own GPU, shader and code
 /// caches persist there); a cold run gets everything fresh under its own temp dir.
-fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>) -> Result<RunResult> {
+fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Session) -> Result<RunResult> {
     let condition = if warm.is_some() { Condition::Warm } else { Condition::Cold };
     // Everything the app can write lives under `root`, fresh for this run and gone after it,
     // except what a warm run keeps in the store.
@@ -183,7 +186,7 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>) -> Result<Run
         None => root.path().join("stage"),
     };
     let expected_fetched_at = prepare_profile(&args.profile, &app_data, now_ms())?;
-    if let (Some(w), Engine::Electron) = (warm, engine) {
+    if let Some(w) = warm {
         w.restore_into(engine, &app_data.join("hml"))?;
     }
     let server = ReportServer::start()?;
@@ -220,6 +223,7 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>) -> Result<Run
     // Both engines get the same kind of profile, cache and config locations; the owner's real HML
     // profile and caches are never touched.
     cmd.envs(env.iter().map(|(k, v)| (*k, v)));
+    session.apply(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     let mut proc = spawn(cmd).with_context(|| format!("spawning {name}"))?;
     let body = server.wait_report(REPORT_TIMEOUT);
@@ -228,6 +232,7 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>) -> Result<Run
     if let Some(body) = &body {
         std::thread::sleep(SETTLE);
         result.mem_mb = Some(proc.tree_memory_mb().mb);
+        session.check_tree(&proc)?;
         match serde_json::from_str::<ProbeReport>(body) {
             Ok(r) => result.report = Some(r),
             Err(e) => eprintln!("{name}: unparseable report ({e}): {body}"),
@@ -250,11 +255,6 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>) -> Result<Run
         if !result.timed_out {
             w.save_from(engine, &app_data.join("hml"))?;
         }
-        let removed = w.prune(engine)?;
-        eprintln!("{name}: pruned from the warm cache dir: {removed:?}");
-        use std::io::Write;
-        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(args.out.join("pruned.log"))?;
-        writeln!(log, "{engine:?}: {removed:?}")?;
     }
     Ok(result)
 }
@@ -274,7 +274,7 @@ fn header(args: &Args) -> String {
     let karui_size = std::fs::metadata(&args.karui).map_or(0, |m| m.len());
     let electron_size = args.electron.parent().map_or(0, dir_size);
     format!(
-        "# KarUI vs Electron spike gate (whole app, HML grid screen)\n\n- OS: {} {}\n- CPU: {} ({} threads)\n- RAM: {:.1} GB\n- Runs per engine: {}\n- Conditions: {}\n- Warm cache keep list (xdg-cache): {}\n- Electron warm dirs: {}\n- Tolerance: {}\n- Memory kind: {}\n- KarUI binary size: {:.1} MB\n- Electron install size: {:.1} MB",
+        "# KarUI vs Electron spike gate (whole app, HML grid screen)\n\n- OS: {} {}\n- CPU: {} ({} threads)\n- RAM: {:.1} GB\n- Runs per engine: {}\n- Conditions: {}\n- Warm definition: the installed app's second launch (whole cache dir and whole userData persist after one discarded warm-up; HML's data files re-seeded)\n- Display: {}\n- Tolerance: {}\n- Memory kind: {}\n- KarUI binary size: {:.1} MB\n- Electron install size: {:.1} MB",
         sysinfo::System::name().unwrap_or_default(),
         sysinfo::System::os_version().unwrap_or_default(),
         cpu,
@@ -282,8 +282,7 @@ fn header(args: &Args) -> String {
         sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0),
         args.runs,
         conditions(args),
-        XDG_CACHE_KEEP.join(", "),
-        ELECTRON_WARM_DIRS.join(", "),
+        if args.visible { "visible desktop" } else { "headless cage session" },
         args.tolerance,
         MEM_KIND,
         mb(karui_size),
@@ -304,20 +303,76 @@ fn raw_table(all: &[RunResult]) -> String {
     s
 }
 
-/// One launch of `cmd` in a fresh isolated root: wait, read the tree's memory, kill the tree.
-fn measure_launch(cmd: &[String], cache: Option<&Path>) -> Result<MemReading> {
+/// Where the apps open: a headless cage session, or the real desktop with `--visible`.
+struct Session {
+    #[cfg(target_os = "linux")]
+    headless: Option<karui_bench::headless::Headless>,
+}
+
+impl Session {
+    fn start(visible: bool) -> Result<Session> {
+        #[cfg(target_os = "linux")]
+        {
+            if visible {
+                return Ok(Session { headless: None });
+            }
+            let headless = karui_bench::headless::Headless::start()?;
+            eprintln!("headless cage session: pid {}, private runtime dir", headless.cage_pid());
+            Ok(Session { headless: Some(headless) })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = visible;
+            Ok(Session {})
+        }
+    }
+
+    /// Puts the app inside the session (cage's display variables replace the desktop's).
+    fn apply(&self, cmd: &mut Command) {
+        #[cfg(target_os = "linux")]
+        if let Some(h) = &self.headless {
+            cmd.envs(h.env());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = cmd;
+    }
+
+    /// The memory reading covers the app's own tree only: never cage, Xwayland or the session's
+    /// placeholder client. Logged for every run.
+    fn check_tree(&self, proc: &karui_bench::proc_tree::Spawned) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(h) = &self.headless {
+            let tree = proc.tree_processes();
+            h.check_excluded(&tree)?;
+            eprintln!("  measured {} processes, none is cage (pid {}) or Xwayland", tree.len(), h.cage_pid());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = proc;
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(h) = &mut self.headless {
+            h.shutdown();
+        }
+    }
+}
+
+/// One launch of `cmd`: wait, read the tree's memory, kill the tree.
+fn measure_launch(cmd: &[String], app_data: &Path, cache: &Path, session: &Session) -> Result<MemReading> {
     let (program, rest) = cmd.split_first().ok_or_else(|| anyhow!("--measure-only needs a command after --"))?;
-    let root = tempfile::tempdir()?;
-    let fresh_cache = root.path().join("cache");
-    let env = env_with_cache(root.path(), cache.unwrap_or(&fresh_cache));
+    let env = env_with_dirs(app_data, cache);
     for (_, dir) in &env {
         std::fs::create_dir_all(dir)?;
     }
     let mut command = Command::new(program);
     command.args(rest).envs(env.iter().map(|(k, v)| (*k, v))).stdin(Stdio::null()).stdout(Stdio::null());
+    session.apply(&mut command);
     let mut proc = spawn(command).with_context(|| format!("spawning {program}"))?;
     std::thread::sleep(SETTLE);
     let mem = proc.tree_memory_mb();
+    session.check_tree(&proc)?;
     proc.kill_tree();
     std::thread::sleep(Duration::from_secs(2));
     Ok(mem)
@@ -327,32 +382,42 @@ fn measure_launch(cmd: &[String], cache: Option<&Path>) -> Result<MemReading> {
 /// the tree's memory. With `--warm-root` the cache dir is `<dir>/xdg-cache` and one launch runs
 /// first and is discarded.
 fn measure_only(argv: &[String]) -> Result<()> {
-    let (mut warm_root, mut i) = (None, 0);
+    let (mut warm_root, mut visible, mut i) = (None, false, 0);
     while i < argv.len() && argv[i] != "--" {
         match argv[i].as_str() {
             "--warm-root" => {
                 warm_root = Some(PathBuf::from(argv.get(i + 1).ok_or_else(|| anyhow!("--warm-root needs a value"))?));
                 i += 2;
             }
+            "--visible" => {
+                visible = true;
+                i += 1;
+            }
             other => bail!("unknown argument {other} before --"),
         }
     }
     let cmd = argv.get(i + 1..).unwrap_or_default();
-    let cache = match &warm_root {
-        Some(dir) => {
-            let cache = dir.join("xdg-cache");
-            std::fs::create_dir_all(&cache)?;
-            let warmup = measure_launch(cmd, Some(&cache))?;
+    let mut session = Session::start(visible)?;
+    let result = (|| -> Result<()> {
+        // Cold: everything fresh. Warm: the second launch, so the cache dir and the config dir
+        // (userData) persist from one discarded warm-up launch.
+        let fresh = tempfile::tempdir()?;
+        let (app_data, cache) = match &warm_root {
+            Some(dir) => (dir.join("appdata"), dir.join("xdg-cache")),
+            None => (fresh.path().join("appdata"), fresh.path().join("cache")),
+        };
+        if warm_root.is_some() {
+            let warmup = measure_launch(cmd, &app_data, &cache, &session)?;
             eprintln!("(discarded warm-up: memory_mb={:.1})", warmup.mb);
-            Some(cache)
         }
-        None => None,
-    };
-    let mem = measure_launch(cmd, cache.as_deref())?;
-    println!("condition={}", if cache.is_some() { "warm" } else { "cold" });
-    println!("memory_mb={:.1}", mem.mb);
-    eprintln!("({} over the process tree)", mem.kind);
-    Ok(())
+        let mem = measure_launch(cmd, &app_data, &cache, &session)?;
+        println!("condition={}", if warm_root.is_some() { "warm" } else { "cold" });
+        println!("memory_mb={:.1}", mem.mb);
+        eprintln!("({} over the process tree)", mem.kind);
+        Ok(())
+    })();
+    session.shutdown();
+    result
 }
 
 fn failed(engine: Engine, condition: Condition) -> RunResult {
@@ -378,6 +443,13 @@ fn main() -> Result<()> {
         std::process::exit(2);
     });
     std::fs::create_dir_all(&args.out)?;
+    let mut session = Session::start(args.visible)?;
+    let outcome = run_bench(&args, &session);
+    session.shutdown();
+    outcome
+}
+
+fn run_bench(args: &Args, session: &Session) -> Result<()> {
     let engines: Vec<Engine> = match args.only {
         Some(e) => vec![e],
         None => vec![Engine::Karui, Engine::Electron],
@@ -396,7 +468,7 @@ fn main() -> Result<()> {
         for i in 0..args.runs {
             for engine in ordered(i) {
                 eprintln!("cold run {}/{} {:?}", i + 1, args.runs, engine);
-                all.push(run_once(&args, engine, None).unwrap_or_else(|e| {
+                all.push(run_once(args, engine, None, session).unwrap_or_else(|e| {
                     eprintln!("run failed: {e:#}");
                     failed(engine, Condition::Cold)
                 }));
@@ -412,7 +484,7 @@ fn main() -> Result<()> {
         let store = WarmStore::new(&store_dir)?;
         for &engine in &engines {
             eprintln!("warm-up (discarded) {engine:?}");
-            let r = run_once(&args, engine, Some(&store)).unwrap_or_else(|e| {
+            let r = run_once(args, engine, Some(&store), session).unwrap_or_else(|e| {
                 eprintln!("warm-up failed: {e:#}");
                 failed(engine, Condition::Warm)
             });
@@ -422,7 +494,7 @@ fn main() -> Result<()> {
         for i in 0..args.runs {
             for engine in ordered(i) {
                 eprintln!("warm run {}/{} {:?}", i + 1, args.runs, engine);
-                all.push(run_once(&args, engine, Some(&store)).unwrap_or_else(|e| {
+                all.push(run_once(args, engine, Some(&store), session).unwrap_or_else(|e| {
                     eprintln!("run failed: {e:#}");
                     failed(engine, Condition::Warm)
                 }));
@@ -435,7 +507,7 @@ fn main() -> Result<()> {
     std::fs::write(args.out.join("warmup.jsonl"), lines.join("\n") + "\n")?;
     let warm = args.warm.then(|| summarize_condition(&all, Condition::Warm, args.only));
     let cold = args.cold.then(|| summarize_condition(&all, Condition::Cold, args.only));
-    let md = render_report(&header(&args), warm.as_ref(), cold.as_ref(), args.tolerance) + &raw_table(&all);
+    let md = render_report(&header(args), warm.as_ref(), cold.as_ref(), args.tolerance) + &raw_table(&all);
     std::fs::write(args.out.join("report.md"), &md)?;
     println!("{md}");
     Ok(())
