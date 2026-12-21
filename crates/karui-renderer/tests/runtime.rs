@@ -108,7 +108,8 @@ fn invoke_goes_to_main_as_ipc() {
                 payload,
             }) => {
                 assert_eq!(web_contents_id, 7);
-                if payload.contains("invoke") {
+                // The runtime's plain-text greeting is not JSON; the invoke is a v2 envelope.
+                if payload.starts_with('{') {
                     break payload;
                 }
             }
@@ -119,7 +120,11 @@ fn invoke_goes_to_main_as_ipc() {
             Err(_) => panic!("no invoke on main_events in 10 s"),
         }
     };
-    assert!(payload.contains("ping"), "{payload}");
+    // v2: `{"v":2,"channel":"ping","sc":"<base64 structured clone>"}`.
+    let envelope: serde_json::Value = serde_json::from_str(&payload).expect("a JSON envelope");
+    assert_eq!(envelope["v"], 2, "{payload}");
+    assert_eq!(envelope["channel"], "ping", "{payload}");
+    assert!(envelope["sc"].as_str().is_some_and(|sc| !sc.is_empty()), "{payload}");
     page.finish();
 }
 

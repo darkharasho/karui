@@ -1,11 +1,14 @@
 'use strict';
 // `webContents`: one per window. Events come from the UI (`pump.on`), commands go back through
-// `pump.send`. IPC messages from the page arrive as `ipc` events carrying codec text.
+// `pump.send`. IPC messages from the page arrive as `ipc` events carrying wire text.
 
 const EventEmitter = require('node/events');
 const pump = require('electron/pump');
-const codec = require('shared/codec');
+const { createWire } = require('shared/wire');
 const { makeEvent } = require('electron/event');
+
+const { ops } = internal;
+const wire = createWire({ serialize: ops.cloneSerialize, deserialize: ops.cloneDeserialize });
 
 const registry = new Map();
 let nextId = 1;
@@ -71,14 +74,14 @@ class WebContents extends EventEmitter {
   // `send(channel, ...args)`: the page's `ipcRenderer.on(channel, ...)`.
   send(channel, ...args) {
     this._check();
-    const payload = codec.encode({ k: 'event', channel: String(channel), args });
+    const payload = wire.encode({ k: 'event', channel: String(channel), args });
     pump.send({ type: 'ipcSend', webContentsId: this.id, payload });
   }
 
   // Sends a codec message (a reply) without checking arguments.
   _post(message) {
     if (this._destroyed) return;
-    pump.send({ type: 'ipcSend', webContentsId: this.id, payload: codec.encode(message) });
+    pump.send({ type: 'ipcSend', webContentsId: this.id, payload: wire.encode(message) });
   }
 
   _edit(command) {
@@ -234,7 +237,7 @@ pump.on('ipc', (e) => {
   if (e.payload === 'hello' || e.payload === 'drag' || e.payload === 'toggleMaximize') return;
   let message;
   try {
-    message = codec.decode(e.payload);
+    message = wire.decode(e.payload);
   } catch (err) {
     process.emitWarning(`dropped an undecodable IPC message from webContents ${wc.id}`);
     return;

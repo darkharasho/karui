@@ -1,7 +1,7 @@
 //! The renderer runtime as a user script, and the transport helpers a host needs.
 //!
 //! [`renderer_user_script`] returns one script to run in a page before any page script (decision
-//! D5): it bundles `js/shared/codec.js` and `js/renderer/*`, the window's preload and its config.
+//! D5): it bundles `js/shared/codec.js`, `js/shared/wire.js` and `js/renderer/*`, the window's preload and its config.
 //! Messages leave the page as a `console.log` line [`transport_text`] recognises; messages enter
 //! through [`deliver_script`].
 
@@ -26,6 +26,7 @@ pub struct RendererConfig {
 /// The modules the user script bundles, in no particular order (they `require` each other).
 const BUNDLED: &[&str] = &[
     "shared/codec",
+    "shared/wire",
     "renderer/emitter",
     "renderer/ipc_renderer",
     "renderer/context_bridge",
@@ -68,6 +69,11 @@ pub fn renderer_user_script(cfg: &RendererConfig) -> String {
     });
     let mut out = String::new();
     out.push_str("(function () {\n'use strict';\nif (window.top !== window) return;\n");
+    // The engine's structured clone, handed over by the runtime's setup for this script only.
+    out.push_str(
+        "var cloneNative = globalThis.__karuiCloneNative || null;\n\
+         delete globalThis.__karuiCloneNative;\n",
+    );
     out.push_str("var defs = {\n");
     for id in BUNDLED {
         out.push_str(&format!(
@@ -90,7 +96,7 @@ pub fn renderer_user_script(cfg: &RendererConfig) -> String {
         None => out.push_str("var preload = null;\n"),
     }
     out.push_str(&format!(
-        "req('renderer/runtime').start({config}, preload);\n"
+        "req('renderer/runtime').start({config}, preload, cloneNative);\n"
     ));
     out.push_str("})();\n");
     out

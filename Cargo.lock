@@ -3693,6 +3693,7 @@ name = "karui-js"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "flate2",
  "futures-core",

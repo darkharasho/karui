@@ -8,6 +8,7 @@
 // `\u0001rustron:<nonce>:<codec text>`. The host recognises the prefix and keeps those lines out of
 // the console-message stream.
 
+const { createWire } = require('shared/wire');
 const { createIpcRenderer } = require('renderer/ipc_renderer');
 const { createContextBridge } = require('renderer/context_bridge');
 const { createPreloadRequire } = require('renderer/preload_require');
@@ -16,14 +17,15 @@ const appRegion = require('renderer/app_region');
 
 const { Object, Error } = globalThis;
 
-function start(cfg, preload) {
+// `cloneNative` is the engine's structured clone (`{ serialize, deserialize }`) or null.
+function start(cfg, preload, cloneNative) {
   const window = globalThis;
   const consoleLog = window.console.log;
   const consoleError = window.console.error;
   const consoleObject = window.console;
   const post = (text) => consoleLog.call(consoleObject, `\u0001rustron:${cfg.nonce}:${text}`);
 
-  const { ipcRenderer, deliver } = createIpcRenderer(post);
+  const { ipcRenderer, deliver } = createIpcRenderer(post, createWire(cloneNative));
   const contextBridge = createContextBridge(window);
   const webUtils = { getPathForFile: () => '' };
 

@@ -768,10 +768,14 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(text))
 }
 
-/// The channel an IPC payload (codec text) names, if it has one: the `channel` member of an
-/// object in the codec's reference table.
+/// The channel an IPC payload (wire text) names, if it has one. A v2 payload carries it as the
+/// envelope's top-level `channel`; a v1 payload (the JS codec) as the `channel` member of an object
+/// in the codec's reference table.
 pub fn ipc_channel(payload: &str) -> Option<String> {
     let value: Value = serde_json::from_str(payload).ok()?;
+    if value.get("v").and_then(Value::as_u64) == Some(2) {
+        return value.get("channel")?.as_str().map(str::to_owned);
+    }
     for entry in value.get("refs")?.as_array()? {
         let entry = entry.as_array()?;
         if entry.first()?.as_str() != Some("o") {
@@ -789,3 +793,22 @@ pub fn ipc_channel(payload: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
+mod tests {
+    use super::ipc_channel;
+
+    #[test]
+    fn ipc_channel_reads_v1() {
+        let payload = r#"{"v":1,"root":["r",0],"refs":[["o",[["k","send"],["channel","hml:searchGames"],["args",["r",1]]]],["a",0,[]]]}"#;
+        assert_eq!(ipc_channel(payload), Some("hml:searchGames".to_owned()));
+    }
+
+    #[test]
+    fn ipc_channel_reads_v2_envelope() {
+        assert_eq!(
+            ipc_channel(r#"{"v":2,"channel":"hml:searchGames","sc":"AA=="}"#),
+            Some("hml:searchGames".to_owned())
+        );
+        assert_eq!(ipc_channel(r#"{"v":2,"channel":null,"sc":"AA=="}"#), None);
+    }
+}

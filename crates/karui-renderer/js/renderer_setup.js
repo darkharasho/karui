@@ -70,7 +70,17 @@ function run(source, name) {
   }
 }
 
+// The engine's structured clone for the renderer user script only: it takes the capability and
+// deletes it, and it is deleted again below so a page script never sees it. Configurable, because
+// the user script is strict mode and `delete` of a non-configurable property throws there.
+Object.defineProperty(globalThis, '__karuiCloneNative', {
+  value: { serialize: ops.cloneSerialize, deserialize: ops.cloneDeserialize },
+  enumerable: false,
+  writable: false,
+  configurable: true,
+});
 run(boot.userScript, 'karui:renderer-runtime');
+delete globalThis.__karuiCloneNative;
 for (const [index, script] of boot.pageScripts.entries()) run(script, `page-script-${index}`);
 ops.rendererLoaded();
 

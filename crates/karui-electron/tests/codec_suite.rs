@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use karui_js::{ErrorPolicy, MainEntry, Runtime, RuntimeOptions};
+use karui_js::{ErrorPolicy, Extension, MainEntry, OpRegistry, Runtime, RuntimeOptions};
 
 fn script() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/codec/check-node.mjs")
@@ -45,4 +45,47 @@ fn codec_matches_structured_clone_on_node() {
         _ if required => panic!("KARUI_REQUIRE_NODE=1 but node is not available"),
         _ => eprintln!("note: node is not available; skipping the Node run"),
     }
+}
+
+/// Hands the natives to the check script, as the renderer's setup hands them to a page.
+const WIRE_SETUP: &str = "globalThis.__cloneNative = { serialize: internal.ops.cloneSerialize, deserialize: internal.ops.cloneDeserialize };";
+
+fn wire_test_extension() -> Extension {
+    Extension {
+        ops: OpRegistry::new(),
+        sources: &[("wiretest/setup.js", WIRE_SETUP)],
+        builtins: &[],
+        setup: Some("wiretest/setup.js"),
+    }
+}
+
+fn run_wire_check(argv: Vec<String>) -> i32 {
+    let options = RuntimeOptions {
+        argv,
+        exec_path: std::env::current_exe().unwrap(),
+        cwd: std::env::current_dir().unwrap(),
+        errors: ErrorPolicy::Node,
+    };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/codec/check-wire.js");
+    Runtime::with_extensions(options, vec![wire_test_extension()])
+        .and_then(|mut runtime| runtime.run_main(MainEntry::File(script)))
+        .expect("running the wire check")
+}
+
+#[test]
+fn wire_matches_codec_on_karui_js() {
+    assert_eq!(
+        run_wire_check(vec![]),
+        0,
+        "the wire check failed (its output is above)"
+    );
+}
+
+#[test]
+fn wire_survives_replaced_globals() {
+    assert_eq!(
+        run_wire_check(vec!["globals".into()]),
+        0,
+        "the wire check failed (its output is above)"
+    );
 }

@@ -16,6 +16,7 @@ path = "src/bin/karui-ext-test.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 # fetch: response bodies as reqwest yields them.
 bytes = "1"
 # zlib's formats on miniz_oxide (flate2's default backend).

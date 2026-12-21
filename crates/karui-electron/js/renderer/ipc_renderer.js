@@ -1,14 +1,13 @@
 'use strict';
-// `ipcRenderer` (decision D3/D4): messages are codec text, sent through `post` and received through
+// `ipcRenderer` (decision D3/D4): messages are wire text (`shared/wire`), sent through `post` and received through
 // `deliver`. `invoke` replies are matched by id; `event`s go to the channel's listeners as
 // `(event, ...args)`.
 
-const codec = require('shared/codec');
 const { Emitter } = require('renderer/emitter');
 
 const { Map, Promise, Error } = globalThis;
 
-function createIpcRenderer(post) {
+function createIpcRenderer(post, wire) {
   const pending = new Map();
   let nextId = 1;
 
@@ -18,7 +17,7 @@ function createIpcRenderer(post) {
         const id = nextId++;
         let text;
         try {
-          text = codec.encode({ k: 'invoke', id, channel: String(channel), args });
+          text = wire.encode({ k: 'invoke', id, channel: String(channel), args });
         } catch (err) {
           reject(err);
           return;
@@ -29,7 +28,7 @@ function createIpcRenderer(post) {
     }
 
     send(channel, ...args) {
-      post(codec.encode({ k: 'send', channel: String(channel), args }));
+      post(wire.encode({ k: 'send', channel: String(channel), args }));
     }
 
     sendSync() {
@@ -44,7 +43,7 @@ function createIpcRenderer(post) {
 
   // Called with the text of a message from the main process.
   function deliver(text) {
-    const message = codec.decode(text);
+    const message = wire.decode(text);
     if (message.k === 'reply') {
       const entry = pending.get(message.id);
       if (!entry) return;
