@@ -3,14 +3,17 @@
 //! list is process-wide, so the tests also run one at a time.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use karui_electron::{UiCommand, WindowOp};
-use karui_host::commands::{HostCore, WindowBackend, join_retired, retired_renderers};
+use karui_electron::{UiCommand, UiEvent, WindowOp};
+use karui_renderer::RendererOutput;
+use karui_tree::Tag;
+use karui_host::commands::{HostCore, WindowBackend, ipc_channel, join_retired, retired_renderers};
 use karui_host::prestart::{PrestartParts, Prestarter, prepare_page};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -34,26 +37,86 @@ fn page_url(name: &str) -> String {
     format!("file://{}", path.display())
 }
 
-fn core() -> (HostCore, PrestartParts) {
-    let (events, _keep) = unbounded_channel();
-    // The receiver lives as long as the test needs it: leak it, the process is short-lived.
-    std::mem::forget(_keep);
-    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+/// A core whose renderer output and main-process events can be read by the test.
+struct Rig {
+    core: HostCore,
+    parts: PrestartParts,
+    events: UnboundedReceiver<UiEvent>,
+    outputs: Receiver<(u32, RendererOutput)>,
+}
+
+fn rig() -> Rig {
+    let (events_tx, events) = unbounded_channel();
+    let (out_tx, outputs) = channel();
+    let out_tx = Mutex::new(out_tx);
+    let mut core = HostCore::new(
+        events_tx,
+        Arc::new(move |wc, out| {
+            let _ = out_tx.lock().unwrap().send((wc, out));
+        }),
+    );
     let parts = core.enable_prestart();
+    Rig { core, parts, events, outputs }
+}
+
+fn core() -> (HostCore, PrestartParts) {
+    let Rig { core, parts, events, outputs } = rig();
+    // The tests that use this one never read either; keep the receivers alive.
+    std::mem::forget((events, outputs));
     (core, parts)
 }
 
+fn preload_path() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prestart/preload.js").display().to_string()
+}
+
 fn prestart(parts: &PrestartParts, wc: u32, name: &str) {
+    prestart_with(parts, wc, name, None);
+}
+
+fn prestart_with(parts: &PrestartParts, wc: u32, name: &str, preload: Option<&str>) {
     let page = prepare_page(
         wc,
         &page_url(name),
-        None,
+        preload,
         (800.0, 600.0),
         parts.ipc_tap.clone(),
         Arc::clone(&parts.deliver),
     )
     .expect("preparing the fixture page");
     assert!(parts.map.lock().unwrap().insert(wc, page).is_none());
+}
+
+/// Reads renderer output until `Loaded`, handing each to `core` (which holds it for the page
+/// that is not adopted yet). Returns how many batches came.
+fn feed_until_loaded(rig: &mut Rig, wc: u32) -> usize {
+    let mut batches = 0;
+    loop {
+        let (from, out) = rig.outputs.recv_timeout(Duration::from_secs(20)).expect("renderer output");
+        assert_eq!(from, wc);
+        let loaded = matches!(out, RendererOutput::Loaded);
+        batches += matches!(out, RendererOutput::Batch(_)) as usize;
+        rig.core.on_renderer_output(wc, out, &mut Backend);
+        if loaded {
+            return batches;
+        }
+    }
+}
+
+/// Events the main process has been sent so far, after giving the IPC tap time to pass them on.
+fn events_after(rig: &mut Rig, settle: Duration) -> Vec<UiEvent> {
+    std::thread::sleep(settle);
+    std::iter::from_fn(|| rig.events.try_recv().ok()).collect()
+}
+
+fn ipc_channels(events: &[UiEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            UiEvent::Ipc { payload, .. } => ipc_channel(payload),
+            _ => None,
+        })
+        .collect()
 }
 
 fn create_window(core: &mut HostCore, wc: u32) {
@@ -142,6 +205,115 @@ fn prestarter_starts_only_file_urls_of_known_windows() {
     // A file URL of the known window does start.
     prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 6, url: page_url("a.html") });
     assert_eq!(map.lock().unwrap().len(), 1);
+    core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn early_output_is_replayed_into_the_adopted_page() {
+    let _guard = serial();
+    let mut rig = rig();
+    prestart(&rig.parts, 7, "a.html");
+    create_window(&mut rig.core, 7);
+    // The renderer finishes before the UI handles the load: all of it lands in `early`.
+    assert!(feed_until_loaded(&mut rig, 7) >= 1);
+    assert!(rig.core.tree(7).is_none());
+    load(&mut rig.core, 7, "a.html");
+    assert_eq!(rig.core.renderers_spawned(), 0);
+    assert_eq!(rig.core.tree(7).expect("the page is installed").count_reachable(Tag::P), 1);
+    let events = events_after(&mut rig, Duration::from_millis(200));
+    let count = |f: fn(&UiEvent) -> bool| events.iter().filter(|e| f(e)).count();
+    assert_eq!(count(|e| matches!(e, UiEvent::DidStartLoading { .. })), 1, "{events:?}");
+    assert_eq!(count(|e| matches!(e, UiEvent::DomReady { .. })), 1, "{events:?}");
+    assert_eq!(count(|e| matches!(e, UiEvent::DidFinishLoad { .. })), 1, "{events:?}");
+    let started = events.iter().position(|e| matches!(e, UiEvent::DidStartLoading { .. }));
+    let ready = events.iter().position(|e| matches!(e, UiEvent::DomReady { .. }));
+    assert!(started < ready, "{events:?}");
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn dropped_prestart_leaves_no_trace_in_the_new_tree() {
+    let _guard = serial();
+    let mut rig = rig();
+    prestart(&rig.parts, 8, "a.html");
+    create_window(&mut rig.core, 8);
+    feed_until_loaded(&mut rig, 8);
+    load(&mut rig.core, 8, "b.html");
+    assert_eq!(rig.core.renderers_spawned(), 1);
+    // The new page's own output, until it has loaded.
+    let mut batches = 0;
+    loop {
+        let (_, out) = rig.outputs.recv_timeout(Duration::from_secs(20)).expect("renderer output");
+        let loaded = matches!(out, RendererOutput::Loaded);
+        batches += matches!(out, RendererOutput::Batch(_)) as usize;
+        rig.core.on_renderer_output(8, out, &mut Backend);
+        if loaded {
+            break;
+        }
+    }
+    assert!(batches >= 1);
+    assert_eq!(rig.core.tree(8).unwrap().count_reachable(Tag::P), 1, "only b's own paragraph");
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn ipc_of_a_prestarted_page_comes_after_did_start_loading() {
+    let _guard = serial();
+    let mut rig = rig();
+    let preload = preload_path();
+    prestart_with(&rig.parts, 9, "a.html", Some(&preload));
+    create_window(&mut rig.core, 9);
+    feed_until_loaded(&mut rig, 9);
+    // The preload has run (its IPC left the renderer), but the page is not adopted: nothing
+    // may have reached the main process.
+    let before = events_after(&mut rig, Duration::from_millis(300));
+    assert!(before.iter().all(|e| !matches!(e, UiEvent::Ipc { .. })), "{before:?}");
+    load(&mut rig.core, 9, "a.html");
+    let after = events_after(&mut rig, Duration::from_millis(300));
+    let started = after.iter().position(|e| matches!(e, UiEvent::DidStartLoading { .. })).expect("did-start-loading");
+    let first_ipc = after.iter().position(|e| matches!(e, UiEvent::Ipc { .. })).expect("the held IPC");
+    assert!(started < first_ipc, "{after:?}");
+    assert!(ipc_channels(&after).iter().any(|c| c == "early-ping"), "{after:?}");
+    assert!(rig.core.ipc_channels().iter().any(|c| c == "early-ping"));
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn ipc_of_a_discarded_prestart_never_reaches_main() {
+    let _guard = serial();
+    let mut rig = rig();
+    let preload = preload_path();
+    prestart_with(&rig.parts, 10, "a.html", Some(&preload));
+    create_window(&mut rig.core, 10);
+    feed_until_loaded(&mut rig, 10);
+    // Another URL is loaded: the prestart (preload included) is discarded.
+    load(&mut rig.core, 10, "b.html");
+    let events = events_after(&mut rig, Duration::from_millis(500));
+    assert!(!ipc_channels(&events).iter().any(|c| c == "early-ping"), "{events:?}");
+    assert!(!rig.core.ipc_channels().iter().any(|c| c == "early-ping"));
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn a_second_prestart_for_a_waiting_wc_is_skipped() {
+    let _guard = serial();
+    let (mut core, parts) = core();
+    let map = Arc::clone(&parts.map);
+    let mut prestarter = Prestarter::new(parts);
+    prestarter.observe(&UiCommand::CreateWindow { id: 11, web_contents_id: 11, options: json!({}), preload: None });
+    prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 11, url: page_url("a.html") });
+    prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 11, url: page_url("b.html") });
+    assert_eq!(map.lock().unwrap().get(&11).map(|p| p.url.clone()), Some(page_url("a.html")));
+    // Closing the window makes the prestarter forget it: a later load for the wc starts nothing.
+    prestarter.observe(&UiCommand::WindowOp { id: 11, op: WindowOp::Destroy });
+    map.lock().unwrap().clear();
+    prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 11, url: page_url("a.html") });
+    assert!(map.lock().unwrap().is_empty());
     core.close_all();
     assert!(join_retired(Duration::from_secs(3)));
 }

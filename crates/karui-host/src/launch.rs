@@ -538,6 +538,9 @@ impl Host {
         }
         // `karui-cmd` ends once the main process is gone. After that no prestart can be inserted,
         // so what is left in the map is dropped (retired) before the renderers are joined.
+        // (If the main process overran the timeout, `karui-cmd` may still be waiting for its
+        // next command and is not joined; a prestart it inserts late is then not retired before
+        // the process exits, which the exit code 1 below already reports.)
         if main_finished {
             let _ = cmd_thread.join();
         }

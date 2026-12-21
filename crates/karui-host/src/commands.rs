@@ -581,9 +581,12 @@ impl HostCore {
     }
 
     fn load_url(&mut self, wc: u32, url: &str, ui: &mut dyn WindowBackend) -> Vec<UiEvent> {
-        let mut events = vec![UiEvent::DidStartLoading {
+        // Sent here, not returned, so that it goes out before anything a prestarted renderer
+        // already did (its held IPC and output are released below, after it).
+        let _ = self.events.send(UiEvent::DidStartLoading {
             web_contents_id: wc,
-        }];
+        });
+        let mut events = Vec::new();
         let loaded_without_page = |events: &mut Vec<UiEvent>| {
             events.extend([
                 UiEvent::DomReady {
@@ -646,6 +649,8 @@ impl HostCore {
         for payload in c.queue.drain(..) {
             let _ = renderer.inputs.send(RendererInput::Ipc(payload));
         }
+        // The page has started loading as far as the main process knows: its held IPC follows.
+        prepared.open_ipc();
         let early = std::mem::take(&mut prepared.early);
         let styles = std::mem::replace(&mut prepared.styles, empty_styles());
         // A new page replaces the old one.
@@ -661,7 +666,6 @@ impl HostCore {
         events
     }
 
-    /// Keeps output of a prestarted page that no window has adopted yet.
     /// Keeps `out` with the prestarted page of `wc` that no window has adopted yet. Hands it
     /// back when there is no such page.
     fn hold_early(&self, wc: u32, out: RendererOutput) -> Option<RendererOutput> {
@@ -677,6 +681,8 @@ impl HostCore {
 
     /// Handles what renderer `wc` reported. Events for the main process go out directly.
     pub fn on_renderer_output(&mut self, wc: u32, out: RendererOutput, ui: &mut dyn WindowBackend) {
+        // (On a reload, a page still installed keeps receiving; output of the new page that
+        // comes before its adoption then reaches the old tree, as it did before prestarting.)
         let installed = self.contents.get(&wc).is_some_and(|c| c.page.is_some());
         let out = if installed { out } else {
             // A prestarted renderer can report before its page is adopted; its output waits.

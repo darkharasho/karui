@@ -44,6 +44,7 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 | Task | Lever | Estimate | Warm launch (ms) | Δ | Warm PSS (MB) | Δ | Cold launch (ms) | Δ | Cold PSS (MB) | Δ | ≥ ⅓ estimate | Kept |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 18 | Native structured-clone IPC wire (v2), JS codec as fallback | -100 ms (1/3 = 33 ms) | 608.5 | -110.5 | 216.6 | +5.3 | 783.0 | -126.5 | 241.6 | +6.7 | yes (launch) | kept (controller ruling: launch is the binding gap) |
+| 19 | Start the page's renderer while the window and GPU are created (`karui-cmd` forwarder prestarts, UI adopts) | -50 ms (1/3 = 17 ms) | 534.5 | -74.0 | 211.9 | -4.7 | 772.0 | -11.0 | 235.3 | -6.3 | yes (warm launch) | kept |
 
 Task 18 notes (numbers in the row are after review fix round 1; load average 3-6 throughout, the owner's other apps, so treat single numbers with care).
 
@@ -52,10 +53,11 @@ Task 18 notes (numbers in the row are after review fix round 1; load average 3-6
 - IPC (1000 invokes of a 966 B object, 3 runs, isolated, headless; before the fix round): median 0.383 ms before, 0.073-0.081 ms after (p95 0.132-0.134 ms), under Electron's 0.100 ms.
 - Behaviour notes. DIVERGENCE FROM ELECTRON: an Error read from the native clone gets no own `stack` property; its `stack` comes from SpiderMonkey's inherited accessor with the same string, whereas V8 gives a deserialized Error an own `stack` (`hasOwnProperty('stack')` and `getOwnPropertyNames` differ; name, message and cause are identical). The JS codec defined an own `stack`, so v2 differs from v1 here. A Proxy is now refused like Electron (the JS codec cloned it as a plain object); check-wire covers it.
 - Tests all passed: codec_suite (51-value corpus identical to the JS codec, plus the Proxy), electron_suite, karui-js, karui-renderer, headless_hml.
-| 19 | Start the page's renderer while the window and GPU are created (`karui-cmd` forwarder prestarts, UI adopts) | -50 ms (1/3 = 17 ms) | 534.5 | -74.0 | 211.9 | -4.7 | 772.0 | -11.0 | 235.3 | -6.3 | yes (warm launch) | kept |
 
 Task 19 notes (load average 3-5 throughout, the owner's other apps; the bench was never below the 1.5 threshold, as for earlier rows).
 
 - Same-session control (same tree, prestarter forced off, `karui-cmd` forwarder still in place): warm 590.5 ms / 212.6 MB, cold 778.0 ms / 237.2 MB. Against it the lever gives warm -56.0 ms / -0.7 MB, cold -6.0 ms / -1.9 MB. Memory is inside the 2 MB noise either way. The warm launch gain is about the -50 estimate; cold launch is inside the 15 ms noise (cold start is dominated by cache misses, not by the GPU wait the prestart hides).
 - Against the row 18 numbers (608.5 / 216.6 warm, 783.0 / 241.6 cold) the deltas in the row are larger in memory (-4.7, -6.3 MB) because that row drifted; the control above is the fair reference.
 - Hand check (headless cage, isolated dirs, `KARUI_TRACE=1`): `cmd: CreateWindow`, then `prestart: wc=1 file://.../index.html`, then `cmd: LoadUrl`, so the renderer started while the window and GPU were being created. Tests: 5 new prestart tests plus the whole karui-host suite pass.
+
+Task 19 review fix 1: a prestarted renderer's IPC is held by a per-page gate until the page is adopted (released after `did-start-loading`; dropped with a discarded prestart). Re-measured with the gate, same session as a fresh control (prestarter off; load 3-5): control warm 602.0 ms / 212.8 MB, cold 785.5 / 239.3; lever warm 560.5 and 571.5 ms / 212.7 MB, cold 756.0 and 763.5 / 236.1 and 237.9. Warm -30 to -41 ms vs control (the first measurement, without the gate, was -56 ms at lower load); still above 1/3 of the estimate; memory unchanged.

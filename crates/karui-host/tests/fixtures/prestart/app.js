@@ -1,4 +1,1 @@
-var root = document.getElementById("root");
-var p = document.createElement("p");
-p.textContent = "prestart fixture";
-root.appendChild(p);
+__karui.commit('[["c",2,"p",{}],["t",3,"prestart fixture"],["a",2,3],["a",0,2]]');
