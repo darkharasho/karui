@@ -232,6 +232,16 @@ impl Spawned {
     }
 }
 
+impl Drop for Spawned {
+    /// A `Spawned` dropped on an early return (`?`) must not leak the app: kill the tree unless
+    /// the child was already reaped (`kill_tree` waits, so it is not killed twice).
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.kill_tree();
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn kill_group(pgid: u32) {
     // Process group id equals the child's pid (process_group(0)); shell out to avoid libc dep.

@@ -59,3 +59,18 @@ fn tree_memory_counts_children() {
     assert!(m.mb > 0.0, "{}", m.mb);
     assert_eq!(m.kind, if cfg!(windows) { "private bytes" } else { "PSS" });
 }
+
+#[test]
+fn dropping_kills_whole_tree() {
+    let (sp, gc) = start();
+    let parent = sp.pid();
+    assert!(alive(gc));
+    // An early `?` return drops the handle without `kill_tree`.
+    drop(sp);
+    let t = Instant::now();
+    while (alive(gc) || alive(parent)) && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!alive(gc), "grandchild alive");
+    assert!(!alive(parent), "parent alive");
+}
