@@ -50,6 +50,12 @@ jobs:
           clean: ${{ runner.os != 'Linux' }}
 
       # Leave cores free on the self-hosted dev machine.
+      # The self-hosted service runs with a neutral HOME and a minimal PATH, so put the Rust
+      # toolchain's bin dir (CARGO_HOME is set on the service) on PATH.
+      - name: Put cargo on PATH (Linux)
+        if: runner.os == 'Linux'
+        run: '[ -z "$CARGO_HOME" ] || echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"'
+
       - name: Limit build jobs (Linux)
         if: runner.os == 'Linux'
         run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"

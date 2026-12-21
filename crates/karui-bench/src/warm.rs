@@ -76,8 +76,10 @@ impl WarmStore {
             return Ok(());
         }
         copy_tree(&saved, user_data, Path::new(""), &|rel| {
-            // Compared as `/`-joined text, so a Windows `\` path matches the same way.
-            RESEED_FILES.contains(&rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/").as_str())
+            // Compared as `/`-joined text, so a Windows `\` path matches too, and ignoring case
+            // on Windows, where `cache` and `Cache` are one directory.
+            let rel_text = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            RESEED_FILES.iter().any(|f| if cfg!(windows) { rel_text.eq_ignore_ascii_case(f) } else { rel_text == *f })
                 || rel.file_name().is_some_and(|n| LOCK_FILES.iter().any(|l| n == *l))
         })
     }
