@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use karui_host::idle::QuietTimer;
+use karui_host::idle::{QuietTimer, trim_soon};
 
 fn at(base: Instant, ms: u64) -> Instant {
     base + Duration::from_millis(ms)
@@ -106,4 +106,12 @@ fn a_forgotten_page_is_not_due() {
     timer.forget(2);
     assert_eq!(timer.due(at(t0, 5000)), vec![3]);
     assert_eq!(timer.next_deadline(), None);
+}
+
+#[test]
+fn trim_runs_off_the_ui_thread() {
+    let handle = trim_soon(Duration::ZERO);
+    assert_eq!(handle.thread().name(), Some("karui-trim"));
+    assert_ne!(handle.thread().id(), std::thread::current().id());
+    handle.join().expect("the trim thread finishes");
 }

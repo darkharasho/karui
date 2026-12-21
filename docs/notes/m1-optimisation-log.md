@@ -47,6 +47,7 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 | 19 | Start the page's renderer while the window and GPU are created (`karui-cmd` forwarder prestarts, UI adopts) | -50 ms (1/3 = 17 ms) | 534.5 | -74.0 | 211.9 | -4.7 | 772.0 | -11.0 | 235.3 | -6.3 | yes (warm launch) | kept |
 | 20 | Vulkan only, and load only the Vulkan driver GPUI chose (vendored `gpui_renderer_wgpu`, hint file + `VK_LOADER_DRIVERS_SELECT`) | -25 MB (1/3 = 8 MB) | 496.5 | -79.5 | 199.3 | -23.4 | 723.0 | -96.5 | 235.8 | -12.2 | yes (warm memory and launch) | kept |
 | 21 | SpiderMonkey GC tuning on both runtimes: 1 MiB max nursery, no cached empty chunks, shrinking GC once a page has been quiet (1 s, backing off to 8 s) | -10 MB (1/3 = 3.3 MB) | 492.5 | -4.0 | 177.0 | -22.3 | 729.5 | +6.5 | 213.4 | -22.4 | yes (warm and cold memory) | kept (21a, 1 MiB; controller ruling) |
+| 22 | glibc allocator: `mallopt(M_ARENA_MAX, 2)` first thing in `main`; one `malloc_trim(0)` on a `karui-trim` thread 500 ms after each quiet-timer firing | -6 MB (1/3 = 2 MB) | 512.5 | +20.0 (session drift; vs same-session control 504.0/515.5: +8.5/-3.0) | 149.5 | -27.5 (vs control -29.2) | 731.0 | +1.5 | 182.2 | -31.2 (vs control -30.9) | yes (warm and cold memory) | kept |
 
 Task 18 notes (numbers in the row are after review fix round 1; load average 3-6 throughout, the owner's other apps, so treat single numbers with care).
 
@@ -100,3 +101,20 @@ Task 21 review fix round 1 re-bench of 21a (same session, back to back, load 4.6
 | 21a: 1 MiB nursery (shipped) | 492.5 | 177.0 | 729.5 | 213.4 |
 
 Against the same-session control: warm -17.5 ms / -16.0 MB, cold -9.5 ms / -13.0 MB. The quiet timer now backs off (1 s, 2, 4, 8 s cap) for a page that draws again within three of its quiet periods after a hint, so a page updating about once a second gets no shrinking GC after every update; closed pages are forgotten.
+
+Task 22 notes (load average 4.3-6.7 throughout, the owner's game and other apps; all runs back to back in one session, 6 runs each, headless cage, isolated dirs). The control is the Task 21 binary (lever off), copied before the change; the first two variants are env-only on that binary.
+
+| Variant | Warm launch (ms) | Warm PSS (MB) | Cold launch (ms) | Cold PSS (MB) |
+|---|---|---|---|---|
+| control (lever off) | 504.0 | 178.7 | 736.0 | 212.8 |
+| 22a: `MALLOC_ARENA_MAX=2` (env only) | 508.0 | 170.4 | 717.0 | 204.6 |
+| 22b: `MALLOC_ARENA_MAX=4` (env only) | 503.5 | 174.6 | 725.5 | 208.0 |
+| 22: shipped (`mallopt` arena cap 2 + trim after quiet) | 512.5 | 149.5 | 731.0 | 182.2 |
+| control, second run (after the shipped run) | 515.5 | 178.7 | 736.0 | 213.1 |
+
+- `ARENA_MAX` = 2: lower warm PSS than 4 (-4.2 MB) and its warm launch is 4.5 ms slower, far under the 15 ms limit. Env-only arena cap alone gave -8.3 MB warm / -8.2 MB cold (estimate was 6-10 MB).
+- The trim adds a further ~21 MB warm and ~22 MB cold on top of the arena cap (170.4 to 149.5 warm). It runs once per quiet-timer tick, 500 ms after the GC hints, on its own thread.
+- Against the same-session control: warm launch +8.5 ms (first control) / -3.0 ms (second), inside the 15 ms noise; warm memory -29.2 MB; cold launch -5.0 ms; cold memory -30.6 MB (-30.9 against the second control). Estimate was -6 MB; this is about 5x.
+- Warm launch 512.5 ms is under the 533.9 ms bar. Warm memory 149.5 MB is 19.5 MB below the 169.0 MB bar.
+- The cap is `mallopt`, not `MALLOC_ARENA_MAX`, so nothing is added to the environment of the processes HML launches. Both functions are `cfg(all(target_os = "linux", target_env = "gnu"))` and do nothing elsewhere; `libc` was already a unix dependency.
+- Hand check: `--smoke` in headless cage with isolated dirs prints `smoke: js=2 frame=ok`, exit 0.

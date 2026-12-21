@@ -10,6 +10,8 @@ const NURSERY_MIB: u32 = 1;
 const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms>]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
+    // Before any thread starts, so none of them gets an arena of its own beyond the cap.
+    karui_host::idle::cap_malloc_arenas(karui_host::idle::ARENA_MAX);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     #[cfg(target_os = "linux")]

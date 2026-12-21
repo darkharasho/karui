@@ -73,3 +73,43 @@ impl QuietTimer {
         self.pages.remove(&wc);
     }
 }
+
+/// The most malloc arenas glibc creates. Its default is eight per core, and every thread that
+/// allocates (the renderer's, the main runtime's, GPU driver threads) otherwise gets an arena of
+/// its own, each holding freed memory it never gives back. Measured warm against 178.7 MB
+/// uncapped: 2 gave 170.4 MB (+4 ms launch), 4 gave 174.6 MB (-0.5 ms).
+pub const ARENA_MAX: i32 = 2;
+
+/// How long after the GC hints go out the heap is trimmed, so the trim follows the shrinking GCs.
+pub const TRIM_DELAY: Duration = Duration::from_millis(500);
+
+/// Caps glibc's malloc arenas at `n`. Call it first thing in `main`, before any thread starts:
+/// threads that already have an arena keep it. Calling `mallopt` rather than exporting
+/// `MALLOC_ARENA_MAX` keeps the setting out of the environment of the processes HML launches.
+/// Does nothing where the allocator is not glibc's.
+pub fn cap_malloc_arenas(n: i32) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` only sets an allocator parameter; it is called before other threads exist.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, n);
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = n;
+}
+
+/// Returns freed heap memory to the system, on a short-lived thread named `karui-trim` that
+/// first sleeps `after`. `malloc_trim` walks every arena under its lock, so it never runs on the
+/// UI thread. Does nothing where the allocator is not glibc's.
+pub fn trim_soon(after: Duration) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("karui-trim".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: `malloc_trim` is safe to call from any thread at any time.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        })
+        .expect("spawn the trim thread")
+}

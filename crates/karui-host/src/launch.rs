@@ -377,7 +377,8 @@ impl Ui {
 
     /// Waits, on the UI executor's timer and without blocking it, until pages that drew have been
     /// quiet for [`crate::idle::QUIET`], then tells the main runtime and each such page's renderer
-    /// to run a shrinking GC. Sends only; the GCs run on the runtimes' own threads.
+    /// to run a shrinking GC, then trims the malloc heap on a thread of its own. Sends only; the
+    /// GCs run on the runtimes' own threads.
     fn arm_quiet_timer(self: &Rc<Self>, cx: &mut App) {
         if self.quiet_task.get() || self.quiet.borrow().next_deadline().is_none() {
             return;
@@ -397,6 +398,8 @@ impl Ui {
                     for wc in due {
                         core.gc_hint(wc);
                     }
+                    // One trim per tick, after the GCs above have had time to free memory.
+                    drop(crate::idle::trim_soon(crate::idle::TRIM_DELAY));
                 }
             }
             ui.quiet_task.set(false);
