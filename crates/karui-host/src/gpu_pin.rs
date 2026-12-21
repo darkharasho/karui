@@ -68,6 +68,15 @@ pub fn pin_env(
     Some(("VK_LOADER_DRIVERS_SELECT", glob.to_owned()))
 }
 
+/// Whether this launch may read and record the adapter hint. A launch where the user chose the GPU
+/// (`__NV_PRIME_RENDER_OFFLOAD`, `GPUI_DEVICE_ID`, their own Vulkan loader settings, ...) must
+/// neither read nor write it: one `prime-run` launch must not pin later plain launches to the
+/// dGPU. The retry after a stale pin (`KARUI_GPU_UNPINNED`) is not a user choice and still
+/// records, so the hint heals.
+pub fn uses_hint(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    !NO_PIN_IF_SET.iter().any(|name| *name != "KARUI_GPU_UNPINNED" && get(name).is_some())
+}
+
 /// A hint a pinned launch already failed with (recorded by the retry): don't pin from it again,
 /// or every launch would fail once and retry. A different hint, written by a later launch, pins.
 pub fn is_known_bad(hint: &str, failed: Option<&str>) -> bool {
@@ -112,10 +121,13 @@ pub unsafe fn apply_at_startup() {
     let hint = std::fs::read_to_string(&path).ok();
     let failed = std::fs::read_to_string(failed_path(&path)).ok();
     let hint = hint.filter(|h| !is_known_bad(h, failed.as_deref()));
-    let pin = pin_env(hint.as_deref(), &|k| std::env::var(k).ok());
+    let get = |k: &str| std::env::var(k).ok();
+    let pin = pin_env(hint.as_deref(), &get);
     // SAFETY: the caller guarantees no other thread exists.
     unsafe {
-        std::env::set_var("GPUI_ADAPTER_HINT_FILE", &path);
+        if uses_hint(&get) {
+            std::env::set_var("GPUI_ADAPTER_HINT_FILE", &path);
+        }
         // The renderer's persisted pipeline cache lives next to the hint (`<cache>/karui/wgpu`).
         if std::env::var_os("GPUI_PIPELINE_CACHE_DIR").is_none() {
             if let Some(dir) = path.parent() {

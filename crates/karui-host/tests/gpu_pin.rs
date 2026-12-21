@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use karui_host::gpu_pin::{child_env_scrub, driver_glob, hint_path, is_known_bad, pin_env};
+use karui_host::gpu_pin::{child_env_scrub, uses_hint, driver_glob, hint_path, is_known_bad, pin_env};
 
 const GOOD_HINT: &str = "0x10de 0x2782 DiscreteGpu NVIDIA";
 
@@ -97,4 +97,23 @@ fn children_lose_the_pin() {
 #[test]
 fn hint_lives_under_the_karui_cache_dir() {
     assert_eq!(hint_path(Path::new("/c")), Path::new("/c/karui/gpu-adapter"));
+}
+
+#[test]
+fn a_user_gpu_choice_neither_reads_nor_records_the_hint() {
+    assert!(uses_hint(&env(&[])));
+    for name in [
+        "GPUI_DEVICE_ID",
+        "DRI_PRIME",
+        "__NV_PRIME_RENDER_OFFLOAD",
+        "MESA_VK_DEVICE_SELECT",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+    ] {
+        assert!(!uses_hint(&env(&[(name, "1")])), "{name}");
+    }
+    // The retry after a stale pin is not the user's choice: it records the adapter it found.
+    assert!(uses_hint(&env(&[("KARUI_GPU_UNPINNED", "1")])));
 }
