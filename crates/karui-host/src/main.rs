@@ -4,6 +4,9 @@ use karui_host::headless::{self, HeadlessOptions};
 use karui_host::bench::BenchOptions;
 use karui_host::launch::{self, AppOptions};
 
+/// The most the SpiderMonkey nursery grows to, in MiB.
+const NURSERY_MIB: u32 = 4;
+
 const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms>]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
@@ -15,6 +18,8 @@ fn main() {
         // environment while it is being changed.
         unsafe { karui_host::gpu_pin::apply_at_startup() };
     }
+    // Both runtimes (main and renderer) start with a small nursery and no cached empty chunks.
+    karui_js::set_default_gc_tuning(karui_js::GcTuning::low_memory(NURSERY_MIB));
     let value = |name: &str| {
         args.iter()
             .position(|a| a == name)

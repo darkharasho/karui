@@ -193,6 +193,7 @@ unsafe extern "C" fn trace_roots(trc: *mut JSTracer, data: *mut c_void) {
 impl Engine {
     pub(crate) fn new(registry: OpRegistry, state: OpState) -> anyhow::Result<Engine> {
         let mut runtime = JsRuntime::new(engine_handle()?);
+        unsafe { crate::gc::apply(runtime.cx().raw_cx()) };
         let ops = Box::new(OpContext {
             registry,
             state: Rc::new(RefCell::new(state)),
@@ -498,6 +499,12 @@ impl Engine {
             self.checkpoint()?;
         }
         Ok(())
+    }
+}
+
+impl Engine {
+    pub(crate) fn gc_parameter(&mut self, key: crate::gc::GcKey) -> u32 {
+        unsafe { crate::gc::parameter(self.runtime.cx().raw_cx(), key) }
     }
 }
 

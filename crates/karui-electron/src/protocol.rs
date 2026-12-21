@@ -147,6 +147,8 @@ pub enum UiCommand {
 )]
 pub enum UiEvent {
     Ready {},
+    /// Every page has been quiet for a while: the main runtime runs a shrinking GC.
+    GcHint {},
     WindowState {
         id: u32,
         bounds: Bounds,

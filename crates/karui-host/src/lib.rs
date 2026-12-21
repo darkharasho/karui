@@ -5,6 +5,7 @@ pub mod commands;
 pub mod events;
 pub mod gpu_pin;
 pub mod headless;
+pub mod idle;
 pub mod images;
 mod interact;
 pub mod launch;

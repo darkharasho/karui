@@ -18,6 +18,7 @@ use karui_renderer::RendererOutput;
 use serde_json::Value;
 
 use crate::bench::{self, BenchOptions};
+use crate::idle::QuietTimer;
 use crate::commands::{HostCore, NodeFocus, WindowBackend, join_retired};
 use crate::prestart::Prestarter;
 use crate::view::WindowView;
@@ -269,6 +270,10 @@ struct Ui {
     waiting: Cell<Option<u32>>,
     /// The loop's own inbox, so a window that has just opened can ask for another look.
     wake: async_channel::Sender<Msg>,
+    /// Pages that drew lately; one that goes quiet gets a shrinking GC.
+    quiet: RefCell<QuietTimer>,
+    /// Whether a task is waiting for the next page to go quiet.
+    quiet_task: Cell<bool>,
 }
 
 fn hex_color(text: &str) -> Option<Hsla> {
@@ -335,6 +340,12 @@ impl Ui {
         for (id, wc, options) in effects.create {
             self.open(id, wc, &options, cx);
         }
+        if !effects.dirty.is_empty() {
+            let (mut quiet, now) = (self.quiet.borrow_mut(), Instant::now());
+            for wc in &effects.dirty {
+                quiet.batch(*wc, now);
+            }
+        }
         {
             let shown = self.shown.borrow();
             for wc in &effects.dirty {
@@ -362,6 +373,33 @@ impl Ui {
             self.exit.set(Some(code));
             cx.quit();
         }
+    }
+
+    /// Waits, on the UI executor's timer and without blocking it, until pages that drew have been
+    /// quiet for [`crate::idle::QUIET`], then tells the main runtime and each such page's renderer
+    /// to run a shrinking GC. Sends only; the GCs run on the runtimes' own threads.
+    fn arm_quiet_timer(self: &Rc<Self>, cx: &mut App) {
+        if self.quiet_task.get() || self.quiet.borrow().next_deadline().is_none() {
+            return;
+        }
+        self.quiet_task.set(true);
+        let ui = self.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                let Some(deadline) = ui.quiet.borrow().next_deadline() else { break };
+                cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
+                let due = ui.quiet.borrow_mut().due(Instant::now());
+                if !due.is_empty() {
+                    let _ = ui.events.send(UiEvent::GcHint {});
+                    let core = ui.core.borrow();
+                    for wc in due {
+                        core.gc_hint(wc);
+                    }
+                }
+            }
+            ui.quiet_task.set(false);
+        })
+        .detach();
     }
 
     /// After a batch was applied: once the page has its first screen of images, waits for the
@@ -532,6 +570,8 @@ impl Host {
             bench: RefCell::new(options.bench),
             waiting: Cell::new(None),
             wake: msgs.clone(),
+            quiet: RefCell::default(),
+            quiet_task: Cell::new(false),
         });
         Ok(Host { ui, inbox, main_thread, cmd_thread, exit })
     }
@@ -578,6 +618,7 @@ impl Host {
                 });
                 let _ = cx.update(|cx| {
                     ui.drain(batch, cx);
+                    ui.arm_quiet_timer(cx);
                     if let Some(code) = main_exit {
                         ui.exit.set(Some(ui.exit.get().unwrap_or(code)));
                         cx.quit();

@@ -52,6 +52,8 @@ pub enum RendererInput {
     },
     /// A host event (JSON) for `__karuiDispatch`.
     Event(String),
+    /// The page has been quiet for a while: run a shrinking GC.
+    GcHint,
 }
 
 /// What a renderer reports to the host.
@@ -273,6 +275,9 @@ fn next(
         Ok(match next {
             Some(RendererInput::Ipc(text)) => message("ipc", text),
             Some(RendererInput::Event(text)) => message("event", text),
+            Some(RendererInput::GcHint) => {
+                OpValue::Object(vec![("kind".into(), OpValue::String("gcHint".into()))])
+            }
             Some(RendererInput::Protocol {
                 local_id,
                 status,

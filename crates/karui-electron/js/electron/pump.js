@@ -40,6 +40,11 @@ async function run() {
   for (;;) {
     const event = await ops.uiNext();
     if (event === null) return;
+    // The UI saw every page go quiet: give memory back. Not an Electron event, so no handler.
+    if (event.type === 'gcHint') {
+      ops.gcShrink();
+      continue;
+    }
     dispatch(event);
   }
 }

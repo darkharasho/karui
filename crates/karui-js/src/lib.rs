@@ -9,9 +9,11 @@
 mod engine;
 mod event_loop;
 mod extension;
+mod gc;
 pub mod ops;
 
 pub use extension::{ErrorPolicy, Extension};
+pub use gc::{GcKey, GcTuning, set_default_gc_tuning};
 
 use std::path::{Component, Path, PathBuf};
 
@@ -97,6 +99,11 @@ impl Runtime {
             setup,
             prefixes,
         })
+    }
+
+    /// A GC parameter of this runtime, for tests and diagnostics.
+    pub fn gc_parameter(&mut self, key: GcKey) -> u32 {
+        self.engine.gc_parameter(key)
     }
 
     /// Puts a value where extension ops can reach it (`OpState::extra`), before `run_main`.

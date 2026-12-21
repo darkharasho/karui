@@ -95,6 +95,17 @@ fn event_reaches_dispatcher() {
 }
 
 #[test]
+fn gc_hint_is_not_a_protocol_answer() {
+    let page = Page::start("__karui.setDispatcher((json) => __karui.commit(json))", None);
+    page.send(RendererInput::GcHint);
+    let event = r#"{"type":"click","target":2}"#;
+    page.send(RendererInput::Event(event.into()));
+    // No error from the hint, and the loop is still reading after it.
+    assert_eq!(page.next_output(), RendererOutput::Batch(event.into()));
+    page.finish();
+}
+
+#[test]
 fn invoke_goes_to_main_as_ipc() {
     let preload = "const { contextBridge, ipcRenderer } = require('electron');\n\
         contextBridge.exposeInMainWorld('api', { invoke: (c, ...a) => ipcRenderer.invoke(c, ...a) });";

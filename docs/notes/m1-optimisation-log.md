@@ -46,6 +46,7 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 | 18 | Native structured-clone IPC wire (v2), JS codec as fallback | -100 ms (1/3 = 33 ms) | 608.5 | -110.5 | 216.6 | +5.3 | 783.0 | -126.5 | 241.6 | +6.7 | yes (launch) | kept (controller ruling: launch is the binding gap) |
 | 19 | Start the page's renderer while the window and GPU are created (`karui-cmd` forwarder prestarts, UI adopts) | -50 ms (1/3 = 17 ms) | 534.5 | -74.0 | 211.9 | -4.7 | 772.0 | -11.0 | 235.3 | -6.3 | yes (warm launch) | kept |
 | 20 | Vulkan only, and load only the Vulkan driver GPUI chose (vendored `gpui_renderer_wgpu`, hint file + `VK_LOADER_DRIVERS_SELECT`) | -25 MB (1/3 = 8 MB) | 496.5 | -79.5 | 199.3 | -23.4 | 723.0 | -96.5 | 235.8 | -12.2 | yes (warm memory and launch) | kept |
+| 21 | SpiderMonkey GC tuning on both runtimes: 4 MiB max nursery, no cached empty chunks, shrinking GC once a page has been quiet for 1 s | -10 MB (1/3 = 3.3 MB) | 514.0 | +11.5 | 178.4 | -14.2 | 721.0 | -27.0 | 210.5 | -17.5 | yes (warm and cold memory) | kept (21b, 4 MiB) |
 
 Task 18 notes (numbers in the row are after review fix round 1; load average 3-6 throughout, the owner's other apps, so treat single numbers with care).
 
@@ -77,3 +78,16 @@ Task 20 notes (load average 4-9 throughout; same-session runs back to back, 6 ru
 - 20a - control: -33 ms / -12.1 MB warm, -91 ms / -12.3 MB cold (Mesa GL, EGL, NVIDIA EGL and gallium are no longer loaded). 20b - 20a: -51.5 ms / -11.9 MB warm, -54 ms / -10.7 MB cold, far above the 3 MB / 10 ms floor for keeping the pin. Maps (`results/.../20*/maps.txt`): the control loads libEGL, libgallium, libEGL_mesa and 8 NVIDIA EGL libraries; 20a still loads libLLVM, libvulkan_lvp and libvulkan_radeon; 20b loads only the NVIDIA GL/Vulkan libraries.
 - Cold runs never have a hint, so the shipped cold row is 20a's: the cold gain over control is Vulkan-only, and over control 2 it is nothing (713 vs 723 ms, 235.6 vs 235.8 MB, inside noise). Warm: shipped vs control 2 is -38.5 ms / -11.7 MB, and vs the original control -79.5 ms / -23.4 MB (estimate -25 MB). The gap to the 169.0 MB bar is now 30.3 MB (warm 199.3); warm launch 496.5 is under the 533.9 ms bar.
 - Hand checks (headless cage, isolated dirs): `--smoke` twice (second one pinned, maps show only libvulkan, no LLVM/radeon/lvp) both `js=2 frame=ok`; `VK_DRIVER_FILES=/nonexistent.json karui --smoke` prints the GPU message and exits 3; a stale hint naming Intel retries once and succeeds (hint rewritten to NVIDIA); the staged HML with the stale hint opens its window and keeps running after the `exec` retry. Tests: gpu_pin 8/8, whole karui-host suite (incl. smoke, no_gpu), karui-js 104 (incl. the new child-env test).
+
+Task 21 notes (load average 4.7-5.3 throughout, the owner's other apps; the three runs were back to back in one session, 6 runs each, headless cage, isolated dirs). The row's "before" is the same-session control (tuning and quiet-timer hints both off): warm 502.5 ms / 192.6 MB, cold 748.0 ms / 228.0 MB.
+
+| Variant | Warm launch (ms) | Warm PSS (MB) | Cold launch (ms) | Cold PSS (MB) |
+|---|---|---|---|---|
+| control (lever off) | 502.5 | 192.6 | 748.0 | 228.0 |
+| 21a: 1 MiB nursery | 503.5 | 178.5 | 708.0 | 214.3 |
+| 21b: 4 MiB nursery | 514.0 | 178.4 | 721.0 | 210.5 |
+
+- Both variants give about -14 MB warm and -14 to -17 MB cold against the control, above the -10 MB estimate. Warm launch: 21a +1.0 ms, 21b +11.5 ms (inside the 15 ms noise); cold launch is faster (-40 and -27 ms, likely noise on a loaded machine, not claimed).
+- Kept 21b: its warm PSS is lower (178.4 vs 178.5, a tie inside noise) and its warm launch is 10.5 ms worse than 21a, under the 15 ms limit. By the rule that is 4 MiB. The two variants are indistinguishable here; 1 MiB would be an equal choice.
+- Warm launch 514.0 ms is under the 533.9 ms bar. Warm memory is 178.4 MB, 9.4 MB above the 169.0 MB bar.
+- The quiet timer (`idle.rs`, armed from `Ui::drain`) and the `gcHint` hook (main runtime via `pump.js`, renderer via `renderer_setup.js`) are infrastructure Task 22 consumes after the shrinking GC; they stay even if the GC parameters are later reverted.

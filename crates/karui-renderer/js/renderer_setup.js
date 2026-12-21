@@ -94,6 +94,8 @@ ops.rendererLoaded();
         globalThis.__rustronDeliver(boot.nonce, next.text);
       } else if (next.kind === 'event') {
         globalThis.__karuiDispatch(next.text);
+      } else if (next.kind === 'gcHint') {
+        ops.gcShrink();
       } else {
         const resolve = pendingProtocol.get(next.localId);
         pendingProtocol.delete(next.localId);

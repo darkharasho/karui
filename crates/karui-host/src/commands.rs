@@ -313,6 +313,14 @@ impl HostCore {
         }
     }
 
+    /// Tells the renderer of `wc`'s page to run a shrinking GC (a no-op without a renderer).
+    /// Only sends: the GC runs on the renderer's own thread.
+    pub fn gc_hint(&self, wc: u32) {
+        if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
+            page.send(RendererInput::GcHint);
+        }
+    }
+
     /// The window's real state changed (the user resized or maximized it, or focus moved): tells
     /// the main process, and the page when the size changed. Returns whether anything changed.
     pub fn window_changed(&mut self, id: u32, width: i32, height: i32, maximized: bool, focused: bool) -> bool {
