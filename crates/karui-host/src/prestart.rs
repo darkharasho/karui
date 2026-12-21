@@ -212,11 +212,6 @@ impl Prestarter {
                 if !url.starts_with("file://") {
                     return;
                 }
-                // A page still waiting for adoption keeps its place: a second prestart would
-                // let the first one's output land in the second one's tree.
-                if self.parts.map.lock().unwrap().contains_key(wc) {
-                    return;
-                }
                 // No lock is held while the page is read and its renderer spawned.
                 let Ok(page) = prepare_page(
                     *wc,
@@ -231,8 +226,12 @@ impl Prestarter {
                 if std::env::var_os("KARUI_TRACE").is_some() {
                     eprintln!("prestart: wc={wc} {url}");
                 }
-                let replaced = self.parts.map.lock().unwrap().insert(*wc, page);
-                drop(replaced);
+                // Only the first load of a web contents is prestarted. A later load (a reload)
+                // takes the ordinary path: a prestarted page's output could otherwise reach the
+                // old page's still-installed tree. TODO(M2): tag output with a page generation
+                // so reloads can be prestarted too.
+                self.windows.remove(wc);
+                self.parts.map.lock().unwrap().insert(*wc, page);
             }
             UiCommand::WindowOp { id, op: WindowOp::Destroy | WindowOp::Close } => {
                 // A window's id and its web contents id are separate; forget the window's.

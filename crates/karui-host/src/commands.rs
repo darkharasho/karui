@@ -689,8 +689,10 @@ impl HostCore {
 
     /// Handles what renderer `wc` reported. Events for the main process go out directly.
     pub fn on_renderer_output(&mut self, wc: u32, out: RendererOutput, ui: &mut dyn WindowBackend) {
-        // (On a reload, a page still installed keeps receiving; output of the new page that
-        // comes before its adoption then reaches the old tree, as it did before prestarting.)
+        // (On a reload, a page still installed keeps receiving, so output of the new page that
+        // comes before its adoption reaches the old tree. Reloads are not prestarted, so the
+        // new page's renderer only starts once it is adopted. TODO(M2): tag output with a page
+        // generation to close this for good.)
         let installed = self.contents.get(&wc).is_some_and(|c| c.page.is_some());
         let out = if installed { out } else {
             // A prestarted renderer can report before its page is adopted; its output waits.

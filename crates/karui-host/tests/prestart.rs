@@ -317,3 +317,21 @@ fn a_second_prestart_for_a_waiting_wc_is_skipped() {
     core.close_all();
     assert!(join_retired(Duration::from_secs(3)));
 }
+
+#[test]
+fn only_the_first_load_of_a_wc_is_prestarted() {
+    let _guard = serial();
+    let (mut core, parts) = core();
+    let map = Arc::clone(&parts.map);
+    let mut prestarter = Prestarter::new(parts);
+    prestarter.observe(&UiCommand::CreateWindow { id: 12, web_contents_id: 12, options: json!({}), preload: None });
+    prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 12, url: page_url("a.html") });
+    assert_eq!(map.lock().unwrap().len(), 1);
+    // The window adopts the page; a reload of the same wc must not prestart again.
+    let adopted = map.lock().unwrap().remove(&12);
+    drop(adopted);
+    prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 12, url: page_url("b.html") });
+    assert!(map.lock().unwrap().is_empty());
+    core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
