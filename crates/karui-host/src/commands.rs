@@ -7,23 +7,24 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use karui_electron::{
-    renderer_user_script, Bounds, RendererConfig, UiCommand, UiEvent, WindowOp,
+    Bounds, UiCommand, UiEvent, WindowOp,
 };
 use karui_renderer::{
-    page_scripts_from_html, spawn, RendererBoot, RendererHandle, RendererInput, RendererOutput,
+    RendererHandle, RendererInput, RendererOutput,
 };
 use karui_tree::{decode_batch, StyleTable, Tree};
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::images::ImageLoader;
+use crate::prestart::{PageError, PreparedPage, PrestartParts, Prestarted, prepare_page};
 
 /// A change the page asked for on a node (`el.focus()`, `el.blur()`, `el.select()`, or putting a
 /// controlled input's value back).
@@ -98,7 +99,7 @@ struct Page {
 }
 
 /// A table with no classes: pages without a `karui-styles.json` draw unstyled.
-fn empty_styles() -> StyleTable {
+pub(crate) fn empty_styles() -> StyleTable {
     StyleTable::from_json(r#"{"classes":{}}"#).expect("an empty table parses")
 }
 
@@ -114,12 +115,27 @@ impl Drop for Page {
     /// Closes the renderer's inputs, which ends its runtime, and retires its thread. Nothing
     /// waits here (the UI thread never blocks on JS); `join_retired` does, at shutdown.
     fn drop(&mut self) {
-        let Some(RendererHandle { inputs, thread }) = self.renderer.take() else {
-            return;
-        };
-        drop(inputs);
-        RETIRED.lock().unwrap().push(thread);
+        if let Some(handle) = self.renderer.take() {
+            retire(handle);
+        }
     }
+}
+
+/// Closes `handle`'s inputs (ending its runtime) and parks its thread until `join_retired`.
+pub(crate) fn retire(handle: RendererHandle) {
+    let RendererHandle { inputs, thread } = handle;
+    drop(inputs);
+    RETIRED.lock().unwrap().push(thread);
+}
+
+/// Names of the renderer threads waiting to be joined (a test diagnostic).
+pub fn retired_renderers() -> Vec<String> {
+    RETIRED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.thread().name().map(str::to_owned))
+        .collect()
 }
 
 /// Renderer threads whose pages are gone, until `join_retired` joins them.
@@ -167,7 +183,7 @@ struct Window {
     full_screen: bool,
 }
 
-type Deliver = Arc<dyn Fn(u32, RendererOutput) + Send + Sync>;
+pub type Deliver = Arc<dyn Fn(u32, RendererOutput) + Send + Sync>;
 
 pub struct HostCore {
     events: UnboundedSender<UiEvent>,
@@ -188,6 +204,10 @@ pub struct HostCore {
     errors: usize,
     /// Pages load without a renderer runtime (the bench's baseline).
     no_renderer: bool,
+    /// Pages whose renderer started before the load (see `prestart.rs`); `None` unless enabled.
+    prestarted: Option<Prestarted>,
+    /// Renderers this core started itself (not adopted from a prestart).
+    spawned: usize,
 }
 
 impl HostCore {
@@ -228,7 +248,32 @@ impl HostCore {
             image_loaders: Vec::new(),
             errors: 0,
             no_renderer: false,
+            prestarted: None,
+            spawned: 0,
         }
+    }
+
+    /// Lets a forwarder thread start pages' renderers ahead of `LoadUrl`; `load_url` adopts them.
+    /// Not for `--no-renderer` mode.
+    pub fn enable_prestart(&mut self) -> PrestartParts {
+        let map = Prestarted::default();
+        self.prestarted = Some(Arc::clone(&map));
+        PrestartParts { ipc_tap: self.ipc_tap.clone(), deliver: Arc::clone(&self.deliver), map }
+    }
+
+    /// How many renderers this core started itself (adopted prestarts don't count).
+    pub fn renderers_spawned(&self) -> usize {
+        self.spawned
+    }
+
+    /// The prestart map, if enabled.
+    pub fn prestart_map(&self) -> Option<Prestarted> {
+        self.prestarted.clone()
+    }
+
+    /// Takes (and so ends the life of, if dropped) the prestarted page of `wc`.
+    fn take_prestarted(&self, wc: u32) -> Option<PreparedPage> {
+        self.prestarted.as_ref()?.lock().unwrap().remove(&wc)
     }
 
     /// With `true`, `loadURL` and `loadFile` finish without starting a renderer runtime: the main
@@ -299,6 +344,11 @@ impl HostCore {
     pub fn close_all(&mut self) {
         self.windows.clear();
         self.contents.clear();
+        if let Some(map) = &self.prestarted {
+            // Dropped after the lock is released: each drop retires a renderer thread.
+            let dropped: Vec<_> = map.lock().unwrap().drain().collect();
+            drop(dropped);
+        }
     }
 
     /// Renderer errors and rejected batches so far.
@@ -400,7 +450,7 @@ impl HostCore {
             UiCommand::LoadUrl {
                 web_contents_id,
                 url,
-            } => self.load_url(web_contents_id, &url),
+            } => self.load_url(web_contents_id, &url, ui),
             UiCommand::IpcSend {
                 web_contents_id,
                 payload,
@@ -420,6 +470,7 @@ impl HostCore {
                 if let Some(window) = self.windows.remove(&id) {
                     // Dropping the page drops the renderer's inputs, which ends its thread.
                     self.contents.remove(&window.web_contents_id);
+                    drop(self.take_prestarted(window.web_contents_id));
                 }
                 ui.op(id, op);
                 vec![UiEvent::Closed { id }]
@@ -529,7 +580,7 @@ impl HostCore {
         }
     }
 
-    fn load_url(&mut self, wc: u32, url: &str) -> Vec<UiEvent> {
+    fn load_url(&mut self, wc: u32, url: &str, ui: &mut dyn WindowBackend) -> Vec<UiEvent> {
         let mut events = vec![UiEvent::DidStartLoading {
             web_contents_id: wc,
         }];
@@ -546,84 +597,94 @@ impl HostCore {
                 },
             ]);
         };
-        let Some(path) = file_url_path(url).filter(|_| !self.no_renderer) else {
+        let prestarted = self.take_prestarted(wc);
+        if file_url_path(url).is_none() || self.no_renderer {
             loaded_without_page(&mut events);
             return events;
-        };
+        }
         let Some(c) = self.contents.get_mut(&wc) else {
             loaded_without_page(&mut events);
             return events;
         };
-        let html = match std::fs::read_to_string(&path) {
-            Ok(html) => html,
-            Err(err) => {
-                eprintln!("karui: loading {}: {err}", path.display());
-                self.errors += 1;
-                return events;
+        let mut prepared = match prestarted {
+            Some(page) if page.url == url => page,
+            other => {
+                // A prestart for another URL is dropped (and its renderer retired).
+                drop(other);
+                let viewport = self.windows.get(&c.window_id).map_or((1280.0, 720.0), |w| {
+                    (w.bounds.width as f32, w.bounds.height as f32)
+                });
+                match prepare_page(
+                    wc,
+                    url,
+                    c.preload.as_deref(),
+                    viewport,
+                    self.ipc_tap.clone(),
+                    Arc::clone(&self.deliver),
+                ) {
+                    Ok(page) => {
+                        self.spawned += 1;
+                        page
+                    }
+                    Err(PageError::NotAFile) => {
+                        loaded_without_page(&mut events);
+                        return events;
+                    }
+                    Err(PageError::Read(err) | PageError::Scripts(err)) => {
+                        eprintln!("karui: loading {err}");
+                        self.errors += 1;
+                        return events;
+                    }
+                }
             }
         };
-        let base = path.parent().unwrap_or(Path::new("."));
-        let (page_scripts, title) = match page_scripts_from_html(&html, base) {
-            Ok(found) => found,
-            Err(err) => {
-                eprintln!("karui: loading {}: {err:#}", path.display());
-                self.errors += 1;
-                return events;
-            }
-        };
-        let window = self.windows.get(&c.window_id);
-        let viewport = window.map_or((1280.0, 720.0), |w| {
-            (w.bounds.width as f32, w.bounds.height as f32)
-        });
-        let preload = c.preload.as_deref().and_then(read_preload);
-        let nonce = nonce();
-        let boot = RendererBoot {
-            web_contents_id: wc,
-            user_script: renderer_user_script(&RendererConfig {
-                nonce: nonce.clone(),
-                web_contents_id: wc,
-                preload,
-                platform: platform(),
-                frameless: true,
-            }),
-            nonce,
-            page_scripts,
-            title,
-            viewport,
-            platform: platform(),
-        };
-        let deliver = Arc::clone(&self.deliver);
-        let renderer = spawn(
-            boot,
-            self.ipc_tap.clone(),
-            Box::new(move |out| deliver(wc, out)),
-        );
+        if prepared.styles_failed {
+            self.errors += 1;
+        }
+        let renderer = prepared.renderer.take().expect("a prepared page has its renderer");
         // What was sent before the renderer existed is delivered first, in order.
         for payload in c.queue.drain(..) {
             let _ = renderer.inputs.send(RendererInput::Ipc(payload));
         }
-        let styles = match std::fs::read_to_string(base.join("karui-styles.json")) {
-            Ok(json) => StyleTable::from_json(&json).unwrap_or_else(|err| {
-                eprintln!("karui: {}: {err}", base.join("karui-styles.json").display());
-                self.errors += 1;
-                empty_styles()
-            }),
-            Err(err) => {
-                eprintln!("karui: no karui-styles.json next to {}: {err}", path.display());
-                empty_styles()
-            }
-        };
+        let early = std::mem::take(&mut prepared.early);
+        let styles = std::mem::replace(&mut prepared.styles, empty_styles());
         // A new page replaces the old one.
         c.page = Some(Page {
             renderer: Some(renderer),
             tree: Tree::new(),
             styles,
         });
+        // Output that beat the adoption is handled now, in the order it arrived.
+        for out in early {
+            self.on_renderer_output(wc, out, ui);
+        }
         events
+    }
+
+    /// Keeps output of a prestarted page that no window has adopted yet.
+    /// Keeps `out` with the prestarted page of `wc` that no window has adopted yet. Hands it
+    /// back when there is no such page.
+    fn hold_early(&self, wc: u32, out: RendererOutput) -> Option<RendererOutput> {
+        let Some(map) = &self.prestarted else { return Some(out) };
+        match map.lock().unwrap().get_mut(&wc) {
+            Some(page) => {
+                page.early.push(out);
+                None
+            }
+            None => Some(out),
+        }
     }
 
     /// Handles what renderer `wc` reported. Events for the main process go out directly.
     pub fn on_renderer_output(&mut self, wc: u32, out: RendererOutput, ui: &mut dyn WindowBackend) {
+        let installed = self.contents.get(&wc).is_some_and(|c| c.page.is_some());
+        let out = if installed { out } else {
+            // A prestarted renderer can report before its page is adopted; its output waits.
+            match self.hold_early(wc, out) {
+                Some(out) => out,
+                None => return,
+            }
+        };
         let send = |event: UiEvent| {
             let _ = self.events.send(event);
         };
@@ -712,7 +773,7 @@ fn state_of(id: u32, window: &Window) -> UiEvent {
     }
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(windows) {
         "win32"
     } else if cfg!(target_os = "macos") {
@@ -722,13 +783,13 @@ fn platform() -> &'static str {
     }
 }
 
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u8(1);
     format!("{:016x}", hasher.finish())
 }
 
-fn read_preload(path: &str) -> Option<(PathBuf, String)> {
+pub(crate) fn read_preload(path: &str) -> Option<(PathBuf, String)> {
     match std::fs::read_to_string(path) {
         Ok(source) => Some((PathBuf::from(path), source)),
         Err(err) => {
@@ -739,7 +800,7 @@ fn read_preload(path: &str) -> Option<(PathBuf, String)> {
 }
 
 /// The file a `file://` URL names (query and fragment dropped, `%XX` decoded).
-fn file_url_path(url: &str) -> Option<PathBuf> {
+pub(crate) fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let bytes = rest.as_bytes();

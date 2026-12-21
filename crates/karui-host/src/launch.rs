@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::bench::{self, BenchOptions};
 use crate::commands::{HostCore, NodeFocus, WindowBackend, join_retired};
+use crate::prestart::Prestarter;
 use crate::view::WindowView;
 
 /// Exit code when no usable GPU was found.
@@ -400,6 +401,8 @@ pub struct Host {
     ui: Rc<Ui>,
     inbox: async_channel::Receiver<Msg>,
     main_thread: std::thread::JoinHandle<()>,
+    /// Forwards commands to the UI and prestarts pages on the way.
+    cmd_thread: std::thread::JoinHandle<()>,
     exit: Rc<Cell<Option<i32>>>,
 }
 
@@ -407,13 +410,9 @@ impl Host {
     /// Starts the main process on its own thread. No window opens until [`Host::attach`].
     pub fn start(options: AppOptions) -> anyhow::Result<Host> {
         let (msgs, inbox) = async_channel::unbounded::<Msg>();
-        let waker = {
-            let msgs = msgs.clone();
-            Box::new(move || {
-                let _ = msgs.try_send(Msg::Wake);
-            })
-        };
-        let (port, handle) = channel(waker);
+        // The commands pass through the `karui-cmd` thread, which wakes the UI after each one (so
+        // the UI drains only once a prestart for it is in place); the port's own waker does nothing.
+        let (port, handle) = channel(Box::new(|| {}));
         let spec = AppSpec {
             app_dir: options.app_dir.canonicalize()?,
             argv: Vec::new(),
@@ -440,12 +439,26 @@ impl Host {
             }),
         );
         host_core.set_no_renderer(options.no_renderer);
+        let mut prestarter = (!options.no_renderer).then(|| Prestarter::new(host_core.enable_prestart()));
+        let (forward, commands) = mpsc::channel();
+        let incoming = handle.commands;
+        let wake = msgs.clone();
+        let cmd_thread = std::thread::Builder::new().name("karui-cmd".into()).spawn(move || {
+            // Ends when the main process drops its command sender.
+            while let Ok(cmd) = incoming.recv() {
+                if let Some(prestarter) = prestarter.as_mut() {
+                    prestarter.observe(&cmd);
+                }
+                let _ = forward.send(cmd);
+                let _ = wake.try_send(Msg::Wake);
+            }
+        })?;
         let core = Rc::new(RefCell::new(host_core));
         let exit = Rc::new(Cell::new(None));
         let ui = Rc::new(Ui {
             core,
             events: handle.events,
-            commands: handle.commands,
+            commands,
             shown: Rc::default(),
             closed: Rc::default(),
             exit: exit.clone(),
@@ -453,7 +466,7 @@ impl Host {
             waiting: Cell::new(None),
             wake: msgs.clone(),
         });
-        Ok(Host { ui, inbox, main_thread, exit })
+        Ok(Host { ui, inbox, main_thread, cmd_thread, exit })
     }
 
     /// The core, for tools that look at the trees.
@@ -511,7 +524,8 @@ impl Host {
     /// After the window loop ended: lets the main process and the renderer threads finish and
     /// returns the exit code. This blocks, so it is only for exit, never for the event loop.
     pub fn finish(self) -> i32 {
-        let Host { ui, main_thread, exit, .. } = self;
+        let Host { ui, main_thread, cmd_thread, exit, .. } = self;
+        let prestarted = ui.core.borrow().prestart_map();
         ui.core.borrow_mut().close_all();
         drop(ui);
         let deadline = Instant::now() + SHUTDOWN;
@@ -521,6 +535,15 @@ impl Host {
         let main_finished = main_thread.is_finished();
         if main_finished {
             let _ = main_thread.join();
+        }
+        // `karui-cmd` ends once the main process is gone. After that no prestart can be inserted,
+        // so what is left in the map is dropped (retired) before the renderers are joined.
+        if main_finished {
+            let _ = cmd_thread.join();
+        }
+        if let Some(map) = prestarted {
+            let left: Vec<_> = map.lock().unwrap().drain().collect();
+            drop(left);
         }
         let renderers_joined = join_retired(SHUTDOWN);
         if !main_finished {

@@ -7,6 +7,7 @@ pub mod headless;
 pub mod images;
 mod interact;
 pub mod launch;
+pub mod prestart;
 pub mod style_map;
 pub mod svg;
 pub mod text_input;
