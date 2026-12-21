@@ -19,6 +19,8 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    /// KarUI: the persisted pipeline cache (None unless `GPUI_PIPELINE_CACHE_DIR` is set).
+    pub(crate) pipeline_cache: Option<Arc<crate::pipeline_cache::PipelineCacheState>>,
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -309,6 +311,7 @@ impl WgpuContext {
             adapter.get_info().backend
         );
         let backend = WgpuBackend::Native(adapter.get_info().backend);
+        let pipeline_cache = crate::pipeline_cache::PipelineCacheState::new(&adapter, &device);
 
         Self {
             instance,
@@ -319,6 +322,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            pipeline_cache,
         }
     }
 
@@ -430,6 +434,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            pipeline_cache: None,
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -447,6 +452,11 @@ impl WgpuContext {
         {
             required_features |= adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::PIPELINE_STATISTICS_QUERY);
+        }
+        // KarUI: a persisted pipeline cache, only when the host asked for one.
+        #[cfg(not(target_family = "wasm"))]
+        if std::env::var_os("GPUI_PIPELINE_CACHE_DIR").is_some() {
+            required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
         }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;

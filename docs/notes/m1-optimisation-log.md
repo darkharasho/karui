@@ -48,6 +48,7 @@ IPC (1000 invokes of a 966 B object, 3 runs each, isolated dirs, headless): KarU
 | 20 | Vulkan only, and load only the Vulkan driver GPUI chose (vendored `gpui_renderer_wgpu`, hint file + `VK_LOADER_DRIVERS_SELECT`) | -25 MB (1/3 = 8 MB) | 496.5 | -79.5 | 199.3 | -23.4 | 723.0 | -96.5 | 235.8 | -12.2 | yes (warm memory and launch) | kept |
 | 21 | SpiderMonkey GC tuning on both runtimes: 1 MiB max nursery, no cached empty chunks, shrinking GC once a page has been quiet (1 s, backing off to 8 s) | -10 MB (1/3 = 3.3 MB) | 492.5 | -4.0 | 177.0 | -22.3 | 729.5 | +6.5 | 213.4 | -22.4 | yes (warm and cold memory) | kept (21a, 1 MiB; controller ruling) |
 | 22 | glibc allocator: `mallopt(M_ARENA_MAX, 2)` first thing in `main`; one `malloc_trim(0)` on a `karui-trim` thread 500 ms after each quiet-timer firing | -6 MB (1/3 = 2 MB) | 512.5 | +20.0 (session drift; vs same-session control 504.0/515.5: +8.5/-3.0) | 149.5 | -27.5 (vs control -29.2) | 731.0 | +1.5 | 182.2 | -31.2 (vs control -30.9) | yes (warm and cold memory) | kept |
+| 23 | Persisted wgpu pipeline cache in `<xdg cache>/karui/wgpu` (vendored hunk 3), measured with the driver shader caches off | -100 ms no-driver-cache warm (1/3 = 33 ms) | 513.0 (same-session control 509.0: +4.0) | +0.5 vs row 22 | 156.1 (control 154.7: +1.4) | +6.6 vs row 22 (session drift; vs control +1.4) | 761.0 (control 731.0: +30.0; two repeats: +11.5, -6.5) | +30.0 (three-pair mean +11.7) | 187.6 (control 184.2: +3.4; repeats +0.1, +0.4) | +5.4 vs row 22 (vs control +3.4) | yes: no-driver-cache warm -162 ms | kept |
 
 Task 18 notes (numbers in the row are after review fix round 1; load average 3-6 throughout, the owner's other apps, so treat single numbers with care).
 
@@ -118,3 +119,30 @@ Task 22 notes (load average 4.3-6.7 throughout, the owner's game and other apps;
 - Warm launch 512.5 ms is under the 533.9 ms bar. Warm memory 149.5 MB is 19.5 MB below the 169.0 MB bar.
 - The cap is `mallopt`, not `MALLOC_ARENA_MAX`, so nothing is added to the environment of the processes HML launches. Both functions are `cfg(all(target_os = "linux", target_env = "gnu"))` and do nothing elsewhere; `libc` was already a unix dependency.
 - Hand check: `--smoke` in headless cage with isolated dirs prints `smoke: js=2 frame=ok`, exit 0.
+
+
+Task 23 notes (load average 4.4-6.9 throughout, the owner's game and other apps; control = the Task 22 code built without the host line that sets `GPUI_PIPELINE_CACHE_DIR`, so the renderer behaves as upstream; both binaries copied before benching; headless cage, isolated dirs, 6 runs each, back to back).
+
+The lever's own condition (warm, `__GL_SHADER_DISK_CACHE=0 MESA_SHADER_CACHE_DISABLE=true`; the driver's cache is off, KarUI's survives between the warm-up and the runs):
+
+| Variant | Warm launch (ms) | Warm PSS (MB) |
+|---|---|---|
+| 23a control, run 1 | 675.0 | 165.7 |
+| 23b pipeline cache, run 1 | 513.0 | 165.0 |
+| 23a control, run 2 | 687.0 | 166.4 |
+| 23b pipeline cache, run 2 | 526.0 | 166.7 |
+
+- No-driver-cache warm launch: -162 ms and -161 ms against the same-session control (estimate -100 ms), memory unchanged. With the driver cache off and no KarUI cache, launch is about 160 ms slower than normal; the pipeline cache gives all of it back.
+- Normal rows (driver caches on), same session:
+
+| Variant | Warm launch (ms) | Warm PSS (MB) | Cold launch (ms) | Cold PSS (MB) |
+|---|---|---|---|---|
+| control | 509.0 | 154.7 | 731.0 | 184.2 |
+| 23 pipeline cache | 513.0 | 156.1 | 761.0 | 187.6 |
+| control, cold repeat 2 | | | 736.0 | 188.3 |
+| 23 pipeline cache, cold repeat 2 | | | 747.5 | 188.4 |
+| control, cold repeat 3 | | | 739.5 | 187.5 |
+| 23 pipeline cache, cold repeat 3 | | | 733.0 | 187.9 |
+
+- Warm launch +4.0 ms and memory +1.4 MB: inside the 15 ms / 2 MB noise. Cold launch was +30 ms in the first pair, then +11.5 and -6.5 ms in two repeats (mean +11.7 ms, inside the noise); cold memory +3.4, +0.1, +0.4 MB. Every cold run builds the cache and writes it on a background thread after the first presented frame; the cold condition never reads it back (fresh cache dir each run).
+- Warm memory is 154-156 MB here against 149.5 MB in the row 22 session; the same-session control shows that is session drift, not this lever.

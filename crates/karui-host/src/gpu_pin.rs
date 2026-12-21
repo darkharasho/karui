@@ -116,6 +116,12 @@ pub unsafe fn apply_at_startup() {
     // SAFETY: the caller guarantees no other thread exists.
     unsafe {
         std::env::set_var("GPUI_ADAPTER_HINT_FILE", &path);
+        // The renderer's persisted pipeline cache lives next to the hint (`<cache>/karui/wgpu`).
+        if std::env::var_os("GPUI_PIPELINE_CACHE_DIR").is_none() {
+            if let Some(dir) = path.parent() {
+                std::env::set_var("GPUI_PIPELINE_CACHE_DIR", dir.join("wgpu"));
+            }
+        }
         if let Some((name, value)) = pin {
             std::env::set_var(name, value);
             std::env::set_var("KARUI_GPU_PINNED", "1");

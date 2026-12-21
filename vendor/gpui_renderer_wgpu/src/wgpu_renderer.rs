@@ -232,6 +232,8 @@ struct WgpuRendererCore {
     ))]
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    /// KarUI: saved once, after the first presented frame.
+    pipeline_cache: Option<Arc<crate::pipeline_cache::PipelineCacheState>>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -731,6 +733,8 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
+        // KarUI: the persisted pipeline cache.
+        cache: Option<&wgpu::PipelineCache>,
     ) -> WgpuPipelines {
         // Diagnostic guard: verify the device actually has
         // DUAL_SOURCE_BLENDING. We have a crash report (ZED-5G1) where a
@@ -837,7 +841,7 @@ impl WgpuRendererCore {
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
 
@@ -1168,6 +1172,9 @@ impl WgpuRenderer {
         }
 
         core.resources.queue.present(frame);
+        if let Some(state) = &core.pipeline_cache {
+            state.save_once();
+        }
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -1197,6 +1204,7 @@ impl WgpuRendererCore {
             alpha_mode,
             dual_source_blending,
             uses_texture_instance_data,
+            context.pipeline_cache.as_deref().map(|state| &state.cache),
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
@@ -1307,6 +1315,7 @@ impl WgpuRendererCore {
             ))]
             target_format,
             max_texture_size,
+            pipeline_cache: context.pipeline_cache.clone(),
         }
     }
 
@@ -1326,6 +1335,7 @@ impl WgpuRendererCore {
             alpha_mode,
             self.dual_source_blending,
             self.uses_texture_instance_data,
+            self.pipeline_cache.as_deref().map(|state| &state.cache),
         );
     }
 
