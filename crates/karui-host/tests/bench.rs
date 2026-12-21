@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
-use karui_host::bench::{post_report, report_body};
+use karui_host::bench::{first_screen, post_report, report_body, FirstScreen};
 
 #[test]
 fn report_body_has_the_probe_shape() {
@@ -44,4 +44,19 @@ fn posts_the_body_to_the_path() {
 #[test]
 fn rejects_a_url_that_is_not_http() {
     assert!(post_report("https://127.0.0.1:1/x", "{}").is_err());
+}
+
+#[test]
+fn first_screen_waits_for_the_window() {
+    assert_eq!(first_screen(&[(2, 12, false)]), FirstScreen::WaitingForWindow(2));
+}
+
+#[test]
+fn first_screen_ready_when_shown() {
+    assert_eq!(first_screen(&[(2, 12, true)]), FirstScreen::Ready(2));
+}
+
+#[test]
+fn first_screen_not_yet_below_ten() {
+    assert_eq!(first_screen(&[(2, 9, true)]), FirstScreen::NotYet);
 }

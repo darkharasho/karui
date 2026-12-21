@@ -4,10 +4,11 @@ pub mod prepare;
 pub mod proc_tree;
 pub mod report_server;
 pub mod stats;
+pub mod warm;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     Karui,
@@ -42,10 +43,13 @@ pub struct RunResult {
     /// measured something other than the fixture.
     #[serde(default = "yes")]
     pub fixture_used: bool,
+    #[serde(default)]
+    pub condition: Condition,
 }
 
 fn yes() -> bool {
     true
 }
 
-pub use gate::{evaluate, render_markdown, summarize, verdict, GateKind, Outcome, Row, Summary, Verdict};
+pub use gate::{evaluate, render_markdown, render_report, summarize, verdict, ConditionSummary, GateKind, Outcome, Row, Summary, Verdict};
+pub use warm::Condition;

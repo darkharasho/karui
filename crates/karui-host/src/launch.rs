@@ -197,6 +197,10 @@ struct Ui {
     exit: Rc<Cell<Option<i32>>>,
     /// Waiting for the first screen; taken (and so reported once) when it arrives.
     bench: RefCell<Option<BenchOptions>>,
+    /// A web contents that had its first screen of images before its window was shown.
+    waiting: Cell<Option<u32>>,
+    /// The loop's own inbox, so a window that has just opened can ask for another look.
+    wake: async_channel::Sender<Msg>,
 }
 
 fn hex_color(text: &str) -> Option<Hsla> {
@@ -297,10 +301,23 @@ impl Ui {
     fn report_first_screen(&self, dirty: &HashSet<u32>, cx: &mut App) {
         let ready = {
             let (core, shown) = (self.core.borrow(), self.shown.borrow());
-            dirty.iter().find_map(|wc| {
-                let imgs = core.tree(*wc)?.count_reachable(karui_tree::Tag::Img);
-                (imgs >= bench::FIRST_SCREEN_IMGS).then(|| shown.get(wc).map(|s| s.handle))?
-            })
+            let mut ids: Vec<u32> = dirty.iter().copied().collect();
+            ids.extend(self.waiting.get().filter(|w| !dirty.contains(w)));
+            let candidates: Vec<(u32, usize, bool)> = ids
+                .into_iter()
+                .map(|wc| {
+                    let imgs = core.tree(wc).map_or(0, |t| t.count_reachable(karui_tree::Tag::Img));
+                    (wc, imgs, shown.contains_key(&wc))
+                })
+                .collect();
+            match bench::first_screen(&candidates) {
+                bench::FirstScreen::Ready(wc) => shown.get(&wc).map(|s| s.handle),
+                bench::FirstScreen::WaitingForWindow(wc) => {
+                    self.waiting.set(Some(wc));
+                    None
+                }
+                bench::FirstScreen::NotYet => None,
+            }
         };
         let Some(handle) = ready else { return };
         let Some(options) = self.bench.borrow_mut().take() else { return };
@@ -331,8 +348,12 @@ impl Ui {
             view
         });
         let closed = self.closed.clone();
+        let wake = self.wake.clone();
         cx.spawn(async move |cx| match opening.await {
             Ok(handle) => {
+                // A batch that reached the first screen before the window was shown is
+                // reported on this wake-up.
+                let _ = wake.try_send(Msg::Wake);
                 if closed.borrow_mut().remove(&id) {
                     let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
                 }
@@ -429,6 +450,8 @@ impl Host {
             closed: Rc::default(),
             exit: exit.clone(),
             bench: RefCell::new(options.bench),
+            waiting: Cell::new(None),
+            wake: msgs.clone(),
         });
         Ok(Host { ui, inbox, main_thread, exit })
     }

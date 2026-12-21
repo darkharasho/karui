@@ -1,5 +1,5 @@
 use crate::stats::{median, p95};
-use crate::RunResult;
+use crate::{Condition, RunResult};
 use std::fmt;
 
 #[derive(Debug, Clone, Default)]
@@ -129,7 +129,7 @@ fn memory_ok(k: &Summary, e: &Summary) -> bool {
 }
 
 fn spike_complete(k: &Summary, e: &Summary) -> bool {
-    k.completed == SPIKE_RUNS && e.completed == SPIKE_RUNS
+    k.completed == k.runs && e.completed == e.runs && k.runs >= SPIKE_RUNS && e.runs >= SPIKE_RUNS
 }
 
 /// The verdict. For the spike (spec section 6): `GO` only if the runs are complete and both
@@ -209,8 +209,12 @@ pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> 
 }
 
 pub fn render_markdown(rows: &[Row], header: &str, verdict: Verdict) -> String {
+    format!("{header}\n\n{}\n**Verdict: {verdict}**\n", render_table(rows))
+}
+
+fn render_table(rows: &[Row]) -> String {
     let fmt = |v: Option<f64>| v.map_or("missing".to_string(), |x| format!("{x:.1}"));
-    let mut s = format!("{header}\n\n| Measure | KarUI | Electron | Result |\n|---|---|---|---|\n");
+    let mut s = String::from("| Measure | KarUI | Electron | Result |\n|---|---|---|---|\n");
     for row in rows {
         let (k, e) = if row.na { ("n/a".to_string(), "n/a".to_string()) } else { (fmt(row.karui), fmt(row.electron)) };
         let result = match (row.outcome, row.ratio) {
@@ -225,6 +229,54 @@ pub fn render_markdown(rows: &[Row], header: &str, verdict: Verdict) -> String {
         };
         s.push_str(&format!("| {} | {k} | {e} | {result} |\n", row.name));
     }
-    s.push_str(&format!("\n**Verdict: {verdict}**\n"));
+    s
+}
+
+/// One condition's medians for both engines. `electron` is `None` for a KarUI-only run.
+#[derive(Debug, Clone)]
+pub struct ConditionSummary {
+    pub condition: Condition,
+    pub karui: Summary,
+    pub electron: Option<Summary>,
+}
+
+/// One section's body: the table and the verdict (or KarUI's medians when there is no Electron).
+fn section_body(c: &ConditionSummary, tol: f64, verdict_line: impl Fn(Verdict) -> String) -> String {
+    match &c.electron {
+        Some(e) => {
+            let rows = evaluate(GateKind::Spike, &c.karui, e, tol);
+            format!("{}\n{}\n", render_table(&rows), verdict_line(verdict(GateKind::Spike, &c.karui, e, tol)))
+        }
+        None => {
+            let fmt = |v: Option<f64>| v.map_or("missing".to_string(), |x| format!("{x:.1}"));
+            format!(
+                "- KarUI launch median (ms): {}\n- KarUI memory median (MB): {}\n- Completed runs: {}/{}\n\nno verdict (KarUI only)\n",
+                fmt(c.karui.launch_ms),
+                fmt(c.karui.mem_mb),
+                c.karui.completed,
+                c.karui.runs
+            )
+        }
+    }
+}
+
+/// The report's two sections. Warm gates; cold is reported beside it.
+pub fn render_report(header: &str, warm: Option<&ConditionSummary>, cold: Option<&ConditionSummary>, tol: f64) -> String {
+    let mut s = format!("{header}\n");
+    if warm.is_none() {
+        s.push_str("\ncold-only run: not the gate\n");
+    }
+    if let Some(w) = warm {
+        s.push_str(&format!(
+            "\n## Warm caches (gating)\n\n{}",
+            section_body(w, tol, |v| format!("**Verdict (warm, gating): {v}**"))
+        ));
+    }
+    if let Some(c) = cold {
+        s.push_str(&format!(
+            "\n## Cold caches (reported, not gating)\n\n{}",
+            section_body(c, tol, |v| format!("Cold verdict (reported, not gating): {v}"))
+        ));
+    }
     s
 }

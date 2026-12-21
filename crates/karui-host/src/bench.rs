@@ -8,6 +8,28 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The first screen has at least this many images (the same count the Electron probe waits for).
 pub const FIRST_SCREEN_IMGS: usize = 10;
 
+/// Where the first-screen check stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstScreen {
+    NotYet,
+    /// The page has its images but the window has not been shown yet; check again once it is.
+    WaitingForWindow(u32),
+    Ready(u32),
+}
+
+/// `candidates` are `(web contents id, reachable Img count, window shown)`. A shown window with
+/// enough images is `Ready`; one with enough images but no window yet is `WaitingForWindow`.
+pub fn first_screen(candidates: &[(u32, usize, bool)]) -> FirstScreen {
+    let full = || candidates.iter().filter(|(_, imgs, _)| *imgs >= FIRST_SCREEN_IMGS);
+    if let Some((wc, _, _)) = full().find(|(_, _, shown)| *shown) {
+        FirstScreen::Ready(*wc)
+    } else if let Some((wc, _, _)) = full().next() {
+        FirstScreen::WaitingForWindow(*wc)
+    } else {
+        FirstScreen::NotYet
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BenchOptions {
     /// Where to POST the report: `http://127.0.0.1:<port>/<path>`.

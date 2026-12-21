@@ -17,7 +17,7 @@ fn rep(frames: Vec<f64>, types: Vec<f64>) -> ProbeReport {
 }
 
 fn run(report: Option<ProbeReport>, timed_out: bool) -> RunResult {
-    RunResult { engine: Engine::Karui, report, mem_mb: Some(100.0), timed_out, fixture_used: true }
+    RunResult { engine: Engine::Karui, report, mem_mb: Some(100.0), timed_out, fixture_used: true, condition: Condition::Cold }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -222,4 +222,60 @@ fn run_that_ignored_the_fixture_is_not_completed() {
     bad.fixture_used = false;
     let s = summarize(&[bad, run(Some(rep(vec![], vec![])), false)]);
     assert_eq!((s.runs, s.completed), (2, 1));
+}
+
+#[test]
+fn spike_complete_uses_runs() {
+    let e = spike(500.0, 350.0, 0, 6);
+    let at = |runs: usize, completed: usize| Summary { runs, completed, ..spike(500.0, 170.0, 0, 6) };
+    let v = |k: &Summary, e: &Summary| verdict(GateKind::Spike, k, e, 0.05);
+    assert_eq!(v(&at(6, 6), &e), Verdict::Go);
+    assert_eq!(v(&at(7, 7), &Summary { runs: 7, completed: 7, ..e.clone() }), Verdict::Go);
+    assert_eq!(v(&at(7, 6), &e), Verdict::Incomplete);
+    assert_eq!(v(&at(5, 5), &Summary { runs: 5, completed: 5, ..e.clone() }), Verdict::Incomplete);
+}
+
+fn cs(condition: Condition, k: Summary, e: Option<Summary>) -> ConditionSummary {
+    ConditionSummary { condition, karui: k, electron: e }
+}
+
+#[test]
+fn report_gates_on_warm() {
+    let e = spike(500.0, 350.0, 0, 6);
+    let warm = cs(Condition::Warm, spike(500.0, 170.0, 0, 6), Some(e.clone()));
+    let cold = cs(Condition::Cold, spike(900.0, 260.0, 0, 6), Some(e));
+    let md = render_report("hdr", Some(&warm), Some(&cold), 0.05);
+    assert!(md.starts_with("hdr"), "{md}");
+    assert!(md.contains("## Warm caches (gating)"), "{md}");
+    assert!(md.contains("**Verdict (warm, gating): GO**"), "{md}");
+    assert!(md.contains("## Cold caches (reported, not gating)"), "{md}");
+    assert!(md.contains("Cold verdict (reported, not gating): NO-GO"), "{md}");
+    assert!(md.find("## Warm").unwrap() < md.find("## Cold").unwrap());
+}
+
+#[test]
+fn report_without_electron_has_no_verdict() {
+    let warm = cs(Condition::Warm, spike(512.0, 171.0, 0, 6), None);
+    let md = render_report("hdr", Some(&warm), None, 0.05);
+    assert!(md.contains("no verdict (KarUI only)"), "{md}");
+    assert!(md.contains("512.0") && md.contains("171.0"), "{md}");
+    assert!(!md.contains("Verdict (warm, gating): "), "{md}");
+}
+
+#[test]
+fn cold_only_is_not_the_gate() {
+    let e = spike(500.0, 350.0, 0, 6);
+    let cold = cs(Condition::Cold, spike(500.0, 170.0, 0, 6), Some(e));
+    let md = render_report("hdr", None, Some(&cold), 0.05);
+    assert!(md.contains("cold-only run: not the gate"), "{md}");
+    assert!(!md.contains("(warm, gating)"), "{md}");
+}
+
+#[test]
+fn run_result_without_condition_reads_as_cold() {
+    let line = r#"{"engine":"karui","report":null,"mem_mb":1.5,"timed_out":false,"fixture_used":true}"#;
+    let r: RunResult = serde_json::from_str(line).unwrap();
+    assert_eq!(r.condition, Condition::Cold);
+    let out = serde_json::to_value(Condition::Warm).unwrap();
+    assert_eq!(out, "warm");
 }
