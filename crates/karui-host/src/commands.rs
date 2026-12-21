@@ -772,10 +772,19 @@ fn file_url_path(url: &str) -> Option<PathBuf> {
 /// envelope's top-level `channel`; a v1 payload (the JS codec) as the `channel` member of an object
 /// in the codec's reference table.
 pub fn ipc_channel(payload: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(payload).ok()?;
-    if value.get("v").and_then(Value::as_u64) == Some(2) {
-        return value.get("channel")?.as_str().map(str::to_owned);
+    // A v2 payload: only `v` and `channel` are read; `sc`, the bulk of it, is skipped, not copied.
+    #[derive(serde::Deserialize)]
+    struct Head<'a> {
+        v: u64,
+        #[serde(borrow, default)]
+        channel: Option<std::borrow::Cow<'a, str>>,
     }
+    if let Ok(head) = serde_json::from_str::<Head>(payload)
+        && head.v == 2
+    {
+        return head.channel.map(std::borrow::Cow::into_owned);
+    }
+    let value: Value = serde_json::from_str(payload).ok()?;
     for entry in value.get("refs")?.as_array()? {
         let entry = entry.as_array()?;
         if entry.first()?.as_str() != Some("o") {

@@ -99,6 +99,13 @@ if (process.argv[2] === 'globals') {
       }
     }
   }
+  // A Proxy is refused by the native clone, as in Electron (the JS codec cannot tell one apart).
+  try {
+    native.encode({ k: 'event', channel: 'c', args: [new Proxy({}, {})] });
+    fail('proxy', 'native encode accepted a Proxy');
+  } catch (err) {
+    if (!(err instanceof Error) || err.message !== 'An object could not be cloned.') fail('proxy', `wrong error: ${err && err.message}`);
+  }
   // A non-string channel is null in the envelope; the JS wire reads v2 only with a native.
   if (JSON.parse(native.encode({ k: 'send', channel: 5, args: [] })).channel !== null) fail('channel', 'a non-string channel is not null');
   try {

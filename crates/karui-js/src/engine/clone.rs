@@ -64,10 +64,6 @@ unsafe extern "C" fn structured_clone(raw: *mut RawJSContext, argc: u32, vp: *mu
     let args = CallArgs::from_vp(vp, argc);
     guarded(raw, "structuredClone", || {
         let scope = StructuredCloneScope::SameProcess;
-        let policy = CloneDataPolicy {
-            allowIntraClusterClonableSharedObjects_: false,
-            allowSharedMemoryObjects_: false,
-        };
         let buffer = JSAutoStructuredCloneBufferWrapper::new(scope, &CALLBACKS);
         let data = &mut (*buffer.as_raw_ptr()).data_;
         let mut error: Option<String> = None;
@@ -78,7 +74,7 @@ unsafe extern "C" fn structured_clone(raw: *mut RawJSContext, argc: u32, vp: *mu
             args.get(0),
             data,
             scope,
-            &policy,
+            &NO_SHARING,
             &CALLBACKS,
             closure,
             args.get(1),
@@ -88,7 +84,7 @@ unsafe extern "C" fn structured_clone(raw: *mut RawJSContext, argc: u32, vp: *mu
             JS_STRUCTURED_CLONE_VERSION,
             scope,
             result.handle_mut().into(),
-            &policy,
+            &NO_SHARING,
             &CALLBACKS,
             closure,
         );
@@ -96,14 +92,7 @@ unsafe extern "C" fn structured_clone(raw: *mut RawJSContext, argc: u32, vp: *mu
             args.rval().set(result.get());
             return true;
         }
-        if let Some(message) = error {
-            let thrown = OpValue::Object(vec![("dataCloneError".into(), OpValue::String(message))]);
-            let mut cx = JSContext::from_ptr(NonNull::new(raw).unwrap());
-            rooted!(in(raw) let mut value = UndefinedValue());
-            if from_op_value(&mut cx, &thrown, value.handle_mut().into()) {
-                JS_SetPendingException(raw, value.handle().into(), ExceptionStackBehavior::Capture);
-            }
-        }
+        throw_clone_error(raw, error);
         false
     })
 }
@@ -127,70 +116,95 @@ const NO_SHARING: CloneDataPolicy = CloneDataPolicy {
 };
 
 /// `cloneSerialize(value) -> string`: the structured clone bytes of `value` as standard base64.
-/// The scope is `DifferentProcess`, so another runtime in this process can read them.
+/// The scope is `DifferentProcess`, so another runtime in this process can read them. The string
+/// is created as Latin1 (base64 is ASCII), straight from the encoded bytes.
 unsafe extern "C" fn clone_serialize(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
     let args = CallArgs::from_vp(vp, argc);
     guarded(raw, "cloneSerialize", || {
         let scope = StructuredCloneScope::DifferentProcess;
-        let buffer = JSAutoStructuredCloneBufferWrapper::new(scope, &CALLBACKS);
-        let data = &mut (*buffer.as_raw_ptr()).data_;
         let mut error: Option<String> = None;
         let closure = &mut error as *mut Option<String> as *mut c_void;
-        let undefined = UndefinedValue();
-        rooted!(in(raw) let transfer = undefined);
-        let ok = JS_WriteStructuredClone(
+        rooted!(in(raw) let transfer = UndefinedValue());
+        let encoded = {
+            let buffer = JSAutoStructuredCloneBufferWrapper::new(scope, &CALLBACKS);
+            let data = &mut (*buffer.as_raw_ptr()).data_;
+            let ok = JS_WriteStructuredClone(
+                raw,
+                args.get(0),
+                data,
+                scope,
+                &NO_SHARING,
+                &CALLBACKS,
+                closure,
+                transfer.handle().into(),
+            );
+            if !ok {
+                throw_clone_error(raw, error);
+                return false;
+            }
+            // The glue only offers the whole buffer as one copy; encode into an exactly sized
+            // vector and free the clone buffer and the copy before the JS string is made.
+            let data_ptr = data as *mut _ as *mut _;
+            let length = mozjs::glue::GetLengthOfJSStructuredCloneData(data_ptr);
+            let mut bytes = vec![0u8; length];
+            mozjs::glue::CopyJSStructuredCloneData(data_ptr, bytes.as_mut_ptr());
+            drop(buffer);
+            let mut encoded = vec![0u8; length.div_ceil(3) * 4];
+            let written = STANDARD
+                .encode_slice(&bytes, &mut encoded)
+                .expect("sized for the base64 of the bytes");
+            encoded.truncate(written);
+            encoded
+        };
+        let string = mozjs::jsapi::JS_NewStringCopyN(
             raw,
-            args.get(0),
-            data,
-            scope,
-            &NO_SHARING,
-            &CALLBACKS,
-            closure,
-            transfer.handle().into(),
+            encoded.as_ptr() as *const c_char,
+            encoded.len(),
         );
-        if !ok {
-            throw_clone_error(raw, error);
+        if string.is_null() {
             return false;
         }
-        let data_ptr = data as *mut _ as *mut _;
-        let length = mozjs::glue::GetLengthOfJSStructuredCloneData(data_ptr);
-        let mut bytes = vec![0u8; length];
-        mozjs::glue::CopyJSStructuredCloneData(data_ptr, bytes.as_mut_ptr());
-        let text = OpValue::String(STANDARD.encode(&bytes));
-        let mut cx = JSContext::from_ptr(NonNull::new(raw).unwrap());
-        rooted!(in(raw) let mut result = UndefinedValue());
-        if !from_op_value(&mut cx, &text, result.handle_mut().into()) {
-            return false;
-        }
-        args.rval().set(result.get());
+        args.rval().set(mozjs::jsval::StringValue(&*string));
         true
     })
 }
+
+/// Base64 characters decoded and appended per step: a multiple of 4, so only one small chunk of
+/// the bytes exists next to the text.
+const DECODE_CHUNK: usize = 48 * 1024;
 
 /// `cloneDeserialize(text) -> value`: base64 from `cloneSerialize`, read in the calling realm.
 unsafe extern "C" fn clone_deserialize(raw: *mut RawJSContext, argc: u32, vp: *mut Value) -> bool {
     let args = CallArgs::from_vp(vp, argc);
     guarded(raw, "cloneDeserialize", || {
         let mut cx = JSContext::from_ptr(NonNull::new(raw).unwrap());
-        let bytes = match to_op_value(&mut cx, args.get(0)) {
-            Ok(OpValue::String(text)) => STANDARD.decode(text.as_bytes()).ok(),
-            _ => None,
-        };
-        let Some(bytes) = bytes else {
-            super::report(raw, "cloneDeserialize(text: base64 string)");
-            return false;
+        let text = match to_op_value(&mut cx, args.get(0)) {
+            Ok(OpValue::String(text)) => text,
+            _ => {
+                super::report(raw, "cloneDeserialize(text: base64 string)");
+                return false;
+            }
         };
         let scope = StructuredCloneScope::DifferentProcess;
         let buffer = JSAutoStructuredCloneBufferWrapper::new(scope, &CALLBACKS);
         let data = &mut (*buffer.as_raw_ptr()).data_;
-        if !mozjs::glue::WriteBytesToJSStructuredCloneData(
-            bytes.as_ptr(),
-            bytes.len(),
-            data as *mut _ as *mut _,
-        ) {
-            super::report(raw, "cloneDeserialize: out of memory");
-            return false;
+        let mut chunk = Vec::with_capacity(DECODE_CHUNK / 4 * 3);
+        for part in text.as_bytes().chunks(DECODE_CHUNK) {
+            chunk.clear();
+            if STANDARD.decode_vec(part, &mut chunk).is_err() {
+                super::report(raw, "cloneDeserialize(text: base64 string)");
+                return false;
+            }
+            if !mozjs::glue::WriteBytesToJSStructuredCloneData(
+                chunk.as_ptr(),
+                chunk.len(),
+                data as *mut _ as *mut _,
+            ) {
+                super::report(raw, "cloneDeserialize: out of memory");
+                return false;
+            }
         }
+        drop((text, chunk));
         let mut error: Option<String> = None;
         let closure = &mut error as *mut Option<String> as *mut c_void;
         rooted!(in(raw) let mut result = UndefinedValue());

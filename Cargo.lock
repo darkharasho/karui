@@ -3681,6 +3681,7 @@ dependencies = [
  "karui-renderer",
  "karui-tree",
  "libc",
+ "serde",
  "serde_json",
  "tokio",
  "unicode-segmentation",
