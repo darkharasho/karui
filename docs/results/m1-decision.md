@@ -2,11 +2,13 @@
 
 KarUI is Electron's programming model with React drawn natively on GPUI. Milestone 1 was a spike: draw HML's game grid from HML's real components, with HML's real main process on KarUI, and measure the whole app against Electron. Spec §6: **GO only if memory is ≤ 50% of Electron's and launch is no slower, on both Linux and Windows.** Otherwise stop and report.
 
-Details: [Linux results](2026-12-m1-linux.md), [Linux optimisation pass](2026-12-m1-linux-opt.md), [Windows results](2026-12-m1-windows.md), [optimisation log](../notes/m1-optimisation-log.md).
+Details: [Linux results](2026-12-m1-linux.md), [Windows real-GPU results](2026-12-m1-windows-gpu.md), [Linux optimisation pass](2026-12-m1-linux-opt.md), [Windows results](2026-12-m1-windows.md), [optimisation log](../notes/m1-optimisation-log.md).
 
 ## Verdict
 
-**Formally NO-GO, because Windows fails on memory.** Linux passes. The Windows number comes from a setup v1 doesn't support (no GPU), so it doesn't settle the question. You need to decide what to do about Windows (below).
+**Update 2026-12-24: GO on both platforms.** The owner chose option (a) below. On a real GPU (Titan, Radeon 780M) Windows passes: memory 0.382, launch 0.980 ([results](2026-12-m1-windows-gpu.md)). The WARP row is kept for the record; it was a setup v1 doesn't support and is superseded. The quiet-machine Linux re-run (caveats) is still open.
+
+*Original verdict:* Formally NO-GO, because Windows fails on memory. Linux passes. The Windows number comes from a setup v1 doesn't support (no GPU), so it doesn't settle the question.
 
 Judged on warm launches (the installed app's second launch, which is how users start it). 6 of 6 runs completed per engine on both platforms; 0 JS errors.
 
@@ -14,6 +16,7 @@ Judged on warm launches (the installed app's second launch, which is how users s
 |---|---|---|---|
 | Linux (NVIDIA GPU, run under load ~10) | **0.427** (146.5 vs 343.5 MB PSS) | **0.798** (554.5 vs 694.5 ms) | GO |
 | Windows (CI VM, **measured on WARP/SwiftShader, no GPU**) | **0.604** (105.1 vs 174.0 MB private bytes) | **0.900** (686.0 vs 762.0 ms) | **NO-GO on memory** |
+| **Windows (Titan, real GPU: Radeon 780M)** | **0.382** (155.6 vs 407.3 MB private bytes) | **0.980** (674.0 vs 687.5 ms) | **GO** (supersedes the WARP row) |
 
 - The failing row: Windows warm memory, KarUI 105.1 MB against a bar of 87.0 MB (18.1 MB over). KarUI's six runs were 103.9-105.5 MB, so this is not noise.
 - Launch has a 5% tolerance (spec says "no slower"; the tolerance absorbs run-to-run noise, see C31). It was applied, but both raw ratios pass without it.
@@ -71,7 +74,7 @@ The lever deltas don't add up to the total: each was measured in its own session
 - **C29: CSS outside the subset is dropped and listed, not a build error** (spec §5.5 wants an error). Accepted for the spike; M2 restores the error. The list is in the [Linux results](2026-12-m1-linux.md#style-approximations).
 - **C30: DOM stubs the spec says aren't provided (spec §5.6).** The spike provides `document.getElementById('root')` (HML's `main.tsx` mounts on it) and `window.getSelection()` returning `null` (HML's context menu calls it). Spec §5.6 lists both as "not provided". **The spec also contradicts itself:** §5.4 says `window.getSelection()` returns the selection in the focused block, while §5.6 says `getSelection` isn't provided. Please pick one for M2.
 - **C31: launch has a 5% tolerance** where the spec says "no slower". The raw ratio is always printed (0.798 Linux, 0.900 Windows), so you can overrule.
-- **C32: the Windows gate was measured on WARP, a setup v1 doesn't support.** A real-GPU Windows run is needed before M2 (the decision above).
+- **C32: the Windows gate was measured on WARP, a setup v1 doesn't support.** Resolved 2026-12-24: the real-GPU run on Titan passes (memory 0.382, launch 0.980).
 
 ## What M2 inherits
 
