@@ -13,9 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use karui_electron::{
-    Bounds, UiCommand, UiEvent, WindowOp,
-};
+use karui_electron::{Bounds, EditCommand, UiCommand, UiEvent, WindowOp};
 use karui_renderer::{
     RendererHandle, RendererInput, RendererOutput,
 };
@@ -56,6 +54,8 @@ pub trait WindowBackend {
     fn quit(&mut self, code: i32);
     /// The page of `wc` asked to focus, blur or select a node. The node may be gone by now.
     fn node_focus(&mut self, _wc: u32, _op: NodeFocus) {}
+    /// Run an editing command (`webContents.copy()` and the like) on what has focus in `wc`.
+    fn edit(&mut self, _wc: u32, _command: EditCommand) {}
     /// A link the user clicked (`http:`, `https:` or `mailto:` only; the core checks): hand it to
     /// the desktop, as `shell.openExternal` does.
     fn open_external(&mut self, url: &str) {
@@ -393,6 +393,14 @@ impl HostCore {
         self.contents.get(&wc).map(|c| c.window_id)
     }
 
+    /// Sends `command` to the view of window `window_id`, which runs it on what has focus
+    /// ([`crate::view::WindowView::edit`]). A window that does not exist is ignored.
+    pub fn edit(&self, window_id: u32, command: EditCommand, ui: &mut dyn WindowBackend) {
+        if let Some((&wc, _)) = self.contents.iter().find(|(_, c)| c.window_id == window_id) {
+            ui.edit(wc, command);
+        }
+    }
+
     /// Closes every window and page (the renderer threads are retired, not joined).
     pub fn close_all(&mut self) {
         self.windows.clear();
@@ -625,9 +633,14 @@ impl HostCore {
                 self.schemes = schemes.into_iter().map(|s| s.scheme).collect();
                 Vec::new()
             }
+            UiCommand::EditCommand { web_contents_id, command } => {
+                if let Some(window_id) = self.window_of(web_contents_id) {
+                    self.edit(window_id, command, ui);
+                }
+                Vec::new()
+            }
             UiCommand::SetTitle { .. }
             | UiCommand::SetMinimumSize { .. }
-            | UiCommand::EditCommand { .. }
             | UiCommand::NavigationReply { .. }
             | UiCommand::WindowOpenReply { .. } => Vec::new(),
         }

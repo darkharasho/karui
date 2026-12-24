@@ -13,6 +13,7 @@ use gpui::{Context, KeyUpEvent, MouseMoveEvent, Window, WindowVisibility};
 use karui_tree::{EventMask, Tree};
 use serde_json::json;
 
+use crate::edit::{selection_of, with_selection};
 use crate::events;
 use crate::interact::Shared;
 use crate::view::{Builder, EventSink, WindowView};
@@ -99,16 +100,17 @@ pub(crate) fn paint_listeners(shared: &Shared, window: &mut Window) {
 /// `keyup` for the focused node: the listener the root element carries. GPUI hands key events to
 /// the nodes on the focus path only, so a key released while nothing has focus is not heard (a
 /// `keydown` is: see `WindowView::attach`).
-pub(crate) fn key_up_listener(shared: &Shared, sink: &EventSink) -> impl Fn(&KeyUpEvent, &mut Window, &mut gpui::App) + 'static {
-    let (sink, focused, mask) = (sink.clone(), shared.focused.clone(), shared.mask.clone());
-    move |ev, _, _| {
-        if mask.get().contains(EventMask::KEY_UP) && !events::is_modifier_key(&ev.keystroke) {
-            sink(events::key_event_json("keyup", focused.get(), &ev.keystroke));
-        }
-    }
-}
-
 impl WindowView {
+    pub(crate) fn key_up(&mut self, ev: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.shared.mask.get().contains(EventMask::KEY_UP) || events::is_modifier_key(&ev.keystroke) {
+            return;
+        }
+        let focused = self.shared.focused.get();
+        let field = focused.and_then(|id| self.interact.inputs.get(&id)).map(|state| &state.entity);
+        let json = events::key_event_json("keyup", focused, &ev.keystroke);
+        (self.sink)(with_selection(json, selection_of(field, cx)));
+    }
+
     /// Reports the window gaining or losing focus (`focus` / `blur` on `window`) and showing or
     /// hiding (`visibilitychange`, as the platform tells: minimised, covered, suspended).
     pub(crate) fn attach_window_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -11,6 +11,7 @@ use gpui::Focusable as _;
 use karui_tree::{AppRegion, EventMask, NodeKind};
 
 use crate::commands::NodeFocus;
+use crate::edit::{selection_of, with_selection};
 use crate::events::{self, Pointer};
 use crate::text_input::{InputEvent, TextInput};
 use crate::view::{Builder, WindowView};
@@ -184,20 +185,26 @@ impl Builder<'_, '_> {
         disabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
         let (sink, down, before) = (self.sink.clone(), self.shared.down.clone(), self.shared.focus_before.clone());
-        el = el.on_any_mouse_down(move |ev, _, _| {
+        // A text field's `contextmenu` and `mouseup` say what is selected in it: a menu reads it,
+        // and selecting with the mouse sends no `input` or `keyup`.
+        let field = self.interact.inputs.get(&id).map(|state| state.entity.clone());
+        let pressed = field.clone();
+        el = el.on_any_mouse_down(move |ev, _, cx| {
             if !down.claim(region, id) || disabled {
                 return;
             }
             sink(events::mouse_down_json(id, ev.position, ev.button, &ev.modifiers, before.get()));
             if ev.button == MouseButton::Right {
-                sink(events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers));
+                let json = events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers);
+                sink(with_selection(json, selection_of(pressed.as_ref(), cx)));
             }
         });
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-            let (sink, up) = (self.sink.clone(), self.shared.up.clone());
-            el = el.on_mouse_up(button, move |ev, _, _| {
+            let (sink, up, field) = (self.sink.clone(), self.shared.up.clone(), field.clone());
+            el = el.on_mouse_up(button, move |ev, _, cx| {
                 if up.claim(region, id) && !disabled {
-                    sink(events::mouse_json("mouseup", id, ev.position, ev.button, &ev.modifiers));
+                    let json = events::mouse_json("mouseup", id, ev.position, ev.button, &ev.modifiers);
+                    sink(with_selection(json, selection_of(field.as_ref(), cx)));
                 }
             });
         }
@@ -243,7 +250,8 @@ impl Builder<'_, '_> {
                         state.in_flight.remove(0);
                     }
                 }
-                (this.sink)(events::input_json(id, &text));
+                let selection = input.read(cx).selection_utf16();
+                (this.sink)(with_selection(events::input_json(id, &text), Some(selection)));
             });
             let handle = entity.read(self.cx).focus_handle(self.cx);
             let focus = focus_listeners(id, &handle, self.window, self.cx);
@@ -270,6 +278,7 @@ impl Builder<'_, '_> {
             }
         }
         entity.update(self.cx, |input, cx| {
+            input.set_read_only(props.read_only);
             input.set_mode(mode, cx);
             input.set_placeholder(placeholder, hint, cx);
         });

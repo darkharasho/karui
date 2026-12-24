@@ -127,7 +127,42 @@ class KarValueElement extends KarElement {
     return v == null ? '' : String(v);
   }
 }
-export class KarInputElement extends KarValueElement {
+/** `input` types that have a selection; the others report `null`, as in the DOM. */
+const SELECTABLE = new Set(['', 'text', 'search', 'url', 'tel', 'password']);
+
+/** An `<input>` or `<textarea>`: `readOnly` and the selection the host last reported. */
+class KarTextFieldElement extends KarValueElement {
+  /** UTF-16 offsets, and the value they are in (`undefined`: an uncontrolled field). */
+  private selected: { start: number; end: number; value: string | undefined } | null = null;
+
+  noteSelection(start: number, end: number, value: unknown = this.props.value): void {
+    this.selected = { start, end, value: value == null ? undefined : String(value) };
+  }
+
+  private selection(edge: 'start' | 'end'): number | null {
+    if (this.tagName === 'input' && !SELECTABLE.has(String(this.props.type ?? ''))) return null;
+    const now = this.typed ?? this.props.value;
+    const known = this.selected;
+    // A value the host has not reported a selection for (the first, or one the page set since)
+    // has the caret at its end.
+    if (!known || (now != null && known.value !== undefined && String(now) !== known.value)) return this.value.length;
+    return known[edge];
+  }
+  get selectionStart(): number | null {
+    return this.selection('start');
+  }
+  get selectionEnd(): number | null {
+    return this.selection('end');
+  }
+  get readOnly(): boolean {
+    return !!this.props.readOnly;
+  }
+  select(): void {
+    super.select();
+    this.noteSelection(0, this.value.length);
+  }
+}
+export class KarInputElement extends KarTextFieldElement {
   /** The state a checkbox or radio was clicked to, set while its `change` event is dispatched. */
   typedChecked: boolean | null = null;
   get checked(): boolean {
@@ -135,7 +170,7 @@ export class KarInputElement extends KarValueElement {
     return this.props.checked === true;
   }
 }
-export class KarTextAreaElement extends KarValueElement {}
+export class KarTextAreaElement extends KarTextFieldElement {}
 export class KarSelectElement extends KarValueElement {}
 
 export function createElementFor(id: number, type: string, props: Record<string, unknown>): KarElement {

@@ -2,7 +2,7 @@
 // `{"type": ..., "target": <node id> | null, ...}`; `dispatchHostEvent` bubbles it from the target
 // through its parents' `onXxx` props, with `window` and `document` capture listeners before that
 // and `document` and `window` bubble listeners after it (spec §5.6).
-import { instances, KarElement, KarInputElement } from './elements';
+import { instances, KarElement, KarInputElement, KarTextAreaElement } from './elements';
 import { reconciler } from './hostConfig';
 import { getBridge } from './bridge';
 import { queuePseudo } from './ops';
@@ -184,6 +184,15 @@ export function dispatchHostEvent(json: string): void {
   if (type === 'input' && target && typeof native.value === 'string') {
     // The value the handler reads back, until the next commit carries the prop.
     target.typed = native.value;
+  }
+  const { selectionStart, selectionEnd } = native;
+  if (
+    (target instanceof KarInputElement || target instanceof KarTextAreaElement) &&
+    typeof selectionStart === 'number' &&
+    typeof selectionEnd === 'number'
+  ) {
+    // An `input` event's offsets are in the value it carries.
+    target.noteSelection(selectionStart, selectionEnd, type === 'input' ? native.value : undefined);
   }
   if (type === 'change' && target instanceof KarInputElement && typeof native.checked === 'boolean') {
     target.typedChecked = native.checked;

@@ -12,7 +12,7 @@ use gpui::{
     TitlebarOptions, Window, WindowDecorations, WindowOptions, div, px, size,
 };
 use gpui::{Bounds, QuitMode, WindowBounds};
-use karui_electron::{AppSpec, UiEvent, WindowOp, channel, run_main_process};
+use karui_electron::{AppSpec, EditCommand, UiEvent, WindowOp, channel, run_main_process};
 use karui_js::{MainEntry, Runtime, RuntimeOptions};
 use karui_renderer::RendererOutput;
 use serde_json::Value;
@@ -226,6 +226,7 @@ struct Effects {
     ops: Vec<(u32, WindowOp)>,
     dirty: HashSet<u32>,
     focus: Vec<(u32, NodeFocus)>,
+    edits: Vec<(u32, EditCommand)>,
     quit: Option<i32>,
 }
 
@@ -244,6 +245,9 @@ impl WindowBackend for Effects {
     }
     fn node_focus(&mut self, wc: u32, op: NodeFocus) {
         self.focus.push((wc, op));
+    }
+    fn edit(&mut self, wc: u32, command: EditCommand) {
+        self.edits.push((wc, command));
     }
 }
 
@@ -361,6 +365,12 @@ impl Ui {
             let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
             if let Some((handle, view)) = view {
                 let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.node_focus(op, window, cx)));
+            }
+        }
+        for (wc, command) in effects.edits {
+            let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
+            if let Some((handle, view)) = view {
+                let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.edit(command, window, cx)));
             }
         }
         for (id, op) in effects.ops {

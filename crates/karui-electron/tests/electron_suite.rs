@@ -202,3 +202,55 @@ fn run_area(area: &str) {
         failures.join("\n\n")
     );
 }
+
+/// `webContents.copy()` and friends reach the UI as `EditCommand`s for that window's web
+/// contents, in order (the fake UI has no text fields, so this is checked on the command channel).
+#[test]
+fn webcontents_copy_routes_to_focused_window() {
+    use karui_electron::{channel, run_script, AppSpec, EditCommand, UiCommand, UiEvent};
+    const SCRIPT: &str = "const { app, BrowserWindow } = require('electron');\n\
+        app.whenReady().then(() => {\n\
+          const first = new BrowserWindow({ show: false });\n\
+          const focused = new BrowserWindow({ show: false });\n\
+          focused.webContents.selectAll();\n\
+          focused.webContents.copy();\n\
+          first.webContents.cut();\n\
+          focused.webContents.paste();\n\
+          app.exit(0);\n\
+        });\n";
+    let dir = std::env::temp_dir().join(format!("karui-edit-commands-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("main.js");
+    std::fs::write(&script, SCRIPT).unwrap();
+    let spec = AppSpec {
+        app_dir: dir.clone(),
+        argv: Vec::new(),
+        exec_path: PathBuf::from(RUNNER),
+        cwd: dir.clone(),
+    };
+    let (port, handle) = channel(Box::new(|| {}));
+    let main = std::thread::spawn(move || run_script(spec, script, port));
+    let (mut contents, mut edits) = (Vec::new(), Vec::new());
+    loop {
+        match handle.commands.recv_timeout(TIMEOUT).expect("a command from the main process") {
+            UiCommand::Start {} => handle.events.send(UiEvent::Ready {}).unwrap(),
+            UiCommand::CreateWindow { web_contents_id, .. } => contents.push(web_contents_id),
+            UiCommand::EditCommand { web_contents_id, command } => edits.push((web_contents_id, command)),
+            UiCommand::Quit { .. } => break,
+            _ => {}
+        }
+    }
+    drop(handle);
+    main.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let [first, focused] = contents[..] else { panic!("two windows: {contents:?}") };
+    assert_eq!(
+        edits,
+        [
+            (focused, EditCommand::SelectAll),
+            (focused, EditCommand::Copy),
+            (first, EditCommand::Cut),
+            (focused, EditCommand::Paste),
+        ]
+    );
+}

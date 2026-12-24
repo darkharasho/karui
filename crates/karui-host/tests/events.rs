@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
-use karui_electron::WindowOp;
+use gpui::{AppContext as _, ClipboardItem, Modifiers, TestAppContext, VisualTestContext};
+use karui_electron::{EditCommand, UiCommand, WindowOp};
 use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
 use karui_renderer::RendererOutput;
 use karui_host::text_input;
@@ -39,11 +39,14 @@ struct Rig {
 }
 
 #[derive(Default)]
-struct NoWindows(Vec<NodeFocus>);
+struct NoWindows(Vec<NodeFocus>, Vec<(u32, EditCommand)>);
 
 impl WindowBackend for NoWindows {
     fn node_focus(&mut self, _: u32, op: NodeFocus) {
         self.0.push(op);
+    }
+    fn edit(&mut self, wc: u32, command: EditCommand) {
+        self.1.push((wc, command));
     }
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
@@ -801,4 +804,151 @@ fn pre_preserves_whitespace(cx: &mut TestAppContext) {
     let height = |cx: &mut VisualTestContext, id| f32::from(view.read_with(cx, |v, _| v.bounds_of(id)).unwrap().size.height);
     let (pre, div) = (height(cx, 3), height(cx, 4));
     assert!(pre > div * 2.5, "pre {pre} vs div {div}");
+}
+
+/// The main process's `webContents.copy()` and friends, as the real backend runs them: the core
+/// routes the command to the window's view.
+fn edit(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, rig: &Rig, command: EditCommand) {
+    let mut backend = NoWindows::default();
+    rig.core.borrow().edit(1, command, &mut backend);
+    assert_eq!(backend.1, [(1, command)]);
+    for (_, command) in backend.1 {
+        cx.update(|window, app| view.update(app, |view, cx| view.edit(command, window, cx)));
+    }
+    cx.run_until_parked();
+    redraw(cx);
+}
+
+fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+fn set_clipboard(cx: &mut VisualTestContext, text: &str) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+}
+
+fn text_of(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, id: u64) -> String {
+    view.read_with(cx, |v, cx| v.input_text(id, cx)).expect("an input")
+}
+
+const FIELD: &str = r#"[["c",3,"input",{"className":"box","value":"hello","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+
+#[gpui::test]
+fn edit_cut_removes_selection_and_fills_clipboard(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, FIELD);
+    cx.simulate_keystrokes("shift-left shift-left");
+    edit(&view, cx, &rig, EditCommand::Cut);
+    assert_eq!(text_of(&view, cx, 3), "hel");
+    assert_eq!(clipboard(cx).as_deref(), Some("lo"));
+    assert_eq!(rig.events("input").last().unwrap()["value"], "hel");
+}
+
+#[gpui::test]
+fn edit_paste_inserts_at_caret_and_sends_input(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, FIELD);
+    cx.simulate_keystrokes("left left");
+    set_clipboard(cx, "A\nB");
+    edit(&view, cx, &rig, EditCommand::Paste);
+    assert_eq!(text_of(&view, cx, 3), "helA Blo");
+    let inputs = rig.events("input");
+    assert_eq!(inputs.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(inputs[0]["value"], "helA Blo");
+    assert_eq!((inputs[0]["selectionStart"].as_u64(), inputs[0]["selectionEnd"].as_u64()), (Some(6), Some(6)));
+}
+
+#[gpui::test]
+fn select_all_then_copy_on_unfocused_page_is_noop(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"className":"box","value":"hello"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    set_clipboard(cx, "before");
+    for command in [EditCommand::SelectAll, EditCommand::Copy, EditCommand::Cut, EditCommand::Paste] {
+        edit(&view, cx, &rig, command);
+    }
+    assert_eq!(clipboard(cx).as_deref(), Some("before"));
+    assert_eq!(text_of(&view, cx, 3), "hello");
+    assert!(rig.events("input").is_empty());
+}
+
+#[gpui::test]
+fn main_process_edit_command_reaches_the_focused_field(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, FIELD);
+    set_clipboard(cx, "before");
+    // Web contents 1 lives in window 1; one that does not exist is ignored.
+    let mut backend = NoWindows::default();
+    for (web_contents_id, command) in [(1, EditCommand::SelectAll), (9, EditCommand::Cut), (1, EditCommand::Copy)] {
+        let events = rig.core.borrow_mut().handle(UiCommand::EditCommand { web_contents_id, command }, &mut backend);
+        assert!(events.is_empty());
+    }
+    assert_eq!(backend.1, [(1, EditCommand::SelectAll), (1, EditCommand::Copy)]);
+    for (_, command) in backend.1 {
+        cx.update(|window, app| view.update(app, |view, cx| view.edit(command, window, cx)));
+    }
+    assert_eq!(clipboard(cx).as_deref(), Some("hello"));
+}
+
+#[gpui::test]
+fn edit_commands_respect_password_number_and_read_only(cx: &mut TestAppContext) {
+    let password = r#"[["c",3,"input",{"className":"box","type":"password","value":"secret","autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, password);
+    set_clipboard(cx, "before");
+    for command in [EditCommand::SelectAll, EditCommand::Copy, EditCommand::Cut] {
+        edit(&view, cx, &rig, command);
+    }
+    assert_eq!(clipboard(cx).as_deref(), Some("before"));
+    assert_eq!(text_of(&view, cx, 3), "secret");
+
+    // Paste goes through the number filter, as typing does.
+    rig.batch(r#"[["p",3,{"type":"number","value":"1"},[]]]"#);
+    redraw(cx);
+    set_clipboard(cx, "a2.5b");
+    edit(&view, cx, &rig, EditCommand::Paste);
+    assert_eq!(text_of(&view, cx, 3), "12.5");
+
+    // Read-only: copy works; paste, cut, typing, deleting and undo change nothing.
+    rig.batch(r#"[["p",3,{"type":"text","value":"fixed","readOnly":true},[]]]"#);
+    redraw(cx);
+    let sent = rig.events("input").len();
+    set_clipboard(cx, "other");
+    edit(&view, cx, &rig, EditCommand::SelectAll);
+    edit(&view, cx, &rig, EditCommand::Paste);
+    edit(&view, cx, &rig, EditCommand::Cut);
+    assert_eq!(clipboard(cx).as_deref(), Some("other"), "cut is off");
+    edit(&view, cx, &rig, EditCommand::Copy);
+    assert_eq!(clipboard(cx).as_deref(), Some("fixed"));
+    cx.simulate_keystrokes("right backspace");
+    cx.simulate_input("x");
+    let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+    cx.simulate_keystrokes(undo);
+    assert_eq!(text_of(&view, cx, 3), "fixed");
+    assert_eq!(rig.events("input").len(), sent);
+}
+
+#[gpui::test]
+fn input_and_keyup_carry_utf16_selection(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"className":"box","value":"","onChange":true,"onKeyUp":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let pair = |e: &Value| (e["selectionStart"].as_u64(), e["selectionEnd"].as_u64());
+    // The emoji is 4 bytes of UTF-8 and 2 UTF-16 units.
+    cx.simulate_input("a\u{1f600}");
+    assert_eq!(pair(rig.events("input").last().unwrap()), (Some(3), Some(3)));
+    cx.simulate_keystrokes("shift-left");
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("left").unwrap() });
+    assert_eq!(pair(rig.events("keyup").last().unwrap()), (Some(1), Some(3)));
+    set_clipboard(cx, "");
+    edit(&view, cx, &rig, EditCommand::Cut);
+    assert_eq!(clipboard(cx).as_deref(), Some("\u{1f600}"));
+    assert_eq!(pair(rig.events("input").last().unwrap()), (Some(1), Some(1)));
+}
+
+#[gpui::test]
+fn right_click_and_mouseup_on_a_field_carry_its_selection(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, FIELD);
+    cx.simulate_keystrokes("shift-left shift-left");
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::none());
+    for kind in ["contextmenu", "mouseup"] {
+        let event = rig.events(kind).pop().unwrap_or_else(|| panic!("{kind}"));
+        assert_eq!((event["selectionStart"].as_u64(), event["selectionEnd"].as_u64()), (Some(3), Some(5)), "{kind}");
+    }
 }

@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 
+use karui_electron::EditCommand;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, LayoutId,
@@ -127,6 +128,8 @@ pub struct TextInput {
     /// The field is disabled or inert: a click does not focus it.
     blocked: bool,
     mode: Mode,
+    /// `readOnly`: the text can be selected and copied, not changed by the user.
+    read_only: bool,
 }
 /// What the field looked like before an edit.
 #[derive(Clone)]
@@ -171,6 +174,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             blocked: false,
             mode: Mode::Text,
+            read_only: false,
             content: SharedString::default(),
             placeholder: placeholder.into(),
             placeholder_color: None,
@@ -215,6 +219,10 @@ impl TextInput {
     /// Replace `range` with `text` as one edit: records history, moves the
     /// cursor after the text, and tells listeners.
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            self.next_edit = None;
+            return;
+        }
         let filtered;
         let text = if self.mode == Mode::Number {
             filtered = number_filter(&self.content, &range, text);
@@ -258,6 +266,9 @@ impl TextInput {
 
     /// Delete the selection, or (with none) up to `to` from the cursor.
     fn delete_to(&mut self, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selected_range.is_empty() {
             let cursor = self.cursor_offset();
             self.select_to(to, cx);
@@ -291,7 +302,7 @@ impl TextInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = self.history.undo.pop() {
+        if !self.read_only && let Some(s) = self.history.undo.pop() {
             let now = self.snapshot();
             self.history.redo.push(now);
             self.restore(s, cx);
@@ -299,7 +310,7 @@ impl TextInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(s) = self.history.redo.pop() {
+        if !self.read_only && let Some(s) = self.history.redo.pop() {
             let now = self.snapshot();
             self.history.undo.push(now);
             self.restore(s, cx);
@@ -343,6 +354,28 @@ impl TextInput {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// The selection as the DOM counts it: `selectionStart..selectionEnd` in UTF-16 units.
+    pub fn selection_utf16(&self) -> Range<usize> {
+        self.range_to_utf16(&self.selected_range)
+    }
+
+    /// Runs an editing command through the handler its keyboard shortcut runs.
+    pub fn run_command(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocked {
+            return;
+        }
+        match command {
+            EditCommand::Cut => self.cut(&Cut, window, cx),
+            EditCommand::Copy => self.copy(&Copy, window, cx),
+            EditCommand::Paste => self.paste(&Paste, window, cx),
+            EditCommand::SelectAll => self.select_all(&SelectAll, window, cx),
+        }
     }
 
     /// Replaces the whole text as a user edit (an undo step; listeners hear it): what a number
@@ -553,7 +586,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && self.mode != Mode::Password {
+        if !self.read_only && !self.selected_range.is_empty() && self.mode != Mode::Password {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -786,6 +819,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         if self.mode == Mode::Number {
             // A number field shows no composition: what would the page do with a half-composed
             // `あ`? Only the committed text arrives (`replace_text_in_range`), and is filtered.

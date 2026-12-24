@@ -114,6 +114,8 @@ pub struct Props {
     pub placeholder: Option<String>,
     pub input_type: Option<String>,
     pub disabled: bool,
+    /// A text field's `readOnly`.
+    pub read_only: bool,
     /// An input's `checked` (for `peer-checked:` and `has-[:checked]:`).
     pub checked: bool,
     /// A `<details>`'s `open` (for `[&[open]]:` and `[[open]>&]:`).
@@ -255,6 +257,7 @@ impl Props {
             "placeholder" => self.placeholder = None,
             "type" => self.input_type = None,
             "disabled" => self.disabled = false,
+            "readOnly" => self.read_only = false,
             "checked" => self.checked = false,
             "open" => self.open = false,
             "autoFocus" => self.auto_focus = false,
@@ -298,6 +301,7 @@ impl Props {
             "placeholder" => self.placeholder = text_of(v),
             "type" => self.input_type = text_of(v),
             "disabled" => self.disabled = truthy(v),
+            "readOnly" => self.read_only = truthy(v),
             "checked" => self.checked = truthy(v),
             "open" => self.open = truthy(v),
             "autoFocus" => self.auto_focus = truthy(v),

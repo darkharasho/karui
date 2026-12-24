@@ -39,7 +39,7 @@ use crate::interact::{Interact, Shared};
 use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
 use crate::scroll_events::{ScrollWants, ScrollWatch};
-use crate::window_events::{frame_mask, key_up_listener, paint_listeners};
+use crate::window_events::{frame_mask, paint_listeners};
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, paint, px_of, state_refinement};
 use crate::text_flow::{DISC_MARKER, TextFlow, fit_content, shape_text};
 
@@ -534,7 +534,7 @@ impl Render for WindowView {
         // Once every node has been laid out (this runs after all of the root's descendants'
         // prepaint), the frame's layout goes to the page's store.
         let mut root = div()
-            .on_key_up(key_up_listener(&self.shared, &self.sink))
+            .on_key_up(cx.listener(Self::key_up))
             .on_key_down(cx.listener(|this, ev, window, cx| this.control_key(ev, window, cx)))
             .on_children_prepainted(move |_, _, _| publish.run())
             .id(ElementId::Name("karui-window".into()))

@@ -480,6 +480,69 @@ describe('host events', () => {
     await tick();
     expect(doc.activeElement).toBe(doc.body);
   });
+  describe('text field selection', () => {
+    it('input event updates selectionStart/End', async () => {
+      const seen: [number | null, number | null][] = [];
+      let field: any;
+      const Field = () => {
+        const [value, setValue] = React.useState('');
+        return (
+          <input
+            ref={(el) => void (field = el)}
+            value={value}
+            onChange={(e: any) => {
+              seen.push([e.target.selectionStart, e.target.selectionEnd]);
+              setValue(e.target.value);
+            }}
+          />
+        );
+      };
+      await mount(<Field />);
+      send({ type: 'input', target: field.id, value: 'a\u{1f600}', selectionStart: 3, selectionEnd: 3 });
+      expect(seen).toEqual([[3, 3]]);
+      send({ type: 'keyup', target: field.id, key: 'ArrowLeft', selectionStart: 1, selectionEnd: 3 });
+      expect([field.selectionStart, field.selectionEnd]).toEqual([1, 3]);
+      send({ type: 'contextmenu', target: field.id, selectionStart: 0, selectionEnd: 1 });
+      expect([field.selectionStart, field.selectionEnd]).toEqual([0, 1]);
+      field.select();
+      expect([field.selectionStart, field.selectionEnd]).toEqual([0, 3]);
+    });
+
+    it('a value the page changed puts the selection at its end', async () => {
+      let field: any;
+      const at = () => [field.selectionStart, field.selectionEnd];
+      const root = await mount(<input ref={(el) => void (field = el)} value="abc" />);
+      expect(at()).toEqual([3, 3]);
+      send({ type: 'keyup', target: field.id, key: 'Home', selectionStart: 0, selectionEnd: 0 });
+      expect(at()).toEqual([0, 0]);
+      root.render(<input ref={(el) => void (field = el)} value="abcdef" />);
+      await tick();
+      expect(at()).toEqual([6, 6]);
+    });
+
+    it('instanceof HTMLInputElement and HTMLTextAreaElement; readOnly; no selection outside text fields', async () => {
+      const refs: any[] = [];
+      const ref = (el: unknown) => void (el && refs.push(el));
+      await mount(
+        <div>
+          <input ref={ref} readOnly />
+          <textarea ref={ref} />
+          <input ref={ref} type="number" />
+          <input ref={ref} type="checkbox" />
+        </div>,
+      );
+      const [text, area, number, box] = refs;
+      const g = globalThis as any;
+      expect(text instanceof g.HTMLInputElement).toBe(true);
+      expect(area instanceof g.HTMLTextAreaElement).toBe(true);
+      expect(area instanceof g.HTMLInputElement).toBe(false);
+      expect(text.isContentEditable).toBe(false);
+      expect([text.readOnly, area.readOnly]).toEqual([true, false]);
+      expect([text.selectionStart, area.selectionEnd]).toEqual([0, 0]);
+      expect([number.selectionStart, box.selectionStart]).toEqual([null, null]);
+    });
+  });
+
   describe('forms and links', () => {
     const keydown = (id: number, key: string) => send({ type: 'keydown', target: id, key, code: key });
 
