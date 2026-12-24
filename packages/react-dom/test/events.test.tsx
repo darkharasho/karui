@@ -321,7 +321,7 @@ describe('host events', () => {
     expect(seen).toEqual(['window capture', 'child']);
   });
 
-  it('onScroll currentTarget reads payload metrics', async () => {
+  it('regression pin: onScroll currentTarget reads the store, which the host updates before sending', async () => {
     // The host publishes the new layout to the store before it sends the event.
     const layouts = new Map<number, unknown>();
     (globalThis as any).__karui.layout = (id: number) => layouts.get(id) ?? null;
@@ -347,6 +347,18 @@ describe('host events', () => {
       { top: 120, atBottom: false, payload: 120 },
       { top: 800, atBottom: true, payload: 800 },
     ]);
+  });
+
+  it('scroll is target-only: ancestors miss it, window capture sees it, payload metrics are on nativeEvent', async () => {
+    const seen: string[] = [];
+    await mount(
+      <div onScroll={() => seen.push('parent')}>
+        <span onScroll={(e) => seen.push(`child ${(e.nativeEvent as any).scrollTop}`)} />
+      </div>,
+    );
+    winCapture.set('scroll', [(e: any) => seen.push(`capture ${e.nativeEvent.scrollHeight}`)]);
+    send({ type: 'scroll', target: 2, scrollTop: 5, scrollHeight: 90, clientHeight: 10 });
+    expect(seen).toEqual(['capture 90', 'child 5']);
   });
 
   it('onWheel gets deltaX and deltaY and bubbles', async () => {

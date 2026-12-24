@@ -31,6 +31,8 @@ fn styles() -> StyleTable {
 }
 
 struct Rig {
+    /// The store's `scroll_top` for the target of each `scroll` event, read as the event was sent.
+    store_at_send: Rc<RefCell<Vec<f32>>>,
     sent: Rc<RefCell<Vec<Value>>>,
     core: Rc<RefCell<HostCore>>,
 }
@@ -73,12 +75,21 @@ fn open<'a>(
     let mut tree = Tree::new();
     tree.apply(decode_batch(batch).unwrap()).unwrap();
     core.attach_static_page(1, 1, tree, styles());
+    let store = core.layout_store(1).expect("page has a layout store");
     let core = Rc::new(RefCell::new(core));
     let page = core.clone();
     let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let store_at_send: Rc<RefCell<Vec<f32>>> = Rc::default();
     let sink: EventSink = {
-        let sent = sent.clone();
-        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
+        let (sent, seen) = (sent.clone(), store_at_send.clone());
+        Rc::new(move |json| {
+            let event: Value = serde_json::from_str(&json).unwrap();
+            if event["type"] == "scroll" {
+                let at = store.read(event["target"].as_u64().unwrap(), 0, std::time::Duration::ZERO);
+                seen.borrow_mut().push(at.map_or(f32::NAN, |l| l.scroll_top));
+            }
+            sent.borrow_mut().push(event);
+        })
     };
     cx.update(text_input::bind_keys);
     let (view, cx) = cx.add_window_view(move |window, cx| {
@@ -93,7 +104,7 @@ fn open<'a>(
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
     }
-    (view, cx, Rig { sent, core: page })
+    (view, cx, Rig { sent, core: page, store_at_send })
 }
 
 #[gpui::test]
@@ -607,7 +618,8 @@ fn scroll_event_carries_metrics(cx: &mut TestAppContext) {
     assert_eq!(scrolls[0]["scrollTop"], 120.0);
     assert_eq!(scrolls[0]["clientHeight"], 100.0);
     assert_eq!(scrolls[0]["scrollHeight"], 1000.0);
-    // The store already holds what the event says.
+    // The store held the new offset at the moment the event was sent, not just afterwards.
+    assert_eq!(*rig.store_at_send.borrow(), vec![120.0]);
     let store = rig.core.borrow().layout_store(1).unwrap();
     let got = store.read(3, 0, std::time::Duration::ZERO).unwrap();
     assert_eq!((got.scroll_top, got.scroll_height, got.client_height), (120.0, 1000.0, 100.0));
