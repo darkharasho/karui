@@ -120,6 +120,13 @@ fn page_commit_reaches_sink() {
 }
 
 #[test]
+fn open_external_reaches_the_sink() {
+    let page = Page::start(r#"__karui.openExternal('https://example.com/x')"#, None);
+    assert_eq!(page.next_output(), RendererOutput::OpenExternal("https://example.com/x".into()));
+    page.finish();
+}
+
+#[test]
 fn event_reaches_dispatcher() {
     let page = Page::start("__karui.setDispatcher((json) => __karui.commit(json))", None);
     let event = r#"{"type":"click","target":2}"#;

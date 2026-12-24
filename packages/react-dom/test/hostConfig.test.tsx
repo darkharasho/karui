@@ -3,6 +3,7 @@ import * as React from 'react';
 import * as client from '../src/client';
 import * as dom from '../src/index';
 import { resetForTests } from '../src/ops';
+import { hostConfig } from '../src/hostConfig';
 
 type Batch = unknown[][];
 const tick = () => new Promise<void>((r) => setTimeout(r, 20));
@@ -75,7 +76,7 @@ describe('react-dom host config', () => {
       setN = s2;
       return (
         <React.Suspense fallback={null}>
-          <b>{n}</b>
+          <span>{n}</span>
           {show ? (
             <>
               <p>ghost</p>
@@ -153,5 +154,33 @@ describe('react-dom host config', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(batches).toEqual([[['p', el.id, { __focus: true }, []]]]);
+  });
+  it('unknown tag throws in development', () => {
+    expect(() => hostConfig.createInstance('marquee', {})).toThrow('KarUI: marquee is not supported');
+    for (const tag of ['div', 'h4', 'h5', 'h6', 'ol', 'a', 'form', 'aside', 'fieldset', 'legend', 'output', 'pre', 'code', 'textarea', 'select', 'option', 'details', 'summary', 'svg', 'dialog']) {
+      expect(() => hostConfig.createInstance(tag, {})).not.toThrow();
+    }
+  });
+
+  it('unknown tag keeps the host fallback in a production build', () => {
+    const env = (globalThis as any).process?.env;
+    const before = env.NODE_ENV;
+    env.NODE_ENV = 'production';
+    try {
+      expect(hostConfig.createInstance('marquee', {}).tagName).toBe('marquee');
+    } finally {
+      env.NODE_ENV = before;
+    }
+  });
+
+  it('an unset NODE_ENV (the renderer realm has no process) counts as development', () => {
+    const g = globalThis as any;
+    const saved = g.process;
+    g.process = undefined;
+    try {
+      expect(() => hostConfig.createInstance('marquee', {})).toThrow('not supported');
+    } finally {
+      g.process = saved;
+    }
   });
 });

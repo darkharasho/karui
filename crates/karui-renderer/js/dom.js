@@ -126,7 +126,7 @@ function rootAttributes(commit) {
   };
 }
 
-function install({ viewport, platform, title, commit, layout, setTitle, report }) {
+function install({ viewport, platform, title, commit, layout, openExternal, setTitle, report }) {
   const win = globalThis;
   // The page-wide listener mask: the host sends any node's events of a type that `document` or
   // `window` listens for, so those listeners see events on nodes with no `onX` of their own.
@@ -226,6 +226,8 @@ function install({ viewport, platform, title, commit, layout, setTitle, report }
     commit: (text) => commit(String(text)),
     // A node's layout once the host drew this page's last commit (waits up to 100 ms), or null.
     layout: (id) => layout(Number(id)),
+    // A clicked link (`@karui/react-dom` has checked the scheme): the host opens it.
+    openExternal: (url) => openExternal(String(url)),
     setDispatcher(fn) {
       dispatcher = typeof fn === 'function' ? fn : null;
     },

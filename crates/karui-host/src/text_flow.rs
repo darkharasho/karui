@@ -37,12 +37,8 @@ impl TextFlow {
     /// (and `<textarea>`) when the decl sets none.
     pub(crate) fn for_element(&self, tag: &Tag, decl: &Decl) -> TextFlow {
         let mut flow = self.child(decl);
-        if decl.white_space.is_none() {
-            match tag {
-                Tag::Unknown(name) if name == "pre" => flow.white_space = Some(WhiteSpace::Pre),
-                Tag::Unknown(name) if name == "textarea" => flow.white_space = Some(WhiteSpace::PreWrap),
-                _ => {}
-            }
+        if decl.white_space.is_none() && *tag == Tag::Textarea {
+            flow.white_space = Some(WhiteSpace::PreWrap);
         }
         flow
     }
@@ -147,13 +143,20 @@ impl Builder<'_, '_> {
     /// `StyleTable::computed`), a parent's divider, then the inline style.
     pub(crate) fn styled_decl(&mut self, id: u64, props: &Props) -> Styled {
         let computed = self.computed_for(id, props);
-        let mut own = None;
+        // The tag's own style (`pre`, `code`) under the classes.
+        let mut own = match self.tree.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Element { tag, .. }) => crate::tags::defaults(tag).map(|base| {
+                let mut decl = base.clone();
+                decl.merge_from(&computed.decl);
+                decl
+            }),
+            _ => None,
+        };
         if let Some((width, color)) = self.divider_for(id) {
-            let mut decl = computed.decl.clone();
+            let decl = own.get_or_insert_with(|| computed.decl.clone());
             // The child's own border wins over the parent's divider.
             decl.border_top_width = decl.border_top_width.or(Some(width));
-            decl.border_color = decl.border_color.or(color);
-            own = Some(decl);
+            decl.border_color = decl.border_color.take().or(color);
         }
         if let Some(inline) = &props.style {
             own.get_or_insert_with(|| computed.decl.clone()).merge_from(inline);

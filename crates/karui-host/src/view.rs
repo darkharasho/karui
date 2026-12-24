@@ -344,6 +344,7 @@ impl Render for WindowView {
         if self.images.loader.is_none() {
             self.images.schemes = core.image_schemes();
         }
+        self.images.app_dir = core.page_dir(self.wc);
         let core_layout_store = core.layout_store(self.wc);
         let core_generation = core.layout_generation(self.wc).unwrap_or(0);
         let Some((tree, styles)) = core.page_mut(self.wc) else {
@@ -415,6 +416,7 @@ impl Render for WindowView {
             seen_inputs: HashSet::new(),
             seen_focus: HashSet::new(),
             pointer_none: false,
+            inert: false,
             region: None,
             groups: Vec::new(),
             page,
@@ -602,6 +604,7 @@ enum Flow {
 #[derive(Clone)]
 pub(crate) struct Inherited {
     pointer_none: bool,
+    inert: bool,
     region: Option<AppRegion>,
     groups: Vec<SharedString>,
     move_handler: bool,
@@ -635,6 +638,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) seen_focus: HashSet<u64>,
     /// `pointer-events: none` is inherited.
     pub(crate) pointer_none: bool,
+    /// Inside an `inert` node: no pointer or keyboard input, whatever `pointer-events` says.
+    pub(crate) inert: bool,
     /// `-webkit-app-region` is inherited.
     pub(crate) region: Option<AppRegion>,
     /// The `group` ancestors' names, nearest last.
@@ -660,6 +665,7 @@ impl Builder<'_, '_> {
     fn inherited(&self) -> Inherited {
         Inherited {
             pointer_none: self.pointer_none,
+            inert: self.inert,
             region: self.region,
             groups: self.groups.clone(),
             move_handler: self.move_handler,
@@ -670,6 +676,7 @@ impl Builder<'_, '_> {
 
     fn inherit(&mut self, from: Inherited) {
         self.pointer_none = from.pointer_none;
+        self.inert = from.inert;
         self.region = from.region;
         self.groups = from.groups;
         self.move_handler = from.move_handler;
@@ -756,7 +763,7 @@ impl Builder<'_, '_> {
         }
         let inline_tag = matches!(
             tag,
-            Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input
+            Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input | Tag::A | Tag::Code | Tag::Output
         );
         if inline_tag && decl.display.is_none() { Flow::Inline } else { Flow::Block }
     }
@@ -879,7 +886,8 @@ impl Builder<'_, '_> {
         }
         let styled = self.styled_decl(id, props);
         let (decl, computed) = (styled.decl(), &styled.computed);
-        let disabled = props.disabled;
+        // Disabled by its own prop, or as a control in a disabled fieldset (see `variants`).
+        let disabled = self.states.get(&id).is_some_and(|s| s.contains(karui_tree::NodeState::DISABLED));
         // Transitions and animations: the decl with this frame's animated values in.
         let hover_decl = if disabled { computed.disabled_hover.as_ref() } else { computed.hover.as_ref() };
         let hovered = self.shared.hovered.borrow().contains(&id);
@@ -928,7 +936,9 @@ impl Builder<'_, '_> {
         let saved = self.inherited();
         let nearest_group = saved.groups.last().cloned();
         let own_group = computed.resolved.is_group.then(|| SharedString::from(format!("karui-group-{id}")));
-        let pointer_none = decl.pointer_events_none.unwrap_or(self.pointer_none);
+        let inert = props.inert || self.inert;
+        self.inert = inert;
+        let pointer_none = inert || decl.pointer_events_none.unwrap_or(self.pointer_none);
         let parent_region = self.region;
         let region = decl.app_region.or(parent_region);
         self.pointer_none = pointer_none;
@@ -1138,7 +1148,9 @@ impl Builder<'_, '_> {
             || props.events.contains(EventMask::FOCUS)
             || props.events.contains(EventMask::BLUR)
             || props.auto_focus;
-        if !pointer_none && let Some(handle) = self.focus_handle(id, wants_focus) {
+        let blocked = disabled || inert;
+        self.apply_blocked(id, blocked);
+        if !pointer_none && !blocked && let Some(handle) = self.focus_handle(id, wants_focus) {
             el = el.track_focus(&handle);
             if let Some(focus) = &computed.focus {
                 let refinement = state_refinement(decl, focus, &self.ctx);

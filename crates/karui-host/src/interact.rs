@@ -132,6 +132,10 @@ impl WindowView {
     /// The focus handle of element `id`: its input's, or one made now (it is tracked by the
     /// element from the next frame on). `None` for a node that is not an element.
     pub(crate) fn handle_for(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        // A disabled or inert node cannot be focused.
+        if self.core.borrow().tree(self.wc).is_some_and(|tree| crate::tags::blocked(tree, id)) {
+            return None;
+        }
         if let Some(input) = self.interact.inputs.get(&id) {
             return Some(input.entity.read(cx).focus_handle(cx));
         }
@@ -254,6 +258,31 @@ impl Builder<'_, '_> {
         }
         entity.update(self.cx, |input, cx| input.set_placeholder(placeholder, hint, cx));
         entity
+    }
+
+    /// Node `id` takes no input this frame (disabled, or inert): its text field ignores clicks, and
+    /// focus inside it moves to the body (the page hears the blur). A node that keeps a focus
+    /// handle is kept (seen) so the blur is reported.
+    pub(crate) fn apply_blocked(&mut self, id: u64, blocked: bool) {
+        let handle = match self.interact.inputs.get(&id) {
+            Some(state) => {
+                let entity = state.entity.clone();
+                entity.update(self.cx, |input, cx| input.set_blocked(blocked, cx));
+                Some(entity.read(self.cx).focus_handle(self.cx))
+            }
+            None if blocked => self.interact.focus.get(&id).map(|entry| {
+                self.seen_focus.insert(id);
+                entry.handle.clone()
+            }),
+            None => None,
+        };
+        if blocked && let Some(handle) = handle.filter(|h| h.is_focused(self.window)) {
+            self.window.defer(self.cx, move |window, cx| {
+                if handle.is_focused(window) {
+                    window.blur(cx);
+                }
+            });
+        }
     }
 
     /// The focus handle `track_focus` should use for element `id` (an input's own, or one made

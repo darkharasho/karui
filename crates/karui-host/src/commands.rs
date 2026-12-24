@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -54,6 +54,13 @@ pub trait WindowBackend {
     fn quit(&mut self, code: i32);
     /// The page of `wc` asked to focus, blur or select a node. The node may be gone by now.
     fn node_focus(&mut self, _wc: u32, _op: NodeFocus) {}
+    /// A link the user clicked (`http:`, `https:` or `mailto:` only; the core checks): hand it to
+    /// the desktop, as `shell.openExternal` does.
+    fn open_external(&mut self, url: &str) {
+        if let Err(err) = karui_electron::open_external(url) {
+            eprintln!("karui: opening a link: {err}");
+        }
+    }
 }
 
 /// Who asked for a protocol request.
@@ -107,6 +114,8 @@ struct Page {
     layout: LayoutStore,
     /// Batches from the renderer so far; the view stamps each frame it publishes with it.
     generation: u64,
+    /// The folder of the page's `index.html`: what `<img src>` paths resolve against.
+    dir: Option<PathBuf>,
 }
 
 /// A table with no classes: pages without a `karui-styles.json` draw unstyled.
@@ -303,6 +312,19 @@ impl HostCore {
         Some((&page.tree, &mut page.styles))
     }
 
+    /// The folder of `wc`'s page (where its `index.html` is), for resolving image paths.
+    pub fn page_dir(&self, wc: u32) -> Option<PathBuf> {
+        self.contents.get(&wc)?.page.as_ref()?.dir.clone()
+    }
+
+    /// Sets the folder image paths of `wc`'s page resolve against (tests and tools that draw a
+    /// tree without a page file).
+    pub fn set_page_dir(&mut self, wc: u32, dir: PathBuf) {
+        if let Some(page) = self.contents.get_mut(&wc).and_then(|c| c.page.as_mut()) {
+            page.dir = Some(dir);
+        }
+    }
+
     /// The layout store of `wc`'s page.
     pub fn layout_store(&self, wc: u32) -> Option<LayoutStore> {
         self.contents.get(&wc)?.page.as_ref().map(|p| p.layout.clone())
@@ -321,7 +343,7 @@ impl HostCore {
             Contents {
                 window_id,
                 preload: None,
-                page: Some(Page { renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0 }),
+                page: Some(Page { renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0, dir: None }),
                 queue: Vec::new(),
             },
         );
@@ -689,6 +711,7 @@ impl HostCore {
             styles,
             layout: prepared.layout.clone(),
             generation: 0,
+            dir: file_url_path(url).and_then(|p| p.parent().map(Path::to_path_buf)),
         });
         // Output that beat the adoption is handled now, in the order it arrived.
         for out in early {
@@ -813,6 +836,13 @@ impl HostCore {
                     method,
                     headers: Vec::new(),
                 });
+            }
+            RendererOutput::OpenExternal(url) => {
+                if karui_electron::is_openable(&url) {
+                    ui.open_external(url.trim());
+                } else {
+                    eprintln!("karui: a page asked to open {url:?}, which is not an http, https or mailto link");
+                }
             }
             RendererOutput::Error(message) => {
                 self.errors += 1;

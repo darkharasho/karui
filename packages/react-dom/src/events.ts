@@ -4,6 +4,7 @@
 // and `document` and `window` bubble listeners after it (spec §5.6).
 import { instances, KarElement, KarInputElement } from './elements';
 import { reconciler } from './hostConfig';
+import { getBridge } from './bridge';
 import { queuePseudo } from './ops';
 
 type Handler = (e: SyntheticEvent) => void;
@@ -133,6 +134,38 @@ function run(event: SyntheticEvent, target: KarElement | null): void {
   runGlobal(event, 'bubble');
 }
 
+/** `el` or its nearest ancestor with tag `tag`. */
+function closest(el: unknown, tag: string): KarElement | null {
+  for (let n = el; n instanceof KarElement; n = n.parent) if (n.tagName === tag) return n;
+  return null;
+}
+
+/** Links the host opens in the desktop's browser or mail client. */
+const OPENABLE = /^(https?|mailto):/i;
+
+/** `input` types that are not a single-line text field: Enter in them does not submit. */
+const NOT_TEXT = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden']);
+
+/** The browser's default actions of a click or an Enter, for what no handler prevented. */
+function defaultAction(event: SyntheticEvent, target: KarElement | null): void {
+  if (event.defaultPrevented || !target) return;
+  if (event.type === 'click') {
+    const link = closest(target, 'a');
+    const href = link?.props.href;
+    if (typeof href === 'string' && OPENABLE.test(href.trim())) getBridge().openExternal?.(href.trim());
+    const button = closest(target, 'button');
+    if (button && !button.props.disabled && (button.props.type ?? 'submit') === 'submit') submitForm(closest(button, 'form'));
+  } else if (event.type === 'keydown' && event.key === 'Enter' && target instanceof KarInputElement) {
+    if (!target.props.disabled && !NOT_TEXT.has(String(target.props.type ?? 'text'))) submitForm(closest(target, 'form'));
+  }
+}
+
+/** A synthetic `submit` on `form` (its handlers decide what to do; there is no navigation). */
+function submitForm(form: KarElement | null): void {
+  if (!form) return;
+  run(new SyntheticEvent({ type: 'submit', target: form.id }, form), form);
+}
+
 const activeId = (el: unknown): number | null => (el instanceof KarElement ? el.id : null);
 
 /** The one entry point for host events (registered with `__karui.setDispatcher`). */
@@ -158,6 +191,7 @@ export function dispatchHostEvent(json: string): void {
   const go = () => {
     trackFocus(type, target);
     run(event, target);
+    defaultAction(event, target);
   };
   try {
     if (DISCRETE.has(type)) reconciler.discreteUpdates(go);

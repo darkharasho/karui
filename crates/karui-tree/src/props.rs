@@ -119,6 +119,12 @@ pub struct Props {
     /// A `<details>`'s `open` (for `[&[open]]:` and `[[open]>&]:`).
     pub open: bool,
     pub auto_focus: bool,
+    /// An `<a>`'s `href`.
+    pub href: Option<String>,
+    /// A form control's `name`.
+    pub name: Option<String>,
+    /// `inert` (a React 19 boolean): the subtree takes no pointer or keyboard input and has no focus.
+    pub inert: bool,
     pub title: Option<String>,
     pub lazy: bool,
     pub events: EventMask,
@@ -244,6 +250,9 @@ impl Props {
             "checked" => self.checked = false,
             "open" => self.open = false,
             "autoFocus" => self.auto_focus = false,
+            "href" => self.href = None,
+            "name" => self.name = None,
+            "inert" => self.inert = false,
             "title" => self.title = None,
             "loading" => self.lazy = false,
             "__hidden" => self.hidden = false,
@@ -279,6 +288,10 @@ impl Props {
             "checked" => self.checked = truthy(v),
             "open" => self.open = truthy(v),
             "autoFocus" => self.auto_focus = truthy(v),
+            "href" => self.href = text_of(v),
+            "name" => self.name = text_of(v),
+            // React 19 renders `inert=""` for true; accept the empty string and "true" too.
+            "inert" => self.inert = truthy(v) || matches!(v.as_str(), Some("" | "true")),
             "title" => self.title = text_of(v),
             "loading" => self.lazy = v.as_str() == Some("lazy"),
             "__hidden" => self.hidden = truthy(v),

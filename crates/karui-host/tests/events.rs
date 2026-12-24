@@ -24,6 +24,7 @@ fn styles() -> StyleTable {
             "auto":{"variant":"base","order":5,"decl":{"pointerEventsNone":false}},
             "scroller":{"variant":"base","order":8,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"scroll"}},
             "tall":{"variant":"base","order":9,"decl":{"width":{"px":80},"height":{"px":1000}}},
+            "dis":{"variant":"disabled","order":10,"decl":{"width":{"px":77}}},
             "focus:border":{"variant":"focus","order":6,"decl":{"borderColor":[1,1,0,1]}}
         },"root":{"fontSize":14}}"#,
     )
@@ -664,4 +665,140 @@ fn scroll_needs_a_handler_or_a_page_listener(cx: &mut TestAppContext) {
     assert_eq!(rig.events("scroll").len(), 1, "{:?}", rig.sent.borrow());
     assert_eq!(rig.events("scroll")[0]["scrollTop"], 100.0);
     assert_eq!(rig.events("wheel").len(), 1);
+}
+
+#[gpui::test]
+fn inert_subtree_ignores_clicks_and_focus(cx: &mut TestAppContext) {
+    // Node 3 holds a clickable box (4) and a text field (5); 6 is a clickable box outside it.
+    let batch = r#"[["c",4,"div",{"className":"box","onClick":true}],
+        ["c",5,"input",{"className":"box","onChange":true,"onFocus":true,"onBlur":true}],
+        ["c",3,"div",{"inert":true}],
+        ["c",6,"div",{"className":"box","onClick":true}],
+        ["a",3,4],["a",3,5],["a",0,3],["a",0,6]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = |cx: &mut VisualTestContext, id| view.read_with(cx, |v, _| v.bounds_of(id)).unwrap().center();
+    let (inside, field) = (at(cx, 4), at(cx, 5));
+    cx.simulate_click(inside, Modifiers::none());
+    cx.simulate_click(field, Modifiers::none());
+    assert!(rig.events("click").is_empty(), "{:?}", rig.sent.borrow());
+    assert!(rig.events("mousedown").iter().all(|e| e["target"].as_u64().unwrap() < 3), "{:?}", rig.sent.borrow());
+    assert!(rig.events("focus").is_empty(), "a click does not focus an inert field");
+    // `el.focus()` is ignored too, and typing goes nowhere.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.node_focus(karui_host::commands::NodeFocus::Focus(5), window, cx))
+    });
+    redraw(cx);
+    cx.simulate_input("x");
+    assert!(rig.events("focus").is_empty() && rig.events("input").is_empty(), "{:?}", rig.sent.borrow());
+    // Nodes outside are not affected.
+    let outside = at(cx, 6);
+    cx.simulate_click(outside, Modifiers::none());
+    assert_eq!(rig.events("click").len(), 1);
+
+    // Turning `inert` off gives the subtree back; turning it on while a field in it has focus
+    // moves focus to the body (the page hears a blur).
+    rig.batch(r#"[["p",3,{},["inert"]]]"#);
+    redraw(cx);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.node_focus(karui_host::commands::NodeFocus::Focus(5), window, cx))
+    });
+    redraw(cx);
+    assert_eq!(rig.events("focus").len(), 1, "{:?}", rig.sent.borrow());
+    cx.simulate_input("y");
+    assert_eq!(rig.events("input").len(), 1);
+    rig.batch(r#"[["p",3,{"inert":true},[]]]"#);
+    redraw(cx);
+    redraw(cx);
+    assert_eq!(rig.events("blur").len(), 1, "{:?}", rig.sent.borrow());
+    cx.simulate_input("z");
+    assert_eq!(rig.events("input").len(), 1, "typing into an inert field does nothing");
+}
+
+#[gpui::test]
+fn fieldset_disabled_blocks_descendant_input(cx: &mut TestAppContext) {
+    // A disabled fieldset (3) holds a text field (4), a button (5, onClick) and a plain box (6, onClick);
+    // a field (7) outside it is untouched.
+    let batch = r#"[["c",4,"input",{"className":"box dis","onFocus":true}],
+        ["c",5,"button",{"className":"box dis","onClick":true}],
+        ["c",6,"div",{"className":"box dis","onClick":true}],
+        ["c",3,"fieldset",{"disabled":true}],
+        ["c",7,"input",{"className":"box dis","onFocus":true}],
+        ["a",3,4],["a",3,5],["a",3,6],["a",0,3],["a",0,7]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let bounds = |cx: &mut VisualTestContext, id| view.read_with(cx, |v, _| v.bounds_of(id)).unwrap();
+    // `disabled:` variants apply to the controls inside, not to a div.
+    assert_eq!(f32::from(bounds(cx, 4).size.width), 77.0);
+    assert_eq!(f32::from(bounds(cx, 5).size.width), 77.0);
+    assert_eq!(f32::from(bounds(cx, 6).size.width), 120.0, "a div is not a control");
+    assert_eq!(f32::from(bounds(cx, 7).size.width), 120.0);
+
+    let (field, button) = (bounds(cx, 4).center(), bounds(cx, 5).center());
+    cx.simulate_click(field, Modifiers::none());
+    cx.simulate_click(button, Modifiers::none());
+    assert!(rig.events("focus").is_empty() && rig.events("click").is_empty(), "{:?}", rig.sent.borrow());
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.node_focus(karui_host::commands::NodeFocus::Focus(4), window, cx))
+    });
+    redraw(cx);
+    cx.simulate_input("x");
+    assert!(rig.events("focus").is_empty() && rig.events("input").is_empty(), "{:?}", rig.sent.borrow());
+    // The field outside takes focus and input.
+    let outside = bounds(cx, 7).center();
+    cx.simulate_click(outside, Modifiers::none());
+    assert_eq!(rig.events("focus").len(), 1);
+
+    // Enabling the fieldset gives the controls back.
+    rig.batch(r#"[["p",3,{},["disabled"]]]"#);
+    redraw(cx);
+    assert_eq!(f32::from(bounds(cx, 4).size.width), 120.0);
+    let field = bounds(cx, 4).center();
+    cx.simulate_click(field, Modifiers::none());
+    assert_eq!(rig.events("focus").len(), 2, "{:?}", rig.sent.borrow());
+}
+
+#[derive(Default)]
+struct Recorder {
+    opened: Vec<String>,
+}
+
+impl WindowBackend for Recorder {
+    fn create(&mut self, _: u32, _: u32, _: &Value) {}
+    fn op(&mut self, _: u32, _: WindowOp) {}
+    fn batch_applied(&mut self, _: u32) {}
+    fn quit(&mut self, _: i32) {}
+    fn open_external(&mut self, url: &str) {
+        self.opened.push(url.to_owned());
+    }
+}
+
+#[test]
+fn link_click_requests_open_external() {
+    let (events, _rx) = unbounded_channel();
+    let mut core = HostCore::new(events, std::sync::Arc::new(|_, _| {}));
+    core.attach_static_page(1, 1, Tree::new(), styles());
+    let mut backend = Recorder::default();
+    for url in ["https://example.com/a?b=c", "http://example.com", "mailto:me@example.com", "HTTPS://EXAMPLE.COM"] {
+        core.on_renderer_output(1, RendererOutput::OpenExternal(url.into()), &mut backend);
+    }
+    assert_eq!(backend.opened.len(), 4, "{:?}", backend.opened);
+    // Nothing happens for any other scheme: the page cannot make the host start a program.
+    for url in ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "app://x", "/usr/bin/xterm", ""] {
+        core.on_renderer_output(1, RendererOutput::OpenExternal(url.into()), &mut backend);
+    }
+    assert_eq!(backend.opened.len(), 4, "{:?}", backend.opened);
+}
+
+#[gpui::test]
+fn pre_preserves_whitespace(cx: &mut TestAppContext) {
+    // The same text in a `pre` and in a `div`: the div collapses it to one line, the pre keeps
+    // its three lines (and does not wrap).
+    let text = "a  b\\n\\n  c";
+    let batch = format!(
+        r#"[["t",10,"{text}"],["t",11,"{text}"],["c",3,"pre",{{}}],["c",4,"div",{{}}],["c",5,"code",{{}}],
+            ["a",3,10],["a",4,11],["a",0,3],["a",0,4]]"#
+    );
+    let (view, cx, _rig) = open(cx, &batch);
+    let height = |cx: &mut VisualTestContext, id| f32::from(view.read_with(cx, |v, _| v.bounds_of(id)).unwrap().size.height);
+    let (pre, div) = (height(cx, 3), height(cx, 4));
+    assert!(pre > div * 2.5, "pre {pre} vs div {div}");
 }

@@ -438,4 +438,123 @@ describe('host events', () => {
     await tick();
     expect(doc.activeElement).toBe(doc.body);
   });
+  describe('forms and links', () => {
+    const keydown = (id: number, key: string) => send({ type: 'keydown', target: id, key, code: key });
+
+    it('button click inside form dispatches submit', async () => {
+      const seen: { target: unknown; current: unknown }[] = [];
+      await mount(
+        <form onSubmit={(e) => seen.push({ target: e.target, current: e.currentTarget })}>
+          <button />
+        </form>,
+      );
+      click(2); // button 2, form 3
+      expect(seen).toHaveLength(1);
+      expect((seen[0]!.target as { tagName: string }).tagName).toBe('form');
+    });
+
+    it('type=button does not submit', async () => {
+      let submits = 0;
+      await mount(
+        <form onSubmit={() => submits++}>
+          <button type="button" />
+          <button type="reset" />
+        </form>,
+      );
+      click(2);
+      click(3);
+      expect(submits).toBe(0);
+    });
+
+    it('a disabled button does not submit, and a button outside a form does nothing', async () => {
+      let submits = 0;
+      await mount(
+        <div onSubmit={() => submits++}>
+          <form onSubmit={() => submits++}>
+            <button disabled />
+          </form>
+          <button />
+        </div>,
+      );
+      click(2);
+      click(4);
+      expect(submits).toBe(0);
+    });
+
+    it('Enter in input submits enclosing form', async () => {
+      let submits = 0;
+      await mount(
+        <form onSubmit={() => submits++}>
+          <input />
+          <input type="checkbox" />
+        </form>,
+      );
+      keydown(2, 'a');
+      expect(submits).toBe(0);
+      keydown(2, 'Enter');
+      expect(submits).toBe(1);
+      keydown(3, 'Enter'); // a checkbox does not submit
+      expect(submits).toBe(1);
+    });
+
+    it('prevented click does not submit', async () => {
+      let submits = 0;
+      await mount(
+        <form onSubmit={() => submits++}>
+          <button onClick={(e) => e.preventDefault()} />
+          <input onKeyDown={(e) => e.preventDefault()} />
+        </form>,
+      );
+      click(2);
+      keydown(3, 'Enter');
+      expect(submits).toBe(0);
+    });
+
+    it('a submit handler can preventDefault and document hears the submit', async () => {
+      const order: string[] = [];
+      docListeners.set('submit', [() => order.push('document')]);
+      await mount(
+        <form onSubmit={(e) => (e.preventDefault(), order.push('form'))}>
+          <button />
+        </form>,
+      );
+      click(2);
+      expect(order).toEqual(['form', 'document']);
+    });
+
+    const openLog = () => {
+      const opened: string[] = [];
+      (globalThis as any).__karui.openExternal = (url: string) => opened.push(url);
+      return opened;
+    };
+
+    it('a click on a[href] opens http, https and mailto links', async () => {
+      const opened = openLog();
+      await mount(
+        <div>
+          <a href="https://example.com/x">
+            <span>go</span>
+          </a>
+          <a href="mailto:a@b.c" />
+          <a href="javascript:alert(1)" />
+          <a href="file:///etc/passwd" />
+          <a />
+        </div>,
+      );
+      // ids: text 2, span 3, a 4, a 5, a 6, a 7, a 8, div 9
+      click(3); // a click on the span inside the link counts
+      click(5);
+      click(6);
+      click(7);
+      click(8);
+      expect(opened).toEqual(['https://example.com/x', 'mailto:a@b.c']);
+    });
+
+    it('a prevented link click opens nothing', async () => {
+      const opened = openLog();
+      await mount(<a href="https://example.com" onClick={(e) => e.preventDefault()} />);
+      click(2);
+      expect(opened).toEqual([]);
+    });
+  });
 });

@@ -62,6 +62,23 @@ fn opener(target: &str) -> Command {
     }
 }
 
+/// Whether a clicked link may be handed to the desktop: only `http:`, `https:` and `mailto:`
+/// (the same allow-list as `shell.openExternal`).
+pub fn is_openable(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once(':') else { return false };
+    let scheme = scheme.to_ascii_lowercase();
+    !rest.is_empty() && matches!(scheme.as_str(), "http" | "https" | "mailto")
+}
+
+/// Opens `url` with the desktop's default application, as `shell.openExternal` does. Errors for a
+/// scheme that is not http, https or mailto, or when the opener cannot start.
+pub fn open_external(url: &str) -> Result<(), String> {
+    if !is_openable(url) {
+        return Err(format!("not an http, https or mailto link: {url}"));
+    }
+    launch(opener(url.trim()))
+}
+
 /// `shellOpen(target)`: opens a URL or a file with the default application. Returns `''` or the
 /// reason it could not start.
 fn shell_open(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
@@ -94,6 +111,17 @@ fn shell_show(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_and_mail_links_are_openable() {
+        for url in ["https://a.test/x", "http://a.test", "mailto:a@b.test", " HTTPS://A.TEST "] {
+            assert!(is_openable(url), "{url}");
+        }
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "ftp://a.test", "/bin/sh", "https:", "-n", ""] {
+            assert!(!is_openable(url), "{url}");
+        }
+        assert!(open_external("file:///etc/passwd").is_err());
+    }
 
     #[test]
     fn opened_programs_do_not_get_the_gpu_pin() {

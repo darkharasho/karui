@@ -102,6 +102,9 @@ pub enum RendererOutput {
         url: String,
         method: String,
     },
+    /// The user clicked a link (`a[href]`, not default-prevented): the host decides whether to
+    /// open it (http, https and mailto only).
+    OpenExternal(String),
     /// An `error` console line or an uncaught exception.
     Error(String),
 }
@@ -171,6 +174,7 @@ fn extension() -> Extension {
     ops.sync("rendererProtocol", protocol);
     ops.sync("karuiCommit", commit);
     ops.sync("karuiLayout", layout);
+    ops.sync("karuiOpenExternal", open_external);
     ops.async_op("rendererNext", next);
     Extension {
         ops,
@@ -270,6 +274,13 @@ fn commit(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let link = link(state)?;
     link.committed += 1;
     (link.sink)(RendererOutput::Batch(batch));
+    Ok(OpValue::Undefined)
+}
+
+/// `karuiOpenExternal(url)`: the page asks the host to open a clicked link.
+fn open_external(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let url = string_arg(&args, 0);
+    (link(state)?.sink)(RendererOutput::OpenExternal(url));
     Ok(OpValue::Undefined)
 }
 

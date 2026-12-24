@@ -14,6 +14,7 @@ pub mod launch;
 pub mod layout_store;
 pub mod prestart;
 mod scroll_events;
+mod tags;
 pub mod style_map;
 pub mod svg;
 pub mod text_flow;

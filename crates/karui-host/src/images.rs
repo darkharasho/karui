@@ -141,6 +141,8 @@ type Answers = Arc<Mutex<HashMap<u32, mpsc::Sender<(u16, Vec<u8>)>>>>;
 enum Source {
     Http,
     Data,
+    /// A file on disk (`file:` URL).
+    File,
     /// Waiting for the main process's answer to this request id (made by the caller).
     Protocol(mpsc::Receiver<(u16, Vec<u8>)>, u32),
     /// The worker asks the main process when it starts the job.
@@ -286,6 +288,11 @@ impl ImageLoader {
             }
         } else if key.url.starts_with("https://") || key.url.starts_with("http://") {
             Source::Http
+        } else if key.url.starts_with("file://") {
+            Source::File
+        } else if let Some(reason) = key.url.strip_prefix(crate::tags::REFUSED) {
+            let reason = reason.to_owned();
+            return self.fail(key, &reason);
         } else {
             let message = format!("unsupported image URL scheme {:?}", scheme_of(&key.url));
             return self.fail(key, &message);
@@ -323,6 +330,7 @@ fn run(agent: &ureq::Agent, key: &ImageKey, source: Source, shared: &Shared) -> 
     let bytes = match source {
         Source::Http => fetch_http(agent, &key.url).map_err(Stop::Failed)?,
         Source::Data => data_url_bytes(&key.url).map_err(Stop::Failed)?,
+        Source::File => file_bytes(&key.url).map_err(Stop::Failed)?,
         Source::Protocol(rx, id) => wait_for_answer(shared, rx, id)?,
         Source::LazyProtocol => {
             let port = shared.port.as_ref().expect("a lazy protocol job needs a port");
@@ -364,6 +372,16 @@ fn fetch_http(agent: &ureq::Agent, url: &str) -> anyhow::Result<Vec<u8>> {
         bail!("the response is larger than {} MB", LIMIT / 1024 / 1024);
     }
     Ok(body)
+}
+
+/// The bytes of a `file:` URL's file.
+fn file_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    let path = crate::commands::file_url_path(url).context("not a file URL")?;
+    let size = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?.len();
+    if size > LIMIT {
+        bail!("the file is larger than {} MB", LIMIT / 1024 / 1024);
+    }
+    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
 }
 
 /// The bytes of a `data:` URL (base64 or percent-encoded).
@@ -518,6 +536,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(10);
 pub(crate) struct ImageState {
     pub(crate) loader: Option<Arc<ImageLoader>>,
     pub(crate) schemes: Vec<String>,
+    /// The page's folder, which relative and `app:` image paths resolve against.
+    pub(crate) app_dir: Option<std::path::PathBuf>,
     pub(crate) pump: Option<gpui::Task<()>>,
     /// Tests: the view drains finished images when it renders instead of being woken by the
     /// workers (GPUI's test scheduler refuses wake-ups from other threads).
@@ -641,6 +661,8 @@ impl Builder<'_, '_> {
     /// loaded yet, out of range, or failed: the box alone, with the node's own style).
     pub(crate) fn image_child(&mut self, id: u64, props: &Props, decl: &Decl) -> Option<AnyElement> {
         let src = props.src.as_deref().filter(|s| !s.is_empty())?;
+        let resolved = crate::tags::resolve_image_src(src, self.images.app_dir.as_deref(), &self.images.schemes);
+        let src = resolved.as_str();
         self.frame_images.seen_images.insert(id);
         let viewport = self.window.viewport_size();
         let scale = self.window.scale_factor();

@@ -107,6 +107,29 @@ fn unknown_tag_parses_as_unknown() {
 }
 
 #[test]
+fn the_remaining_tags_parse() {
+    for (name, tag) in [
+        ("h4", Tag::H4), ("h5", Tag::H5), ("h6", Tag::H6), ("ol", Tag::Ol), ("a", Tag::A), ("form", Tag::Form),
+        ("aside", Tag::Aside), ("fieldset", Tag::Fieldset), ("legend", Tag::Legend), ("output", Tag::Output),
+        ("pre", Tag::Pre), ("code", Tag::Code), ("textarea", Tag::Textarea), ("select", Tag::Select),
+        ("option", Tag::Option), ("details", Tag::Details), ("summary", Tag::Summary),
+    ] {
+        assert_eq!(Tag::parse(name), tag, "{name}");
+    }
+}
+
+#[test]
+fn link_form_and_inert_props() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"a",{"href":"https://x.test/","inert":true,"name":"n"}],["a",0,2]]"#);
+    let p = props(&t, 2);
+    assert_eq!((p.href.as_deref(), p.inert, p.name.as_deref()), (Some("https://x.test/"), true, Some("n")));
+    apply(&mut t, r#"[["p",2,{},["href","inert","name"]]]"#);
+    let p = props(&t, 2);
+    assert_eq!((p.href.as_deref(), p.inert, p.name.as_deref()), (None, false, None));
+}
+
+#[test]
 fn bad_parent_is_error_not_panic() {
     let mut t = Tree::new();
     let e = apply_err(&mut t, r#"[["c",2,"div",{}],["a",999,2]]"#);

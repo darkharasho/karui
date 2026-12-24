@@ -111,6 +111,8 @@ pub struct TextInput {
     /// The kind and cursor of the edit about to be made, when the caller
     /// knows better than the text does (deleting at the cursor).
     next_edit: Option<(EditKind, usize)>,
+    /// The field is disabled or inert: a click does not focus it.
+    blocked: bool,
 }
 /// What the field looked like before an edit.
 #[derive(Clone)]
@@ -153,6 +155,7 @@ impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            blocked: false,
             content: SharedString::default(),
             placeholder: placeholder.into(),
             placeholder_color: None,
@@ -305,6 +308,14 @@ impl TextInput {
     }
 
     /// Selects everything (what `input.select()` does).
+    /// A disabled or inert field takes no clicks (the view blurs it when it is focused).
+    pub fn set_blocked(&mut self, blocked: bool, cx: &mut Context<Self>) {
+        if self.blocked != blocked {
+            self.blocked = blocked;
+            cx.notify();
+        }
+    }
+
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
@@ -412,6 +423,9 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.blocked {
+            return;
+        }
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
         let ix = self.index_for_mouse_position(event.position);
@@ -919,7 +933,8 @@ impl Render for TextInput {
             .flex()
             .w_full()
             .key_context(CONTEXT)
-            .track_focus(&self.focus_handle(cx))
+            // A blocked field is not tracked, or the element would focus itself on a click.
+            .when(!self.blocked, |field| field.track_focus(&self.focus_handle))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

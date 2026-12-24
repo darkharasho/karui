@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use karui_js::{ErrorPolicy, Extension, MainEntry, OpRegistry, Runtime, RuntimeOptions};
 
+pub use ops::shell::{is_openable, open_external};
 pub use port::{channel, UiHandle, UiPort};
 pub use protocol::*;
 pub use renderer::{deliver_script, renderer_user_script, transport_text, RendererConfig};

@@ -76,6 +76,32 @@ function remove(parent: Parent, child: Node): void {
   markFreed(child);
 }
 
+/** The tags the host draws. Anything else is a host `div` fallback with a warning. */
+const KNOWN_TAGS = new Set([
+  'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'main', 'section', 'aside', 'ul', 'ol', 'li',
+  'label', 'button', 'input', 'img', 'svg', 'path', 'rect', 'circle', 'dialog', 'a', 'form', 'fieldset', 'legend',
+  'output', 'pre', 'code', 'textarea', 'select', 'option', 'details', 'summary',
+]);
+
+/**
+ * Only an explicit 'production' is a release build: the renderer realm may have no `process`, and
+ * a bundler may have replaced `process.env.NODE_ENV` by its literal (so no `typeof process` guard).
+ */
+declare const process: { env: { NODE_ENV?: string } };
+
+function isProduction(): boolean {
+  try {
+    return process.env.NODE_ENV === 'production';
+  } catch {
+    return false;
+  }
+}
+
+function createInstance(type: string, props: Props): KarElement {
+  if (!KNOWN_TAGS.has(type) && !isProduction()) throw new Error(`KarUI: ${type} is not supported`);
+  return createElementFor(nextId(), type, props);
+}
+
 let currentUpdatePriority: number = DefaultEventPriority;
 
 const noop = () => {};
@@ -101,7 +127,7 @@ export const hostConfig = {
   },
   resetAfterCommit: () => endBatch(),
 
-  createInstance: (type: string, props: Props) => createElementFor(nextId(), type, props),
+  createInstance,
   createTextInstance: (text: string) => new KarText(nextId(), text),
   appendInitialChild: (parent: KarElement, child: Node) => {
     child.parent = parent;

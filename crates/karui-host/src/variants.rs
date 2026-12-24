@@ -56,7 +56,7 @@ pub(crate) fn node_states(tree: &Tree, styles: &mut StyleTable, focused: Option<
     }
     let mut pass = Pass { tree, styles, focus_path, visible: focused.filter(|_| keyboard), out: HashMap::new() };
     for container in [ROOT, BODY] {
-        pass.children(container, false, false, false);
+        pass.children(container, false, false, false, false);
     }
     pass.out
 }
@@ -64,10 +64,15 @@ pub(crate) fn node_states(tree: &Tree, styles: &mut StyleTable, focused: Option<
 impl Pass<'_> {
     /// Visits `parent`'s element children. `parent_open`: the parent has `open`; `gfw` / `gfv`:
     /// an ancestor group is focus-within / focus-visible.
-    fn children(&mut self, parent: u64, parent_open: bool, gfw: bool, gfv: bool) -> Holds {
+    /// `fieldset_off`: an ancestor `fieldset` is disabled (so the controls here are too).
+    fn children(&mut self, parent: u64, parent_open: bool, gfw: bool, gfv: bool, fieldset_off: bool) -> Holds {
         let tree = self.tree;
         let element = |id: u64| match tree.node(id) {
             Some(Node { kind: NodeKind::Element { props, .. }, .. }) => Some(props),
+            _ => None,
+        };
+        let tag_of = |id: u64| match tree.node(id) {
+            Some(Node { kind: NodeKind::Element { tag, .. }, .. }) => Some(tag),
             _ => None,
         };
         let kids = tree.children(parent);
@@ -85,14 +90,18 @@ impl Pass<'_> {
                 None => (false, false),
             };
             let focused_visible = self.visible == Some(child);
+            let tag = tag_of(child);
+            // A control in a disabled fieldset is disabled as if it had the prop.
+            let disabled = props.disabled || (fieldset_off && tag.is_some_and(crate::tags::is_control));
             let sub = self.children(
                 child,
                 props.open,
                 gfw || (is_group && self.focus_path.contains(&child)),
                 gfv || (is_group && focused_visible),
+                fieldset_off || (props.disabled && tag == Some(&karui_tree::Tag::Fieldset)),
             );
             let mut state = NodeState::default();
-            state.set(NodeState::DISABLED, props.disabled);
+            state.set(NodeState::DISABLED, disabled);
             state.set(NodeState::OPEN, props.open);
             state.set(NodeState::PARENT_OPEN, parent_open);
             state.set(NodeState::LAST, last == Some(child));
@@ -106,7 +115,7 @@ impl Pass<'_> {
                 self.out.insert(child, state);
             }
             holds.checked |= props.checked || sub.checked;
-            holds.disabled |= props.disabled || sub.disabled;
+            holds.disabled |= disabled || sub.disabled;
             holds.focus_visible |= focused_visible || sub.focus_visible;
             if is_peer {
                 peer_checked = props.checked;

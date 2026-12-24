@@ -518,3 +518,59 @@ fn app_scheme_bodies_are_requested_only_when_a_worker_starts_the_job() {
     std::thread::sleep(Duration::from_millis(100));
     assert!(main_events.try_recv().is_err(), "a cancelled job asked the main process for its body");
 }
+
+/// A folder of its own under the temp dir, with a 40 x 60 `logo.png` in `art/`.
+fn app_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("karui-images-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("art")).unwrap();
+    std::fs::write(dir.join("art/logo.png"), encode(gradient(40, 60), image::ImageFormat::Png)).unwrap();
+    // A picture beside the app folder: a page must not reach it with `..`.
+    std::fs::write(dir.parent().unwrap().join(format!("karui-outside-{}.png", std::process::id())), encode(gradient(8, 8), image::ImageFormat::Png)).unwrap();
+    dir
+}
+
+#[gpui::test]
+fn img_loads_file_url_and_app_relative_path(cx: &mut TestAppContext) {
+    let dir = app_dir("sources");
+    let outside = format!("../karui-outside-{}.png", std::process::id());
+    let file_url = format!("file://{}", dir.join("art/logo.png").display());
+    let batch = format!(
+        r#"[["c",3,"img",{{"src":"{file_url}","className":"icon"}}],
+            ["c",4,"img",{{"src":"art/logo.png","className":"icon"}}],
+            ["c",5,"img",{{"src":"app://art/logo.png","className":"icon"}}],
+            ["c",6,"img",{{"src":"app:///art/logo.png","className":"icon"}}],
+            ["c",7,"img",{{"src":"{outside}","className":"icon"}}],
+            ["c",8,"img",{{"src":"app://../karui-outside-x.png","className":"icon"}}],
+            ["c",9,"img",{{"src":"art/%2e%2e/%2e%2e/karui-outside-x.png","className":"icon"}}],
+            ["a",0,3],["a",0,4],["a",0,5],["a",0,6],["a",0,7],["a",0,8],["a",0,9]]"#
+    );
+    let (view, cx, rig) = open(cx, &batch);
+    rig.core.borrow_mut().set_page_dir(1, dir.clone());
+    settle(cx, |cx| {
+        (3..=6).all(|id| view.read_with(cx, |v, _| v.image_status(id)) == ImageStatus::Ready)
+            && (7..=9).all(|id| view.read_with(cx, |v, _| v.image_status(id)) == ImageStatus::Failed)
+    });
+    frames(cx, 2);
+    for id in 3..=6 {
+        assert_eq!(rig.events("load", id), 1, "node {id}: {:?}", rig.sent.borrow());
+    }
+    // Paths that climb out of the app folder are refused (and the page hears the error), the
+    // file next to it is never read.
+    for id in 7..=9 {
+        assert_eq!((rig.events("error", id), rig.events("load", id)), (1, 0), "node {id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_loader_reads_file_urls() {
+    let dir = app_dir("loader");
+    let (tx, rx) = async_channel::unbounded();
+    let loader = ImageLoader::new(vec![], tx);
+    loader.request(key(&format!("file://{}", dir.join("art/logo.png").display()), 32, 32), None);
+    assert!(matches!(wait_done(&rx), ImageDone::Ready(..)));
+    loader.request(key(&format!("file://{}", dir.join("art/missing.png").display()), 32, 32), None);
+    assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
