@@ -5,7 +5,8 @@
 //! generation (the number of batches `HostCore` had applied when the frame was built). A read on
 //! the renderer thread waits for the generation of the page's last commit, so it sees what that
 //! commit drew, but never longer than its timeout. Only the renderer ever waits here: the UI thread
-//! takes the lock briefly to publish and never blocks on JS.
+//! takes the lock briefly to publish and never blocks on JS. A generation that timed out is not
+//! waited for again, so a page blocks at most once per commit while its window does not draw.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,6 +20,9 @@ struct State {
     nodes: HashMap<u64, NodeLayout>,
     /// The newest generation published.
     published: u64,
+    /// The newest generation a read gave up waiting for: later reads up to it do not wait again,
+    /// so a window that is not drawing costs a page one timeout per commit, not one per read.
+    timed_out: u64,
 }
 
 #[derive(Default)]
@@ -59,13 +63,15 @@ impl LayoutStore {
     }
 
     /// Node `id`'s layout once generation `want_generation` is published. After `timeout` it
-    /// answers with what it has (the last frame's layout, or `None`).
+    /// answers with what it has (the last frame's layout, or `None`), and so does every later read
+    /// for that generation or an older one, at once.
     pub fn read(&self, id: u64, want_generation: u64, timeout: Duration) -> Option<NodeLayout> {
         let deadline = Instant::now() + timeout;
         let mut state = self.0.state.lock().unwrap();
-        while state.published < want_generation {
+        while state.published < want_generation && state.timed_out < want_generation {
             let now = Instant::now();
             if now >= deadline {
+                state.timed_out = want_generation;
                 break;
             }
             state = self.0.drawn.wait_timeout(state, deadline - now).unwrap().0;

@@ -184,3 +184,25 @@ fn scroll_into_view_brings_child_into_viewport(cx: &mut TestAppContext) {
         "row {row:?} not inside {scroller:?}"
     );
 }
+
+#[test]
+fn consecutive_reads_without_frame_wait_once() {
+    // A window that is not drawing (minimized, not shown yet, a prestarted page): the first read
+    // waits out its 100 ms, later reads for the same generation answer at once.
+    let store = LayoutStore::new();
+    let start = Instant::now();
+    for id in 0..5 {
+        assert_eq!(store.read(id, 1, READ), None);
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_millis(150), "{elapsed:?}");
+    // A newer commit waits again (once).
+    let start = Instant::now();
+    assert_eq!(store.read(3, 2, READ), None);
+    assert_eq!(store.read(4, 2, READ), None);
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(150), "{elapsed:?}");
+    // Once drawn, a read answers with the frame's layout.
+    store.publish(2, [(3, NodeLayout { w: 7.0, visible: true, ..NodeLayout::default() })].into_iter());
+    assert_eq!(store.read(3, 2, READ).map(|l| l.w), Some(7.0));
+}
