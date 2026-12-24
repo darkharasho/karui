@@ -22,6 +22,8 @@ fn styles() -> StyleTable {
             "none":{"variant":"base","order":4,"decl":{"pointerEventsNone":true}},
             "abs":{"variant":"base","order":7,"decl":{"position":"absolute","top":{"px":0},"left":{"px":0}}},
             "auto":{"variant":"base","order":5,"decl":{"pointerEventsNone":false}},
+            "scroller":{"variant":"base","order":8,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"scroll"}},
+            "tall":{"variant":"base","order":9,"decl":{"width":{"px":80},"height":{"px":1000}}},
             "focus:border":{"variant":"focus","order":6,"decl":{"borderColor":[1,1,0,1]}}
         },"root":{"fontSize":14}}"#,
     )
@@ -567,4 +569,87 @@ fn refocus_addressed_to_the_page_container_restores_focus(cx: &mut TestAppContex
         run(&view, cx, op);
     }
     assert_eq!(rig.events("focus").last().unwrap()["target"], 3, "{:?}", rig.sent.borrow());
+}
+
+/// A 100 px scroll container (node 3) holding a 1000 px child (node 4).
+const SCROLLER: &str = r#"[["c",4,"div",{"className":"tall"}],["c",3,"div",{"className":"scroller","onScroll":true,"onWheel":true}],["a",3,4],["a",0,3]]"#;
+
+/// Delivers a wheel step without drawing a frame after it (`simulate_event` draws).
+fn wheel(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, dy: f32) {
+    wheel_steps(cx, at, &[dy]);
+}
+
+/// Several wheel steps inside one frame.
+fn wheel_steps(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>, dys: &[f32]) {
+    cx.update(|window, app| {
+        for &dy in dys {
+            let event = gpui::ScrollEvent {
+                source: Default::default(),
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-dy))),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            };
+            window.dispatch_event(gpui::PlatformInput::Scroll(event), app);
+        }
+    });
+}
+
+#[gpui::test]
+fn scroll_event_carries_metrics(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SCROLLER);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    wheel(cx, at, 120.);
+    redraw(cx);
+    let scrolls = rig.events("scroll");
+    assert_eq!(scrolls.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(scrolls[0]["target"], 3);
+    assert_eq!(scrolls[0]["scrollTop"], 120.0);
+    assert_eq!(scrolls[0]["clientHeight"], 100.0);
+    assert_eq!(scrolls[0]["scrollHeight"], 1000.0);
+    // The store already holds what the event says.
+    let store = rig.core.borrow().layout_store(1).unwrap();
+    let got = store.read(3, 0, std::time::Duration::ZERO).unwrap();
+    assert_eq!((got.scroll_top, got.scroll_height, got.client_height), (120.0, 1000.0, 100.0));
+    // The wheel itself was reported, bubbling to the node's onWheel.
+    let wheels = rig.events("wheel");
+    assert_eq!(wheels.len(), 1);
+    // The topmost node under the pointer is the child; the page bubbles it to node 3's onWheel.
+    assert_eq!(wheels[0]["target"], 4);
+    assert_eq!(wheels[0]["deltaY"], 120.0);
+    assert_eq!(wheels[0]["deltaX"], 0.0);
+}
+
+#[gpui::test]
+fn scroll_events_coalesce_per_frame(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SCROLLER);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    wheel_steps(cx, at, &[40., 40., 40.]);
+    redraw(cx);
+    let scrolls = rig.events("scroll");
+    assert_eq!(scrolls.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(scrolls[0]["scrollTop"], 120.0);
+    // A frame with no movement sends nothing; the next movement is a new event.
+    redraw(cx);
+    assert_eq!(rig.events("scroll").len(), 1);
+    wheel(cx, at, 40.);
+    redraw(cx);
+    assert_eq!(rig.events("scroll").len(), 2);
+}
+
+#[gpui::test]
+fn scroll_needs_a_handler_or_a_page_listener(cx: &mut TestAppContext) {
+    let plain = r#"[["c",4,"div",{"className":"tall"}],["c",3,"div",{"className":"scroller"}],["a",3,4],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, plain);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    wheel(cx, at, 50.);
+    redraw(cx);
+    assert!(rig.events("scroll").is_empty() && rig.events("wheel").is_empty(), "{:?}", rig.sent.borrow());
+    rig.batch(r#"[["l","scroll",true],["l","wheel",true]]"#);
+    redraw(cx);
+    wheel(cx, at, 50.);
+    redraw(cx);
+    assert_eq!(rig.events("scroll").len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(rig.events("scroll")[0]["scrollTop"], 100.0);
+    assert_eq!(rig.events("wheel").len(), 1);
 }

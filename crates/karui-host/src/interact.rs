@@ -58,6 +58,10 @@ pub(crate) struct Shared {
     /// The topmost node under the pointer for the `mousemove` being routed.
     pub(crate) moved: Rc<Pointer>,
     pub(crate) throttle: Rc<MoveThrottle>,
+    /// The topmost node under the pointer for the wheel event being routed.
+    pub(crate) wheeled: Rc<Pointer>,
+    /// Scroll offsets as of the last frame (`scroll` events are the changes).
+    pub(crate) scroll_watch: Rc<crate::scroll_events::ScrollWatch>,
     /// The events some node of the last frame or the page itself wants (`window_events::frame_mask`).
     pub(crate) mask: Rc<Cell<EventMask>>,
     /// The focused node when the current mouse press began (the press may move focus).

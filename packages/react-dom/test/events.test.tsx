@@ -321,6 +321,45 @@ describe('host events', () => {
     expect(seen).toEqual(['window capture', 'child']);
   });
 
+  it('onScroll currentTarget reads payload metrics', async () => {
+    // The host publishes the new layout to the store before it sends the event.
+    const layouts = new Map<number, unknown>();
+    (globalThis as any).__karui.layout = (id: number) => layouts.get(id) ?? null;
+    const seen: { top: number; atBottom: boolean; payload: number }[] = [];
+    await mount(
+      <div
+        onScroll={(e) => {
+          const el = e.currentTarget as unknown as { scrollTop: number; scrollHeight: number; clientHeight: number };
+          seen.push({
+            top: el.scrollTop,
+            atBottom: el.scrollHeight - el.scrollTop - el.clientHeight < 4,
+            payload: (e.nativeEvent as any).scrollTop,
+          });
+        }}
+      />,
+    );
+    const layout = (scrollTop: number) => ({ x: 0, y: 0, width: 100, height: 200, scrollTop, scrollHeight: 1000, clientHeight: 200, visible: true });
+    layouts.set(2, layout(120));
+    send({ type: 'scroll', target: 2, scrollTop: 120, scrollHeight: 1000, clientHeight: 200 });
+    layouts.set(2, layout(800));
+    send({ type: 'scroll', target: 2, scrollTop: 800, scrollHeight: 1000, clientHeight: 200 });
+    expect(seen).toEqual([
+      { top: 120, atBottom: false, payload: 120 },
+      { top: 800, atBottom: true, payload: 800 },
+    ]);
+  });
+
+  it('onWheel gets deltaX and deltaY and bubbles', async () => {
+    const seen: number[][] = [];
+    await mount(
+      <div onWheel={(e) => seen.push([e.deltaX, e.deltaY])}>
+        <span />
+      </div>,
+    );
+    send({ type: 'wheel', target: 3, deltaX: 2, deltaY: -40 });
+    expect(seen).toEqual([[2, -40]]);
+  });
+
   it('prevented mousedown queues __refocus', async () => {
     await mount(
       <div>

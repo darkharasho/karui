@@ -93,6 +93,7 @@ pub(crate) fn paint_listeners(shared: &Shared, window: &mut Window) {
             moved.reset();
         }
     });
+    crate::scroll_events::paint_listeners(shared.wheeled.clone(), window);
 }
 
 /// `keyup` for the focused node: the listener the root element carries. GPUI hands key events to

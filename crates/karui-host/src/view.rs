@@ -32,6 +32,7 @@ use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
 use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
+use crate::scroll_events::{ScrollWants, ScrollWatch};
 use crate::window_events::{frame_mask, key_up_listener, paint_listeners};
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of};
 
@@ -324,6 +325,14 @@ impl Render for WindowView {
         self.drawn.borrow_mut().clear();
         let elements = element_ids(tree);
         let page = tree.listeners();
+        let wants = ScrollWants {
+            all: page.contains(EventMask::SCROLL),
+            nodes: elements
+                .iter()
+                .copied()
+                .filter(|id| matches!(tree.node(*id), Some(Node { kind: NodeKind::Element { props, .. }, .. }) if props.events.contains(EventMask::SCROLL)))
+                .collect(),
+        };
         self.shared.mask.set(frame_mask(tree, &elements));
         let publish = Publish {
             store: core_layout_store,
@@ -332,6 +341,9 @@ impl Render for WindowView {
             bounds: self.last_bounds.clone(),
             drawn: self.drawn.clone(),
             scroll: self.scroll.clone(),
+            watch: self.shared.scroll_watch.clone(),
+            wants,
+            sink: self.sink.clone(),
         };
         self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
         self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
@@ -362,6 +374,7 @@ impl Render for WindowView {
             groups: Vec::new(),
             page,
             move_handler: false,
+            wheel_handler: false,
             images: &mut self.images,
             frame_images: FrameImages::default(),
         };
@@ -481,11 +494,21 @@ struct Publish {
     bounds: SharedBounds,
     drawn: Rc<RefCell<HashSet<u64>>>,
     scroll: ScrollHandles,
+    watch: Rc<ScrollWatch>,
+    wants: ScrollWants,
+    sink: EventSink,
 }
 
 impl Publish {
     /// Every element: where it was drawn, or not visible (hidden, or under a hidden ancestor).
+    /// Then the containers that scrolled since the last frame are reported, so a handler reads
+    /// the new `scrollTop` from the store it was just published to.
     fn run(&self) {
+        self.publish();
+        self.watch.check(&self.scroll.borrow(), &self.drawn.borrow(), &self.wants, &self.sink);
+    }
+
+    fn publish(&self) {
         let Some(store) = &self.store else { return };
         let (bounds, drawn, scroll) = (self.bounds.borrow(), self.drawn.borrow(), self.scroll.borrow());
         let layout = |id: u64| {
@@ -494,10 +517,7 @@ impl Publish {
             };
             let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
             let (scroll_top, scroll_height, client_height) = match scroll.get(&id) {
-                Some(handle) => {
-                    let client = f32::from(handle.bounds().size.height);
-                    (-f32::from(handle.offset().y), client + f32::from(handle.max_offset().y), client)
-                }
+                Some(handle) => crate::scroll_events::metrics(handle),
                 None => (0.0, h, h),
             };
             NodeLayout {
@@ -531,6 +551,7 @@ pub(crate) struct Inherited {
     region: Option<AppRegion>,
     groups: Vec<SharedString>,
     move_handler: bool,
+    wheel_handler: bool,
 }
 
 pub(crate) struct Builder<'a, 'c> {
@@ -565,6 +586,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) page: EventMask,
     /// Some ancestor (or this node) has `onMouseMove`.
     pub(crate) move_handler: bool,
+    /// Some ancestor (or this node) has `onWheel`.
+    pub(crate) wheel_handler: bool,
     pub(crate) images: &'a mut ImageState,
     pub(crate) frame_images: FrameImages,
 }
@@ -576,6 +599,7 @@ impl Builder<'_, '_> {
             region: self.region,
             groups: self.groups.clone(),
             move_handler: self.move_handler,
+            wheel_handler: self.wheel_handler,
         }
     }
 
@@ -584,6 +608,7 @@ impl Builder<'_, '_> {
         self.region = from.region;
         self.groups = from.groups;
         self.move_handler = from.move_handler;
+        self.wheel_handler = from.wheel_handler;
     }
 
     /// Container 0 (the page) or 1 (the body layer). The page carries the root decl; the body
@@ -835,6 +860,8 @@ impl Builder<'_, '_> {
         self.region = region;
         self.move_handler |= props.events.contains(EventMask::MOUSE_MOVE);
         let move_relevant = self.move_handler || self.page.contains(EventMask::MOUSE_MOVE);
+        self.wheel_handler |= props.events.contains(EventMask::WHEEL);
+        let wheel_relevant = self.wheel_handler || self.page.contains(EventMask::WHEEL);
         if let Some(group) = &own_group {
             self.groups.push(group.clone());
         }
@@ -1011,6 +1038,7 @@ impl Builder<'_, '_> {
             let click = props.events.contains(EventMask::CLICK) || self.page.contains(EventMask::CLICK) || disabled;
             el = self.pointer_listeners(el, id, region, click, disabled);
             el = self.move_listener(el, id, move_relevant);
+            el = self.wheel_listener(el, id, wheel_relevant);
         }
         // A fixed node covers what is behind it, as in a browser.
         if decl.position == Some(Position::Fixed) && !pointer_none {

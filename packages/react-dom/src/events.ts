@@ -50,6 +50,9 @@ export class SyntheticEvent {
   clientX: number;
   clientY: number;
   button: number;
+  /** `wheel`: how far the wheel moved the view (down and right are positive). */
+  deltaX: number;
+  deltaY: number;
   key: string;
   code: string;
   ctrlKey: boolean;
@@ -66,6 +69,8 @@ export class SyntheticEvent {
     this.clientX = Number(native.clientX ?? 0);
     this.clientY = Number(native.clientY ?? 0);
     this.button = Number(native.button ?? 0);
+    this.deltaX = Number(native.deltaX ?? 0);
+    this.deltaY = Number(native.deltaY ?? 0);
     this.key = String(native.key ?? '');
     this.code = String(native.code ?? '');
     this.ctrlKey = native.ctrlKey === true;
