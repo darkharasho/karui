@@ -15,7 +15,9 @@
 //! interceptor does not forward them to the page, so Escape closes the popup and not the dialog
 //! around it. A mouse press outside the popup closes it and still reaches the page.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -146,6 +148,8 @@ struct Open {
     scroll: ScrollHandle,
     /// Where the last frame put the popup, and how tall its rows are.
     popup: Option<(Bounds<Pixels>, f32)>,
+    /// The popup's bounds as painted (its width is its widest row's).
+    measured: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// The selects' state between frames, inside `Interact`.
@@ -206,7 +210,27 @@ impl Builder<'_, '_> {
             .flex()
             .items_center()
             .w_full()
-            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(SharedString::from(label)))
+            .child(
+                // The box is as wide as the widest option (a hidden, zero-height column of every
+                // label), so it does not change width with the choice.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(0.0))
+                            .overflow_hidden()
+                            .invisible()
+                            .flex()
+                            .flex_col()
+                            .children(list.iter().map(|c| div().child(SharedString::from(c.label.clone())))),
+                    )
+                    .child(SharedString::from(label)),
+            )
             .child(chevron);
         if disabled {
             row = row.opacity(0.5);
@@ -222,7 +246,8 @@ impl Builder<'_, '_> {
             Some(NodeKind::Element { tag: Tag::Select, props }) => {
                 !props.hidden
                     && !crate::tags::blocked(tree, open_id)
-                    && self.shared.focused.get().is_none_or(|f| f == open_id)
+                    && self.interact.selects.seen.contains(&open_id)
+                    && self.shared.focused.get() == Some(open_id)
                     && self.last_bounds.borrow().contains_key(&open_id)
             }
             _ => false,
@@ -263,8 +288,11 @@ impl Builder<'_, '_> {
         let shown = self.interact.selects.states.get(&open_id).and_then(|s| s.shown.clone());
         let chosen = effective(&list, shown.as_deref());
         let open = self.interact.selects.open.as_mut()?;
+        // The list may have changed since the active option was set.
+        open.active = open.active.filter(|&i| i < list.len());
         open.popup = Some((popup, row_h));
         let active = open.active;
+        let measured = open.measured.clone();
         let scroll = open.scroll.clone();
 
         let mut rows = Vec::new();
@@ -299,28 +327,40 @@ impl Builder<'_, '_> {
         let view = self.cx.entity().downgrade();
         let outside = canvas(
             |_, _, _| (),
-            move |_, _, window, _| {
+            move |own, _, window, _| {
                 let view = view.clone();
+                // The canvas is inside the border: the popup is a pixel bigger on every side.
+                let own = Bounds::new(own.origin - point(px(1.0), px(1.0)), own.size + gpui::size(px(2.0), px(2.0)));
+                measured.set(Some(own));
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
-                    if phase.capture() && !popup.contains(&ev.position) && !bounds.contains(&ev.position) {
+                    if phase.capture() && !own.contains(&ev.position) && !bounds.contains(&ev.position) {
                         let _ = view.update(cx, |this, cx| this.close_select(cx));
                     }
                 });
             },
         )
         .absolute()
-        .size_0();
+        .size_full();
 
+        let list = div()
+            .id("karui-select-list")
+            .h_full()
+            .flex()
+            .flex_col()
+            .py(px(POPUP_PAD))
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .children(rows);
         let mut el = div()
             .id("karui-select-popup")
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(width))
+            .min_w(px(width))
+            .max_w(px((vw - x - MARGIN).max(width)))
             .h(px(h))
-            .py(px(POPUP_PAD))
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
+            .flex()
+            .flex_col()
             .occlude()
             .bg(bg)
             .border_1()
@@ -328,7 +368,7 @@ impl Builder<'_, '_> {
             .rounded(px(4.0))
             .shadow_md();
         el.style().text = text;
-        Some(el.text_color(fg).children(rows).child(outside).into_any_element())
+        Some(el.text_color(fg).child(list).child(outside).into_any_element())
     }
 }
 
@@ -363,13 +403,15 @@ impl WindowView {
 
     /// Where the open popup was drawn.
     pub fn select_popup_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.interact.selects.open.as_ref()?.popup.map(|(b, _)| b)
+        let open = self.interact.selects.open.as_ref()?;
+        open.measured.get().or(open.popup.map(|(b, _)| b))
     }
 
     /// The middle of option `index`'s row in the open popup (scrolled).
     pub fn select_option_center(&self, index: usize) -> Option<Point<Pixels>> {
         let open = self.interact.selects.open.as_ref()?;
-        let (popup, row_h) = open.popup?;
+        let (estimate, row_h) = open.popup?;
+        let popup = open.measured.get().unwrap_or(estimate);
         let y = f32::from(popup.top()) + 1.0 + POPUP_PAD + (index as f32 + 0.5) * row_h + f32::from(open.scroll.offset().y);
         Some(point(popup.center().x, px(y)))
     }
@@ -409,7 +451,7 @@ impl WindowView {
         }
         let active = at.filter(|&i| !list[i].disabled);
         let scroll = ScrollHandle::new();
-        self.interact.selects.open = Some(Open { id, active, scroll: scroll.clone(), popup: None });
+        self.interact.selects.open = Some(Open { id, active, scroll: scroll.clone(), popup: None, measured: Rc::default() });
         self.shared.select_open.set(Some(id));
         if let Some(i) = active {
             scroll.scroll_to_item(i);
@@ -470,7 +512,7 @@ impl WindowView {
         let Some(id) = self.shared.focused.get() else { return false };
         let Some((list, at)) = self.select_info(id) else { return false };
         let key = ev.keystroke.key.as_str();
-        let open = self.interact.selects.open.as_ref().filter(|o| o.id == id).map(|o| o.active);
+        let open = self.interact.selects.open.as_ref().filter(|o| o.id == id).map(|o| o.active.filter(|&i| i < list.len()));
         match (open, key) {
             (Some(_), "escape") => self.close_select(cx),
             (Some(active), "up" | "down" | "home" | "end") => {

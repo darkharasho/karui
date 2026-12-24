@@ -20,6 +20,7 @@ fn styles() -> StyleTable {
             "sr-only":{"variant":"base","order":2,"decl":{"display":"none"}},
             "w-116":{"variant":"base","order":3,"decl":{"width":{"px":116}}},
             "far":{"variant":"base","order":5,"decl":{"width":{"px":120},"height":{"px":40},"marginLeft":{"px":300}}},
+            "low":{"variant":"base","order":6,"decl":{"width":{"px":120},"height":{"px":40},"marginTop":{"px":1000}}},
             "ta":{"variant":"base","order":4,"decl":{"width":{"px":120}}}
         },"root":{"fontSize":14}}"#,
     )
@@ -799,4 +800,139 @@ fn arrow_down_on_closed_select_changes_value(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("space");
     redraw(cx);
     assert!(view.read_with(cx, |v, _| v.select_is_open(3)));
+}
+
+/// A select (id 3, optional extra props) with options 100.. of the given (value, text) pairs.
+fn select_with(options: &[(&str, &str)], props: &str) -> String {
+    let mut ops = vec![format!(r#"["c",3,"select",{{{props}"onChange":true}}]"#)];
+    for (i, (value, text)) in options.iter().enumerate() {
+        let (o, t) = (100 + 2 * i, 101 + 2 * i);
+        ops.push(format!(r#"["c",{o},"option",{{"value":"{value}"}}],["t",{t},"{text}"],["a",{o},{t}],["a",3,{o}]"#));
+    }
+    // In a row, as HML puts them: a select shrink-wraps its widest option.
+    ops.push(r#"["c",9,"div",{}],["a",9,3],["a",0,9]"#.into());
+    format!("[{}]", ops.join(","))
+}
+
+#[gpui::test]
+fn select_box_and_popup_fit_the_widest_label(cx: &mut TestAppContext) {
+    let options = [("n", "0.4.2 (newest) (installed)"), ("o", "0.4.1"), ("p", "0.4.0")];
+    let (view, cx, rig) = open(cx, &select_with(&options, r#""value":"o","#));
+    let short = bounds(&view, cx, 3).size.width;
+    click(&view, cx, 3);
+    redraw(cx);
+    click_option(&view, cx, 0);
+    rig.batch(&view, cx, r#"[["p",3,{"value":"n"},[]]]"#);
+    assert_eq!(bounds(&view, cx, 3).size.width, short, "the box does not change width with the choice");
+    click(&view, cx, 3);
+    redraw(cx);
+    let popup = view.read_with(cx, |v, _| v.select_popup_bounds()).unwrap();
+    assert!(popup.size.width >= short, "popup {popup:?} at least as wide as the box {short:?}");
+    assert!(f32::from(short) > 100.0, "the box holds the 26-character label: {short:?}");
+}
+
+#[gpui::test]
+fn select_removed_hidden_or_disabled_while_open_closes_the_popup(cx: &mut TestAppContext) {
+    for change in [r#"["r",0,3]"#, r#"["p",3,{"__hidden":true},[]]"#, r#"["p",3,{"disabled":true},[]]"#] {
+        let (view, cx, rig) = open(cx, SELECT);
+        click(&view, cx, 3);
+        redraw(cx);
+        assert!(view.read_with(cx, |v, _| v.select_is_open(3)), "{change}");
+        rig.batch(&view, cx, &format!("[{change}]"));
+        redraw(cx);
+        assert!(!view.read_with(cx, |v, _| v.select_is_open(3)), "closed by {change}");
+        assert!(view.read_with(cx, |v, _| v.select_popup_bounds()).is_none(), "{change}");
+    }
+}
+
+#[gpui::test]
+fn select_in_a_disabled_fieldset_does_not_open(cx: &mut TestAppContext) {
+    let batch = SELECT.replace(r#"["a",0,3]"#, r#"["c",8,"fieldset",{"disabled":true}],["a",8,3],["a",0,8]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    click(&view, cx, 3);
+    redraw(cx);
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    cx.simulate_keystrokes("down");
+    assert!(rig.events("change").is_empty());
+}
+
+#[gpui::test]
+fn option_list_changing_while_open_keeps_the_popup_usable(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SELECT);
+    click(&view, cx, 3);
+    redraw(cx);
+    cx.simulate_keystrokes("end");
+    assert_eq!(view.read_with(cx, |v, _| v.select_active()), Some(3));
+    // Options c and d go: the active index 3 is out of range.
+    rig.batch(&view, cx, r#"[["r",3,6],["r",3,7]]"#);
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)));
+    assert_eq!(view.read_with(cx, |v, _| v.select_popup_options(3)).unwrap().len(), 2);
+    assert_eq!(view.read_with(cx, |v, _| v.select_active()), None, "the stale index is dropped");
+    cx.simulate_keystrokes("enter");
+    redraw(cx);
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)), "Enter closes it");
+    assert!(rig.events("change").is_empty());
+    click(&view, cx, 3);
+    redraw(cx);
+    cx.simulate_keystrokes("home enter");
+    redraw(cx);
+    assert_eq!(rig.events("change").last().unwrap()["value"], "a");
+}
+
+#[gpui::test]
+fn enter_space_home_end_work_inside_the_popup(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SELECT);
+    click(&view, cx, 3);
+    redraw(cx);
+    cx.simulate_keystrokes("home");
+    assert_eq!(view.read_with(cx, |v, _| v.select_active()), Some(0));
+    cx.simulate_keystrokes("end");
+    assert_eq!(view.read_with(cx, |v, _| v.select_active()), Some(3));
+    cx.simulate_keystrokes("enter");
+    redraw(cx);
+    assert_eq!(rig.events("change").last().unwrap()["value"], "d");
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    rig.batch(&view, cx, r#"[["p",3,{"value":"d"},[]]]"#);
+    cx.simulate_keystrokes("space");
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)));
+    cx.simulate_keystrokes("home space");
+    redraw(cx);
+    assert_eq!(rig.events("change").last().unwrap()["value"], "a");
+    // Only the Space that opened the closed select went to the page.
+    assert_eq!(rig.events("keydown").len(), 1, "{:?}", rig.events("keydown"));
+}
+
+#[gpui::test]
+fn popup_flips_above_near_the_window_bottom(cx: &mut TestAppContext) {
+    let batch = SELECT.replace(r#""className":"box""#, r#""className":"low""#);
+    let (view, cx, _rig) = open(cx, &batch);
+    let vh = cx.update(|window, _| f32::from(window.viewport_size().height));
+    let select = bounds(&view, cx, 3);
+    assert!(f32::from(select.bottom()) + 100.0 > vh, "setup: the select (bottom {:?}) is near the bottom of a {vh} px window", select.bottom());
+    click(&view, cx, 3);
+    redraw(cx);
+    let popup = view.read_with(cx, |v, _| v.select_popup_bounds()).unwrap();
+    assert!(popup.bottom() <= select.top(), "above the select: {popup:?} vs {select:?}");
+    assert!(popup.top() >= px(0.0));
+}
+
+#[gpui::test]
+fn long_list_scrolls_in_a_capped_popup(cx: &mut TestAppContext) {
+    let names: Vec<(String, String)> = (0..40).map(|i| (format!("v{i}"), format!("Option {i}"))).collect();
+    let options: Vec<(&str, &str)> = names.iter().map(|(v, t)| (v.as_str(), t.as_str())).collect();
+    let (view, cx, rig) = open(cx, &select_with(&options, r#""value":"v0","className":"box","#));
+    click(&view, cx, 3);
+    redraw(cx);
+    let popup = view.read_with(cx, |v, _| v.select_popup_bounds()).unwrap();
+    assert!(f32::from(popup.size.height) <= 280.0, "capped: {popup:?}");
+    cx.simulate_keystrokes("end");
+    redraw(cx);
+    redraw(cx);
+    let at = view.read_with(cx, |v, _| v.select_option_center(39)).unwrap();
+    assert!(popup.contains(&at), "the last row was scrolled into the popup: {at:?} in {popup:?}");
+    cx.simulate_click(at, Modifiers::none());
+    redraw(cx);
+    assert_eq!(rig.events("change").last().unwrap()["value"], "v39");
 }
