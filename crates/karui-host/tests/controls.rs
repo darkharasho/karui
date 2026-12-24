@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{ClipboardItem, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use gpui::{ClipboardItem, EntityInputHandler, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use karui_electron::WindowOp;
 use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
 use karui_host::text_input;
@@ -299,4 +299,79 @@ fn range_keys_step(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("end");
     next_frame(cx);
     assert_eq!(rig.events("input").last().unwrap()["value"], "1");
+}
+
+#[gpui::test]
+fn number_field_ignores_ime_composition_and_filters_the_commit(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"number","value":"","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("1");
+    let field = view.read_with(cx, |v, _| v.input_field(3)).expect("a text field");
+    let text = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.input_text(3, cx)).unwrap();
+    let marked = |cx: &mut VisualTestContext| {
+        let field = field.clone();
+        cx.update(|window, app| field.update(app, |input, cx| input.marked_text_range(window, cx)))
+    };
+    // A composition shows nothing in a number field and tells the page nothing.
+    {
+        let field = field.clone();
+        cx.update(|window, app| field.update(app, |input, cx| input.replace_and_mark_text_in_range(None, "\u{3042}", None, window, cx)));
+    }
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), "1");
+    assert_eq!(marked(cx), None);
+    // Committing kana leaves the field as it was, unmarked, with no event.
+    {
+        let field = field.clone();
+        cx.update(|window, app| field.update(app, |input, cx| input.replace_text_in_range(None, "\u{3042}", window, cx)));
+    }
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), "1");
+    assert_eq!(marked(cx), None);
+    // A full-width digit is normalised to its ASCII form.
+    {
+        let field = field.clone();
+        cx.update(|window, app| {
+            field.update(app, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "\u{ff11}", None, window, cx);
+                input.replace_text_in_range(None, "\u{ff11}", window, cx);
+            })
+        });
+    }
+    cx.run_until_parked();
+    assert_eq!(text(&view, cx), "11");
+    let values: Vec<String> = rig.events("input").iter().map(|e| e["value"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(values, ["1", "11"], "no input event carries rejected or composing text");
+}
+
+#[gpui::test]
+fn number_field_rejects_a_point_before_the_minus(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"number","value":"-5","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_keystrokes("home");
+    cx.simulate_input(".");
+    cx.simulate_input("3");
+    assert_eq!(view.read_with(cx, |v, cx| v.input_text(3, cx)).as_deref(), Some("-5"));
+    assert!(rig.events("input").is_empty(), "{:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn range_thumb_follows_the_pointer_when_max_is_off_the_step_grid(cx: &mut TestAppContext) {
+    // min 0, max 95, step 10: the track ends at 90.
+    let batch = r#"[["c",3,"input",{"type":"range","className":"w-116","min":"0","max":"95","step":"10","value":0,"onChange":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let b = bounds(&view, cx, 3);
+    let at = |f: f32| point(b.left() + px(8.0 + 100.0 * f), b.center().y);
+    cx.simulate_mouse_down(at(0.9), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at(0.9), MouseButton::Left, Modifiers::none());
+    redraw(cx);
+    assert_eq!(rig.events("input").last().expect("an input")["value"], "80");
+    let thumb = view.read_with(cx, |v, _| v.range_thumb(3)).unwrap();
+    assert!((thumb - 0.9).abs() <= 1.0 / 18.0, "the thumb is drawn under the pointer: {thumb}");
+    next_frame(cx);
+    cx.simulate_mouse_down(at(1.0), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at(1.0), MouseButton::Left, Modifiers::none());
+    redraw(cx);
+    assert_eq!(rig.events("input").last().unwrap()["value"], "90");
+    assert_eq!(view.read_with(cx, |v, _| v.range_thumb(3)), Some(1.0));
 }

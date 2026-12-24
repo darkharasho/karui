@@ -201,6 +201,13 @@ impl Spec {
         v.min(self.top()).max(self.min)
     }
 
+    /// Where value `v` sits on a range's track, 0 to 1. The track ends at the last grid value, not
+    /// at `max` (the pointer maps through the same span, so thumb and pointer agree).
+    pub(crate) fn fraction(&self, v: f64) -> f32 {
+        let span = self.top() - self.min;
+        if span > 0.0 { ((v - self.min) / span).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+
     /// `v` on the nearest grid step, within `min` and `max`.
     pub(crate) fn snap(&self, v: f64) -> f64 {
         let v = match self.step {
@@ -407,11 +414,10 @@ impl Builder<'_, '_> {
             return None;
         }
         let spec = Spec::range(props);
-        let span = spec.top() - spec.min;
         let look = Look {
             kind,
             checked: state.checked,
-            fraction: if span > 0.0 { ((state.value - spec.min) / span).clamp(0.0, 1.0) as f32 } else { 0.0 },
+            fraction: spec.fraction(state.value),
             accent: decl.accent_color.as_ref().map(|c| crate::style_map::paint(c, &self.ctx)),
             border: decl.border_color.as_ref().map(|c| crate::style_map::paint(c, &self.ctx)),
             disabled,
@@ -494,6 +500,14 @@ impl WindowView {
         let core = self.core.try_borrow().ok()?;
         let (_, props) = element(core.tree(self.wc)?, id)?;
         Some(Spec::range(props).format(state.value))
+    }
+
+    /// Where range `id`'s thumb is drawn, 0 (min) to 1 (the track's end).
+    pub fn range_thumb(&self, id: u64) -> Option<f32> {
+        let state = self.interact.controls.states.get(&id)?;
+        let core = self.core.try_borrow().ok()?;
+        let (_, props) = element(core.tree(self.wc)?, id)?;
+        Some(Spec::range(props).fraction(state.value))
     }
 
     /// The checked state each control shows, for the state variants (`peer-checked`, `has-*`).
@@ -584,7 +598,7 @@ impl WindowView {
         let thumb = THUMB.min(f32::from(bounds.size.width));
         let usable = (f32::from(bounds.size.width) - thumb).max(1.0);
         let fraction = ((f32::from(x - bounds.left()) - thumb / 2.0) / usable).clamp(0.0, 1.0) as f64;
-        let value = spec.snap(spec.min + fraction * (spec.max - spec.min));
+        let value = spec.snap(spec.min + fraction * (spec.top() - spec.min));
         self.set_range(id, value, spec, true, window, cx);
     }
 

@@ -204,7 +204,13 @@ impl WindowView {
         Some(self.interact.inputs.get(&id)?.entity.read(cx).display_text().to_string())
     }
 
-    /// Where the caret of `<input>` node `id` is (a byte offset into its text).
+    /// The text field of `<input>` node `id` (tests drive its IME methods).
+    #[doc(hidden)]
+    pub fn input_field(&self, id: u64) -> Option<gpui::Entity<crate::text_input::TextInput>> {
+        Some(self.interact.inputs.get(&id)?.entity.clone())
+    }
+
+        /// Where the caret of `<input>` node `id` is (a byte offset into its text).
     pub fn input_caret(&self, id: u64, cx: &App) -> Option<usize> {
         Some(self.interact.inputs.get(&id)?.entity.read(cx).caret())
     }

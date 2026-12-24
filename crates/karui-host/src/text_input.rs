@@ -217,9 +217,11 @@ impl TextInput {
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         let filtered;
         let text = if self.mode == Mode::Number {
-            filtered = self.number_filter(&range, text);
-            // A rejected key (a letter) changes nothing, not even the selection.
-            if filtered.is_empty() && !text.is_empty() {
+            filtered = number_filter(&self.content, &range, text);
+            // A rejected key (a letter) changes nothing, not even the selection. (A number field
+            // keeps no marked text, see `replace_and_mark_text_in_range`; should one be there, the
+            // rejected commit still removes it.)
+            if filtered.is_empty() && !text.is_empty() && self.marked_range.is_none() {
                 self.next_edit = None;
                 return;
             }
@@ -252,30 +254,6 @@ impl TextInput {
         self.history.last_cursor = end;
         cx.emit(InputEvent::Changed);
         cx.notify();
-    }
-
-    /// What of `text` a number field keeps when it replaces `range`: digits, a `-` only at the
-    /// very start (when the rest has none), a `.` only when the rest has none.
-    fn number_filter(&self, range: &Range<usize>, text: &str) -> String {
-        let (before, after) = (&self.content[..range.start], &self.content[range.end..]);
-        let mut minus = before.contains('-') || after.contains('-');
-        let mut point = before.contains('.') || after.contains('.');
-        let mut out = String::new();
-        for c in text.chars() {
-            match c {
-                '0'..='9' => out.push(c),
-                '-' if !minus && before.is_empty() && out.is_empty() && !after.starts_with('-') => {
-                    minus = true;
-                    out.push(c);
-                }
-                '.' if !point => {
-                    point = true;
-                    out.push(c);
-                }
-                _ => {}
-            }
-        }
-        out
     }
 
     /// Delete the selection, or (with none) up to `to` from the cursor.
@@ -695,6 +673,41 @@ impl TextInput {
     }
 }
 
+/// What of `text` a number field keeps when it replaces `range` of `content`: digits, a `-` only
+/// at the very start (when the rest has none), a `.` only when the rest has none. Nothing goes
+/// before a leading `-`. Full-width digits, `．` and `－` (what a CJK IME commits) count as their
+/// ASCII forms, as a browser's number field takes them.
+fn number_filter(content: &str, range: &Range<usize>, text: &str) -> String {
+    let (before, after) = (&content[..range.start], &content[range.end..]);
+    if before.is_empty() && after.starts_with('-') {
+        return String::new();
+    }
+    let mut minus = before.contains('-') || after.contains('-');
+    let mut point = before.contains('.') || after.contains('.');
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = match c {
+            '\u{ff10}'..='\u{ff19}' => char::from(b'0' + (c as u32 - 0xff10) as u8),
+            '\u{ff0e}' => '.',
+            '\u{ff0d}' | '\u{2212}' => '-',
+            c => c,
+        };
+        match c {
+            '0'..='9' => out.push(c),
+            '-' if !minus && before.is_empty() && out.is_empty() => {
+                minus = true;
+                out.push(c);
+            }
+            '.' if !point => {
+                point = true;
+                out.push(c);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
@@ -773,6 +786,11 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mode == Mode::Number {
+            // A number field shows no composition: what would the page do with a half-composed
+            // `あ`? Only the committed text arrives (`replace_text_in_range`), and is filtered.
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1073,5 +1091,38 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number_filter;
+
+    fn typed(content: &str, at: usize, text: &str) -> String {
+        number_filter(content, &(at..at), text)
+    }
+
+    #[test]
+    fn number_filter_keeps_digits_one_leading_minus_one_point() {
+        assert_eq!(typed("", 0, "1a2"), "12");
+        assert_eq!(typed("12", 2, "-"), "", "a minus only at the start");
+        assert_eq!(typed("12", 0, "-"), "-");
+        assert_eq!(typed("1.2", 3, "."), "", "one point");
+        assert_eq!(typed("", 0, "-1.5.3-"), "-1.53");
+    }
+
+    #[test]
+    fn nothing_goes_before_a_leading_minus() {
+        assert_eq!(typed("-5", 0, "."), "");
+        assert_eq!(typed("-5", 0, "3"), "");
+        assert_eq!(typed("-5", 1, "."), ".");
+        // Replacing the minus itself is fine.
+        assert_eq!(number_filter("-5", &(0..1), "7"), "7");
+    }
+
+    #[test]
+    fn full_width_digits_are_normalised() {
+        assert_eq!(typed("", 0, "\u{ff11}\u{ff12}\u{ff0e}\u{ff15}"), "12.5");
+        assert_eq!(typed("", 0, "\u{3042}"), "", "kana is rejected");
     }
 }
