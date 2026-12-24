@@ -904,4 +904,65 @@ describe('host events', () => {
       expect(opened).toEqual([]);
     });
   });
+
+  it('details.open = false queues open pseudo-prop', async () => {
+    const ref = React.createRef<any>();
+    const toggled: boolean[] = [];
+    await mount(
+      <details ref={ref} onToggle={(e) => toggled.push((e.currentTarget as any).open)}>
+        <summary>menu</summary>
+      </details>,
+    );
+    const el = ref.current;
+    expect(el.open).toBe(false);
+    // The user opened it: the handler reads the new state.
+    send({ type: 'toggle', target: el.id, open: true });
+    expect(toggled).toEqual([true]);
+    expect(el.open).toBe(true);
+    batches.length = 0;
+    el.open = false;
+    await tick();
+    expect(batches).toEqual([[['p', el.id, { __open: false }, []]]]);
+    expect(el.open).toBe(false);
+  });
+
+  it('a changed open prop replaces what the page wrote', async () => {
+    const ref = React.createRef<any>();
+    const root = await mount(<details ref={ref} open={false} />);
+    ref.current.open = true;
+    expect(ref.current.open).toBe(true);
+    root.render(<details ref={ref} open={false} className="x" />);
+    await tick();
+    expect(ref.current.open).toBe(true); // `open` itself did not change
+    root.render(<details ref={ref} open={true} className="x" />);
+    await tick();
+    expect(ref.current.open).toBe(true);
+    root.render(<details ref={ref} open={false} className="x" />);
+    await tick();
+    expect(ref.current.open).toBe(false);
+  });
+
+  it('dialog show and close set open, close only when open, and showModal throws', async () => {
+    const ref = React.createRef<any>();
+    const closed: unknown[] = [];
+    await mount(<dialog ref={ref} onClose={(e) => closed.push(e.type)} />);
+    const el = ref.current;
+    batches.length = 0;
+    el.close(); // not open: nothing
+    el.show();
+    expect(el.open).toBe(true);
+    el.close();
+    expect(el.open).toBe(false);
+    await tick();
+    expect(batches).toEqual([
+      [
+        ['p', el.id, { __open: true }, []],
+        ['p', el.id, { __open: false, __close: true }, []],
+      ],
+    ]);
+    expect(() => el.showModal()).toThrow('not supported; use modal layers');
+    // The host's `close` event reaches onClose and does not bubble.
+    send({ type: 'close', target: el.id });
+    expect(closed).toEqual(['close']);
+  });
 });

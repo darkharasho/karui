@@ -45,17 +45,21 @@ struct Pass<'a> {
     out: HashMap<u64, NodeState>,
     /// The checked state the view shows for its controls (ahead of the props while the page catches up).
     shown_checked: &'a HashMap<u64, bool>,
+    /// The open state the view shows for its details and dialogs (ahead of the `open` prop).
+    shown_open: &'a HashMap<u64, bool>,
 }
 
 /// Every element's state this frame (elements in the default state are left out). `focused` is
 /// the focused node; `keyboard` says the last input came from the keyboard (`:focus-visible`);
-/// `shown_checked` overrides the `checked` prop of the controls it has.
+/// `shown_checked` overrides the `checked` prop of the controls it has, `shown_open` the `open`
+/// prop of the details and dialogs.
 pub(crate) fn node_states(
     tree: &Tree,
     styles: &mut StyleTable,
     focused: Option<u64>,
     keyboard: bool,
     shown_checked: &HashMap<u64, bool>,
+    shown_open: &HashMap<u64, bool>,
 ) -> HashMap<u64, NodeState> {
     let mut focus_path = HashSet::new();
     let mut at = focused;
@@ -63,7 +67,7 @@ pub(crate) fn node_states(
         focus_path.insert(id);
         at = tree.parent(id);
     }
-    let mut pass = Pass { tree, styles, focus_path, visible: focused.filter(|_| keyboard), out: HashMap::new(), shown_checked };
+    let mut pass = Pass { tree, styles, focus_path, visible: focused.filter(|_| keyboard), out: HashMap::new(), shown_checked, shown_open };
     for container in [ROOT, BODY] {
         pass.children(container, false, false, false, false);
     }
@@ -103,16 +107,17 @@ impl Pass<'_> {
             let checked = self.shown_checked.get(&child).copied().unwrap_or(props.checked);
             // A control in a disabled fieldset is disabled as if it had the prop.
             let disabled = props.disabled || (fieldset_off && tag.is_some_and(crate::tags::is_control));
+            let open = self.shown_open.get(&child).copied().unwrap_or(props.open);
             let sub = self.children(
                 child,
-                props.open,
+                open,
                 gfw || (is_group && self.focus_path.contains(&child)),
                 gfv || (is_group && focused_visible),
                 fieldset_off || (props.disabled && tag == Some(&karui_tree::Tag::Fieldset)),
             );
             let mut state = NodeState::default();
             state.set(NodeState::DISABLED, disabled);
-            state.set(NodeState::OPEN, props.open);
+            state.set(NodeState::OPEN, open);
             state.set(NodeState::PARENT_OPEN, parent_open);
             state.set(NodeState::LAST, last == Some(child));
             state.set(NodeState::GROUP_FOCUS_WITHIN, gfw);

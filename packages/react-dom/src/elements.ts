@@ -45,6 +45,9 @@ export class KarElement {
     this.props = props;
   }
 
+  /** React changed this element's props (`old` are the previous ones; `this.props` the new). */
+  propsChanged(_old: Record<string, unknown>): void {}
+
   private pseudo(key: '__focus' | '__blur' | '__select' | '__scrollIntoView'): void {
     if (this.sent) queuePseudo(['p', this.id, { [key]: true }, []]);
   }
@@ -235,6 +238,38 @@ export class KarTextAreaElement extends KarTextFieldElement {
 }
 export class KarSelectElement extends KarValueElement {}
 
+/** A `details` or `dialog`: `open`, as the page or the user last set it, else React's prop. */
+export class KarOpenElement extends KarElement {
+  /** `null` until the page writes `open` or the user toggles it; React's `open` prop resets it. */
+  shown: boolean | null = null;
+  get open(): boolean {
+    return this.shown ?? !!this.props.open;
+  }
+  set open(value: boolean) {
+    this.shown = !!value;
+    if (this.sent) queuePseudo(['p', this.id, { __open: this.shown }, []]);
+  }
+  propsChanged(old: Record<string, unknown>): void {
+    if (!!old.open !== !!this.props.open) this.shown = null;
+  }
+}
+
+/** A non-modal `dialog`: `show()` and `close()` (which dispatches `close`) set `open`. */
+class KarDialogElement extends KarOpenElement {
+  show(): void {
+    this.open = true;
+  }
+  /** Closes an open dialog; the host sends the `close` event. */
+  close(): void {
+    if (!this.open) return;
+    this.shown = false;
+    if (this.sent) queuePseudo(['p', this.id, { __open: false, __close: true }, []]);
+  }
+  showModal(): void {
+    throw new Error('showModal() is not supported; use modal layers');
+  }
+}
+
 export function createElementFor(id: number, type: string, props: Record<string, unknown>): KarElement {
   switch (type) {
     case 'input':
@@ -245,6 +280,10 @@ export function createElementFor(id: number, type: string, props: Record<string,
       return new KarSelectElement(id, type, props);
     case 'button':
       return new KarButtonElement(id, type, props);
+    case 'details':
+      return new KarOpenElement(id, type, props);
+    case 'dialog':
+      return new KarDialogElement(id, type, props);
     case 'fieldset':
       return new KarControlElement(id, type, props);
     default:
@@ -258,3 +297,5 @@ g.HTMLElement ??= KarElement;
 g.HTMLInputElement ??= KarInputElement;
 g.HTMLTextAreaElement ??= KarTextAreaElement;
 g.HTMLSelectElement ??= KarSelectElement;
+g.HTMLDetailsElement ??= KarOpenElement;
+g.HTMLDialogElement ??= KarDialogElement;

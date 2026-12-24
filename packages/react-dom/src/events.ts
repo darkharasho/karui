@@ -2,7 +2,7 @@
 // `{"type": ..., "target": <node id> | null, ...}`; `dispatchHostEvent` bubbles it from the target
 // through its parents' `onXxx` props, with `window` and `document` capture listeners before that
 // and `document` and `window` bubble listeners after it (spec §5.6).
-import { instances, KarElement, KarInputElement, KarSelectElement, KarTextAreaElement } from './elements';
+import { instances, KarElement, KarOpenElement, KarInputElement, KarSelectElement, KarTextAreaElement } from './elements';
 import { reconciler } from './hostConfig';
 import { getBridge } from './bridge';
 import { queuePseudo } from './ops';
@@ -31,6 +31,7 @@ const HANDLERS: Record<string, string[]> = {
   scroll: ['onScroll'],
   submit: ['onSubmit'],
   toggle: ['onToggle'],
+  close: ['onClose'],
   dragenter: ['onDragEnter'],
   dragover: ['onDragOver'],
   dragleave: ['onDragLeave'],
@@ -38,7 +39,7 @@ const HANDLERS: Record<string, string[]> = {
 };
 
 /** React doesn't bubble these (`document` and `window` bubble listeners don't see them either). */
-const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle']);
+const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle', 'close']);
 
 /** Events React runs at discrete priority. */
 const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop']);
@@ -189,6 +190,10 @@ export function dispatchHostEvent(json: string): void {
   if (type === 'change' && target instanceof KarSelectElement && typeof native.value === 'string') {
     // A select's choice, read back by the handler until the next commit carries the prop.
     target.typed = native.value;
+  }
+  if (type === 'toggle' && target instanceof KarOpenElement && typeof native.open === 'boolean') {
+    // What the user made it; the handler reads `el.open`.
+    target.shown = native.open;
   }
   const { selectionStart, selectionEnd } = native;
   if (

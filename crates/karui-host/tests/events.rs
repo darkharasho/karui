@@ -952,3 +952,105 @@ fn right_click_and_mouseup_on_a_field_carry_its_selection(cx: &mut TestAppContex
         assert_eq!((event["selectionStart"].as_u64(), event["selectionEnd"].as_u64()), (Some(3), Some(5)), "{kind}");
     }
 }
+
+// ---- details, dialog and title tooltips ----
+
+/// A `details` (3) with its `summary` (4) and a body (5).
+const MENU: &str = r#"[["c",3,"details",{"className":"box"}],["c",4,"summary",{"className":"box"}],
+    ["c",5,"div",{"className":"box"}],["a",0,3],["a",3,4],["a",3,5]]"#;
+
+#[gpui::test]
+fn summary_click_toggles_details_and_sends_toggle(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, MENU);
+    let shown = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.disclosure_open(3));
+    assert_eq!(shown(&view, cx), Some(false));
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    assert_eq!(shown(&view, cx), Some(true));
+    assert_eq!(rig.events("toggle"), [serde_json::json!({"type": "toggle", "target": 3, "open": true})]);
+    assert!(view.read_with(cx, |v, _| v.bounds_of(5)).is_some(), "the body is drawn once open");
+    cx.simulate_click(at, Modifiers::none());
+    assert_eq!(shown(&view, cx), Some(false));
+    assert_eq!(rig.events("toggle").last().unwrap()["open"], false);
+    // A page that ignores the toggle (an `open` prop that did not change) does not undo it; a
+    // changed prop does replace what is shown.
+    cx.simulate_click(at, Modifiers::none());
+    rig.batch(r#"[["p",3,{"className":"box"},[]]]"#);
+    redraw(cx);
+    assert_eq!(shown(&view, cx), Some(true));
+    rig.batch(r#"[["p",3,{"open":true},[]]]"#);
+    redraw(cx);
+    assert_eq!(shown(&view, cx), Some(true));
+    rig.batch(r#"[["p",3,{},["open"]]]"#);
+    redraw(cx);
+    assert_eq!(shown(&view, cx), Some(false), "the prop went true then false");
+}
+
+#[gpui::test]
+fn closed_details_hides_body(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, MENU);
+    assert!(view.read_with(cx, |v, _| v.bounds_of(4)).is_some(), "the summary is drawn");
+    assert!(view.read_with(cx, |v, _| v.bounds_of(5)).is_none(), "the body is not");
+    // `el.open = true` from the page (a pseudo-prop write) shows it, and tells the page.
+    for op in rig.batch(r#"[["p",3,{"__open":true},[]]]"#) {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.bounds_of(5)).is_some());
+    assert_eq!(rig.events("toggle").len(), 1);
+    // The `open` prop (React) does too, and `[open]` styles read the shown state.
+    rig.batch(r#"[["p",3,{"__open":false},[]]]"#);
+    rig.batch(r#"[["p",3,{"open":true},[]]]"#);
+    redraw(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.disclosure_open(3)), Some(true));
+}
+
+#[gpui::test]
+fn dialog_show_close_roundtrip_dispatches_close(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"dialog",{"className":"box"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let run = |cx: &mut VisualTestContext, json: &str| {
+        for op in rig.batch(json) {
+            cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+        }
+        redraw(cx);
+    };
+    assert!(view.read_with(cx, |v, _| v.bounds_of(3)).is_none(), "a closed dialog draws nothing");
+    run(cx, r#"[["p",3,{"__open":true},[]]]"#);
+    assert!(view.read_with(cx, |v, _| v.bounds_of(3)).is_some());
+    assert!(rig.events("close").is_empty() && rig.events("toggle").is_empty());
+    run(cx, r#"[["p",3,{"__open":false,"__close":true},[]]]"#);
+    assert_eq!(view.read_with(cx, |v, _| v.disclosure_open(3)), Some(false));
+    assert_eq!(rig.events("close"), [serde_json::json!({"type": "close", "target": 3})]);
+    // Closing a closed dialog does nothing.
+    run(cx, r#"[["p",3,{"__open":false,"__close":true},[]]]"#);
+    assert_eq!(rig.events("close").len(), 1);
+}
+
+#[gpui::test]
+fn title_shows_tooltip_after_hover_delay(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box","title":"Install it"}],["c",4,"div",{"className":"box","title":""}],
+        ["c",5,"button",{"className":"box","title":"Why not","disabled":true}],["a",0,3],["a",0,4],["a",0,5]]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    let at = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, id| view.read_with(cx, |v, _| v.bounds_of(id)).unwrap().center();
+    let tips = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.tooltips_shown());
+    let p = at(&view, cx, 3);
+    cx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    redraw(cx);
+    assert!(tips(&view, cx).is_empty(), "not before 500 ms");
+    cx.executor().advance_clock(std::time::Duration::from_millis(150));
+    redraw(cx);
+    assert_eq!(tips(&view, cx), [3]);
+    // No title text, no tooltip; a disabled button's still shows.
+    let p = at(&view, cx, 4);
+    cx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_millis(700));
+    redraw(cx);
+    assert_eq!(tips(&view, cx), [3]);
+    let p = at(&view, cx, 5);
+    cx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_millis(700));
+    redraw(cx);
+    assert_eq!(tips(&view, cx), [3, 5]);
+}

@@ -150,6 +150,7 @@ export const hostConfig = {
 
   commitUpdate: (instance: KarElement, _type: string, oldProps: Props, newProps: Props) => {
     instance.props = newProps;
+    instance.propsChanged(oldProps);
     if (!instance.sent) return;
     const d = diffProps(oldProps, newProps);
     if (d && 'value' in d.set && instance.answering !== null) {

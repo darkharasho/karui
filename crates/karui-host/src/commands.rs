@@ -44,6 +44,9 @@ pub enum NodeFocus {
     ScrollIntoView(u64),
     /// A `mousedown` the page prevented: focus goes back to this node (`0`: to none, so blur).
     Refocus(u64),
+    /// `el.open = x`, `show()` or `close()` on a `<details>` or `<dialog>`: it shows this state.
+    /// The flag is set by `dialog.close()`, which makes the host send `close`.
+    SetOpen(u64, bool, bool),
 }
 
 /// What a host window system does for [`HostCore`].
@@ -813,6 +816,9 @@ impl HostCore {
                         }
                         for id in applied.scroll_into_view {
                             ui.node_focus(wc, NodeFocus::ScrollIntoView(id));
+                        }
+                        for (id, open, close) in applied.open {
+                            ui.node_focus(wc, NodeFocus::SetOpen(id, open, close));
                         }
                     }
                     Err(err) => {

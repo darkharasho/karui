@@ -129,6 +129,10 @@ pub struct Applied {
     pub scroll_top: Vec<(u64, f32)>,
     /// From `__scrollIntoView`, in batch order.
     pub scroll_into_view: Vec<u64>,
+    /// From `__open` (`el.open = x`, `show()`, `close()`), in batch order, as (id, open, close):
+    /// a `<details>` or `<dialog>` shows this state; `close` is set by `dialog.close()`, which
+    /// also dispatches a `close` event. Never stored in the props: the `open` prop is React's.
+    pub open: Vec<(u64, bool, bool)>,
     /// From `__refocus`: a prevented `mousedown` asks to put focus back on this node (`0`: on no
     /// node, i.e. blur). The last one wins.
     pub refocus: Option<u64>,
@@ -462,6 +466,9 @@ impl Tree {
         }
         if on("__scrollIntoView") {
             applied.scroll_into_view.push(id);
+        }
+        if let Some(open) = set.get("__open").and_then(serde_json::Value::as_bool) {
+            applied.open.push((id, open, on("__close")));
         }
     }
 }

@@ -161,6 +161,11 @@ impl WindowView {
         self.images.cached()
     }
 
+    /// The nodes whose title tooltip GPUI built (it builds one when the hover delay passes), in order.
+    pub fn tooltips_shown(&self) -> Vec<u64> {
+        self.shared.tooltips.borrow().clone()
+    }
+
     /// Whether the pointer is over node `id` (known for nodes with a `hover:` style).
     pub fn is_hovered(&self, id: u64) -> bool {
         self.shared.hovered.borrow().contains(&id)
@@ -380,6 +385,7 @@ impl Render for WindowView {
         self.shared.rotations.borrow_mut().clear();
         self.animator.begin(cx.background_executor().now());
         let elements = element_ids(tree);
+        let shown_open = self.interact.disclosure.sync(tree, &elements);
         let page = tree.listeners();
         let wants = ScrollWants {
             all: page.contains(EventMask::SCROLL),
@@ -408,7 +414,7 @@ impl Render for WindowView {
         let viewport_width = f32::from(viewport.width);
         let focused = crate::variants::focused_node(&self.interact, window, cx);
         let shown_checked = self.shown_checked();
-        let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard(), &shown_checked);
+        let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard(), &shown_checked, &shown_open);
         let mut builder = Builder {
             tree,
             styles,
@@ -487,6 +493,7 @@ impl Render for WindowView {
                         NodeFocus::Select(id) if !this.interact.inputs.contains_key(&id) => {}
                         NodeFocus::ScrollTop(id, _) if !this.scroll.borrow().contains_key(&id) => {}
                         NodeFocus::ScrollIntoView(id) if this.bounds_of(id).is_none() => {}
+                        NodeFocus::SetOpen(id, ..) if this.disclosure_open(id).is_none() => {}
                         op => this.node_focus(op, window, cx),
                     }
                 }
@@ -865,10 +872,9 @@ impl Builder<'_, '_> {
     /// With `wrap_runs`, each run of inline children (text, span, label, button, img, svg, input
     /// with no `display`) goes into an anonymous row, as CSS's inline flow would line them up.
     fn children(&mut self, id: u64, pad: f32, wrap_runs: Option<Option<AlignContent>>) -> Vec<(Option<u64>, AnyElement)> {
-        let tree = self.tree;
         let mut out = Vec::new();
         let mut run: Vec<(Option<u64>, AnyElement)> = Vec::new();
-        for &child in tree.children(id) {
+        for child in self.drawn_children(id) {
             let flow = self.flow(child);
             let Some(el) = self.node(child, pad, false) else { continue };
             match (wrap_runs, flow) {
@@ -911,7 +917,7 @@ impl Builder<'_, '_> {
             }
             NodeKind::Element { tag, props } => (tag, props),
         };
-        if props.hidden {
+        if props.hidden || self.dialog_closed(tag, id) {
             return None;
         }
         let styled = self.styled_decl(id, props);
@@ -995,10 +1001,11 @@ impl Builder<'_, '_> {
         self.text = flow;
         let (mut as_row, mut wrap) = (false, None);
         if decl.display.is_none() {
-            let flows: Vec<Flow> = tree.children(id).iter().map(|&c| self.flow(c)).collect();
+            let drawn = self.drawn_children(id);
+            let flows: Vec<Flow> = drawn.iter().map(|&c| self.flow(c)).collect();
             let inline = flows.iter().filter(|f| **f == Flow::Inline).count();
             let block = flows.iter().filter(|f| **f == Flow::Block).count();
-            let element_child = tree.children(id).iter().zip(&flows).any(|(c, f)| {
+            let element_child = drawn.iter().zip(&flows).any(|(c, f)| {
                 *f == Flow::Inline && matches!(tree.node(*c).map(|n| &n.kind), Some(NodeKind::Element { .. }))
             });
             as_row = block == 0 && inline > 0 && (inline > 1 || element_child);
@@ -1136,6 +1143,7 @@ impl Builder<'_, '_> {
         if let Some(opacity) = style.opacity {
             self.shared.built_opacity.borrow_mut().insert(id, opacity);
         }
+        let own_text = if props.title.is_some() { style.text.clone() } else { Default::default() };
         let mut el = self.element(id, &kids, handle.as_ref());
         *el.style() = style;
         // Overflow last: `overflow_*_scroll` writes the same base style.
@@ -1233,6 +1241,8 @@ impl Builder<'_, '_> {
             let click = props.events.contains(EventMask::CLICK) || self.page.contains(EventMask::CLICK) || disabled;
             el = self.pointer_listeners(el, id, region, click, disabled);
             el = self.control_listeners(el, id, tag, control, blocked);
+            el = self.summary_listener(el, id, tag, blocked);
+            el = self.title_tooltip(el, id, props.title.as_deref(), &own_text);
             el = self.move_listener(el, id, move_relevant);
             el = self.wheel_listener(el, id, wheel_relevant);
         }

@@ -81,6 +81,8 @@ pub(crate) struct Interact {
     pub(crate) controls: crate::controls::Controls,
     /// Selects and their open popup (see `select`).
     pub(crate) selects: crate::select::Selects,
+    /// Details and dialogs and whether each is open (see `disclosure`).
+    pub(crate) disclosure: crate::disclosure::Disclosures,
 }
 
 /// Window-wide state the node listeners share.
@@ -122,6 +124,8 @@ pub(crate) struct Shared {
     pub(crate) built_opacity: Rc<RefCell<HashMap<u64, f32>>>,
     /// Each SVG's rotation (degrees) as last drawn, when its animation rotates it (for tests).
     pub(crate) rotations: Rc<RefCell<HashMap<u64, f32>>>,
+    /// The node of each title tooltip GPUI built, in order (for tests).
+    pub(crate) tooltips: Rc<RefCell<Vec<u64>>>,
 }
 
 
@@ -184,6 +188,11 @@ impl WindowView {
                 }
             }
             NodeFocus::RestoreChecked(id, checked) => self.restore_checked(id, checked, cx),
+            NodeFocus::SetOpen(id, open, close) => {
+                if !self.set_open(id, open, close, cx) {
+                    self.interact.pending.push(op);
+                }
+            }
         }
     }
 
