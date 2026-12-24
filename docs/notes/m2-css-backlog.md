@@ -4,34 +4,22 @@
 Unsupported CSS found by the strict build of HML's KarUI renderer (`KARUI_CSS_STRICT=1`, HML 634a969) at Task 4, outside the D1 allow-list. Tasks 5-8 burn it down; Task 8 turns `strict` on in `apps/hml/vite.config.ts`.
 
 
-98 items. Columns: candidate or rule, declaration, file:line, category.
+Task 5 (state and width variants) resolved every variant row except the `after:` pseudo-element ones, which HML replaces in Task 20. `has-[:focus-visible]:outline-*` now compiles its variant, so what remains of it is the outline itself (paint).
+
+
+83 items. Columns: candidate or rule, declaration, file:line, category.
 
 
 | Candidate / rule | Declaration | Location | Category |
 |---|---|---|---|
-| `[&::-webkit-details-marker]:hidden` | `(unsupported variant [&::-webkit-details-marker]:)` | src/components/ui.tsx:327 | variant |
-| `[&[open]]:opacity-100` | `(unsupported variant [&[open]]:)` | src/components/ProfileSidebar.tsx:209 | variant |
-| `[:root[data-game-colors]_&]:shadow-[0_8px_22px_-8px_var(--color-ember)]` | `(unsupported variant [:root[data-game-colors]_&]:)` | src/components/ProfileSidebar.tsx:110 | variant |
-| `[[open]>&]:bg-raised` | `(unsupported variant [[open]>&]:)` | src/components/TitleBar.tsx:73 | variant |
-| `[[open]>&]:text-fg` | `(unsupported variant [[open]>&]:)` | src/components/TitleBar.tsx:73 | variant |
 | `after:bg-ember` | `(unsupported variant after:)` | src/components/GithubDialog.tsx:19 | variant |
 | `after:opacity-0` | `(unsupported variant after:)` | src/components/GithubDialog.tsx:19 | variant |
 | `after:rounded-full` | `(unsupported variant after:)` | src/components/GithubDialog.tsx:19 | variant |
 | `after:size-2` | `(unsupported variant after:)` | src/components/GithubDialog.tsx:19 | variant |
-| `group-focus-visible:invisible` | `(unsupported variant group-focus-visible:)` | src/components/LaunchBar.tsx:338 | variant |
-| `group-focus-visible:visible` | `(unsupported variant group-focus-visible:)` | src/components/LaunchBar.tsx:341 | variant |
-| `group-focus-within:opacity-100` | `(unsupported variant group-focus-within:)` | src/components/ProfileSidebar.tsx:209 | variant |
-| `has-[:checked]:bg-ember/[0.07]` | `(unsupported variant has-[:checked]:)` | src/components/GithubDialog.tsx:17 | variant |
-| `has-[:checked]:border-ember/60` | `(unsupported variant has-[:checked]:)` | src/components/GithubDialog.tsx:17 | variant |
-| `has-[:disabled]:cursor-default` | `(unsupported variant has-[:disabled]:)` | src/components/GithubDialog.tsx:202 | variant |
-| `has-[:disabled]:opacity-60` | `(unsupported variant has-[:disabled]:)` | src/components/GithubDialog.tsx:202 | variant |
-| `has-[:focus-visible]:outline-2` | `(unsupported variant has-[:focus-visible]:)` | src/components/GithubDialog.tsx:17 | variant |
-| `has-[:focus-visible]:outline-ember` | `(unsupported variant has-[:focus-visible]:)` | src/components/GithubDialog.tsx:17 | variant |
-| `last:border-b-0` | `(unsupported variant last:)` | src/components/GhVersionDialog.tsx:86 | variant |
-| `max-[1000px]:sr-only` | `(unsupported variant max-[1000px]:)` | src/components/ModList.tsx:347 | variant |
-| `not-last:border-b` | `(unsupported variant not-last:)` | src/components/ImportDialog.tsx:290 | variant |
+| `has-[:focus-visible]:outline-2` | `outline-style: var(--tw-outline-style)` | src/components/GithubDialog.tsx:17 | paint |
+| `has-[:focus-visible]:outline-2` | `outline-width: 2px` | src/components/GithubDialog.tsx:17 | paint |
+| `has-[:focus-visible]:outline-ember` | `outline-color: var(--color-ember)` | src/components/GithubDialog.tsx:17 | paint |
 | `peer-checked:after:opacity-100` | `(unsupported variant peer-checked:after:)` | src/components/GithubDialog.tsx:19 | variant |
-| `peer-checked:border-ember` | `(unsupported variant peer-checked:)` | src/components/GithubDialog.tsx:19 | variant |
 | `[animation:dialog-in_160ms_ease-out]` | `animation: dialog-in 160ms ease-out` | src/components/ui.tsx:113 | animation |
 | `[animation:toast-in_180ms_ease-out]` | `animation: toast-in 180ms ease-out` | src/components/Toast.tsx:23 | animation |
 | `[grid-area:1/1]` | `grid-area: 1/1` | src/components/LaunchBar.tsx:338 | layout |
