@@ -20,6 +20,11 @@ export class KarText {
   }
 }
 
+/** Attributes whose `false` React writes out as the string; other booleans are present or absent. */
+const BOOLEANISH = new Set(['contenteditable', 'draggable', 'spellcheck']);
+/** React props that are the attributes of another name. */
+const ATTRIBUTE_PROPS: Record<string, string> = { class: 'classname', for: 'htmlfor' };
+
 export class KarElement {
   id: number;
   tagName: string;
@@ -112,6 +117,22 @@ export class KarElement {
     return out;
   }
 
+  /**
+   * The attribute as the DOM would have it, read from the props: names ignore case, a `true`
+   * boolean is `''` and a `false` one absent (`aria-*` and `data-*` keep "false"). Children,
+   * functions and objects (`style`, `ref`) are never attributes here.
+   */
+  getAttribute(name: string): string | null {
+    const asked = String(name).toLowerCase();
+    if (asked === 'children' || asked === 'classname' || asked === 'htmlfor') return null;
+    const wanted = ATTRIBUTE_PROPS[asked] ?? asked;
+    const key = Object.keys(this.props).find((k) => k.toLowerCase() === wanted);
+    const v = key === undefined ? null : this.props[key];
+    if (v == null || typeof v === 'function' || typeof v === 'object') return null;
+    if (typeof v === 'boolean' && !/^(aria|data)-/.test(wanted) && !BOOLEANISH.has(wanted)) return v ? '' : null;
+    return String(v);
+  }
+
   contains(node: unknown): boolean {
     for (let n = node as { parent?: unknown } | null; n; n = n.parent as typeof n) {
       if (n === this) return true;
@@ -120,15 +141,35 @@ export class KarElement {
   }
 }
 
-class KarValueElement extends KarElement {
+/** A form control: it has `disabled` (its own; a disabled `fieldset` around it does not show). */
+class KarControlElement extends KarElement {
+  get disabled(): boolean {
+    return !!this.props.disabled;
+  }
+}
+
+const BUTTON_TYPES = new Set(['submit', 'reset', 'button']);
+class KarButtonElement extends KarControlElement {
+  get type(): string {
+    const type = String(this.props.type ?? '').toLowerCase();
+    return BUTTON_TYPES.has(type) ? type : 'submit';
+  }
+}
+
+class KarValueElement extends KarControlElement {
   get value(): string {
     if (this.typed !== null) return this.typed;
     const v = this.props.value;
     return v == null ? '' : String(v);
   }
 }
+/** The `input` types there are; any other reads as `text`. */
+const INPUT_TYPES = new Set(
+  ('button checkbox color date datetime-local email file hidden image month number password radio range ' +
+    'reset search submit tel text time url week').split(' '),
+);
 /** `input` types that have a selection; the others report `null`, as in the DOM. */
-const SELECTABLE = new Set(['', 'text', 'search', 'url', 'tel', 'password']);
+const SELECTABLE = new Set(['text', 'search', 'url', 'tel', 'password']);
 
 /** An `<input>` or `<textarea>`: `readOnly` and the selection the host last reported. */
 class KarTextFieldElement extends KarValueElement {
@@ -140,13 +181,14 @@ class KarTextFieldElement extends KarValueElement {
   }
 
   private selection(edge: 'start' | 'end'): number | null {
-    if (this.tagName === 'input' && !SELECTABLE.has(String(this.props.type ?? ''))) return null;
+    if (this instanceof KarInputElement && !SELECTABLE.has(this.type)) return null;
     const now = this.typed ?? this.props.value;
     const known = this.selected;
     // A value the host has not reported a selection for (the first, or one the page set since)
     // has the caret at its end.
     if (!known || (now != null && known.value !== undefined && String(now) !== known.value)) return this.value.length;
-    return known[edge];
+    // The host may be ahead of a controlled value.
+    return now == null ? known[edge] : Math.min(known[edge], String(now).length);
   }
   get selectionStart(): number | null {
     return this.selection('start');
@@ -159,12 +201,18 @@ class KarTextFieldElement extends KarValueElement {
   }
   select(): void {
     super.select();
-    this.noteSelection(0, this.value.length);
+    // What the handler reads; an uncontrolled field's text is only known during its `input`.
+    const value = this.typed ?? this.props.value;
+    if (value != null) this.noteSelection(0, String(value).length, value);
   }
 }
 export class KarInputElement extends KarTextFieldElement {
   /** The state a checkbox or radio was clicked to, set while its `change` event is dispatched. */
   typedChecked: boolean | null = null;
+  get type(): string {
+    const type = String(this.props.type ?? '').toLowerCase();
+    return INPUT_TYPES.has(type) ? type : 'text';
+  }
   get checked(): boolean {
     if (this.typedChecked !== null) return this.typedChecked;
     return this.props.checked === true;
@@ -181,6 +229,10 @@ export function createElementFor(id: number, type: string, props: Record<string,
       return new KarTextAreaElement(id, type, props);
     case 'select':
       return new KarSelectElement(id, type, props);
+    case 'button':
+      return new KarButtonElement(id, type, props);
+    case 'fieldset':
+      return new KarControlElement(id, type, props);
     default:
       return new KarElement(id, type, props);
   }

@@ -541,6 +541,149 @@ describe('host events', () => {
       expect([text.selectionStart, area.selectionEnd]).toEqual([0, 0]);
       expect([number.selectionStart, box.selectionStart]).toEqual([null, null]);
     });
+
+    it('select() inside onChange selects the text just typed', async () => {
+      let field: any;
+      const seen: unknown[] = [];
+      await mount(
+        <input
+          ref={(el) => void (field = el)}
+          value=""
+          onChange={(e: any) => {
+            e.target.select();
+            seen.push([e.target.selectionStart, e.target.selectionEnd]);
+          }}
+        />,
+      );
+      send({ type: 'input', target: field.id, value: 'abc', selectionStart: 3, selectionEnd: 3 });
+      expect(seen).toEqual([[0, 3]]);
+    });
+
+    it('select() on an uncontrolled field keeps what the host reported', async () => {
+      let field: any;
+      await mount(<input ref={(el) => void (field = el)} />);
+      send({ type: 'keyup', target: field.id, key: 'ArrowLeft', selectionStart: 1, selectionEnd: 3 });
+      field.select();
+      expect([field.selectionStart, field.selectionEnd]).toEqual([1, 3]);
+    });
+
+    it('offsets never pass the end of a controlled value', async () => {
+      let field: any;
+      await mount(<input ref={(el) => void (field = el)} value="abc" />);
+      // The host is ahead of the page: its text is longer than the committed value.
+      send({ type: 'keyup', target: field.id, key: 'End', selectionStart: 2, selectionEnd: 5 });
+      expect([field.selectionStart, field.selectionEnd]).toEqual([2, 3]);
+    });
+  });
+
+  describe('attributes', () => {
+    // The logic of HML's ContextMenu.tsx, unchanged.
+    const TEXT_INPUTS = new Set(['', 'text', 'search', 'url', 'email', 'password', 'number', 'tel']);
+    function textField(target: any): any {
+      const g = globalThis as any;
+      if (target instanceof g.HTMLTextAreaElement) return target;
+      if (target instanceof g.HTMLInputElement && TEXT_INPUTS.has(target.getAttribute('type') ?? '')) return target;
+      return null;
+    }
+    function fieldHasSelection(field: any): boolean {
+      try {
+        return field.selectionStart !== field.selectionEnd;
+      } catch {
+        return field.value !== '';
+      }
+    }
+    function enabled(target: unknown): string[] | null {
+      const field = textField(target);
+      if (!field) return null;
+      const writable = !field.readOnly && !field.disabled;
+      const selected = fieldHasSelection(field);
+      const secret = field instanceof (globalThis as any).HTMLInputElement && field.type === 'password';
+      const items = [
+        { label: 'Cut', disabled: !writable || !selected || secret },
+        { label: 'Copy', disabled: !selected || secret },
+        { label: 'Paste', disabled: !writable },
+        { label: 'Select all', disabled: field.value === '' },
+      ];
+      return items.filter((i) => !i.disabled).map((i) => i.label);
+    }
+
+    it("HML's context menu offers the right items on text, password, read-only and disabled fields", async () => {
+      const refs: any[] = [];
+      const ref = (el: unknown) => void (el && refs.push(el));
+      await mount(
+        <div>
+          <input ref={ref} value="hello" />
+          <input ref={ref} type="password" value="hello" />
+          <input ref={ref} type="text" readOnly value="hello" />
+          <input ref={ref} disabled value="hello" />
+          <textarea ref={ref} value="hello" />
+          <input ref={ref} type="checkbox" />
+        </div>,
+      );
+      for (const el of refs.slice(0, 5)) {
+        send({ type: 'contextmenu', target: el.id, selectionStart: 1, selectionEnd: 3 });
+      }
+      expect(refs.map(enabled)).toEqual([
+        ['Cut', 'Copy', 'Paste', 'Select all'],
+        ['Paste', 'Select all'],
+        ['Copy', 'Select all'],
+        ['Copy', 'Select all'],
+        ['Cut', 'Copy', 'Paste', 'Select all'],
+        null,
+      ]);
+    });
+
+    it('getAttribute reads props as the DOM reads attributes', async () => {
+      let el: any;
+      await mount(
+        <input
+          ref={(e) => void (el = e)}
+          className="a b"
+          readOnly
+          disabled={false}
+          tabIndex={0}
+          aria-hidden={false}
+          aria-label="Name"
+          data-on={true}
+          data-none={undefined}
+          title={undefined}
+          spellCheck={false}
+          style={{ width: 1 }}
+          onClick={() => {}}
+        />,
+      );
+      const read = (name: string) => el.getAttribute(name);
+      expect(['class', 'readonly', 'READONLY', 'tabindex'].map(read)).toEqual(['a b', '', '', '0']);
+      expect(['aria-hidden', 'ARIA-LABEL', 'data-on', 'spellcheck'].map(read)).toEqual(['false', 'Name', 'true', 'false']);
+      const absent = ['type', 'disabled', 'title', 'data-none', 'style', 'onclick', 'children', 'ref', 'classname', 'nope'];
+      expect(absent.map(read)).toEqual(absent.map(() => null));
+      let label: any;
+      await mount(
+        <label ref={(e) => void (label = e)} htmlFor="x">
+          text
+        </label>,
+      );
+      expect([label.getAttribute('for'), label.getAttribute('children')]).toEqual(['x', null]);
+    });
+
+    it('type and disabled have the DOM defaults', async () => {
+      const refs: any[] = [];
+      const ref = (el: unknown) => void (el && refs.push(el));
+      await mount(
+        <div>
+          <input ref={ref} />
+          <input ref={ref} type="PassWord" />
+          <input ref={ref} type="bogus" />
+          <button ref={ref} />
+          <button ref={ref} type="button" disabled />
+          <textarea ref={ref} disabled />
+          <select ref={ref} />
+          <fieldset ref={ref} disabled />
+        </div>,
+      );
+      expect(refs.slice(0, 5).map((e) => e.type)).toEqual(['text', 'password', 'text', 'submit', 'button']);
+      expect(refs.map((e) => e.disabled)).toEqual([false, false, false, false, true, true, false, true]);
+    });
   });
 
   describe('forms and links', () => {
