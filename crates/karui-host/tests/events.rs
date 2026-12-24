@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
 use karui_electron::WindowOp;
 use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
 use karui_renderer::RendererOutput;
@@ -307,4 +307,242 @@ fn a_rejected_input_is_put_back(cx: &mut TestAppContext) {
     rig.batch(r#"[["p",3,{"value":"ab"},[]]]"#);
     redraw(cx);
     assert_eq!(text(&view, cx), "ab");
+}
+
+#[gpui::test]
+fn mousedown_reaches_document_without_onmousedown(cx: &mut TestAppContext) {
+    // `document.addEventListener('mousedown')` makes the page send `l mousedown`.
+    let batch = r#"[["c",3,"div",{"className":"box"}],["a",0,3],["l","mousedown",true]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+    let down = rig.events("mousedown");
+    assert_eq!(down.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(down[0]["target"], 3);
+    // The press says what had focus before it, for a page that prevents the default.
+    assert!(down[0]["focused"].is_null());
+}
+
+#[gpui::test]
+fn click_reaches_document_only_when_the_page_listens(cx: &mut TestAppContext) {
+    let plain = r#"[["c",3,"div",{"className":"box"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, plain);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    assert!(rig.events("click").is_empty(), "no handler and no listener: {:?}", rig.sent.borrow());
+    // The page starts listening for clicks on `document`.
+    rig.batch(r#"[["l","click",true]]"#);
+    redraw(cx);
+    cx.simulate_click(at, Modifiers::none());
+    let clicks = rig.events("click");
+    assert_eq!(clicks.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(clicks[0]["target"], 3);
+    // And stops.
+    rig.batch(r#"[["l","click",false]]"#);
+    redraw(cx);
+    cx.simulate_click(at, Modifiers::none());
+    assert_eq!(rig.events("click").len(), 1);
+}
+
+fn off_the_node() -> gpui::Point<gpui::Pixels> {
+    gpui::point(gpui::px(600.), gpui::px(500.))
+}
+
+#[gpui::test]
+fn mouse_enter_leave_fire_once_per_crossing(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onMouseEnter":true,"onMouseLeave":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let b = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap();
+    // (The pointer starts over the node's corner: leaving it is the first crossing.)
+    cx.simulate_mouse_move(off_the_node(), None, Modifiers::none());
+    rig.sent.borrow_mut().clear();
+    cx.simulate_mouse_move(b.center(), None, Modifiers::none());
+    // Moving inside the node is not a crossing.
+    cx.simulate_mouse_move(b.center() + gpui::point(gpui::px(3.), gpui::px(2.)), None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(rig.events("mouseenter")[0]["target"], 3);
+    assert!(rig.events("mouseleave").is_empty());
+    cx.simulate_mouse_move(off_the_node(), None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 1);
+    assert_eq!(rig.events("mouseleave").len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(rig.events("mouseleave")[0]["target"], 3);
+}
+
+#[gpui::test]
+fn enter_leave_share_the_hover_style_listener(cx: &mut TestAppContext) {
+    // A node with a `hover:` class and `onMouseEnter` does both.
+    let batch = r#"[["c",3,"div",{"className":"box bg-panel hover:bg-raised","onMouseEnter":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.is_hovered(3)));
+    assert_eq!(rig.events("mouseenter").len(), 1);
+    assert!(rig.events("mouseleave").is_empty(), "no onMouseLeave");
+}
+
+/// A frame boundary: the test platform has no frame loop, so deliver the next-frame callbacks
+/// (the move throttle's) here.
+fn next_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, app| window.simulate_next_frame(app));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn mousemove_is_throttled_to_one_per_frame_and_ends_on_the_last(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onMouseMove":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    let step = |n: f32| at + gpui::point(gpui::px(n), gpui::px(0.));
+    cx.simulate_mouse_move(step(0.), None, Modifiers::none());
+    cx.simulate_mouse_move(step(1.), None, Modifiers::none());
+    cx.simulate_mouse_move(step(2.), None, Modifiers::none());
+    let moves = rig.events("mousemove");
+    assert_eq!(moves.len(), 1, "one per frame: {:?}", rig.sent.borrow());
+    assert_eq!(moves[0]["target"], 3);
+    next_frame(cx);
+    // The next frame brings the latest of the dropped moves.
+    let moves = rig.events("mousemove");
+    assert_eq!(moves.len(), 2, "{:?}", rig.sent.borrow());
+    let x = moves[1]["clientX"].as_f64().unwrap() as f32;
+    assert!((x - f32::from(step(2.).x)).abs() < 0.5, "x = {x}");
+    next_frame(cx);
+    assert_eq!(rig.events("mousemove").len(), 2, "nothing more to send");
+}
+
+#[gpui::test]
+fn mousemove_needs_a_handler_or_a_page_listener(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    next_frame(cx);
+    assert!(rig.events("mousemove").is_empty(), "{:?}", rig.sent.borrow());
+    rig.batch(r#"[["l","mousemove",true]]"#);
+    redraw(cx);
+    cx.simulate_mouse_move(at + gpui::point(gpui::px(2.), gpui::px(0.)), None, Modifiers::none());
+    let moves = rig.events("mousemove");
+    assert_eq!(moves.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(moves[0]["target"], 3, "the node under the pointer, handler or not");
+}
+
+#[gpui::test]
+fn a_move_over_a_node_outside_the_handlers_subtree_is_not_sent(cx: &mut TestAppContext) {
+    // Node 4 has the handler; node 3 (a sibling at the same place, on top) has none.
+    let batch = r#"[["c",4,"div",{"className":"box","onMouseMove":true}],["c",3,"div",{"className":"box abs"}],["a",0,4],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    assert!(rig.events("mousemove").is_empty(), "{:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn keyup_sent_to_focused_node(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"className":"box","value":"","onKeyUp":true,"autoFocus":true}],["a",0,3]]"#;
+    let (_view, cx, rig) = open(cx, batch);
+    let stroke = gpui::Keystroke::parse("a").unwrap();
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: stroke });
+    let ups = rig.events("keyup");
+    assert_eq!(ups.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(ups[0]["target"], 3);
+    assert_eq!(ups[0]["key"], "a");
+    assert_eq!(ups[0]["code"], "KeyA");
+    // A lone modifier's release is no key.
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("shift").unwrap() });
+    assert_eq!(rig.events("keyup").len(), 1);
+}
+
+#[gpui::test]
+fn keyup_is_not_sent_when_nobody_listens(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true}],["a",0,3]]"#;
+    let (_view, cx, rig) = open(cx, batch);
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("a").unwrap() });
+    assert!(rig.events("keyup").is_empty());
+    // A page listener turns it on.
+    rig.batch(r#"[["l","keyup",true]]"#);
+    redraw(cx);
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("a").unwrap() });
+    assert_eq!(rig.events("keyup").len(), 1, "{:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn window_deactivate_sends_blur_and_visibility_hidden_on_minimize(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let window = cx.windows()[0];
+    let focus_blur = |rig: &Rig| -> Vec<String> {
+        rig.sent
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e["type"].as_str(), Some("focus" | "blur")) && e["target"].is_null())
+            .map(|e| e["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(focus_blur(&rig).is_empty(), "{:?}", rig.sent.borrow());
+    // Another window takes activation: this one is deactivated.
+    cx.update(|_, app| {
+        app.open_window(gpui::WindowOptions::default(), |_, app| app.new(|_| gpui::Empty)).detach();
+    });
+    cx.run_until_parked();
+    let other = cx.windows().into_iter().find(|w| *w != window).expect("a second window");
+    cx.update(|_, app| other.update(app, |_, window, _| window.activate_window()).unwrap());
+    cx.run_until_parked();
+    assert_eq!(focus_blur(&rig), ["blur"], "{:?}", rig.sent.borrow());
+    cx.update(|_, app| view.update(app, |_, cx| cx.notify()));
+    // Minimising: the platform reports the window no longer presented.
+    cx.simulate_window_visibility_change(window, gpui::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    let vis = rig.events("visibilitychange");
+    assert_eq!(vis.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(vis[0]["state"], "hidden");
+    cx.simulate_window_visibility_change(window, gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert_eq!(rig.events("visibilitychange")[1]["state"], "visible");
+    // Back in front.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(focus_blur(&rig), ["blur", "focus"]);
+}
+
+#[gpui::test]
+fn refocus_puts_focus_back_where_it_was(cx: &mut TestAppContext) {
+    // An input with focus, and a second focusable node (it reports focus, so it takes a handle).
+    let batch = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true,"onFocus":true,"onBlur":true}],
+        ["c",4,"div",{"className":"box","onFocus":true,"onBlur":true}],["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let focus = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, op: NodeFocus| {
+        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
+        for _ in 0..2 {
+            redraw(cx);
+        }
+    };
+    let last = |rig: &Rig| {
+        let sent = rig.sent.borrow();
+        let e = sent.iter().rev().find(|e| matches!(e["type"].as_str(), Some("focus" | "blur"))).unwrap().clone();
+        (e["type"].as_str().unwrap().to_owned(), e["target"].clone())
+    };
+    assert_eq!(last(&rig), ("focus".into(), 3.into()));
+    // Pressing node 4 took focus; the page prevented the mousedown, so it asks for node 3 back.
+    focus(&view, cx, NodeFocus::Focus(4));
+    assert_eq!(last(&rig), ("focus".into(), 4.into()));
+    focus(&view, cx, NodeFocus::Refocus(3));
+    // (GPUI reports the new focus before the old one's blur.)
+    assert_eq!(rig.events("focus").last().unwrap()["target"], 3, "{:?}", rig.sent.borrow());
+    assert_eq!(last(&rig), ("blur".into(), 4.into()));
+    // Nothing had focus before the press: it blurs.
+    focus(&view, cx, NodeFocus::Focus(4));
+    focus(&view, cx, NodeFocus::Refocus(0));
+    assert_eq!(last(&rig), ("blur".into(), 4.into()), "{:?}", rig.sent.borrow());
+    // Asking for focus on a node that is gone also leaves none.
+    focus(&view, cx, NodeFocus::Focus(3));
+    focus(&view, cx, NodeFocus::Refocus(99));
+    assert_eq!(last(&rig), ("blur".into(), 3.into()), "{:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn refocus_op_reaches_the_view(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box"}],["a",0,3]]"#;
+    let (_view, cx, rig) = open(cx, batch);
+    let _ = cx;
+    assert_eq!(rig.batch(r#"[["p",3,{"__refocus":0},[]]]"#), [NodeFocus::Refocus(0)]);
+    assert_eq!(rig.batch(r#"[["p",3,{"__refocus":7},[]]]"#), [NodeFocus::Refocus(7)]);
 }

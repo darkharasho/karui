@@ -1,6 +1,7 @@
 // Host events (JSON from the GPUI host) -> React-style synthetic events. The host sends
 // `{"type": ..., "target": <node id> | null, ...}`; `dispatchHostEvent` bubbles it from the target
-// through its parents' `onXxx` props, then through `document` and `window` listeners (spec §5.6).
+// through its parents' `onXxx` props, with `window` and `document` capture listeners before that
+// and `document` and `window` bubble listeners after it (spec §5.6).
 import { instances, KarElement, KarInputElement } from './elements';
 import { reconciler } from './hostConfig';
 import { queuePseudo } from './ops';
@@ -19,13 +20,25 @@ const HANDLERS: Record<string, string[]> = {
   load: ['onLoad'],
   focus: ['onFocus'],
   blur: ['onBlur'],
+  mouseenter: ['onMouseEnter'],
+  mouseleave: ['onMouseLeave'],
+  mousemove: ['onMouseMove'],
+  keyup: ['onKeyUp'],
+  wheel: ['onWheel'],
+  scroll: ['onScroll'],
+  submit: ['onSubmit'],
+  toggle: ['onToggle'],
+  dragenter: ['onDragEnter'],
+  dragover: ['onDragOver'],
+  dragleave: ['onDragLeave'],
+  drop: ['onDrop'],
 };
 
-/** React doesn't bubble these. */
-const TARGET_ONLY = new Set(['error', 'load']);
+/** React doesn't bubble these (`document` and `window` bubble listeners don't see them either). */
+const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle']);
 
 /** Events React runs at discrete priority. */
-const DISCRETE = new Set(['click', 'keydown', 'input', 'focus', 'blur', 'mousedown', 'mouseup']);
+const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop']);
 
 export class SyntheticEvent {
   type: string;
@@ -76,18 +89,31 @@ export class SyntheticEvent {
   persist(): void {}
 }
 
-type Listening = { dispatchEvent?: (e: unknown) => unknown };
+type Listening = { dispatchEvent?: (e: unknown, phase?: 'capture' | 'bubble') => unknown };
 
-/** Sets `document.activeElement` on focus/blur. */
+/** Sets `document.activeElement` on focus/blur (`document.body` when nothing has focus). */
 function trackFocus(type: string, target: KarElement | null): void {
-  const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
+  const doc = (globalThis as { document?: { activeElement?: unknown; body?: unknown } }).document;
   if (!doc) return;
   if (type === 'focus') doc.activeElement = target;
-  else if (type === 'blur' && doc.activeElement === target) doc.activeElement = null;
+  else if (type === 'blur' && doc.activeElement === target) doc.activeElement = doc.body ?? null;
+}
+
+/** Runs `document` and `window` listeners of one phase: `window` first when capturing. */
+function runGlobal(event: SyntheticEvent, phase: 'capture' | 'bubble'): void {
+  const g = globalThis as { document?: Listening } & Listening;
+  for (const listening of phase === 'capture' ? [g, g.document] : [g.document, g]) {
+    if (!listening || typeof listening.dispatchEvent !== 'function') continue;
+    event.currentTarget = listening;
+    listening.dispatchEvent(event, phase);
+    if (event.isPropagationStopped()) return;
+  }
 }
 
 function run(event: SyntheticEvent, target: KarElement | null): void {
   const names = HANDLERS[event.type] ?? [];
+  runGlobal(event, 'capture');
+  if (event.isPropagationStopped()) return;
   // Bubble through the parent links; a container (no `props`) ends the chain.
   for (let node: unknown = target; node instanceof KarElement; node = node.parent) {
     const props = node.props;
@@ -99,13 +125,10 @@ function run(event: SyntheticEvent, target: KarElement | null): void {
     if (event.isPropagationStopped() || !event.bubbles) return;
   }
   if (!event.bubbles) return;
-  const g = globalThis as { document?: Listening } & Listening;
-  for (const listening of [g.document, g]) {
-    if (!listening || typeof listening.dispatchEvent !== 'function') continue;
-    event.currentTarget = listening;
-    listening.dispatchEvent(event);
-  }
+  runGlobal(event, 'bubble');
 }
+
+const activeId = (el: unknown): number | null => (el instanceof KarElement ? el.id : null);
 
 /** The one entry point for host events (registered with `__karui.setDispatcher`). */
 export function dispatchHostEvent(json: string): void {
@@ -122,7 +145,10 @@ export function dispatchHostEvent(json: string): void {
     // The value the handler reads back, until the next commit carries the prop.
     target.typed = native.value;
   }
-  const doc = (globalThis as { document?: { body?: unknown } }).document;
+  const doc = (globalThis as { document?: { body?: unknown; activeElement?: unknown } }).document;
+  // The node that had focus when the press began (the host says; else what the page tracked).
+  const focusedBefore =
+    'focused' in native ? (typeof native.focused === 'number' ? native.focused : null) : activeId(doc?.activeElement);
   const event = new SyntheticEvent(native, target ?? (container ? doc?.body : doc) ?? null);
   const go = () => {
     trackFocus(type, target);
@@ -135,6 +161,11 @@ export function dispatchHostEvent(json: string): void {
     if (target) target.typed = null;
   }
   reconciler.flushSyncWork();
+  // A pressed button must not steal focus when the page says so (`preventDefault` on the
+  // mousedown): the host puts it back on the node that had it (0: on none, so it blurs).
+  if (type === 'mousedown' && event.defaultPrevented) {
+    queuePseudo(['p', typeof id === 'number' ? id : 0, { __refocus: focusedBefore ?? 0 }, []]);
+  }
   // React DOM puts a controlled input's value back after every event (restoreControlledState):
   // when the handler kept the old value no commit follows, so tell the host what to show.
   if (type === 'input' && target instanceof KarInputElement && typeof target.props.value === 'string') {

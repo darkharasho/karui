@@ -255,3 +255,36 @@ fn react_style_values_become_a_decl() {
     assert_eq!(style.width, Some(Len::Pct(40.0)));
     assert_eq!(style.visibility_hidden, Some(true));
 }
+
+#[test]
+fn listener_op_sets_page_mask() {
+    use karui_tree::EventMask;
+    let mut t = Tree::new();
+    assert_eq!(t.listeners(), EventMask::default());
+    apply(&mut t, r#"[["l","mousedown",true],["l","keyup",true],["l","nonsense",true]]"#);
+    assert!(t.listeners().contains(EventMask::MOUSE_DOWN));
+    assert!(t.listeners().contains(EventMask::KEY_UP));
+    assert!(!t.listeners().contains(EventMask::CLICK));
+    apply(&mut t, r#"[["l","mousedown",false]]"#);
+    assert!(!t.listeners().contains(EventMask::MOUSE_DOWN));
+    assert!(t.listeners().contains(EventMask::KEY_UP));
+    // A failed batch leaves the mask as it was.
+    apply_err(&mut t, r#"[["l","click",true],["a",0,99]]"#);
+    assert!(!t.listeners().contains(EventMask::CLICK));
+    // Handler props set the new node bits.
+    apply(&mut t, r#"[["c",2,"div",{"onMouseMove":true,"onKeyUp":true,"onDrop":true,"onInput":true}]]"#);
+    let NodeKind::Element { props, .. } = &t.node(2).unwrap().kind else { panic!() };
+    for bit in [EventMask::MOUSE_MOVE, EventMask::KEY_UP, EventMask::DRAG, EventMask::INPUT] {
+        assert!(props.events.contains(bit));
+    }
+}
+
+#[test]
+fn refocus_pseudo_prop_is_reported_not_stored() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"button",{}]]"#);
+    let before = props(&t, 2).clone();
+    assert_eq!(apply(&mut t, r#"[["p",2,{"__refocus":5},[]]]"#).refocus, Some(5));
+    assert_eq!(apply(&mut t, r#"[["p",2,{"__refocus":0},[]]]"#).refocus, Some(0));
+    assert_eq!(props(&t, 2), &before);
+}

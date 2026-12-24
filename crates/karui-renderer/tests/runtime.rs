@@ -66,12 +66,36 @@ impl Page {
     }
 
     /// The next output that is not `Loaded` or a `Console` line.
-    fn next_output(&self) -> RendererOutput {
+    fn next_raw(&self) -> RendererOutput {
         loop {
             match self.outputs.recv_timeout(TIMEOUT).expect("no output in 10 s") {
                 RendererOutput::Loaded | RendererOutput::Console { .. } => {}
                 other => return other,
             }
+        }
+    }
+
+    /// The next output that is not `Loaded`, a `Console` line or a page-wide listener op
+    /// (`[["l", type, on]]`, which listeners added in a page script bring along).
+    fn next_output(&self) -> RendererOutput {
+        loop {
+            match self.next_raw() {
+                RendererOutput::Batch(json) if json.starts_with(r#"[["l","#) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// The next page-wide listener op, as `(type, on)`.
+    fn next_listener(&self) -> (String, bool) {
+        match self.next_raw() {
+            RendererOutput::Batch(json) => {
+                let ops: serde_json::Value = serde_json::from_str(&json).expect("a batch");
+                assert_eq!(ops.as_array().map(Vec::len), Some(1), "{json}");
+                assert_eq!(ops[0][0], "l", "{json}");
+                (ops[0][1].as_str().unwrap().to_owned(), ops[0][2].as_bool().unwrap())
+            }
+            other => panic!("expected a listener op, got {other:?}"),
         }
     }
 
@@ -418,4 +442,82 @@ fn live_timers_do_not_keep_the_thread_after_inputs_close() {
         let _ = done.send(());
     });
     joined.recv_timeout(TIMEOUT).expect("renderer thread still running 10 s after inputs closed");
+}
+
+#[test]
+fn listener_ops_follow_the_first_add_and_the_last_remove() {
+    let page = Page::start(
+        "const f = () => {}, g = () => {};\
+         document.addEventListener('mousedown', f);\
+         document.addEventListener('mousedown', f);\
+         window.addEventListener('mousedown', g, true);\
+         window.addEventListener('keyup', f, { capture: true });\
+         document.removeEventListener('mousedown', f);\
+         window.removeEventListener('mousedown', g, true);\
+         window.removeEventListener('keyup', f);\
+         window.removeEventListener('keyup', f, true);",
+        None,
+    );
+    // `mousedown`: on at the first add; a repeat and a second target change nothing; off at the
+    // last remove (the capture flag is part of a listener's identity). `keyup`: a bubble remove
+    // of a capture listener removes nothing.
+    assert_eq!(page.next_listener(), ("mousedown".into(), true));
+    assert_eq!(page.next_listener(), ("keyup".into(), true));
+    assert_eq!(page.next_listener(), ("mousedown".into(), false));
+    assert_eq!(page.next_listener(), ("keyup".into(), false));
+    page.finish();
+}
+
+#[test]
+fn capture_listeners_run_in_their_own_phase() {
+    let page = Page::start(
+        "const log = [];\
+         document.addEventListener('x', () => log.push('document'));\
+         window.addEventListener('x', () => log.push('window'));\
+         document.addEventListener('x', () => log.push('document capture'), true);\
+         window.addEventListener('x', () => log.push('window capture'), { capture: true });\
+         __karui.setDispatcher(() => {\
+           const e = { type: 'x' };\
+           window.dispatchEvent(e, 'capture'); document.dispatchEvent(e, 'capture');\
+           log.push('target');\
+           document.dispatchEvent(e, 'bubble'); window.dispatchEvent(e, 'bubble');\
+           __karui.commit(log.join(','));\
+         });",
+        None,
+    );
+    page.send(RendererInput::Event(r#"{"type":"go","target":2}"#.into()));
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch("window capture,document capture,target,document,window".into())
+    );
+    page.finish();
+}
+
+#[test]
+fn visibility_and_window_focus_events() {
+    let page = Page::start(
+        "const log = [document.visibilityState];\
+         document.addEventListener('visibilitychange', () => log.push('doc:' + document.visibilityState));\
+         window.addEventListener('visibilitychange', () => log.push('win:' + document.hidden));\
+         document.addEventListener('blur', () => log.push('doc blur'));\
+         window.addEventListener('blur', () => log.push('blur'));\
+         window.addEventListener('focus', () => { log.push('focus'); __karui.commit(log.join(',')); });",
+        None,
+    );
+    for event in [
+        r#"{"type":"visibilitychange","state":"hidden"}"#,
+        r#"{"type":"blur","target":null}"#,
+        r#"{"type":"visibilitychange","state":"visible"}"#,
+        r#"{"type":"focus","target":null}"#,
+    ] {
+        page.send(RendererInput::Event(event.into()));
+    }
+    // Window focus and blur are for `window` alone.
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch(
+            "visible,doc:hidden,win:true,blur,doc:visible,win:false,focus".into()
+        )
+    );
+    page.finish();
 }

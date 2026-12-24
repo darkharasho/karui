@@ -32,6 +32,7 @@ use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
 use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
+use crate::window_events::{frame_mask, key_up_listener, paint_listeners};
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of};
 
 static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -181,6 +182,7 @@ impl WindowView {
         }));
         self._subs.push(cx.observe_window_bounds(window, |this, window, _| this.sync_window(window)));
         self._subs.push(cx.observe_window_activation(window, |this, window, _| this.sync_window(window)));
+        self.attach_window_events(window, cx);
     }
 
     /// End of a frame's images: releases what nothing shows, starts the fetches the frame asked
@@ -320,10 +322,13 @@ impl Render for WindowView {
         };
         self.last_bounds.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         self.drawn.borrow_mut().clear();
+        let elements = element_ids(tree);
+        let page = tree.listeners();
+        self.shared.mask.set(frame_mask(tree, &elements));
         let publish = Publish {
             store: core_layout_store,
             generation: core_generation,
-            elements: element_ids(tree),
+            elements,
             bounds: self.last_bounds.clone(),
             drawn: self.drawn.clone(),
             scroll: self.scroll.clone(),
@@ -355,6 +360,8 @@ impl Render for WindowView {
             pointer_none: false,
             region: None,
             groups: Vec::new(),
+            page,
+            move_handler: false,
             images: &mut self.images,
             frame_images: FrameImages::default(),
         };
@@ -398,10 +405,14 @@ impl Render for WindowView {
         let router = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                paint_listeners(&shared, window);
                 let (down, up, click) = (shared.down.clone(), shared.up.clone(), shared.click.clone());
+                let (focused, before) = (shared.focused.clone(), shared.focus_before.clone());
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
                     if phase.capture() {
                         down.reset();
+                        // The press may move focus; remember where it was.
+                        before.set(focused.get());
                     }
                 });
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
@@ -431,6 +442,7 @@ impl Render for WindowView {
         // Once every node has been laid out (this runs after all of the root's descendants'
         // prepaint), the frame's layout goes to the page's store.
         let mut root = div()
+            .on_key_up(key_up_listener(&self.shared, &self.sink))
             .on_children_prepainted(move |_, _, _| publish.run())
             .id(ElementId::Name("karui-window".into()))
             .relative()
@@ -518,6 +530,7 @@ pub(crate) struct Inherited {
     pointer_none: bool,
     region: Option<AppRegion>,
     groups: Vec<SharedString>,
+    move_handler: bool,
 }
 
 pub(crate) struct Builder<'a, 'c> {
@@ -548,19 +561,29 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) region: Option<AppRegion>,
     /// The `group` ancestors' names, nearest last.
     pub(crate) groups: Vec<SharedString>,
+    /// The events `document` and `window` listen for.
+    pub(crate) page: EventMask,
+    /// Some ancestor (or this node) has `onMouseMove`.
+    pub(crate) move_handler: bool,
     pub(crate) images: &'a mut ImageState,
     pub(crate) frame_images: FrameImages,
 }
 
 impl Builder<'_, '_> {
     fn inherited(&self) -> Inherited {
-        Inherited { pointer_none: self.pointer_none, region: self.region, groups: self.groups.clone() }
+        Inherited {
+            pointer_none: self.pointer_none,
+            region: self.region,
+            groups: self.groups.clone(),
+            move_handler: self.move_handler,
+        }
     }
 
     fn inherit(&mut self, from: Inherited) {
         self.pointer_none = from.pointer_none;
         self.region = from.region;
         self.groups = from.groups;
+        self.move_handler = from.move_handler;
     }
 
     /// Container 0 (the page) or 1 (the body layer). The page carries the root decl; the body
@@ -583,7 +606,8 @@ impl Builder<'_, '_> {
         *el.style() = style;
         if id == ROOT {
             // Bare page: a click that lands on no node still reaches `document` listeners.
-            el = self.pointer_listeners(el, ROOT, None, false, false);
+            el = self.pointer_listeners(el, ROOT, None, self.page.contains(EventMask::CLICK), false);
+            el = self.move_listener(el, ROOT, self.page.contains(EventMask::MOUSE_MOVE));
         }
         el.children(kids.into_iter().map(|(_, e)| e)).into_any_element()
     }
@@ -809,6 +833,8 @@ impl Builder<'_, '_> {
         let region = decl.app_region.or(parent_region);
         self.pointer_none = pointer_none;
         self.region = region;
+        self.move_handler |= props.events.contains(EventMask::MOUSE_MOVE);
+        let move_relevant = self.move_handler || self.page.contains(EventMask::MOUSE_MOVE);
         if let Some(group) = &own_group {
             self.groups.push(group.clone());
         }
@@ -914,21 +940,17 @@ impl Builder<'_, '_> {
 
         // Interaction states. The refinements hold only what the variant sets; GPUI lays them
         // over the base style while the state is on.
+        // `mouseenter` / `mouseleave` and the `hover:` style share GPUI's one hover listener.
+        let enter = props.events.contains(EventMask::MOUSE_ENTER);
+        let leave = props.events.contains(EventMask::MOUSE_LEAVE);
+        let mut styled_hover = false;
         if let Some(r) = resolved.as_ref().filter(|_| !pointer_none) {
             let hover = if disabled { r.disabled_hover.as_ref() } else { r.hover.as_ref() };
             if let Some(hover) = hover {
                 let refinement = base_refinement(hover, &self.ctx);
                 self.shared.hover_built.borrow_mut().insert(id, refinement.clone());
-                let hovered = self.shared.hovered.clone();
-                el = el
-                    .hover(move |_| refinement)
-                    .on_hover(move |on, _, _| {
-                        if *on {
-                            hovered.borrow_mut().insert(id);
-                        } else {
-                            hovered.borrow_mut().remove(&id);
-                        }
-                    });
+                el = el.hover(move |_| refinement);
+                styled_hover = true;
             }
             if !disabled && let Some(active) = &r.active {
                 let refinement = base_refinement(active, &self.ctx);
@@ -938,6 +960,22 @@ impl Builder<'_, '_> {
                 let refinement = base_refinement(group_hover, &self.ctx);
                 el = el.group_hover(group, move |_| refinement);
             }
+        }
+        if !pointer_none && (styled_hover || enter || leave) {
+            let (hovered, sink) = (self.shared.hovered.clone(), self.sink.clone());
+            el = el.on_hover(move |on, window, _| {
+                if styled_hover {
+                    if *on {
+                        hovered.borrow_mut().insert(id);
+                    } else {
+                        hovered.borrow_mut().remove(&id);
+                    }
+                }
+                if (*on && enter) || (!*on && leave) {
+                    let kind = if *on { "mouseenter" } else { "mouseleave" };
+                    sink(events::hover_json(kind, id, window.mouse_position(), &window.modifiers()));
+                }
+            });
         }
         if let Some(group) = own_group {
             el = el.group(group);
@@ -970,8 +1008,9 @@ impl Builder<'_, '_> {
             _ => {}
         }
         if !pointer_none {
-            let click = props.events.contains(EventMask::CLICK) || disabled;
+            let click = props.events.contains(EventMask::CLICK) || self.page.contains(EventMask::CLICK) || disabled;
             el = self.pointer_listeners(el, id, region, click, disabled);
+            el = self.move_listener(el, id, move_relevant);
         }
         // A fixed node covers what is behind it, as in a browser.
         if decl.position == Some(Position::Fixed) && !pointer_none {

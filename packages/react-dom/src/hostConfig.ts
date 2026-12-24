@@ -35,6 +35,9 @@ function markFreed(node: Node): void {
   node.parent = null;
   if (node instanceof KarElement) {
     instances.delete(node.id);
+    // A removed node that had focus leaves `document.body` focused, as in a browser.
+    const doc = (globalThis as { document?: { activeElement?: unknown; body?: unknown } }).document;
+    if (doc && doc.activeElement === node) doc.activeElement = doc.body ?? null;
     node.children.forEach(markFreed);
   }
 }

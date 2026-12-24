@@ -7,10 +7,12 @@
 //   ["i", parent, child, before] insert before (an already-attached child moves)
 //   ["r", parent, child]         remove, freeing the subtree
 //   ["clear", container]         clear a container
+//   ["l", type, on]              page-wide listener: the host sends `type` for any node
 // Container ids: 0 is the root, 1 is the body layer. Instance ids start at 2.
 // Pseudo-props (in "p" sets, never stored by the host; see `queuePseudo`): `__focus`, `__blur`,
 // `__select` and `__scrollIntoView` (`true`), `__scrollTop` (a number, CSS px), `__restoreValue`
-// (a string) and `__hidden`.
+// (a string), `__refocus` (a node id, 0 for none: a prevented mousedown's focus to restore) and
+// `__hidden`.
 import { getBridge } from './bridge';
 
 export type Op = unknown[];

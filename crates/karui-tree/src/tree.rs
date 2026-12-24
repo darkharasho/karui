@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::{Op, Props, TreeError};
+use crate::{EventMask, Op, Props, TreeError};
 
 /// Container ids: the window root and the body layer.
 pub const ROOT: u64 = 0;
@@ -88,6 +88,9 @@ pub struct Applied {
     pub scroll_top: Vec<(u64, f32)>,
     /// From `__scrollIntoView`, in batch order.
     pub scroll_into_view: Vec<u64>,
+    /// From `__refocus`: a prevented `mousedown` asks to put focus back on this node (`0`: on no
+    /// node, i.e. blur). The last one wins.
+    pub refocus: Option<u64>,
     /// Every node id freed by the batch (whole subtrees, parents first).
     pub removed: Vec<u64>,
 }
@@ -95,6 +98,9 @@ pub struct Applied {
 #[derive(Debug)]
 pub struct Tree {
     nodes: HashMap<u64, Node>,
+    /// The page-wide listener mask (`l` ops): event types that `document` and `window` listen
+    /// for, which the host sends for any node, whatever its own handlers.
+    listeners: EventMask,
 }
 
 impl Default for Tree {
@@ -119,7 +125,12 @@ impl Tree {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT, container());
         nodes.insert(BODY, container());
-        Tree { nodes }
+        Tree { nodes, listeners: EventMask::default() }
+    }
+
+    /// The events the page listens for on `document` and `window`.
+    pub fn listeners(&self) -> EventMask {
+        self.listeners
     }
 
     pub fn node(&self, id: u64) -> Option<&Node> {
@@ -152,8 +163,10 @@ impl Tree {
     pub fn apply(&mut self, ops: Vec<Op>) -> Result<Applied, TreeError> {
         let mut journal = Journal::new();
         let mut applied = Applied::default();
+        let listeners = self.listeners;
         for (index, op) in ops.into_iter().enumerate() {
             if let Err(e) = self.apply_op(index, op, &mut journal, &mut applied) {
+                self.listeners = listeners;
                 for (id, before) in journal {
                     match before {
                         Some(n) => {
@@ -303,6 +316,12 @@ impl Tree {
                 self.detach(child, journal);
                 self.free_subtree(child, journal, applied);
             }
+            Op::Listen { event, on } => {
+                // A type the host has no event for is accepted and ignored.
+                if let Some(mask) = EventMask::for_event(&event) {
+                    if on { self.listeners.insert(mask) } else { self.listeners.remove(mask) }
+                }
+            }
             Op::Clear { container } => {
                 self.require_parent(index, container)?;
                 let kids = self.nodes[&container].children.clone();
@@ -336,6 +355,9 @@ impl Tree {
         }
         if let Some(top) = set.get("__scrollTop").and_then(serde_json::Value::as_f64) {
             applied.scroll_top.push((id, top as f32));
+        }
+        if let Some(id) = set.get("__refocus").and_then(serde_json::Value::as_u64) {
+            applied.refocus = Some(id);
         }
         if on("__scrollIntoView") {
             applied.scroll_into_view.push(id);

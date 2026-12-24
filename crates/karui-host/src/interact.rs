@@ -8,12 +8,13 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{Context, Entity, FocusHandle, Hsla, MouseButton, StyleRefinement, Subscription, Window};
 use gpui::Focusable as _;
-use karui_tree::{AppRegion, NodeKind};
+use karui_tree::{AppRegion, EventMask, NodeKind};
 
 use crate::commands::NodeFocus;
 use crate::events::{self, Pointer};
 use crate::text_input::{InputEvent, TextInput};
 use crate::view::{Builder, WindowView};
+use crate::window_events::MoveThrottle;
 
 /// One `<input>`: its entity, and what the page last heard from it.
 pub(crate) struct InputState {
@@ -54,6 +55,13 @@ pub(crate) struct Shared {
     pub(crate) focused: Rc<Cell<Option<u64>>>,
     pub(crate) hovered: Rc<RefCell<HashSet<u64>>>,
     pub(crate) hover_built: Rc<RefCell<HashMap<u64, StyleRefinement>>>,
+    /// The topmost node under the pointer for the `mousemove` being routed.
+    pub(crate) moved: Rc<Pointer>,
+    pub(crate) throttle: Rc<MoveThrottle>,
+    /// The events some node of the last frame or the page itself wants (`window_events::frame_mask`).
+    pub(crate) mask: Rc<Cell<EventMask>>,
+    /// The focused node when the current mouse press began (the press may move focus).
+    pub(crate) focus_before: Rc<Cell<Option<u64>>>,
 }
 
 
@@ -86,6 +94,17 @@ impl WindowView {
             NodeFocus::ScrollIntoView(id) => {
                 if !self.scroll_into_view(id, cx) {
                     self.interact.pending.push(op);
+                }
+            }
+            NodeFocus::Refocus(id) => {
+                // The node may be gone, or none was focused: either way nothing keeps focus.
+                match (id != 0).then(|| self.handle_for(id, window, cx)).flatten() {
+                    Some(handle) if self.shared.focused.get() != Some(id) => {
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    }
+                    Some(_) => {}
+                    None => window.blur(cx),
                 }
             }
             NodeFocus::Restore(id, value) => {
@@ -125,7 +144,8 @@ impl Builder<'_, '_> {
     /// `mouseup` go to the topmost node under the pointer, whatever its handlers, since
     /// `document` listeners may want them. A click is reported once, for the node that took the
     /// mouse press (the page bubbles it to the `onClick` handlers), but only when some node under
-    /// the pointer has an `onClick`. A disabled node takes the pointer and sends nothing, so
+    /// the pointer has an `onClick` or the page listens for `click` on `document` or `window`
+    /// (the page-wide listener mask, `Builder::page`). A disabled node takes the pointer and sends nothing, so
     /// the nodes around it do not react to it.
     pub(crate) fn pointer_listeners(
         &self,
@@ -135,12 +155,12 @@ impl Builder<'_, '_> {
         click: bool,
         disabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let (sink, down) = (self.sink.clone(), self.shared.down.clone());
+        let (sink, down, before) = (self.sink.clone(), self.shared.down.clone(), self.shared.focus_before.clone());
         el = el.on_any_mouse_down(move |ev, _, _| {
             if !down.claim(region, id) || disabled {
                 return;
             }
-            sink(events::mouse_json("mousedown", id, ev.position, ev.button, &ev.modifiers));
+            sink(events::mouse_down_json(id, ev.position, ev.button, &ev.modifiers, before.get()));
             if ev.button == MouseButton::Right {
                 sink(events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers));
             }

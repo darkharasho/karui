@@ -7,48 +7,84 @@
 const define = (target, key, value) =>
   Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 
+// Listeners of one target: capture and bubble sets per event type. `add` and `remove` say
+// whether the set changed, which is what the page-wide listener count follows.
 function listeners(report) {
-  const byType = new Map();
-  return {
-    add(type, fn) {
-      if (fn === null || fn === undefined) return;
-      let set = byType.get(type);
-      if (!set) byType.set(type, (set = new Set()));
-      set.add(fn);
-    },
-    remove(type, fn) {
-      const set = byType.get(type);
-      if (set) set.delete(fn);
-    },
-    dispatch(event) {
-      const set = byType.get(event && event.type);
-      if (set) {
-        for (const fn of [...set]) {
-          try {
-            if (typeof fn === 'function') fn.call(undefined, event);
-            else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event);
-          } catch (err) {
-            // One listener's error must not stop the others.
-            report(err);
-          }
-        }
+  const phases = { capture: new Map(), bubble: new Map() };
+  const setOf = (capture, type, create) => {
+    const byType = capture ? phases.capture : phases.bubble;
+    let set = byType.get(type);
+    if (!set && create) byType.set(type, (set = new Set()));
+    return set;
+  };
+  const run = (set, event) => {
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        if (typeof fn === 'function') fn.call(undefined, event);
+        else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(event);
+      } catch (err) {
+        // One listener's error must not stop the others.
+        report(err);
       }
+    }
+  };
+  return {
+    add(type, fn, capture) {
+      if (fn === null || fn === undefined) return false;
+      const set = setOf(capture, type, true);
+      if (set.has(fn)) return false;
+      set.add(fn);
+      return true;
+    },
+    remove(type, fn, capture) {
+      const set = setOf(capture, type, false);
+      return set ? set.delete(fn) : false;
+    },
+    // `phase` is 'capture' or 'bubble' (the page's event layer runs them one at a time, with
+    // React's handlers in between); without one, both run, capture first.
+    dispatch(event, phase) {
+      const type = event && event.type;
+      if (phase !== 'bubble') run(phases.capture.get(type), event);
+      if (phase !== 'capture') run(phases.bubble.get(type), event);
       return true;
     },
   };
 }
 
-function eventTarget(target, report) {
+// `capture` as addEventListener takes it: `true` or `{ capture: true }`.
+const isCapture = (options) => options === true || (options !== null && typeof options === 'object' && options.capture === true);
+
+// `onChange(type, on)` runs when a type gains its first listener or loses its last one, counted
+// over every target that shares `counts`.
+function eventTarget(target, report, counts, onChange) {
   const store = listeners(report);
-  define(target, 'addEventListener', (type, fn) => store.add(String(type), fn));
-  define(target, 'removeEventListener', (type, fn) => store.remove(String(type), fn));
-  define(target, 'dispatchEvent', (event) => store.dispatch(event));
+  define(target, 'addEventListener', (type, fn, options) => {
+    type = String(type);
+    if (!store.add(type, fn, isCapture(options))) return;
+    const n = (counts.get(type) ?? 0) + 1;
+    counts.set(type, n);
+    if (n === 1) onChange(type, true);
+  });
+  define(target, 'removeEventListener', (type, fn, options) => {
+    type = String(type);
+    if (!store.remove(type, fn, isCapture(options))) return;
+    const n = (counts.get(type) ?? 1) - 1;
+    if (n <= 0) counts.delete(type);
+    else counts.set(type, n);
+    if (n <= 0) onChange(type, false);
+  });
+  define(target, 'dispatchEvent', (event, phase) => store.dispatch(event, phase));
   return target;
 }
 
 function install({ viewport, platform, title, commit, layout, setTitle, report }) {
   const win = globalThis;
-  eventTarget(win, report);
+  // The page-wide listener mask: the host sends any node's events of a type that `document` or
+  // `window` listens for, so those listeners see events on nodes with no `onX` of their own.
+  const counts = new Map();
+  const listening = (type, on) => commit(JSON.stringify([['l', type, on]]));
+  eventTarget(win, report, counts, listening);
   define(win, 'innerWidth', viewport[0]);
   define(win, 'innerHeight', viewport[1]);
 
@@ -77,11 +113,16 @@ function install({ viewport, platform, title, commit, layout, setTitle, report }
         dataset: {},
       },
       getElementById: (id) => (id === 'root' ? root : null),
-    activeElement: null,
-    visibilityState: 'visible',
+      activeElement: body,
     },
     report,
+    counts,
+    listening,
   );
+  // The last `visibilitychange` the host sent.
+  let visibility = 'visible';
+  Object.defineProperty(doc, 'visibilityState', { get: () => visibility, enumerable: true, configurable: true });
+  Object.defineProperty(doc, 'hidden', { get: () => visibility === 'hidden', enumerable: true, configurable: true });
   Object.defineProperty(doc, 'title', {
     get: () => documentTitle,
     set(value) {
@@ -129,6 +170,14 @@ function install({ viewport, platform, title, commit, layout, setTitle, report }
     if (event && event.type === 'resize') {
       win.innerWidth = event.width;
       win.innerHeight = event.height;
+      win.dispatchEvent(event);
+    } else if (event && event.type === 'visibilitychange') {
+      visibility = event.state === 'hidden' ? 'hidden' : 'visible';
+      // As in a browser: `document` first, then up to `window`.
+      doc.dispatchEvent(event);
+      win.dispatchEvent(event);
+    } else if (event && event.target === null && (event.type === 'focus' || event.type === 'blur')) {
+      // The window gained or lost focus: only `window` hears it.
       win.dispatchEvent(event);
     } else if (dispatcher !== null) {
       dispatcher(json);

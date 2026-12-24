@@ -9,12 +9,22 @@ const tick = () => new Promise<void>((r) => setTimeout(r, 20));
 
 let batches: Batch[];
 let dispatcher: ((json: string) => void) | null;
-let docListeners: Map<string, ((e: any) => void)[]>;
-let winListeners: Map<string, ((e: any) => void)[]>;
+type Listeners = Map<string, ((e: any) => void)[]>;
+let docListeners: Listeners;
+let winListeners: Listeners;
+let docCapture: Listeners;
+let winCapture: Listeners;
 
-const target = (store: Map<string, ((e: any) => void)[]>) => ({
-  addEventListener: (type: string, fn: (e: any) => void) => store.set(type, [...(store.get(type) ?? []), fn]),
-  dispatchEvent: (e: any) => void (store.get(e.type) ?? []).forEach((fn) => fn(e)),
+// A stand-in for dom.js's event target: `dispatchEvent(event, phase)` runs one phase, or both.
+const target = (store: Listeners, capture: Listeners) => ({
+  addEventListener: (type: string, fn: (e: any) => void, options?: boolean | { capture?: boolean }) => {
+    const into = options === true || (typeof options === 'object' && options?.capture) ? capture : store;
+    into.set(type, [...(into.get(type) ?? []), fn]);
+  },
+  dispatchEvent: (e: any, phase?: 'capture' | 'bubble') => {
+    if (phase !== 'bubble') (capture.get(e.type) ?? []).forEach((fn) => fn(e));
+    if (phase !== 'capture') (store.get(e.type) ?? []).forEach((fn) => fn(e));
+  },
 });
 
 beforeEach(() => {
@@ -23,12 +33,15 @@ beforeEach(() => {
   dispatcher = null;
   docListeners = new Map();
   winListeners = new Map();
+  docCapture = new Map();
+  winCapture = new Map();
   (globalThis as any).__karui = {
     commit: (b: string) => batches.push(JSON.parse(b)),
     setDispatcher: (fn: (json: string) => void) => (dispatcher = fn),
   };
-  (globalThis as any).document = { body: { __karuiContainer: 1 }, activeElement: null, ...target(docListeners) };
-  Object.assign(globalThis, target(winListeners));
+  (globalThis as any).document = { body: { __karuiContainer: 1 }, activeElement: null, ...target(docListeners, docCapture) };
+  (globalThis as any).document.activeElement = (globalThis as any).document.body;
+  Object.assign(globalThis, target(winListeners, winCapture));
 });
 
 const mount = async (el: React.ReactNode) => {
@@ -155,7 +168,7 @@ describe('host events', () => {
     const doc = (globalThis as any).document;
     expect(doc.activeElement?.tagName).toBe('input');
     send({ type: 'blur', target: 2 });
-    expect(doc.activeElement).toBe(null);
+    expect(doc.activeElement).toBe(doc.body);
     expect(seen).toEqual(['input focus', 'parent focus', 'parent blur']);
   });
 
@@ -229,5 +242,120 @@ describe('host events', () => {
     send({ type: 'input', target: 2, value: 'a' });
     await tick();
     expect(batches).toEqual([[['p', 2, { value: 'a' }, []]]]);
+  });
+  it('document capture keydown runs before element handler', async () => {
+    const order: string[] = [];
+    await mount(<div onKeyDown={() => order.push('react')} />);
+    docCapture.set('keydown', [() => order.push('document capture')]);
+    winCapture.set('keydown', [() => order.push('window capture')]);
+    docListeners.set('keydown', [() => order.push('document')]);
+    winListeners.set('keydown', [() => order.push('window')]);
+    send({ type: 'keydown', target: 2, key: 'a', code: 'KeyA' });
+    expect(order).toEqual(['window capture', 'document capture', 'react', 'document', 'window']);
+  });
+
+  it('a capture listener can stop the event before React sees it', async () => {
+    const order: string[] = [];
+    await mount(<div onKeyDown={() => order.push('react')} />);
+    docCapture.set('keydown', [(e) => (e.stopPropagation(), order.push('capture'))]);
+    docListeners.set('keydown', [() => order.push('document')]);
+    send({ type: 'keydown', target: 2, key: 'a', code: 'KeyA' });
+    expect(order).toEqual(['capture']);
+  });
+
+  it('window bubble listener sees defaultPrevented from React', async () => {
+    const seen: boolean[] = [];
+    await mount(<div onKeyDown={(e) => e.preventDefault()} />);
+    docCapture.set('keydown', [(e) => seen.push(e.defaultPrevented)]);
+    winListeners.set('keydown', [(e) => seen.push(e.defaultPrevented)]);
+    send({ type: 'keydown', target: 2, key: 'a', code: 'KeyA' });
+    expect(seen).toEqual([false, true]);
+  });
+
+  it('mouseenter does not bubble', async () => {
+    const seen: string[] = [];
+    await mount(
+      <div onMouseEnter={() => seen.push('parent')} onMouseLeave={() => seen.push('parent leave')}>
+        <span onMouseEnter={() => seen.push('child')} />
+      </div>,
+    );
+    docListeners.set('mouseenter', [() => seen.push('document')]);
+    send({ type: 'mouseenter', target: 2 });
+    send({ type: 'mouseleave', target: 3 });
+    expect(seen).toEqual(['child', 'parent leave']);
+  });
+
+  it('mousemove, keyup, wheel, submit and drop reach their handlers', async () => {
+    const seen: string[] = [];
+    await mount(
+      <div
+        onMouseMove={(e) => seen.push(`move ${e.clientX}`)}
+        onKeyUp={(e) => seen.push(`up ${e.key}`)}
+        onWheel={() => seen.push('wheel')}
+        onSubmit={() => seen.push('submit')}
+        onDrop={() => seen.push('drop')}
+        onDragOver={() => seen.push('over')}
+      >
+        <span />
+      </div>,
+    );
+    send({ type: 'mousemove', target: 2, clientX: 7, clientY: 8 });
+    send({ type: 'keyup', target: 2, key: 'a', code: 'KeyA' });
+    send({ type: 'wheel', target: 2 });
+    send({ type: 'submit', target: 2 });
+    send({ type: 'dragover', target: 2 });
+    send({ type: 'drop', target: 2 });
+    expect(seen).toEqual(['move 7', 'up a', 'wheel', 'submit', 'over', 'drop']);
+  });
+
+  it('scroll does not bubble but window capture sees it', async () => {
+    const seen: string[] = [];
+    await mount(
+      <div onScroll={() => seen.push('parent')}>
+        <span onScroll={() => seen.push('child')} />
+      </div>,
+    );
+    winCapture.set('scroll', [() => seen.push('window capture')]);
+    winListeners.set('scroll', [() => seen.push('window')]);
+    send({ type: 'scroll', target: 2 });
+    expect(seen).toEqual(['window capture', 'child']);
+  });
+
+  it('prevented mousedown queues __refocus', async () => {
+    await mount(
+      <div>
+        <input />
+        <button onMouseDown={(e) => e.preventDefault()} />
+      </div>,
+    );
+    // ids: input 2, button 3
+    send({ type: 'focus', target: 2 });
+    batches.length = 0;
+    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0 });
+    await tick();
+    expect(batches).toEqual([[['p', 3, { __refocus: 2 }, []]]]);
+    // The host says what had focus when the press began; none means blur.
+    batches.length = 0;
+    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0, focused: null });
+    await tick();
+    expect(batches).toEqual([[['p', 3, { __refocus: 0 }, []]]]);
+  });
+
+  it('a mousedown nobody prevented sends no __refocus', async () => {
+    await mount(<button onMouseDown={() => {}} />);
+    batches.length = 0;
+    send({ type: 'mousedown', target: 2, clientX: 1, clientY: 1, button: 0 });
+    await tick();
+    expect(batches).toEqual([]);
+  });
+
+  it('removing_focused_node_resets_active_element', async () => {
+    const root = await mount(<input />);
+    send({ type: 'focus', target: 2 });
+    const doc = (globalThis as any).document;
+    expect(doc.activeElement?.tagName).toBe('input');
+    root.render(<span />);
+    await tick();
+    expect(doc.activeElement).toBe(doc.body);
   });
 });

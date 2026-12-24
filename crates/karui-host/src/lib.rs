@@ -15,5 +15,6 @@ pub mod style_map;
 pub mod svg;
 pub mod text_input;
 pub mod view;
+mod window_events;
 
 pub use launch::{EXIT_NO_GPU, gpu_error_message};

@@ -40,6 +40,8 @@ pub enum NodeFocus {
     ScrollTop(u64, f32),
     /// The scroll containers around `id` scroll so its top shows.
     ScrollIntoView(u64),
+    /// A `mousedown` the page prevented: focus goes back to this node (`0`: to none, so blur).
+    Refocus(u64),
 }
 
 /// What a host window system does for [`HostCore`].
@@ -750,6 +752,9 @@ impl HostCore {
                         }
                         if let Some((id, value)) = applied.restore {
                             ui.node_focus(wc, NodeFocus::Restore(id, value));
+                        }
+                        if let Some(id) = applied.refocus {
+                            ui.node_focus(wc, NodeFocus::Refocus(id));
                         }
                         for (id, top) in applied.scroll_top {
                             ui.node_focus(wc, NodeFocus::ScrollTop(id, top));

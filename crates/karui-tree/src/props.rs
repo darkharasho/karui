@@ -23,6 +23,16 @@ impl EventMask {
     pub const LOAD: EventMask = EventMask(1 << 9);
     pub const FOCUS: EventMask = EventMask(1 << 10);
     pub const BLUR: EventMask = EventMask(1 << 11);
+    pub const MOUSE_MOVE: EventMask = EventMask(1 << 12);
+    pub const KEY_UP: EventMask = EventMask(1 << 13);
+    pub const SCROLL: EventMask = EventMask(1 << 14);
+    pub const WHEEL: EventMask = EventMask(1 << 15);
+    pub const SUBMIT: EventMask = EventMask(1 << 16);
+    pub const TOGGLE: EventMask = EventMask(1 << 17);
+    /// `onDragEnter`, `onDragOver`, `onDragLeave` and `onDrop`.
+    pub const DRAG: EventMask = EventMask(1 << 18);
+    /// `onInput` (`onChange` is [`EventMask::CHANGE`]).
+    pub const INPUT: EventMask = EventMask(1 << 19);
 
     pub fn contains(self, other: EventMask) -> bool {
         self.0 & other.0 == other.0
@@ -34,6 +44,33 @@ impl EventMask {
 
     pub fn remove(&mut self, other: EventMask) {
         self.0 &= !other.0;
+    }
+
+    /// The mask bit of event type `kind` (`"mousedown"`, `"keyup"`...) as the page-wide listener
+    /// op names it; `None` for a type the host has no event for. `mouseenter` and `mouseleave`
+    /// are absent: they do not bubble, so `document` never sees them.
+    pub fn for_event(kind: &str) -> Option<EventMask> {
+        Some(match kind {
+            "click" => Self::CLICK,
+            "contextmenu" => Self::CONTEXT_MENU,
+            "mousedown" => Self::MOUSE_DOWN,
+            "mouseup" => Self::MOUSE_UP,
+            "mousemove" => Self::MOUSE_MOVE,
+            "keydown" => Self::KEY_DOWN,
+            "keyup" => Self::KEY_UP,
+            "change" => Self::CHANGE,
+            "input" => Self::INPUT,
+            "error" => Self::ERROR,
+            "load" => Self::LOAD,
+            "focus" | "focusin" => Self::FOCUS,
+            "blur" | "focusout" => Self::BLUR,
+            "scroll" => Self::SCROLL,
+            "wheel" => Self::WHEEL,
+            "submit" => Self::SUBMIT,
+            "toggle" => Self::TOGGLE,
+            "dragenter" | "dragover" | "dragleave" | "drop" => Self::DRAG,
+            _ => return None,
+        })
     }
 
     fn for_prop(key: &str) -> Option<EventMask> {
@@ -50,6 +87,14 @@ impl EventMask {
             "onLoad" => Self::LOAD,
             "onFocus" => Self::FOCUS,
             "onBlur" => Self::BLUR,
+            "onMouseMove" => Self::MOUSE_MOVE,
+            "onKeyUp" => Self::KEY_UP,
+            "onScroll" => Self::SCROLL,
+            "onWheel" => Self::WHEEL,
+            "onSubmit" => Self::SUBMIT,
+            "onToggle" => Self::TOGGLE,
+            "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop" => Self::DRAG,
+            "onInput" => Self::INPUT,
             _ => return None,
         })
     }
@@ -157,6 +202,14 @@ impl Props {
         Ok(())
     }
 
+    /// Clears `ev` for a handler that went away. The four drag handlers share one bit, so it
+    /// stays once set: a surplus drag event costs a dispatch, a missing one a lost drop.
+    fn clear_event(&mut self, ev: EventMask) {
+        if ev != EventMask::DRAG {
+            self.events.remove(ev);
+        }
+    }
+
     fn unset_key(&mut self, k: &str) {
         match k {
             "className" => self.class_name = None,
@@ -172,7 +225,7 @@ impl Props {
             "__hidden" => self.hidden = false,
             _ => {
                 if let Some(ev) = EventMask::for_prop(k) {
-                    self.events.remove(ev);
+                    self.clear_event(ev);
                 } else if is_svg_key(k) {
                     self.svg.remove(k);
                 }
@@ -205,7 +258,7 @@ impl Props {
             "__hidden" => self.hidden = truthy(v),
             _ => {
                 if let Some(ev) = EventMask::for_prop(k) {
-                    if truthy(v) { self.events.insert(ev) } else { self.events.remove(ev) }
+                    if truthy(v) { self.events.insert(ev) } else { self.clear_event(ev) }
                 } else if is_svg_key(k) {
                     match text_of(v) {
                         Some(s) => {

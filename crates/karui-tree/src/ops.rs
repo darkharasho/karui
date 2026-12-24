@@ -14,6 +14,8 @@ pub enum Op {
     Insert { parent: u64, child: u64, before: u64 },
     Remove { parent: u64, child: u64 },
     Clear { container: u64 },
+    /// The page-wide listener mask: events of this type go to the page for any node.
+    Listen { event: String, on: bool },
 }
 
 fn bad(index: usize, reason: impl Into<String>) -> TreeError {
@@ -82,6 +84,11 @@ fn decode_op(v: &Value, index: usize) -> Result<Op, TreeError> {
         "clear" => {
             want(2)?;
             Op::Clear { container: id_at(a, 1, index)? }
+        }
+        "l" => {
+            want(3)?;
+            let on = a[2].as_bool().ok_or_else(|| bad(index, "argument 2 must be a boolean"))?;
+            Op::Listen { event: str_at(a, 1, index)?, on }
         }
         other => return Err(bad(index, format!("unknown op `{other}`"))),
     })

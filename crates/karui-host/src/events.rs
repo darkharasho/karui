@@ -42,16 +42,41 @@ fn with_mods(mut event: Value, m: &Modifiers) -> String {
 
 /// `click`, `contextmenu`, `mousedown` or `mouseup` on node `target`.
 pub fn mouse_json(kind: &str, target: u64, position: Point<Pixels>, button: MouseButton, m: &Modifiers) -> String {
-    with_mods(
-        json!({
-            "type": kind,
-            "target": target,
-            "clientX": f32::from(position.x),
-            "clientY": f32::from(position.y),
-            "button": button_code(button),
-        }),
-        m,
-    )
+    with_mods(mouse_value(kind, target, position, button), m)
+}
+
+fn mouse_value(kind: &str, target: u64, position: Point<Pixels>, button: MouseButton) -> Value {
+    json!({
+        "type": kind,
+        "target": target,
+        "clientX": f32::from(position.x),
+        "clientY": f32::from(position.y),
+        "button": button_code(button),
+    })
+}
+
+/// `mousedown` on node `target`. `focused` is the node that had focus before the press (it may
+/// change focus), which the page needs to undo that when it prevents the default.
+pub fn mouse_down_json(
+    target: u64,
+    position: Point<Pixels>,
+    button: MouseButton,
+    m: &Modifiers,
+    focused: Option<u64>,
+) -> String {
+    let mut event = mouse_value("mousedown", target, position, button);
+    event.as_object_mut().expect("an object").insert("focused".into(), focused.into());
+    with_mods(event, m)
+}
+
+/// `mousemove` on node `target`.
+pub fn move_json(target: u64, position: Point<Pixels>, m: &Modifiers) -> String {
+    with_mods(mouse_value("mousemove", target, position, MouseButton::Left), m)
+}
+
+/// `mouseenter` or `mouseleave` of node `target`, at the pointer's `position`.
+pub fn hover_json(kind: &str, target: u64, position: Point<Pixels>, m: &Modifiers) -> String {
+    with_mods(mouse_value(kind, target, position, MouseButton::Left), m)
 }
 
 pub fn input_json(target: u64, value: &str) -> String {
@@ -119,8 +144,13 @@ pub fn dom_key(k: &Keystroke) -> (String, String) {
 
 /// `keydown` for the focused node (`None`: no focus, a window-level event).
 pub fn key_json(target: Option<u64>, k: &Keystroke) -> String {
+    key_event_json("keydown", target, k)
+}
+
+/// `keydown` or `keyup` for the focused node.
+pub fn key_event_json(kind: &str, target: Option<u64>, k: &Keystroke) -> String {
     let (key, code) = dom_key(k);
-    with_mods(json!({"type": "keydown", "target": target, "key": key, "code": code}), &k.modifiers)
+    with_mods(json!({"type": kind, "target": target, "key": key, "code": code}), &k.modifiers)
 }
 
 /// Whether a keystroke is no key press: a lone modifier's release (GPUI reports it as one) or
