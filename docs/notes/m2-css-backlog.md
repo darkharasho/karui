@@ -10,10 +10,13 @@ Task 5 (state and width variants) resolved every variant row except the `after:`
 Task 6 (missing properties and length forms) resolved every layout, text, paint and filter row except gradients and `color-mix` (Task 7): flex-basis, fit sizes, calc/vw lengths, `items-baseline`, `divide-y`, `[grid-area:1/1]`, text-transform, white-space, tabular-nums, overflow-wrap, `list-disc`, `select-all`, `object-position`, `accent-color`, `border-dashed`, outline (including main.css's `:focus-visible` rule, now the table's `focusVisible`). `blur`, `isolate`, `overscroll-contain`, `resize`, `underline-offset-*` and `list-none` joined the approximation list (`packages/vite-plugin/src/approximations.ts`).
 
 
-What is left: `after:` variants, animations and keyframes, transitions, gradients and `color-mix`, and main.css rules outside body/#root (`html`, `input, textarea`, `.md`).
+Task 7 (live theme variables, `color-mix` and gradients) resolved both gradient rows: `bg-gradient-to-b` with `from-*` / `via-*` / `to-*` stops, and LaunchBar's two-layer `linear-gradient` with var and `color-mix` stops. Colours that reference an `@theme` token now compile to var forms the host resolves against `documentElement.style` variables, so HML's per-game accent restyles live. The `.md` rule's `color-mix(in oklab, var(--color-fg) 90%, transparent)` compiles too; it stays listed only because `.md` is a stylesheet rule (Task 8).
 
 
-48 items. Columns: candidate or rule, declaration, file:line, category.
+What is left: `after:` variants, animations and keyframes, transitions, and main.css rules outside body/#root (`html`, `input, textarea`, `.md`).
+
+
+46 items. Columns: candidate or rule, declaration, file:line, category.
 
 
 | Candidate / rule | Declaration | Location | Category |
@@ -27,8 +30,6 @@ What is left: `after:` variants, animations and keyframes, transitions, gradient
 | `[animation:toast-in_180ms_ease-out]` | `animation: toast-in 180ms ease-out` | src/components/Toast.tsx:23 | animation |
 | `animate-pulse` | `animation: var(--animate-pulse)` | src/components/ImportDialog.tsx:398 | animation |
 | `animate-spin` | `animation: var(--animate-spin)` | src/components/Browse.tsx:251 | animation |
-| `bg-[linear-gradient(90deg,var(--color-ink)_0%,color-mix(in_srgb,var(--color-ink)_65%,transparent)_45%,transparent_90%),linear-gradient(0deg,var(--color-ink)_0%,transparent_75%)]` | `background-image: linear-gradient(90deg,var(--color-ink) 0%,color-mix(in srgb,var(--color-ink) 65%,transparent) 45%,transparent 90%),linear-gradient(0deg,var(--color-ink) 0%,transparent 75%)` | src/components/LaunchBar.tsx:292 | paint |
-| `bg-gradient-to-b` | `background-image: linear-gradient(var(--tw-gradient-stops))` | src/components/ProfileSidebar.tsx:106 | paint |
 | `duration-300` | `transition-duration: 300ms` | src/components/ImportDialog.tsx:403 | transition |
 | `transition-[width]` | `transition-property: width` | src/components/ImportDialog.tsx:403 | transition |
 | `transition-[width]` | `transition-timing-function: var(--tw-ease, var(--default-transition-timing-function))` | src/components/ImportDialog.tsx:403 | transition |
