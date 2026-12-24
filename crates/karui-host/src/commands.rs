@@ -740,6 +740,12 @@ impl HostCore {
                         for id in &applied.removed {
                             page.layout.forget(*id);
                         }
+                        for (name, value) in &applied.bad_vars {
+                            crate::view::warn_once(
+                                format!("var {name}"),
+                                format!("karui: {name}: {value:?} is not a colour karui can draw (styles using it keep their build-time colour)"),
+                            );
+                        }
                         ui.batch_applied(wc);
                         if let Some(id) = applied.blur {
                             ui.node_focus(wc, NodeFocus::Blur(id));

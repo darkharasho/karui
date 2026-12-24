@@ -43,7 +43,7 @@ static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Prints `message` to stderr and records it, once per `key` for the whole process.
-fn warn_once(key: String, message: String) {
+pub(crate) fn warn_once(key: String, message: String) {
     let mut seen = WARNED.lock().unwrap();
     if seen.get_or_insert_with(HashSet::new).insert(key) {
         eprintln!("{message}");
@@ -1017,7 +1017,14 @@ impl Builder<'_, '_> {
             self.scroll.borrow_mut().entry(id).or_default().clone()
         });
         // Gradients GPUI cannot draw as the node's background: painted over it, behind the children.
-        if crate::gradient::needs_overlay(decl) {
+        let state_sets_background = [&computed.hover, &computed.disabled_hover, &computed.active, &computed.group_hover, &computed.focus, &computed.focus_visible]
+            .into_iter()
+            .any(|d| d.as_ref().is_some_and(|d| d.background.is_some()));
+        if crate::gradient::needs_overlay_with(decl, state_sets_background) {
+            if decl.background.is_none() {
+                // The gradient is not the node's own background then (a state's colour goes under it).
+                style.background = None;
+            }
             kids.insert(0, (None, crate::gradient::overlay(id, decl, &self.ctx, &self.shared.gradients)));
         }
         if let Some(fill) = &style.background {

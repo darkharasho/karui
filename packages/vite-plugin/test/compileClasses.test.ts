@@ -391,8 +391,45 @@ describe('compileClasses live theme variables and gradients (Task 7)', () => {
       'via-ember',
       'to-panel',
       'from-10%',
-      LAUNCH_BAR
+      LAUNCH_BAR,
+      '[:root[data-game-colors]_&]:shadow-[0_8px_22px_-8px_var(--color-ember)]',
+      'shadow-[0_16px_40px_-12px_rgba(0,0,0,0.7)]',
+      'shadow-ember/30',
+      'bg-[linear-gradient(to_top_right,#ff0000,#0000ff)]',
+      'bg-[linear-gradient(90deg,#ff0000_10px,#0000ff)]',
+      'bg-[linear-gradient(45deg,#ff0000,#00ff00,#0000ff)]',
+      'hover:bg-gradient-to-b',
+      'hover:from-ember',
+      'focus:via-ember',
+      'group-hover:to-panel',
+      'hover:bg-[linear-gradient(90deg,#ff0000,#0000ff)]',
+      'has-[:checked]:from-ember',
+      'hover:bg-raised'
     ])
+  })
+  hmlIt('a token shadow colour stays live', () => {
+    const [s, ...rest] = d('[:root[data-game-colors]_&]:shadow-[0_8px_22px_-8px_var(--color-ember)]').shadow
+    expect(rest).toEqual([])
+    expect([s.x, s.y, s.blur, s.spread]).toEqual([0, 8, 22, -8])
+    expect(s.color).toEqual({ var: '--color-ember', fallback: '#ff9a3cff' })
+    near(d('shadow-[0_16px_40px_-12px_rgba(0,0,0,0.7)]').shadow[0].color, [0, 0, 0, 0.7], 0.0001)
+    // An opacity modifier on a shadow colour is still not drawn.
+    expect(r.dropped.map((x) => x.candidate)).toContain('shadow-ember/30')
+  })
+  hmlIt('gradients the host cannot draw are build errors', () => {
+    const dropped = r.dropped.map((x) => x.candidate)
+    expect(dropped).toContain('bg-[linear-gradient(to_top_right,#ff0000,#0000ff)]')
+    expect(dropped).toContain('bg-[linear-gradient(90deg,#ff0000_10px,#0000ff)]')
+    expect(dropped).toContain('bg-[linear-gradient(45deg,#ff0000,#00ff00,#0000ff)]')
+  })
+  hmlIt('gradients in GPUI-state variants are build errors; table state variants are fine', () => {
+    const dropped = r.dropped.map((x) => x.candidate)
+    for (const c of ['hover:bg-gradient-to-b', 'hover:from-ember', 'focus:via-ember', 'group-hover:to-panel', 'hover:bg-[linear-gradient(90deg,#ff0000,#0000ff)]']) {
+      expect(dropped, c).toContain(c)
+      expect(r.table.classes[c], c).toBeUndefined()
+    }
+    expect(d('has-[:checked]:from-ember')).toEqual({ gradientFrom: { var: '--color-ember', fallback: '#ff9a3cff' } })
+    expect(d('hover:bg-raised').background.color.var).toBe('--color-raised')
   })
   hmlIt('theme colour referencing @theme token compiles to var form', () => {
     expect(d('bg-ember')).toEqual({ background: { color: { var: '--color-ember', fallback: '#ff9a3cff' } } })

@@ -326,8 +326,9 @@ fn var_op_keeps_a_per_page_variable_map() {
     apply(&mut t, r#"[["v","--color-ember-hover",null]]"#);
     assert!(!t.vars().contains_key("--color-ember-hover"));
     // A value that is not a colour is no colour for the styles (their fallback shows).
-    apply(&mut t, r#"[["v","--color-ember","nonsense"]]"#);
+    let a = apply(&mut t, r#"[["v","--color-ember","nonsense"]]"#);
     assert!(!t.vars().contains_key("--color-ember"));
+    assert_eq!(a.bad_vars, [("--color-ember".to_owned(), "nonsense".to_owned())], "reported for the host to warn");
     apply(&mut t, r##"[["v","--color-ember","#ff0000"]]"##);
     // A failed batch leaves the map as it was.
     apply_err(&mut t, r#"[["v","--color-ember",null],["a",0,99]]"#);

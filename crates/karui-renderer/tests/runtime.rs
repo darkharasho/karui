@@ -537,6 +537,9 @@ fn set_property_emits_v_op() {
          const seen = [style.getPropertyValue('--color-ember')];\
          seen.push(style.removeProperty('--color-ember-hover'), style.removeProperty('--color-ember-hover'));\
          seen.push(style.getPropertyValue('--color-ember-hover'));\
+         style.setProperty('--color-ember', '');\
+         style.setProperty('--color-ember', null);\
+         seen.push(style.getPropertyValue('--color-ember'));\
          __karui.commit(JSON.stringify(seen));",
         None,
     );
@@ -545,7 +548,7 @@ fn set_property_emits_v_op() {
         match page.next_output() {
             RendererOutput::Batch(json) if json.starts_with(r#"[["v","#) => got.push(json),
             RendererOutput::Batch(json) => {
-                assert_eq!(json, r##"["#00ff00","color-mix(in oklab, #00ff00 82%, white)","",""]"##);
+                assert_eq!(json, r##"["#00ff00","color-mix(in oklab, #00ff00 82%, white)","","",""]"##);
                 break;
             }
             other => panic!("unexpected {other:?}"),
@@ -557,6 +560,7 @@ fn set_property_emits_v_op() {
             r##"[["v","--color-ember","#00ff00"]]"##,
             r##"[["v","--color-ember-hover","color-mix(in oklab, #00ff00 82%, white)"]]"##,
             r#"[["v","--color-ember-hover",null]]"#,
+            r#"[["v","--color-ember",null]]"#,
         ]
     );
     page.finish();

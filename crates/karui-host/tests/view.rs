@@ -535,7 +535,8 @@ fn task7_styles() -> StyleTable {
             "launch-bar":{{"variant":"base","order":5,"decl":{{"backgroundImage":[{launch_bar_top},{launch_bar_bottom}]}}}},
             "bg-gradient-to-b":{{"variant":"base","order":6,"decl":{{"backgroundImage":[{{"angle":180,"space":"oklab","stops":"tw"}}]}}}},
             "from-panel/30":{{"variant":"base","order":7,"decl":{{"gradientFrom":{{"var":"--color-panel","fallback":"#15232aff","alpha":0.3}}}}}},
-            "to-panel":{{"variant":"base","order":8,"decl":{{"gradientTo":{{"var":"--color-panel","fallback":"#15232aff"}}}}}}
+            "to-panel":{{"variant":"base","order":8,"decl":{{"gradientTo":{{"var":"--color-panel","fallback":"#15232aff"}}}}}},
+            "hover:bg-raised":{{"variant":"hover","order":9,"decl":{{"background":{{"color":[0.1,0.1,0.12,1.0]}}}}}}
         }},"root":{{"fontSize":14}}}}"##
     ))
     .unwrap()
@@ -581,6 +582,11 @@ fn setting_var_restyles_bg(cx: &mut TestAppContext) {
     near_hsla(rig.solid_background(4).unwrap(), hex("#80ff80"));
     rig.batch(r#"[["v","--color-ember",null]]"#);
     assert_eq!(rig.solid_background(3), Some(hex("#ff9a3c")), "removing the variable brings the fallback back");
+    // A value karui cannot draw keeps the fallback, with one warning per variable.
+    rig.batch(r#"[["v","--color-ember","hsl(10 50% 50%)"],["v","--color-ember","rebeccapurple"]]"#);
+    assert_eq!(rig.solid_background(3), Some(hex("#ff9a3c")));
+    let seen = warnings().iter().filter(|w| w.contains("--color-ember") && w.contains("not a colour")).count();
+    assert_eq!(seen, 1);
 }
 
 #[gpui::test]
@@ -641,4 +647,17 @@ fn var_gradient_stop_restyles_after_the_var_changes(cx: &mut TestAppContext) {
     )
     .color_space(gpui::ColorSpace::Oklab);
     assert_eq!(background, want);
+}
+
+#[gpui::test]
+fn hover_colour_goes_under_a_gradient_background(cx: &mut TestAppContext) {
+    // In CSS `hover:bg-*` changes the colour under the image; it must not replace the gradient.
+    let batch = r#"[["c",3,"div",{"className":"box bg-gradient-to-b from-panel/30 to-panel hover:bg-raised"}],["a",0,3]]"#;
+    let mut rig = Rig::open_with(cx, task7_styles(), batch);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(3)), None, "the gradient is not the node's own background");
+    let bands = rig.bands(3);
+    assert_eq!(bands.len(), 1, "the overlay paints the gradient: {bands:?}");
+    near_hsla(bands[0].to, hex("#15232a"));
+    let raised = karui_host::style_map::color(karui_tree::Rgba([0.1, 0.1, 0.12, 1.0]));
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.hover_background(3)), Some(raised));
 }

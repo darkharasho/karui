@@ -94,6 +94,9 @@ pub struct Applied {
     pub refocus: Option<u64>,
     /// Every node id freed by the batch (whole subtrees, parents first).
     pub removed: Vec<u64>,
+    /// `v` ops whose value is not a colour the styles can use, as (name, value): the styles keep
+    /// their fallback, and the host warns.
+    pub bad_vars: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -358,6 +361,9 @@ impl Tree {
             },
             Op::Var { name, value } => {
                 let colour = value.as_deref().and_then(parse_css_color);
+                if let (Some(v), None) = (&value, colour) {
+                    applied.bad_vars.push((name.clone(), v.clone()));
+                }
                 if self.vars.get(&name) != colour.as_ref() {
                     let vars = Arc::make_mut(&mut self.vars);
                     match colour {

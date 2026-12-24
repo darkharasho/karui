@@ -154,6 +154,11 @@ function install({ viewport, platform, title, commit, layout, setTitle, report }
         // colours that reference it. Values are read back from here.
         style: {
           setProperty(name, value) {
+            // As the CSSOM: a null or empty value removes the property.
+            if (value === null || value === undefined || value === '') {
+              this.removeProperty(name);
+              return;
+            }
             name = String(name);
             value = String(value);
             if (properties.get(name) === value) return;

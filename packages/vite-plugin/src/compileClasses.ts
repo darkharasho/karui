@@ -75,6 +75,11 @@ const VARIANTS: Record<string, string> = {
   '2xl': 'min-w:1536'
 }
 
+/** Variants GPUI lays over the node's style while the state is on (karui-tree `Variant`'s non-table
+ * ones); everything else is resolved into the node's decl by the style table. */
+const GPUI_STATES = new Set(['hover', 'group-hover', 'focus', 'focus-visible', 'active', 'disabled-hover', 'placeholder'])
+const GRADIENT_FIELDS = ['backgroundImage', 'gradientFrom', 'gradientVia', 'gradientTo']
+
 /** Variants that select something KarUI never draws (a `<details>` marker): the class is tabled empty. */
 const NOTHING_VARIANTS = new Set(['[&::-webkit-details-marker]'])
 
@@ -130,11 +135,6 @@ function boxSides(values: string[]): Sides {
   return [a, b, c, d]
 }
 
-function colorField(value: string): Rgba | undefined {
-  const c = parseColor(value)
-  return c === 'current' ? undefined : c
-}
-
 /** A colour property's value (`undefined` for currentcolor, which is the field left unset). */
 function liveField(raw: string, ctx: Ctx): ColorJson | undefined {
   const c = liveColor(raw, ctx)
@@ -154,20 +154,29 @@ interface Ctx {
 
 type Fields = DeclJson | 'ignore'
 
-function parseShadows(value: string): DeclJson[] {
-  return splitTop(value, ',').map((part) => {
-    if (/\binset\b/.test(part)) throw new UnsupportedValue('inset shadow')
+/** Shadow lists. Colours go through liveColor, so `var(--color-ember)` in a shadow stays live; a
+ * variable that stands for several tokens (`var(--tw-shadow)`) is resolved first. */
+function parseShadows(raw: string, ctx: Ctx): DeclJson[] {
+  const several = (tok: string): boolean => {
+    const t = resolveVars(tok, ctx.theme).trim()
+    return splitTop(t, ',').length > 1 || splitTop(t, ' ').length > 1
+  }
+  const source = splitTop(raw, ',').some((part) => splitTop(part, ' ').some(several)) ? resolveVars(raw, ctx.theme) : raw
+  return splitTop(source, ',').map((part) => {
+    if (/(?:^|\s)inset\b/.test(resolveVars(part, ctx.theme))) throw new UnsupportedValue('inset shadow')
     const nums: number[] = []
-    let color: Rgba = [0, 0, 0, 1]
+    let color: ColorJson = [0, 0, 0, 1]
     for (const tok of splitTop(part, ' ')) {
+      // An empty variable (`var(--tw-ring-inset,)`) is no token.
+      if (resolveVars(tok, ctx.theme).trim() === '') continue
       let len: number | undefined
       try {
-        len = toPx(tok)
+        len = toPx(resolveVars(tok, ctx.theme))
       } catch {
         len = undefined
       }
       if (len !== undefined) nums.push(len)
-      else color = colorField(tok) ?? color
+      else color = liveField(tok, ctx) ?? color
     }
     if (nums.length < 2 || nums.length > 4) throw new UnsupportedValue(`bad shadow ${part}`)
     const [x, y, blur = 0, spread = 0] = nums
@@ -444,7 +453,7 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       return raw.trim() === 'none' ? 'ignore' : parseBackgroundImage(raw, ctx)
     case 'box-shadow':
       if (raw.includes('var(--tw-')) return 'ignore' // composed from the --tw-* parts below
-      return { shadow: parseShadows(v()).filter(hasVisibleShadow) }
+      return { shadow: parseShadows(raw, ctx).filter(hasVisibleShadow) }
     case 'opacity':
       return { opacity: toNumber(v()) }
     case 'color': {
@@ -535,9 +544,9 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
     case '-webkit-user-select':
       return 'ignore' // vendor twin of user-select
     case '--tw-shadow':
-      return { shadow: parseShadows(v()).filter(hasVisibleShadow) }
+      return { shadow: parseShadows(raw, ctx).filter(hasVisibleShadow) }
     case '--tw-ring-shadow': {
-      const [ring] = parseShadows(v())
+      const [ring] = parseShadows(raw, ctx)
       return { ringWidth: ring.spread }
     }
     case '--tw-ring-color': {
@@ -598,7 +607,12 @@ function parseOutline(raw: string, ctx: Ctx): DeclJson {
   return out
 }
 
-const hasVisibleShadow = (s: DeclJson): boolean => (s.color as Rgba)[3] > 0
+/** A baked colour of alpha 0 draws nothing; a live one may change, so it stays. */
+const hasVisibleShadow = (s: DeclJson): boolean => {
+  const c = s.color as ColorJson
+  if (Array.isArray(c)) return c[3] > 0
+  return !('var' in c) || c.alpha !== 0
+}
 
 function unsupported(raw: string): never {
   throw new UnsupportedValue(`unsupported ${raw}`)
@@ -875,6 +889,11 @@ export async function compileClasses(
       return
     }
     const { decl, dropped: drops } = declare(declarationsOf(css), theme, true, live)
+    if (GPUI_STATES.has(variant) && GRADIENT_FIELDS.some((f) => f in decl)) {
+      // The host draws gradients from the node's own (table-resolved) decl only.
+      dropped.push({ candidate, declaration: `(gradient in a ${variant}: variant: unsupported)` })
+      return
+    }
     classes[candidate] = { variant, order, decl }
     for (const declaration of new Set(drops)) dropped.push({ candidate, declaration })
   })

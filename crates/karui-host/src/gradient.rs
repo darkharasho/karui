@@ -40,6 +40,13 @@ pub struct PaintedBand {
 /// Bands each node's overlay painted in the last frame, by node id (for tests and diagnostics).
 pub(crate) type Painted = Rc<RefCell<HashMap<u64, Vec<PaintedBand>>>>;
 
+/// Whether `decl`'s gradients need the overlay when some GPUI state variant of the node sets a
+/// background colour: GPUI would replace a gradient background with it, where CSS keeps the image
+/// on top of the colour, so the gradient goes to the overlay instead.
+pub fn needs_overlay_with(decl: &Decl, state_sets_background: bool) -> bool {
+    needs_overlay(decl) || state_sets_background && decl.background_image.as_ref().is_some_and(|l| !l.is_empty())
+}
+
 /// Whether `decl`'s gradients need the overlay (see the module docs).
 pub fn needs_overlay(decl: &Decl) -> bool {
     match decl.background_image.as_deref() {
