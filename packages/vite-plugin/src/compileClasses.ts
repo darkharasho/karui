@@ -568,7 +568,7 @@ export async function compileClasses(
   cssEntry: string,
   cssText: string,
   candidates: string[]
-): Promise<{ table: StyleTableJson; dropped: Dropped[] }> {
+): Promise<{ table: StyleTableJson; dropped: Dropped[]; cssDropped: Dropped[] }> {
   const ds = await __unstable__loadDesignSystem(cssText, { base: dirname(cssEntry) })
   const theme: ThemeLookup = (name) => ds.resolveThemeValue(name)
   const dropped: Dropped[] = []
@@ -614,6 +614,8 @@ export async function compileClasses(
     for (const declaration of new Set(drops)) dropped.push({ candidate, declaration })
   })
 
+  // The tail of `dropped` comes from the entry stylesheet's own rules, not from scanned classes.
+  const cssStart = dropped.length
   const root = compileRoot(cssText, ds, theme, dropped)
-  return { table: { classes, root }, dropped }
+  return { table: { classes, root }, dropped, cssDropped: dropped.slice(cssStart) }
 }

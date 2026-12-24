@@ -1,10 +1,11 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { build, loadConfigFromFile } from 'vite'
+import karui from '../src/index.ts'
 import { hmlGridClasses } from './hmlGridClasses.ts'
 
 const HML_DIR = process.env.HML_DIR
@@ -62,5 +63,85 @@ describe('read-only HML guards', () => {
     const r = spawnSync(process.execPath, [join(repo, 'scripts/stage-hml.mjs'), '--hml', repo], { encoding: 'utf8' })
     expect(r.status).toBe(2)
     expect(r.stderr).toMatch(/inside HML/)
+  })
+})
+
+describe('strict CSS and platform files', () => {
+  const base = join(dirname(fileURLToPath(import.meta.url)), '.tmp-fixtures')
+  const made: string[] = []
+  afterAll(() => rmSync(base, { recursive: true, force: true }))
+
+  /** A tiny app under test/ (so `@import 'tailwindcss'` resolves) built with the karui plugin. */
+  async function buildFixture(files: Record<string, string>, strict?: boolean) {
+    mkdirSync(base, { recursive: true })
+    const dir = mkdtempSync(join(base, 'app-'))
+    made.push(dir)
+    files['index.html'] ??= '<!doctype html><script type="module" src="./main.ts"></script>'
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
+    const outDir = join(dir, 'dist')
+    await build({
+      configFile: false,
+      root: dir,
+      logLevel: 'silent',
+      plugins: [...karui({ cssEntry: 'main.css', ...(strict === undefined ? {} : { strict }) })],
+      build: { outDir, emptyOutDir: true }
+    })
+    return outDir
+  }
+  const app = (classes: string, css = '') => ({
+    'main.css': `@import 'tailwindcss';\n${css}`,
+    'main.ts': `import './main.css'\nimport { cls } from './Foo'\nconsole.log(cls)\n`,
+    'Foo.tsx': `export const cls = 'x ${classes}'\n`
+  })
+  const bundleOf = (out: string) => {
+    const f = readdirSync(join(out, 'assets')).find((n) => n.endsWith('.js'))!
+    return readFileSync(join(out, 'assets', f), 'utf8')
+  }
+
+  it('strict build fails listing every unsupported rule', { timeout: 120_000 }, async () => {
+    const files = app('skew-x-3', `body { color: #ffffff; }\n@container (min-width: 400px) {\n  .x { color: red; }\n}\n`)
+    const err: Error = await buildFixture(files).then(
+      () => new Error('build passed'),
+      (e: Error) => e
+    )
+    expect(err.message).toContain('skew-x-3')
+    expect(err.message).toContain('Foo.tsx:1')
+    expect(err.message).toContain('@container (min-width: 400px)')
+    expect(err.message).toContain('main.css:3')
+  })
+
+  it('approximated rules pass and are reported', { timeout: 120_000 }, async () => {
+    const out = await buildFixture(app('backdrop-blur-sm'))
+    const report = readFileSync(join(out, 'karui-styles.report.txt'), 'utf8')
+    expect(report).toContain('approximated:')
+    expect(report).toContain('approximated: backdrop-blur-sm (none)')
+  })
+
+  it('strict false and KARUI_CSS_STRICT override', { timeout: 120_000 }, async () => {
+    const out = await buildFixture(app('skew-x-3'), false)
+    expect(readFileSync(join(out, 'karui-styles.report.txt'), 'utf8')).toContain('skew-x-3')
+    process.env.KARUI_CSS_STRICT = '0'
+    try {
+      await buildFixture(app('skew-x-3'), true)
+    } finally {
+      delete process.env.KARUI_CSS_STRICT
+    }
+    process.env.KARUI_CSS_STRICT = '1'
+    try {
+      await expect(buildFixture(app('skew-x-3'), false)).rejects.toThrow(/skew-x-3/)
+    } finally {
+      delete process.env.KARUI_CSS_STRICT
+    }
+  })
+
+  it('karui platform file wins over the plain file', { timeout: 120_000 }, async () => {
+    const files = {
+      ...app('flex'),
+      'Foo.tsx': `export const cls = 'PLAIN_MARK flex'\n`,
+      'Foo.karui.tsx': `export const cls = 'KARUI_MARK flex'\n`
+    }
+    const bundle = bundleOf(await buildFixture(files))
+    expect(bundle).toContain('KARUI_MARK')
+    expect(bundle).not.toContain('PLAIN_MARK')
   })
 })

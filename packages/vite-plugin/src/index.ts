@@ -3,15 +3,63 @@
 // compiled (Task 6) into karui-styles.json next to the bundle.
 
 import { createRequire } from 'node:module'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
 import { Scanner } from '@tailwindcss/oxide'
 import type { Plugin } from 'vite'
+import { approximationOf } from './approximations.ts'
 import { compileClasses } from './compileClasses.ts'
 
 export interface KarUiOptions {
   /** The Tailwind entry stylesheet, relative to Vite's root (HML: `src/assets/main.css`). */
   cssEntry: string
+  /**
+   * Fail the build when a class or main.css rule uses CSS KarUI cannot render and that is not an
+   * approximation listed in approximations.ts (spec 5.5). Default true. The environment overrides
+   * it: KARUI_CSS_STRICT=0 turns it off, KARUI_CSS_STRICT=1 turns it on.
+   */
+  strict?: boolean
+}
+
+const isStrict = (opt: boolean | undefined): boolean => {
+  const env = process.env.KARUI_CSS_STRICT
+  if (env === '0') return false
+  if (env === '1') return true
+  return opt ?? true
+}
+
+const lineOf = (text: string, index: number): number => text.slice(0, index).split('\n').length
+
+/** Where a dropped item comes from: the CSS rule's line for entry-stylesheet rules, else the first source line using the class. */
+function locate(
+  d: { candidate: string; declaration: string },
+  fromCss: boolean,
+  scanner: Scanner,
+  cssPath: string,
+  cssText: string,
+  root: string
+): string {
+  const rel = (p: string): string => normalize(relative(root, p))
+  if (fromCss) {
+    // Selectors are matched whitespace-flexibly (`input,\ntextarea`); `body @apply x` by its utility.
+    const needle = (/@apply\s+(\S+)$/.exec(d.candidate)?.[1] ?? d.candidate).trim()
+    const re = new RegExp(needle.split(/[\s,]+/).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[\\s,]+'))
+    const m = re.exec(cssText)
+    return m ? `${rel(cssPath)}:${lineOf(cssText, m.index)}` : `${rel(cssPath)}`
+  }
+  for (const file of scanner.files) {
+    let content: string
+    try {
+      content = readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    const hit = scanner
+      .getCandidatesWithPositions({ file, content, extension: file.split('.').pop() ?? '' })
+      .find((c) => c.candidate === d.candidate)
+    if (hit) return `${rel(file)}:${lineOf(content, hit.position)}`
+  }
+  return '(location unknown)'
 }
 
 const require = createRequire(import.meta.url)
@@ -67,6 +115,22 @@ export default function karui(opts: KarUiOptions): Plugin[] {
     }
   }
 
+  // React-Native-style platform files: `./X` resolves to X.karui.tsx / X.karui.ts when present.
+  const platform: Plugin = {
+    name: 'karui:platform-files',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!importer || !source.startsWith('.') || importer.startsWith('\0')) return null
+      const from = normalize(importer.split('?')[0])
+      if (from.includes('/node_modules/') || source.includes('.karui.')) return null
+      const stem = resolve(dirname(from), source).replace(/\.(?:tsx|ts|jsx|js)$/, '')
+      for (const ext of ['.karui.tsx', '.karui.ts']) {
+        if (existsSync(stem + ext)) return normalize(stem + ext)
+      }
+      return null
+    }
+  }
+
   const styles: Plugin = {
     name: 'karui:styles',
     async generateBundle() {
@@ -75,22 +139,38 @@ export default function karui(opts: KarUiOptions): Plugin[] {
       if (text === undefined) {
         this.error(`karui: the CSS entry ${opts.cssEntry} (${entry}) was never imported`)
       }
-      const candidates = new Scanner({
+      const scanner = new Scanner({
         sources: [{ base: root, pattern: '**/*.{ts,tsx}', negated: false }]
-      }).scan()
-      const { table, dropped } = await compileClasses(entry, text, candidates)
+      })
+      const candidates = scanner.scan()
+      const { table, dropped, cssDropped } = await compileClasses(entry, text, candidates)
       this.emitFile({ type: 'asset', fileName: 'karui-styles.json', source: JSON.stringify(table) })
       // Scanned words that are not utilities at all (identifiers, strings) are not reports.
-      const lines = dropped
-        .filter((d) => d.declaration !== '(not a Tailwind utility)')
-        .map((d) => `${d.candidate}\t${d.declaration}`)
+      const real = dropped.filter((d) => d.declaration !== '(not a Tailwind utility)')
+      const approximated = new Set<string>()
+      const unsupported: typeof real = []
+      for (const d of real) {
+        const note = approximationOf(d)
+        if (note === undefined) unsupported.push(d)
+        else approximated.add(`approximated: ${d.candidate} (${note})`)
+      }
+      const lines = [...unsupported.map((d) => `${d.candidate}\t${d.declaration}`), ...approximated]
       this.emitFile({
         type: 'asset',
         fileName: 'karui-styles.report.txt',
         source: lines.length ? lines.join('\n') + '\n' : ''
       })
+      if (unsupported.length && isStrict(opts.strict)) {
+        const items = unsupported.map(
+          (d) => `  ${locate(d, cssDropped.includes(d), scanner, entry, text, root)}  ${d.candidate}  ${d.declaration}`
+        )
+        this.error(
+          `karui: ${unsupported.length} unsupported CSS item(s) (set strict: false or KARUI_CSS_STRICT=0 to only report):\n` +
+            items.join('\n')
+        )
+      }
     }
   }
 
-  return [config, css, styles]
+  return [config, platform, css, styles]
 }

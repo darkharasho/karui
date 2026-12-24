@@ -21,6 +21,7 @@ export default defineConfig({
   base: './', // loaded from disk, like electron-vite's renderer
   cacheDir: resolve(here, '../../target/.vite-cache-hml'),
   resolve: { alias: { '@renderer': join(hml, 'src/renderer/src') } },
-  plugins: [react(), ...karui({ cssEntry: 'src/assets/main.css' })],
+  // strict: false until Task 8 turns it on, while Tasks 5-8 burn down docs/notes/m2-css-backlog.md.
+  plugins: [react(), ...karui({ cssEntry: 'src/assets/main.css', strict: false })],
   build: { outDir: out, emptyOutDir: true }
 })
