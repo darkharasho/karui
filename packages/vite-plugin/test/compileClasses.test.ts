@@ -492,6 +492,8 @@ describe('compileClasses live theme variables and gradients (Task 7)', () => {
 })
 
 describe('compileClasses transitions and keyframe animations (Task 8)', () => {
+  /** Tailwind's default transition curve (`--default-transition-timing-function`), kept exactly. */
+  const TW = { cubicBezier: [0.4, 0, 0.2, 1] }
   let r: Table
   const d = (name: string) => {
     const e = r.table.classes[name]
@@ -521,6 +523,9 @@ describe('compileClasses transitions and keyframe animations (Task 8)', () => {
       'animate-spin',
       'duration-300',
       'ease-out',
+      'ease-[cubic-bezier(0.25,0.1,0.25,1)]',
+      'ease-linear',
+      'ease-[steps(4)]',
       'transition-[width]',
       'transition-colors',
       'transition-opacity',
@@ -555,22 +560,26 @@ describe('compileClasses transitions and keyframe animations (Task 8)', () => {
     })
   })
   hmlIt('animate-pulse and animate-spin bring their Tailwind keyframes', () => {
-    expect(d('animate-pulse')).toEqual({ animation: { name: 'pulse', ms: 2000, iterations: 'infinite', ease: 'ease-in-out' } })
+    expect(d('animate-pulse')).toEqual({ animation: { name: 'pulse', ms: 2000, iterations: 'infinite', ease: { cubicBezier: [0.4, 0, 0.6, 1] } } })
     expect(r.table.keyframes?.pulse).toEqual([{ at: 0.5, opacity: 0.5 }])
     expect(d('animate-spin')).toEqual({ animation: { name: 'spin', ms: 1000, iterations: 'infinite', ease: 'linear' } })
     expect(r.table.keyframes?.spin).toEqual([{ at: 1, rotate: 360 }])
   })
   hmlIt('transition-[width] and its duration', () => {
-    expect(d('transition-[width]')).toEqual({ transition: { props: ['width'], ms: 150, ease: 'ease-in-out' } })
+    expect(d('transition-[width]')).toEqual({ transition: { props: ['width'], ms: 150, ease: TW } })
     expect(d('duration-300')).toEqual({ transition: { ms: 300 } })
-    expect(d('ease-out')).toEqual({ transition: { ease: 'ease-out' } })
+    expect(d('ease-out')).toEqual({ transition: { ease: { cubicBezier: [0, 0, 0.2, 1] } } })
+    // A cubic-bezier() is kept exactly, even one a keyword stands for; keywords stay keywords.
+    expect(d('ease-[cubic-bezier(0.25,0.1,0.25,1)]')).toEqual({ transition: { ease: { cubicBezier: [0.25, 0.1, 0.25, 1] } } })
+    expect(d('ease-linear')).toEqual({ transition: { ease: 'linear' } })
+    expect(droppedOf('ease-[steps(4)]').length).toBe(1)
   })
   hmlIt('transition lists keep the properties the host can transition', () => {
     expect(d('transition-colors')).toEqual({
-      transition: { props: ['color', 'backgroundColor', 'borderColor'], ms: 150, ease: 'ease-in-out' }
+      transition: { props: ['color', 'backgroundColor', 'borderColor'], ms: 150, ease: TW }
     })
-    expect(d('transition-opacity')).toEqual({ transition: { props: ['opacity'], ms: 150, ease: 'ease-in-out' } })
-    expect(d('transition-transform')).toEqual({ transition: { props: ['offset'], ms: 150, ease: 'ease-in-out' } })
+    expect(d('transition-opacity')).toEqual({ transition: { props: ['opacity'], ms: 150, ease: TW } })
+    expect(d('transition-transform')).toEqual({ transition: { props: ['offset'], ms: 150, ease: TW } })
     expect(d('transition-none').transition.props).toEqual([])
     // Nothing left that the host can transition: reported.
     expect(droppedOf('[transition-property:filter]').map((x) => x.declaration)).toEqual(['transition-property: filter'])

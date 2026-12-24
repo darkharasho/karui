@@ -1107,7 +1107,14 @@
             "backgroundColor",
             "borderColor"
           ],
-          "ease": "ease-in-out",
+          "ease": {
+            "cubicBezier": [
+              0.4,
+              0,
+              0.2,
+              1
+            ]
+          },
           "ms": 150
         }
       }

@@ -59,7 +59,8 @@ impl Value {
     }
 }
 
-/// CSS's keyword timing functions as cubic Béziers: the eased progress at progress `t` (0-1).
+/// A timing function as a cubic Bézier (CSS's keywords are ones): the eased progress at
+/// progress `t` (0-1).
 pub fn ease(e: Ease, t: f32) -> f32 {
     let (x1, y1, x2, y2) = match e {
         _ if t <= 0.0 => return 0.0,
@@ -69,6 +70,7 @@ pub fn ease(e: Ease, t: f32) -> f32 {
         Ease::EaseIn => (0.42, 0.0, 1.0, 1.0),
         Ease::EaseOut => (0.0, 0.0, 0.58, 1.0),
         Ease::EaseInOut => (0.42, 0.0, 0.58, 1.0),
+        Ease::CubicBezier([x1, y1, x2, y2]) => (x1, y1, x2, y2),
     };
     cubic_bezier(x1, y1, x2, y2, t)
 }
@@ -78,7 +80,8 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
         let u = 1.0 - s;
         3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
     };
-    // Bisection on x(s) = x (monotonic for control points within 0-1).
+    // Bisection on x(s) = x (x1 and x2 are within 0-1 in CSS, so x(s) is monotonic).
+    let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     for _ in 0..30 {
         let mid = (lo + hi) / 2.0;

@@ -288,8 +288,9 @@ pub struct Shadow {
     pub color: Color,
 }
 
-/// A CSS timing function. Tailwind's `cubic-bezier()` curves compile to the nearest keyword.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A CSS timing function: a keyword (JSON `"ease-out"`) or an exact `cubic-bezier()` (JSON
+/// `{"cubicBezier":[x1,y1,x2,y2]}`, Tailwind's own curves among them).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum Ease {
     #[serde(rename = "linear")]
     Linear,
@@ -302,6 +303,8 @@ pub enum Ease {
     EaseOut,
     #[serde(rename = "ease-in-out")]
     EaseInOut,
+    #[serde(rename = "cubicBezier")]
+    CubicBezier([f32; 4]),
 }
 
 /// What the host can transition. `Offset` is the relative offset (`offset_x` / `offset_y`).

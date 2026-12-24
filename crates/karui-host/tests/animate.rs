@@ -60,6 +60,30 @@ fn opacity_transition_interpolates() {
 }
 
 #[test]
+fn tailwind_default_curve_is_exact() {
+    // `cubic-bezier(0.4, 0, 0.2, 1)` (every Tailwind `transition-*`) at half the time: the curve's
+    // own value, x(s) = 0.5 solved for s, then y(s). Not CSS's `ease-in-out` (0.5 there).
+    let curve = Ease::CubicBezier([0.4, 0.0, 0.2, 1.0]);
+    let t = Transition { props: Some(vec![TransitionProp::Opacity]), ms: Some(200), ease: Some(curve) };
+    let bez = |a: f64, b: f64, s: f64| 3.0 * (1.0 - s).powi(2) * s * a + 3.0 * (1.0 - s) * s * s * b + s.powi(3);
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0;
+        if bez(0.4, 0.2, mid) < 0.5 { lo = mid } else { hi = mid }
+    }
+    let want = bez(0.0, 1.0, lo) as f32;
+    assert!(want > 0.75, "the exact curve is well past halfway: {want}");
+    let t0 = Instant::now();
+    let mut a = Animator::default();
+    a.begin(t0);
+    a.transition(1, TransitionProp::Opacity, Value::Number(0.0), Some(&t));
+    a.transition(1, TransitionProp::Opacity, Value::Number(1.0), Some(&t));
+    a.begin(t0 + ms(100));
+    let got = number(a.transition(1, TransitionProp::Opacity, Value::Number(1.0), Some(&t)));
+    assert!((got - want).abs() <= 0.01, "at 100 of 200 ms: {got}, the curve says {want}");
+}
+
+#[test]
 fn colour_and_width_transitions_interpolate() {
     let t = Transition {
         props: Some(vec![TransitionProp::BackgroundColor, TransitionProp::Width]),

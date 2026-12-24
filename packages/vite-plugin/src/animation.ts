@@ -6,7 +6,8 @@ import { transform } from 'lightningcss'
 import { approximationOf } from './approximations.ts'
 import { parseBlocks, parseDeclaration, round4, splitTop, toNumber, toPx, UnsupportedValue, type Block } from './cssValue.ts'
 
-export type Ease = 'linear' | 'ease' | 'ease-in' | 'ease-out' | 'ease-in-out'
+/** A keyword, or an exact `cubic-bezier(x1, y1, x2, y2)`. */
+export type Ease = 'linear' | 'ease' | 'ease-in' | 'ease-out' | 'ease-in-out' | { cubicBezier: [number, number, number, number] }
 export type TransitionProp = 'opacity' | 'color' | 'backgroundColor' | 'borderColor' | 'width' | 'offset'
 export interface TransitionJson {
   props?: TransitionProp[]
@@ -29,34 +30,19 @@ export interface KeyframeJson {
   rotate?: number
 }
 
-const KEYWORDS: Ease[] = ['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out']
+const KEYWORDS = ['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out']
 
-/** `cubic-bezier()` curves the host draws as a keyword: CSS's own, and Tailwind's `--ease-in`,
- * `--ease-out`, `--ease-in-out` (also `--default-transition-timing-function`) and `animate-pulse`'s,
- * which are within 0.02 of the keyword's control points. */
-const BEZIERS: Record<string, Ease> = {
-  '0,0,1,1': 'linear',
-  '0.25,0.1,0.25,1': 'ease',
-  '0.42,0,1,1': 'ease-in',
-  '0,0,0.58,1': 'ease-out',
-  '0.42,0,0.58,1': 'ease-in-out',
-  '0.4,0,1,1': 'ease-in',
-  '0,0,0.2,1': 'ease-out',
-  '0.4,0,0.2,1': 'ease-in-out',
-  '0.4,0,0.6,1': 'ease-in-out'
-}
-
+/** A timing function: a keyword as itself, any `cubic-bezier()` exactly (x1 and x2 within 0-1, as
+ * CSS requires). `steps()` is unsupported. */
 export function parseEase(value: string): Ease {
   const v = value.trim().toLowerCase()
-  if ((KEYWORDS as string[]).includes(v)) return v as Ease
+  if (KEYWORDS.includes(v)) return v as Ease
   const m = v.match(/^cubic-bezier\((.*)\)$/)
   if (m) {
-    const key = m[1]
-      .split(',')
-      .map((n) => String(parseFloat(n)))
-      .join(',')
-    const e = BEZIERS[key]
-    if (e) return e
+    const n = m[1].split(',').map((x) => Number(x.trim()))
+    if (n.length === 4 && n.every(Number.isFinite) && n[0] >= 0 && n[0] <= 1 && n[2] >= 0 && n[2] <= 1) {
+      return { cubicBezier: n.map(round4) as [number, number, number, number] }
+    }
   }
   throw new UnsupportedValue(`timing function ${value}`)
 }
