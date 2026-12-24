@@ -521,3 +521,45 @@ fn visibility_and_window_focus_events() {
     );
     page.finish();
 }
+
+#[test]
+fn root_data_attributes_become_rattr_ops() {
+    // HML's gameTheme.ts: `root.dataset.gameColors = ''` / `delete root.dataset.gameColors`.
+    // Setting a value it already has sends nothing; other attributes stay local.
+    let page = Page::start(
+        "const root = document.documentElement;\
+         root.dataset.gameColors = '';\
+         root.dataset.gameColors = '';\
+         const seen = [root.dataset.gameColors, 'gameColors' in root.dataset, root.getAttribute('data-game-colors')];\
+         delete root.dataset.gameColors;\
+         root.setAttribute('data-theme-id', 7);\
+         root.setAttribute('lang', 'en');\
+         seen.push(root.dataset.themeId, root.hasAttribute('data-theme-id'), root.getAttribute('lang'), Object.keys(root.dataset));\
+         root.removeAttribute('data-theme-id');\
+         root.removeAttribute('data-theme-id');\
+         seen.push('gameColors' in root.dataset, root.getAttribute('data-theme-id'));\
+         __karui.commit(JSON.stringify(seen));",
+        None,
+    );
+    let mut got = Vec::new();
+    loop {
+        match page.next_output() {
+            RendererOutput::Batch(json) if json.starts_with(r#"[["rattr","#) => got.push(json),
+            RendererOutput::Batch(json) => {
+                assert_eq!(json, r#"["",true,"","7",true,"en",["themeId"],false,null]"#);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        got,
+        [
+            r#"[["rattr","data-game-colors",""]]"#,
+            r#"[["rattr","data-game-colors",null]]"#,
+            r#"[["rattr","data-theme-id","7"]]"#,
+            r#"[["rattr","data-theme-id",null]]"#,
+        ]
+    );
+    page.finish();
+}

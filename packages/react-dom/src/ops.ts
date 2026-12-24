@@ -8,6 +8,7 @@
 //   ["r", parent, child]         remove, freeing the subtree
 //   ["clear", container]         clear a container
 //   ["l", type, on]              page-wide listener: the host sends `type` for any node
+//   ["rattr", name, value|null]  document root attribute set / removed (dom.js, `data-*` only)
 // Container ids: 0 is the root, 1 is the body layer. Instance ids start at 2.
 // Pseudo-props (in "p" sets, never stored by the host; see `queuePseudo`): `__focus`, `__blur`,
 // `__select` and `__scrollIntoView` (`true`), `__scrollTop` (a number, CSS px), `__restoreValue`

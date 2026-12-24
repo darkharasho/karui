@@ -26,6 +26,7 @@ export interface ClassEntry {
   order: number
   decl: DeclJson
   group?: true
+  peer?: true
 }
 export interface StyleTableJson {
   classes: Record<string, ClassEntry>
@@ -36,7 +37,7 @@ export interface Dropped {
   declaration: string
 }
 
-/** Variant prefix (everything before the last top-level `:`) to Task 5's `variant` spelling. */
+/** Variant prefix (everything before the last top-level `:`) to the host's `variant` key. */
 const VARIANTS: Record<string, string> = {
   '': 'base',
   hover: 'hover',
@@ -46,7 +47,44 @@ const VARIANTS: Record<string, string> = {
   active: 'active',
   disabled: 'disabled',
   'disabled:hover': 'disabled-hover',
-  placeholder: 'placeholder'
+  placeholder: 'placeholder',
+  // State variants: the host works out each node's states once a frame (karui-host variants.rs).
+  'group-focus-within': 'group-focus-within',
+  'group-focus-visible': 'group-focus-visible',
+  'peer-checked': 'peer-checked',
+  'has-[:checked]': 'has-checked',
+  'has-checked': 'has-checked',
+  'has-[:disabled]': 'has-disabled',
+  'has-disabled': 'has-disabled',
+  'has-[:focus-visible]': 'has-focus-visible',
+  'has-focus-visible': 'has-focus-visible',
+  '[&[open]]': 'open',
+  open: 'open',
+  '[[open]>&]': 'parent-open',
+  last: 'last',
+  'not-last': 'not-last',
+  // Tailwind's breakpoints are min-widths (40rem, 48rem, ... at 16 px a rem).
+  sm: 'min-w:640',
+  md: 'min-w:768',
+  lg: 'min-w:1024',
+  xl: 'min-w:1280',
+  '2xl': 'min-w:1536'
+}
+
+/** Variants that select something KarUI never draws (a `<details>` marker): the class is tabled empty. */
+const NOTHING_VARIANTS = new Set(['[&::-webkit-details-marker]'])
+
+/** A variant prefix's `variant` key, or undefined when the host cannot express it. */
+function variantKey(prefix: string): string | undefined {
+  const known = VARIANTS[prefix]
+  if (known !== undefined) return known
+  // `max-[1000px]:` is `@media (width < 1000px)`, `min-[640px]:` is `@media (width >= 640px)`.
+  const width = prefix.match(/^(max|min)-\[(\d+(?:\.\d+)?)px\]$/)
+  if (width) return `${width[1]}-w:${parseFloat(width[2])}`
+  // `[:root[data-x]_&]:` applies while the document root has the attribute (presence only).
+  const root = prefix.match(/^\[:root\[(data-[a-z0-9_-]+)\]_&\]$/)
+  if (root) return `root-attr:${root[1]}`
+  return undefined
 }
 
 /** Splits a candidate on `:` outside `[]` and `()`; returns [variant prefix, utility]. */
@@ -581,8 +619,16 @@ export async function compileClasses(
       classes[candidate] = { variant: 'base', order: 0, decl: {}, group: true }
       continue
     }
+    if (candidate === 'peer') {
+      classes[candidate] = { variant: 'base', order: 0, decl: {}, peer: true }
+      continue
+    }
     const [prefix] = splitCandidate(candidate)
-    const variant = VARIANTS[prefix]
+    if (NOTHING_VARIANTS.has(prefix)) {
+      classes[candidate] = { variant: 'base', order: 0, decl: {} }
+      continue
+    }
+    const variant = variantKey(prefix)
     if (variant === undefined) {
       dropped.push({ candidate, declaration: `(unsupported variant ${prefix}:)` })
       continue

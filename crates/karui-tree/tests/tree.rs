@@ -297,3 +297,28 @@ fn refocus_on_a_container_survives_a_freed_target() {
     let a = apply(&mut t, r#"[["r",0,2],["p",0,{"__refocus":7},[]]]"#);
     assert_eq!(a.refocus, Some(7));
 }
+
+#[test]
+fn root_attribute_op_keeps_a_per_page_set() {
+    let mut t = Tree::new();
+    assert!(t.root_attrs().is_empty());
+    apply(&mut t, r#"[["rattr","data-game-colors",""],["rattr","data-x","1"]]"#);
+    assert_eq!(t.root_attrs().get("data-game-colors").map(String::as_str), Some(""));
+    assert_eq!(t.root_attrs().get("data-x").map(String::as_str), Some("1"));
+    apply(&mut t, r#"[["rattr","data-x",null]]"#);
+    assert!(!t.root_attrs().contains_key("data-x"));
+    // A failed batch leaves the set as it was.
+    apply_err(&mut t, r#"[["rattr","data-game-colors",null],["a",0,99]]"#);
+    assert!(t.root_attrs().contains_key("data-game-colors"));
+    assert!(decode_batch(r#"[["rattr","data-x",1]]"#).is_err());
+    assert!(decode_batch(r#"[["rattr","data-x"]]"#).is_err());
+}
+
+#[test]
+fn checked_and_open_props() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"input",{"checked":true}],["c",3,"details",{"open":true}]]"#);
+    assert!(props(&t, 2).checked && props(&t, 3).open);
+    apply(&mut t, r#"[["p",2,{"checked":false},[]],["p",3,{},["open"]]]"#);
+    assert!(!props(&t, 2).checked && !props(&t, 3).open);
+}

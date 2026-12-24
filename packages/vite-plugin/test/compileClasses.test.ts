@@ -171,8 +171,70 @@ describe('compileClasses (HML main.css)', () => {
     expect(r.dropped).toContainEqual({ candidate: '[flex:1_1]', declaration: 'flex-basis: 0% (from flex: 1 1)' })
   })
   hmlIt('unsupported variants are dropped, not tabled', async () => {
-    const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['md:flex', 'flex'])
-    expect(r.table.classes['md:flex']).toBeUndefined()
-    expect(r.dropped.map((d) => d.candidate)).toContain('md:flex')
+    const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['print:flex', 'flex'])
+    expect(r.table.classes['print:flex']).toBeUndefined()
+    expect(r.dropped.map((d) => d.candidate)).toContain('print:flex')
+  })
+})
+
+describe('compileClasses state and width variants (Task 5)', () => {
+  // Each spelling HML uses (and the width and root-attribute generalisations) -> its `variant` key.
+  const VARIANT_KEYS: Record<string, string> = {
+    'group-focus-within:text-fg': 'group-focus-within',
+    'group-focus-within:opacity-100': 'group-focus-within',
+    'group-focus-visible:visible': 'group-focus-visible',
+    'peer-checked:bg-ember': 'peer-checked',
+    'peer-checked:border-ember': 'peer-checked',
+    'has-[:checked]:ring-1': 'has-checked',
+    'has-[:disabled]:opacity-60': 'has-disabled',
+    'has-[:focus-visible]:ring-1': 'has-focus-visible',
+    '[&[open]]:bg-raised': 'open',
+    '[[open]>&]:bg-raised': 'parent-open',
+    'last:border-b-0': 'last',
+    'not-last:border-b': 'not-last',
+    'max-[1000px]:sr-only': 'max-w:1000',
+    'min-[700px]:flex': 'min-w:700',
+    'sm:flex': 'min-w:640',
+    'md:flex': 'min-w:768',
+    'lg:flex': 'min-w:1024',
+    'xl:flex': 'min-w:1280',
+    '2xl:flex': 'min-w:1536',
+    '[:root[data-game-colors]_&]:ring-1': 'root-attr:data-game-colors'
+  }
+  let r: Table
+  beforeAll(async () => {
+    if (!HML_DIR) return
+    r = await compileClasses(entry, readFileSync(entry, 'utf8'), [
+      ...Object.keys(VARIANT_KEYS),
+      'peer',
+      '[&::-webkit-details-marker]:hidden',
+      'after:bg-ember',
+      'peer-checked:after:opacity-100'
+    ])
+  })
+  for (const [candidate, key] of Object.entries(VARIANT_KEYS)) {
+    hmlIt(candidate, () => {
+      expect(r.table.classes[candidate], `no table entry for ${candidate}`).toBeDefined()
+      expect(r.table.classes[candidate].variant).toBe(key)
+      expect(r.dropped.map((d) => d.candidate)).not.toContain(candidate)
+    })
+  }
+  hmlIt('variant decls are the utility decls', () => {
+    expect(r.table.classes['max-[1000px]:sr-only'].decl).toEqual({ display: 'none' })
+    expect(r.table.classes['has-[:checked]:ring-1'].decl).toEqual({ ringWidth: 1 })
+    expect(r.table.classes['md:flex'].decl).toEqual({ display: 'flex' })
+  })
+  hmlIt('peer is a marker class', () => {
+    expect(r.table.classes['peer']).toEqual({ variant: 'base', order: 0, decl: {}, peer: true })
+  })
+  hmlIt('the details marker variant compiles to nothing, silently', () => {
+    expect(r.table.classes['[&::-webkit-details-marker]:hidden']).toEqual({ variant: 'base', order: 0, decl: {} })
+    expect(r.dropped.map((d) => d.candidate)).not.toContain('[&::-webkit-details-marker]:hidden')
+  })
+  hmlIt('pseudo-elements stay unsupported', () => {
+    const dropped = r.dropped.map((d) => d.candidate)
+    expect(dropped).toContain('after:bg-ember')
+    expect(dropped).toContain('peer-checked:after:opacity-100')
+    expect(r.table.classes['after:bg-ember']).toBeUndefined()
   })
 })

@@ -1,6 +1,6 @@
 //! The node tree and atomic batch application (spec §5.3).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{EventMask, Op, Props, TreeError};
 
@@ -101,6 +101,8 @@ pub struct Tree {
     /// The page-wide listener mask (`l` ops): event types that `document` and `window` listen
     /// for, which the host sends for any node, whatever its own handlers.
     listeners: EventMask,
+    /// The document root's attributes (`rattr` ops), for `[:root[data-x]_&]:` variants.
+    root_attrs: BTreeMap<String, String>,
 }
 
 impl Default for Tree {
@@ -125,12 +127,17 @@ impl Tree {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT, container());
         nodes.insert(BODY, container());
-        Tree { nodes, listeners: EventMask::default() }
+        Tree { nodes, listeners: EventMask::default(), root_attrs: BTreeMap::new() }
     }
 
     /// The events the page listens for on `document` and `window`.
     pub fn listeners(&self) -> EventMask {
         self.listeners
+    }
+
+    /// The document root's attributes, by name.
+    pub fn root_attrs(&self) -> &BTreeMap<String, String> {
+        &self.root_attrs
     }
 
     pub fn node(&self, id: u64) -> Option<&Node> {
@@ -164,9 +171,16 @@ impl Tree {
         let mut journal = Journal::new();
         let mut applied = Applied::default();
         let listeners = self.listeners;
+        let mut root_attrs = None;
         for (index, op) in ops.into_iter().enumerate() {
+            if matches!(op, Op::RootAttr { .. }) && root_attrs.is_none() {
+                root_attrs = Some(self.root_attrs.clone());
+            }
             if let Err(e) = self.apply_op(index, op, &mut journal, &mut applied) {
                 self.listeners = listeners;
+                if let Some(attrs) = root_attrs {
+                    self.root_attrs = attrs;
+                }
                 for (id, before) in journal {
                     match before {
                         Some(n) => {
@@ -322,6 +336,14 @@ impl Tree {
                     if on { self.listeners.insert(mask) } else { self.listeners.remove(mask) }
                 }
             }
+            Op::RootAttr { name, value } => match value {
+                Some(v) => {
+                    self.root_attrs.insert(name, v);
+                }
+                None => {
+                    self.root_attrs.remove(&name);
+                }
+            },
             Op::Clear { container } => {
                 self.require_parent(index, container)?;
                 let kids = self.nodes[&container].children.clone();

@@ -78,6 +78,54 @@ function eventTarget(target, report, counts, onChange) {
   return target;
 }
 
+// `document.documentElement`'s attributes. `data-*` ones are page state the host's styles read
+// (`[:root[data-x]_&]:` variants): each change is sent as `["rattr", name, value | null]`.
+function rootAttributes(commit) {
+  const attrs = new Map();
+  const set = (name, value) => {
+    name = String(name).toLowerCase();
+    value = String(value);
+    if (attrs.get(name) === value) return;
+    attrs.set(name, value);
+    if (name.startsWith('data-')) commit(JSON.stringify([['rattr', name, value]]));
+  };
+  const remove = (name) => {
+    name = String(name).toLowerCase();
+    if (!attrs.delete(name)) return;
+    if (name.startsWith('data-')) commit(JSON.stringify([['rattr', name, null]]));
+  };
+  // `dataset.fooBar` is attribute `data-foo-bar`.
+  const toAttr = (key) => 'data-' + String(key).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  const toKey = (name) => name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  const dataset = new Proxy(
+    {},
+    {
+      get: (_, key) => (typeof key === 'string' ? attrs.get(toAttr(key)) : undefined),
+      set(_, key, value) {
+        if (typeof key === 'string') set(toAttr(key), value);
+        return true;
+      },
+      deleteProperty(_, key) {
+        if (typeof key === 'string') remove(toAttr(key));
+        return true;
+      },
+      has: (_, key) => typeof key === 'string' && attrs.has(toAttr(key)),
+      ownKeys: () => [...attrs.keys()].filter((n) => n.startsWith('data-')).map(toKey),
+      getOwnPropertyDescriptor(_, key) {
+        if (typeof key !== 'string' || !attrs.has(toAttr(key))) return undefined;
+        return { value: attrs.get(toAttr(key)), writable: true, enumerable: true, configurable: true };
+      },
+    },
+  );
+  return {
+    dataset,
+    setAttribute: set,
+    removeAttribute: remove,
+    getAttribute: (name) => attrs.get(String(name).toLowerCase()) ?? null,
+    hasAttribute: (name) => attrs.has(String(name).toLowerCase()),
+  };
+}
+
 function install({ viewport, platform, title, commit, layout, setTitle, report }) {
   const win = globalThis;
   // The page-wide listener mask: the host sends any node's events of a type that `document` or
@@ -110,7 +158,7 @@ function install({ viewport, platform, title, commit, layout, setTitle, report }
           },
           getPropertyValue: (name) => properties.get(String(name)) ?? '',
         },
-        dataset: {},
+        ...rootAttributes(commit),
       },
       getElementById: (id) => (id === 'root' ? root : null),
       activeElement: body,

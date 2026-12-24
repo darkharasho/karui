@@ -1,8 +1,10 @@
 //! The GPUI view of a window's node tree: elements, styles, the fixed-position overlay and the
 //! auto-fill grid. Rendering reads the tree out of [`HostCore`]; it never writes to it.
 //!
-//! Interaction: `hover`, `active`, `focus`, `group-hover` and `disabled` variants go through
-//! GPUI's state APIs; pointer and key events go to the page as JSON (see [`crate::events`]);
+//! Interaction: `hover`, `active`, `focus` and `group-hover` variants go through GPUI's state
+//! APIs; `disabled`, open, last, peer, has-*, group-focus-*, width and root-attribute variants
+//! come from a per-frame state pass (see [`crate::variants`]); pointer and key events go to the
+//! page as JSON (see [`crate::events`]);
 //! `<input>` is a [`TextInput`] entity; `-webkit-app-region` drags the window.
 //!
 //! Images and inline SVG: see [`crate::images`] and [`crate::svg`]. An `<img>` is its box until its
@@ -23,7 +25,7 @@ use gpui::{
     WindowControlArea, canvas, div, point, px,
 };
 use karui_tree::{
-    AppRegion, BODY, Decl, Display, EventMask, GridCols, Node, NodeKind, Position, ROOT, ResolvedStyle, StyleTable,
+    AppRegion, BODY, Decl, Display, EventMask, GridCols, Node, NodeKind, NodeState, Position, ROOT, StyleTable,
     Tag, Tree,
 };
 
@@ -349,6 +351,8 @@ impl Render for WindowView {
         self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         let view_id = cx.entity_id();
         let viewport_width = f32::from(window.viewport_size().width);
+        let focused = crate::variants::focused_node(&self.interact, window, cx);
+        let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard());
         let mut builder = Builder {
             tree,
             styles,
@@ -360,6 +364,7 @@ impl Render for WindowView {
             autofill: self.autofill.clone(),
             seen_autofill: HashSet::new(),
             viewport_width,
+            states,
             view_id,
             fixed: Vec::new(),
             window,
@@ -565,6 +570,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
     pub(crate) seen_autofill: HashSet<u64>,
     pub(crate) viewport_width: f32,
+    /// Each element's state this frame, for the state variants.
+    pub(crate) states: HashMap<u64, NodeState>,
     pub(crate) view_id: EntityId,
     /// `position: fixed` nodes met while building, in tree order, with their z-index and what
     /// they inherit (a fixed node sits in the overlay, but inherits from where it is in the tree).
@@ -683,14 +690,7 @@ impl Builder<'_, '_> {
         if props.hidden {
             return Flow::Skip;
         }
-        let mut decl = props
-            .class_name
-            .as_deref()
-            .map(|c| self.styles.resolve(c).base.clone())
-            .unwrap_or_default();
-        if let Some(inline) = &props.style {
-            decl.merge_from(inline);
-        }
+        let (_, decl) = self.styled_decl(id, props);
         if decl.position == Some(Position::Fixed) {
             return Flow::Skip;
         }
@@ -810,15 +810,8 @@ impl Builder<'_, '_> {
         if props.hidden {
             return None;
         }
-        let resolved: Option<Arc<ResolvedStyle>> = props.class_name.as_deref().map(|c| self.styles.resolve(c));
+        let (resolved, decl) = self.styled_decl(id, props);
         let disabled = props.disabled;
-        let mut decl = resolved.as_ref().map(|r| r.base.clone()).unwrap_or_default();
-        if disabled && let Some(d) = resolved.as_ref().and_then(|r| r.disabled.as_ref()) {
-            decl.merge_from(d);
-        }
-        if let Some(inline) = &props.style {
-            decl.merge_from(inline);
-        }
         if decl.position == Some(Position::Fixed) && !in_overlay {
             self.fixed.push((id, decl.z_index.unwrap_or(0), self.inherited()));
             return None;

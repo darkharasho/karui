@@ -106,3 +106,67 @@ fn hml_grid_table_parses() {
     assert!(t.root().font_size.is_some());
     assert_eq!(t.root().font_size, Some(14.0));
 }
+
+fn state_table() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+        "w-1":{"variant":"base","order":1,"decl":{"width":{"px":1}}},
+        "peer":{"variant":"base","order":0,"decl":{},"peer":true},
+        "last:w-2":{"variant":"last","order":5,"decl":{"width":{"px":2}}},
+        "last:h-2":{"variant":"last","order":6,"decl":{"height":{"px":2}}},
+        "disabled:w-3":{"variant":"disabled","order":7,"decl":{"width":{"px":3}}},
+        "max-[1000px]:w-4":{"variant":"max-w:1000","order":8,"decl":{"width":{"px":4}}},
+        "md:w-5":{"variant":"min-w:768","order":9,"decl":{"width":{"px":5}}},
+        "not-last:w-6":{"variant":"not-last","order":10,"decl":{"width":{"px":6}}},
+        "root:w-7":{"variant":"root-attr:data-game-colors","order":11,"decl":{"width":{"px":7}}}
+      },"root":{}}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn state_variants_keep_table_order() {
+    use karui_tree::{NodeState, PageState, VariantKey};
+    let mut t = state_table();
+    let r = t.resolve("disabled:w-3 last:h-2 w-1 last:w-2");
+    // One `last` entry (two classes in a row merged), then `disabled`.
+    let keys: Vec<&VariantKey> = r.variants.iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, [&VariantKey::Last, &VariantKey::Disabled]);
+    let attrs = std::collections::BTreeMap::new();
+    let page = PageState { width: 1200.0, root_attrs: &attrs };
+    let mut s = NodeState::default();
+    assert_eq!(r.decl_for(s, &page).width, Some(Len::Px(1.0)));
+    s.set(NodeState::LAST, true);
+    assert_eq!(r.decl_for(s, &page).width, Some(Len::Px(2.0)));
+    assert_eq!(r.decl_for(s, &page).height, Some(Len::Px(2.0)));
+    s.set(NodeState::DISABLED, true);
+    assert_eq!(r.decl_for(s, &page).width, Some(Len::Px(3.0)), "the later class wins");
+    assert_eq!(r.node_states(), NodeState::LAST.union(NodeState::DISABLED));
+}
+
+#[test]
+fn page_variants_follow_width_and_root_attributes() {
+    use karui_tree::{NodeState, PageState};
+    let mut t = state_table();
+    let mut attrs = std::collections::BTreeMap::new();
+    let w = |t: &mut StyleTable, class: &str, width: f32, attrs: &std::collections::BTreeMap<String, String>| {
+        t.resolve(class).decl_for(NodeState::default(), &PageState { width, root_attrs: attrs }).width
+    };
+    assert_eq!(w(&mut t, "w-1 max-[1000px]:w-4", 999.0, &attrs), Some(Len::Px(4.0)));
+    assert_eq!(w(&mut t, "w-1 max-[1000px]:w-4", 1000.0, &attrs), Some(Len::Px(1.0)));
+    assert_eq!(w(&mut t, "w-1 md:w-5", 768.0, &attrs), Some(Len::Px(5.0)));
+    assert_eq!(w(&mut t, "w-1 md:w-5", 767.0, &attrs), Some(Len::Px(1.0)));
+    assert_eq!(w(&mut t, "w-1 not-last:w-6", 767.0, &attrs), Some(Len::Px(6.0)));
+    assert_eq!(w(&mut t, "w-1 root:w-7", 767.0, &attrs), Some(Len::Px(1.0)));
+    attrs.insert("data-game-colors".into(), String::new());
+    assert_eq!(w(&mut t, "w-1 root:w-7", 767.0, &attrs), Some(Len::Px(7.0)));
+    assert!(t.resolve("peer").is_peer);
+}
+
+#[test]
+fn unknown_variant_is_a_table_error() {
+    let bad = r#"{"classes":{"x":{"variant":"print","order":1,"decl":{}}},"root":{}}"#;
+    assert!(StyleTable::from_json(bad).is_err());
+    let bad = r#"{"classes":{"x":{"variant":"root-attr:class","order":1,"decl":{}}},"root":{}}"#;
+    assert!(StyleTable::from_json(bad).is_err());
+}

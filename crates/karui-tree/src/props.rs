@@ -114,6 +114,10 @@ pub struct Props {
     pub placeholder: Option<String>,
     pub input_type: Option<String>,
     pub disabled: bool,
+    /// An input's `checked` (for `peer-checked:` and `has-[:checked]:`).
+    pub checked: bool,
+    /// A `<details>`'s `open` (for `[&[open]]:` and `[[open]>&]:`).
+    pub open: bool,
     pub auto_focus: bool,
     pub title: Option<String>,
     pub lazy: bool,
@@ -219,6 +223,8 @@ impl Props {
             "placeholder" => self.placeholder = None,
             "type" => self.input_type = None,
             "disabled" => self.disabled = false,
+            "checked" => self.checked = false,
+            "open" => self.open = false,
             "autoFocus" => self.auto_focus = false,
             "title" => self.title = None,
             "loading" => self.lazy = false,
@@ -252,6 +258,8 @@ impl Props {
             "placeholder" => self.placeholder = text_of(v),
             "type" => self.input_type = text_of(v),
             "disabled" => self.disabled = truthy(v),
+            "checked" => self.checked = truthy(v),
+            "open" => self.open = truthy(v),
             "autoFocus" => self.auto_focus = truthy(v),
             "title" => self.title = text_of(v),
             "loading" => self.lazy = v.as_str() == Some("lazy"),

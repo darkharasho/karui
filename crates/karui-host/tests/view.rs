@@ -161,3 +161,219 @@ fn text_center_centres_the_row(cx: &mut TestAppContext) {
     let right = (b[0].origin.x + b[0].size.width) - (b[2].origin.x + b[2].size.width);
     assert!(left > px(50.) && (left - right).abs() < px(1.), "left gap {left:?}, right gap {right:?}");
 }
+
+// State and width variants (Task 5). Each variant here widens a 10 px box to 50 px, so the box's
+// laid-out width says whether it applied.
+
+fn variant_styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "box":{"variant":"base","order":1,"decl":{"display":"block","width":{"px":10},"height":{"px":10}}},
+            "peer":{"variant":"base","order":0,"decl":{},"peer":true},
+            "group":{"variant":"base","order":0,"decl":{},"group":true},
+            "peer-checked:wide":{"variant":"peer-checked","order":10,"decl":{"width":{"px":50}}},
+            "has-[:checked]:wide":{"variant":"has-checked","order":11,"decl":{"width":{"px":50}}},
+            "has-[:disabled]:wide":{"variant":"has-disabled","order":12,"decl":{"width":{"px":50}}},
+            "[&[open]]:wide":{"variant":"open","order":13,"decl":{"width":{"px":50}}},
+            "[[open]>&]:wide":{"variant":"parent-open","order":14,"decl":{"width":{"px":50}}},
+            "last:wide":{"variant":"last","order":15,"decl":{"width":{"px":50}}},
+            "not-last:wide":{"variant":"not-last","order":16,"decl":{"width":{"px":50}}},
+            "max-[1000px]:sr-only":{"variant":"max-w:1000","order":17,"decl":{"display":"none"}},
+            "md:wide":{"variant":"min-w:768","order":18,"decl":{"width":{"px":50}}},
+            "[:root[data-game-colors]_&]:wide":{"variant":"root-attr:data-game-colors","order":19,"decl":{"width":{"px":50}}},
+            "group-focus-within:wide":{"variant":"group-focus-within","order":20,"decl":{"width":{"px":50}}},
+            "last:w-30":{"variant":"last","order":21,"decl":{"width":{"px":30}}},
+            "[&[open]]:w-40":{"variant":"open","order":22,"decl":{"width":{"px":40}}},
+            "group-focus-visible:wide":{"variant":"group-focus-visible","order":23,"decl":{"width":{"px":50}}},
+            "has-[:focus-visible]:wide":{"variant":"has-focus-visible","order":24,"decl":{"width":{"px":50}}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap()
+}
+
+#[derive(Default)]
+struct NoWindows;
+
+impl karui_host::commands::WindowBackend for NoWindows {
+    fn node_focus(&mut self, _: u32, _: karui_host::commands::NodeFocus) {}
+    fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}
+    fn op(&mut self, _: u32, _: karui_electron::WindowOp) {}
+    fn batch_applied(&mut self, _: u32) {}
+    fn quit(&mut self, _: i32) {}
+}
+
+struct VariantRig<'a> {
+    view: gpui::Entity<WindowView>,
+    cx: &'a mut gpui::VisualTestContext,
+    core: Rc<RefCell<HostCore>>,
+}
+
+impl VariantRig<'_> {
+    fn open<'a>(cx: &'a mut TestAppContext, batch: &str) -> VariantRig<'a> {
+        let core = core_with(variant_styles(), batch);
+        let page = core.clone();
+        let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        VariantRig { view, cx, core: page }
+    }
+
+    /// The page sends another batch; the view draws it.
+    fn batch(&mut self, json: &str) {
+        self.core
+            .borrow_mut()
+            .on_renderer_output(1, karui_renderer::RendererOutput::Batch(json.into()), &mut NoWindows);
+        self.redraw();
+    }
+
+    fn redraw(&mut self) {
+        for _ in 0..2 {
+            self.cx.update(|window, _| window.refresh());
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn width(&mut self, id: u64) -> f32 {
+        let b = self.view.read_with(self.cx, |v, _| v.bounds_of(id)).unwrap_or_else(|| panic!("node {id} not laid out"));
+        f32::from(b.size.width)
+    }
+}
+
+#[gpui::test]
+fn peer_checked_applies_when_previous_peer_input_checked(cx: &mut TestAppContext) {
+    // Two rows: a checked peer radio then a dot, an unchecked peer radio then a dot. The dot
+    // after a plain (non-peer) checked input does not count either.
+    let batch = r#"[["c",3,"div",{}],
+        ["c",4,"input",{"type":"radio","className":"peer","checked":true}],["c",5,"div",{"className":"box peer-checked:wide"}],
+        ["c",6,"div",{}],
+        ["c",7,"input",{"type":"radio","className":"peer"}],["c",8,"div",{"className":"box peer-checked:wide"}],
+        ["c",9,"div",{}],
+        ["c",10,"input",{"type":"radio","checked":true}],["c",11,"div",{"className":"box peer-checked:wide"}],
+        ["a",3,4],["a",3,5],["a",6,7],["a",6,8],["a",9,10],["a",9,11],["a",0,3],["a",0,6],["a",0,9]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!((rig.width(5), rig.width(8), rig.width(11)), (50.0, 10.0, 10.0));
+    // Checking the second radio and unchecking the first moves the style.
+    rig.batch(r#"[["p",4,{},["checked"]],["p",7,{"checked":true},[]]]"#);
+    assert_eq!((rig.width(5), rig.width(8)), (10.0, 50.0));
+}
+
+#[gpui::test]
+fn has_checked_applies_to_label_wrapping_checked_radio(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"label",{"className":"box has-[:checked]:wide"}],["c",4,"span",{}],["c",5,"input",{"type":"radio","checked":true}],["a",4,5],["a",3,4],
+        ["c",6,"label",{"className":"box has-[:checked]:wide"}],["c",7,"input",{"type":"radio"}],["a",6,7],
+        ["a",0,3],["a",0,6]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!((rig.width(3), rig.width(6)), (50.0, 10.0));
+    rig.batch(r#"[["p",5,{"checked":false},[]],["p",7,{"checked":true},[]]]"#);
+    assert_eq!((rig.width(3), rig.width(6)), (10.0, 50.0));
+}
+
+#[gpui::test]
+fn has_disabled_applies_to_an_ancestor_of_a_disabled_input(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"label",{"className":"box has-[:disabled]:wide"}],["c",4,"input",{"type":"checkbox","disabled":true}],["a",3,4],["a",0,3]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!(rig.width(3), 50.0);
+    rig.batch(r#"[["p",4,{},["disabled"]]]"#);
+    assert_eq!(rig.width(3), 10.0);
+}
+
+#[gpui::test]
+fn max_width_variant_toggles_on_resize(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box max-[1000px]:sr-only"}],["c",4,"div",{"className":"box md:wide"}],["a",0,3],["a",0,4]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    rig.cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+    rig.redraw();
+    assert_eq!(rig.width(3), 10.0, "1200 px wide: max-[1000px]: does not apply");
+    assert_eq!(rig.width(4), 50.0, "1200 px wide: md: (>= 768) applies");
+    rig.cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    rig.redraw();
+    assert_eq!(rig.width(3), 0.0, "900 px wide: sr-only applies (display: none)");
+    assert_eq!(rig.width(4), 50.0);
+    rig.cx.simulate_resize(gpui::size(px(700.), px(700.)));
+    rig.redraw();
+    assert_eq!(rig.width(4), 10.0, "700 px wide: md: does not apply");
+}
+
+#[gpui::test]
+fn open_variant_follows_open_prop(cx: &mut TestAppContext) {
+    // `[&[open]]:` on the details itself, `[[open]>&]:` on its summary child.
+    let batch = r#"[["c",3,"details",{"className":"box [&[open]]:wide","open":true}],["c",4,"summary",{"className":"box [[open]>&]:wide"}],["a",3,4],["a",0,3]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!((rig.width(3), rig.width(4)), (50.0, 50.0));
+    rig.batch(r#"[["p",3,{},["open"]]]"#);
+    assert_eq!((rig.width(3), rig.width(4)), (10.0, 10.0));
+    rig.batch(r#"[["p",3,{"open":true},[]]]"#);
+    assert_eq!((rig.width(3), rig.width(4)), (50.0, 50.0));
+}
+
+#[gpui::test]
+fn last_and_not_last_follow_element_children(cx: &mut TestAppContext) {
+    // A trailing text node does not make the last element any less last.
+    let batch = r#"[["c",3,"div",{}],["c",4,"div",{"className":"box last:wide"}],["c",5,"div",{"className":"box last:wide"}],["c",6,"div",{"className":"box not-last:wide"}],["t",7," "],
+        ["a",3,4],["a",3,5],["a",3,6],["a",3,7],["a",0,3]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!((rig.width(4), rig.width(5), rig.width(6)), (10.0, 10.0, 10.0));
+    rig.batch(r#"[["r",3,6]]"#);
+    assert_eq!((rig.width(4), rig.width(5)), (10.0, 50.0));
+    rig.batch(r#"[["c",8,"div",{"className":"box not-last:wide"}],["i",3,8,4]]"#);
+    assert_eq!((rig.width(8), rig.width(5)), (50.0, 50.0));
+}
+
+#[gpui::test]
+fn root_attribute_variant_follows_rattr_ops(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box [:root[data-game-colors]_&]:wide"}],["a",0,3]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!(rig.width(3), 10.0);
+    rig.batch(r#"[["rattr","data-game-colors",""]]"#);
+    assert_eq!(rig.width(3), 50.0);
+    rig.batch(r#"[["rattr","data-other","1"],["rattr","data-game-colors",null]]"#);
+    assert_eq!(rig.width(3), 10.0);
+}
+
+#[gpui::test]
+fn group_focus_within_follows_focus(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"group"}],["c",4,"button",{"className":"box"}],["c",5,"div",{"className":"box group-focus-within:wide"}],
+        ["a",3,4],["a",3,5],["c",6,"div",{"className":"box group-focus-within:wide"}],["a",0,3],["a",0,6]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!(rig.width(5), 10.0);
+    let view = rig.view.clone();
+    rig.cx.update(|window, app| {
+        view.update(app, |v, cx| v.node_focus(karui_host::commands::NodeFocus::Focus(4), window, cx))
+    });
+    rig.redraw();
+    assert_eq!(rig.width(5), 50.0, "focus inside the group");
+    assert_eq!(rig.width(6), 10.0, "outside the group");
+    rig.cx.update(|window, app| {
+        view.update(app, |v, cx| v.node_focus(karui_host::commands::NodeFocus::Blur(4), window, cx))
+    });
+    rig.redraw();
+    assert_eq!(rig.width(5), 10.0, "focus left");
+}
+
+#[gpui::test]
+fn later_variant_classes_win(cx: &mut TestAppContext) {
+    // Both states hold: the class later in table order wins, whatever the className order.
+    let batch = r#"[["c",3,"details",{"open":true}],["c",4,"div",{"className":"box [&[open]]:w-40 last:w-30","open":true}],["a",3,4],["a",0,3]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    assert_eq!(rig.width(4), 40.0);
+}
+
+#[gpui::test]
+fn focus_visible_variants_follow_keyboard_focus(cx: &mut TestAppContext) {
+    // A group button with a label inside it, and a box wrapping the button.
+    let batch = r#"[["c",2,"div",{"className":"box has-[:focus-visible]:wide"}],["c",3,"button",{"className":"group"}],["c",4,"div",{"className":"box group-focus-visible:wide"}],
+        ["a",3,4],["a",2,3],["a",0,2]]"#;
+    let mut rig = VariantRig::open(cx, batch);
+    let view = rig.view.clone();
+    rig.cx.update(|window, app| {
+        view.update(app, |v, cx| v.node_focus(karui_host::commands::NodeFocus::Focus(3), window, cx))
+    });
+    rig.redraw();
+    assert_eq!((rig.width(2), rig.width(4)), (10.0, 10.0), "focused, but not from the keyboard");
+    rig.cx.simulate_keystrokes("shift");
+    rig.redraw();
+    assert_eq!((rig.width(2), rig.width(4)), (50.0, 50.0), "the last input was the keyboard");
+    rig.cx.simulate_mouse_move(gpui::point(px(500.), px(500.)), None, gpui::Modifiers::none());
+    rig.redraw();
+    assert_eq!((rig.width(2), rig.width(4)), (10.0, 10.0), "the mouse moved");
+}
