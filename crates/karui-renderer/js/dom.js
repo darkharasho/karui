@@ -218,8 +218,19 @@ function install({ viewport, platform, title, commit, layout, openExternal, setT
     setTimeout(() => callback(typeof performance !== 'undefined' ? performance.now() : Date.now()), 16),
   );
   define(win, 'cancelAnimationFrame', (handle) => clearTimeout(handle));
-  // HML's ContextMenu.tsx calls it; spec §5.6 lists it as not provided, so this is a spike stub.
-  define(win, 'getSelection', () => null);
+  // Owner decision O1 (spec §5.4): the selection in the focused text block, as the host's last
+  // `selectionchange` said. HML's context menu offers Copy when its text is not empty.
+  let selected = '';
+  const selection = {
+    toString: () => selected,
+    get rangeCount() {
+      return selected === '' ? 0 : 1;
+    },
+    get isCollapsed() {
+      return selected === '';
+    },
+  };
+  define(win, 'getSelection', () => selection);
 
   let dispatcher = null;
   define(win, '__karui', {
@@ -243,6 +254,10 @@ function install({ viewport, platform, title, commit, layout, openExternal, setT
       // As in a browser: `document` first, then up to `window`.
       doc.dispatchEvent(event);
       win.dispatchEvent(event);
+    } else if (event && event.type === 'selectionchange') {
+      selected = typeof event.text === 'string' ? event.text : '';
+      // As in a browser, it fires at `document` (no React prop has it).
+      doc.dispatchEvent(event);
     } else if (event && event.target === null && (event.type === 'focus' || event.type === 'blur')) {
       // The window gained or lost focus: only `window` hears it.
       win.dispatchEvent(event);

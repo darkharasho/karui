@@ -126,6 +126,8 @@ pub(crate) struct Shared {
     pub(crate) rotations: Rc<RefCell<HashMap<u64, f32>>>,
     /// The node and font size (px) of the last title tooltips GPUI built, in order (for tests).
     pub(crate) tooltips: Rc<RefCell<Vec<(u64, f32)>>>,
+    /// The text selection in `select-text` blocks (see `selection`).
+    pub(crate) selection: Rc<RefCell<crate::selection::Selection>>,
 }
 
 

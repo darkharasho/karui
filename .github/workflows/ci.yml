@@ -201,6 +201,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test controls
 
+      # Text selection in select-text blocks, copy and selectionchange on GPUI's test platform.
+      - name: Test karui-host selection (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test selection -j 4
+
+      - name: Test karui-host selection (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test selection
+
       # Transitions and keyframe animations: the Animator's maths and the view drawing them.
       - name: Test karui-host animate (Linux)
         if: runner.os == 'Linux'

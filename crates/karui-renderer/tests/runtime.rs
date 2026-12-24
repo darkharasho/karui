@@ -293,7 +293,7 @@ fn dom_shims_have_the_documented_shape() {
          __karui.commit(JSON.stringify([\
            document.body.__karuiContainer, document.getElementById('root').__karuiContainer,\
            document.getElementById('other'), document.documentElement.style.getPropertyValue('--a'),\
-           localStorage.getItem('k'), navigator.platform, getSelection(), typeof querySelector,\
+           localStorage.getItem('k'), navigator.platform, String(getSelection()), typeof querySelector,\
            typeof MutationObserver, document.visibilityState]))",
         None,
     );
@@ -302,7 +302,7 @@ fn dom_shims_have_the_documented_shape() {
     assert_eq!(
         page.next_output(),
         RendererOutput::Batch(
-            r#"[1,0,null,"b","1","linux",null,"undefined","undefined","visible"]"#.into()
+            r#"[1,0,null,"b","1","linux","","undefined","undefined","visible"]"#.into()
         )
     );
     page.finish();
@@ -612,5 +612,46 @@ fn root_data_attributes_become_rattr_ops() {
             r#"[["rattr","data-theme-id",null]]"#,
         ]
     );
+    page.finish();
+}
+
+#[test]
+fn get_selection_to_string_reflects_host_selection() {
+    // Owner decision O1: `getSelection()` is the selection in the focused text block, as the
+    // host's last `selectionchange` said. HML's context menu offers Copy when it is not empty.
+    let page = Page::start(
+        "const seen = [];\
+         const show = () => { const s = getSelection(); return [String(s), s.toString(), s.rangeCount, s.isCollapsed]; };\
+         seen.push(show());\
+         document.addEventListener('selectionchange', () => {\
+           seen.push(show());\
+           if (seen.length === 3) __karui.commit(JSON.stringify(seen));\
+         });",
+        None,
+    );
+    for event in [
+        r#"{"type":"selectionchange","text":"log line"}"#,
+        r#"{"type":"selectionchange","text":""}"#,
+    ] {
+        page.send(RendererInput::Event(event.into()));
+    }
+    assert_eq!(
+        page.next_output(),
+        RendererOutput::Batch(r#"[["","",0,true],["log line","log line",1,false],["","",0,true]]"#.into())
+    );
+    page.finish();
+}
+
+#[test]
+fn selectionchange_reaches_document_with_a_dispatcher_installed() {
+    // With `@karui/react-dom`'s dispatcher in place the event still updates the selection and
+    // reaches `document` listeners; the dispatcher does not see it.
+    let page = Page::start(
+        "__karui.setDispatcher((json) => __karui.commit('dispatcher ' + json));\
+         document.addEventListener('selectionchange', () => __karui.commit('doc ' + getSelection().toString()));",
+        None,
+    );
+    page.send(RendererInput::Event(r#"{"type":"selectionchange","text":"abc"}"#.into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch("doc abc".into()));
     page.finish();
 }

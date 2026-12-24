@@ -13,15 +13,19 @@ use crate::view::WindowView;
 impl WindowView {
     /// Runs `command` on the focused text field, exactly as its keyboard shortcut would (so a
     /// password field gives nothing away, a number field filters what is pasted and a read-only
-    /// one does not change). With no field focused it does nothing.
+    /// one does not change). With no field focused, Copy and SelectAll go to the focused text
+    /// block's selection; otherwise nothing happens.
     pub fn edit(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self
             .interact
             .inputs
             .values()
             .find(|state| state.entity.read(cx).focus_handle(cx).is_focused(window));
-        // Only fields for now: Copy and SelectAll on a focused `select-text` block go here.
-        let Some(field) = focused.map(|state| state.entity.clone()) else { return };
+        // With no field focused, Copy and SelectAll act on the focused text block (see `selection`).
+        let Some(field) = focused.map(|state| state.entity.clone()) else {
+            self.selection_command(command, cx);
+            return;
+        };
         field.update(cx, |field, cx| field.run_command(command, window, cx));
     }
 }

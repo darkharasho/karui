@@ -14,6 +14,8 @@
 //! Transitions and animations: see [`crate::animate`]; the view asks for the next frame only
 //! while one runs.
 //!
+//! Text selection in `select-text` blocks, copy and `selectionchange`: see [`crate::selection`].
+//!
 //! Gaps (not drawn): `backdrop-blur`, `letter-spacing`; an SVG's colour does not follow
 //! `hover:`/`group-hover:` text colours.
 
@@ -220,7 +222,13 @@ impl WindowView {
         Some(self.interact.inputs.get(&id)?.entity.clone())
     }
 
-        /// Where the caret of `<input>` node `id` is (a byte offset into its text).
+    /// Highlighted selection rows painted in the last frame (tests: only rows in view are).
+    #[doc(hidden)]
+    pub fn selection_rows_painted(&self) -> usize {
+        self.shared.selection.borrow().painted_rows()
+    }
+
+    /// Where the caret of `<input>` node `id` is (a byte offset into its text).
     pub fn input_caret(&self, id: u64, cx: &App) -> Option<usize> {
         Some(self.interact.inputs.get(&id)?.entity.read(cx).caret())
     }
@@ -244,6 +252,7 @@ impl WindowView {
         self._subs.push(cx.observe_window_bounds(window, |this, window, _| this.sync_window(window)));
         self._subs.push(cx.observe_window_activation(window, |this, window, _| this.sync_window(window)));
         self.attach_window_events(window, cx);
+        self.attach_selection_keys(window, cx);
     }
 
     /// End of a frame's images: releases what nothing shows, starts the fetches the frame asked
@@ -388,6 +397,7 @@ impl Render for WindowView {
         self.shared.built_background.borrow_mut().clear();
         self.shared.built_opacity.borrow_mut().clear();
         self.shared.rotations.borrow_mut().clear();
+        self.shared.selection.borrow_mut().begin_frame();
         self.animator.begin(cx.background_executor().now());
         let elements = element_ids(tree);
         let shown_open = self.interact.disclosure.sync(tree, &elements);
@@ -462,6 +472,7 @@ impl Render for WindowView {
             text: TextFlow::default(),
             pending_marker: false,
             parent_flex: None,
+            select: None,
         };
 
         let root_decl = builder.styles.root().clone();
@@ -486,6 +497,7 @@ impl Render for WindowView {
         self.interact.selects.prune(&self.shared);
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
         self.fonts = Some(ctx.font_fallback);
+        self.selection_after_frame(cx);
         // Only while a transition or animation runs: an idle window draws nothing.
         if self.animator.finish() {
             window.request_animation_frame();
@@ -515,6 +527,7 @@ impl Render for WindowView {
             move |_, _, window, _| {
                 paint_listeners(&shared, window);
                 crate::controls::paint_listeners(&shared, view.clone(), window);
+                crate::selection::paint_listeners(&shared.selection, view.clone(), window);
                 let (down, up, click, toggle) =
                     (shared.down.clone(), shared.up.clone(), shared.click.clone(), shared.toggle.clone());
                 let (focused, before) = (shared.focused.clone(), shared.focus_before.clone());
@@ -707,6 +720,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) pending_marker: bool,
     /// The parent's flex direction (`None` when it is not a flex box), for `fit-content`.
     pub(crate) parent_flex: Option<gpui::FlexDirection>,
+    /// The selection block being built (see `selection`).
+    pub(crate) select: Option<crate::selection::Cursor>,
 }
 
 impl Builder<'_, '_> {
@@ -887,7 +902,15 @@ impl Builder<'_, '_> {
         let mut run: Vec<(Option<u64>, AnyElement)> = Vec::new();
         for child in self.drawn_children(id) {
             let flow = self.flow(child);
-            let Some(el) = self.node(child, pad, false) else { continue };
+            // In a selection block, a block-level child's text is a line of its own.
+            if flow == Flow::Block {
+                self.select_break();
+            }
+            let built = self.node(child, pad, false);
+            if flow == Flow::Block {
+                self.select_break();
+            }
+            let Some(el) = built else { continue };
             match (wrap_runs, flow) {
                 (Some(_), Flow::Inline) => run.push((Some(child), el)),
                 (Some(justify), _) => {
@@ -924,7 +947,7 @@ impl Builder<'_, '_> {
                     true => format!("{DISC_MARKER}{shaped}"),
                     false => shaped.into_owned(),
                 };
-                return Some(SharedString::from(text).into_any_element());
+                return Some(self.text_element(SharedString::from(text)));
             }
             NodeKind::Element { tag, props } => (tag, props),
         };
@@ -1034,6 +1057,7 @@ impl Builder<'_, '_> {
             _ => None,
         };
         let parent_flex = std::mem::replace(&mut self.parent_flex, own_flex);
+        let block = self.open_block(id, tag, decl);
         let marker = matches!(tag, Tag::Li) && flow.list == Some(karui_tree::ListStyle::Disc);
         if marker {
             self.pending_marker = true;
@@ -1075,6 +1099,9 @@ impl Builder<'_, '_> {
         };
         if marker {
             self.pending_marker = false;
+        }
+        if block {
+            self.close_block();
         }
         self.parent_flex = parent_flex;
         self.inherit(saved);
@@ -1249,6 +1276,11 @@ impl Builder<'_, '_> {
             _ => {}
         }
         if !pointer_none {
+            // Before the pointer listeners, so the page hears the `mousedown` before the selection
+            // change it makes (bubble listeners run last-registered first).
+            if block && !blocked {
+                el = self.block_listeners(el, id);
+            }
             let click = props.events.contains(EventMask::CLICK) || self.page.contains(EventMask::CLICK) || disabled;
             el = self.pointer_listeners(el, id, region, click, disabled);
             el = self.control_listeners(el, id, tag, control, blocked);

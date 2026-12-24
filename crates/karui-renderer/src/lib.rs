@@ -78,7 +78,9 @@ pub enum RendererInput {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
-    /// A host event (JSON) for `__karuiDispatch`.
+    /// A host event (JSON) for `__karuiDispatch`. `resize`, `visibilitychange`, window `focus` /
+    /// `blur` and `selectionchange` (whose `text` is what `getSelection()` returns, owner decision
+    /// O1) are handled by `js/dom.js`; the rest go to the page's dispatcher.
     Event(String),
     /// The page has been quiet for a while: run a shrinking GC.
     GcHint,
