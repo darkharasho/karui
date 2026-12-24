@@ -75,7 +75,7 @@ pub struct Node {
 }
 
 /// What a batch asked of the view, besides the tree edits themselves.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Applied {
     /// From the `__focus` / `__blur` / `__select` pseudo-props (never stored); the last one wins.
     pub focus: Option<u64>,
@@ -84,6 +84,10 @@ pub struct Applied {
     /// From `__restoreValue`: the page wants input `id` to show this value again (a controlled
     /// input whose handler kept the old value).
     pub restore: Option<(u64, String)>,
+    /// From `__scrollTop` (CSS px), in batch order.
+    pub scroll_top: Vec<(u64, f32)>,
+    /// From `__scrollIntoView`, in batch order.
+    pub scroll_into_view: Vec<u64>,
     /// Every node id freed by the batch (whole subtrees, parents first).
     pub removed: Vec<u64>,
 }
@@ -329,6 +333,12 @@ impl Tree {
         }
         if let Some(value) = set.get("__restoreValue").and_then(serde_json::Value::as_str) {
             applied.restore = Some((id, value.to_owned()));
+        }
+        if let Some(top) = set.get("__scrollTop").and_then(serde_json::Value::as_f64) {
+            applied.scroll_top.push((id, top as f32));
+        }
+        if on("__scrollIntoView") {
+            applied.scroll_into_view.push(id);
         }
     }
 }

@@ -9,6 +9,7 @@ pub mod idle;
 pub mod images;
 mod interact;
 pub mod launch;
+pub mod layout_store;
 pub mod prestart;
 pub mod style_map;
 pub mod svg;

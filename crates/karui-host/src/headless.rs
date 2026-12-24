@@ -101,7 +101,14 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
                     }
                 }
             }
-            Msg::Output(wc, out) => core.on_renderer_output(wc, out, &mut backend),
+            Msg::Output(wc, out) => {
+                core.on_renderer_output(wc, out, &mut backend);
+                // Nothing draws here: a layout read answers at once (with nothing) instead of
+                // waiting out its timeout.
+                if let (Some(store), Some(generation)) = (core.layout_store(wc), core.layout_generation(wc)) {
+                    store.advance(generation);
+                }
+            }
             Msg::MainExited(result) => {
                 main_code = Some(exit_code(result));
                 break;

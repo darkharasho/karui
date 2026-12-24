@@ -78,6 +78,16 @@ impl WindowView {
                 Some(input) => input.entity.update(cx, |input, cx| input.select_all_text(cx)),
                 None => self.interact.pending.push(op),
             },
+            NodeFocus::ScrollTop(id, top) => {
+                if !self.scroll_to(id, top, cx) {
+                    self.interact.pending.push(op);
+                }
+            }
+            NodeFocus::ScrollIntoView(id) => {
+                if !self.scroll_into_view(id, cx) {
+                    self.interact.pending.push(op);
+                }
+            }
             NodeFocus::Restore(id, value) => {
                 if let Some(state) = self.interact.inputs.get_mut(&id) {
                     state.in_flight.clear();

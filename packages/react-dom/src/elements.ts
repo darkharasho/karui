@@ -1,4 +1,5 @@
 // Host objects React renders into. Spike stubs are documented inline.
+import { getBridge, type KarLayout } from './bridge';
 import { queuePseudo } from './ops';
 
 export interface Container {
@@ -36,7 +37,7 @@ export class KarElement {
     this.props = props;
   }
 
-  private pseudo(key: '__focus' | '__blur' | '__select'): void {
+  private pseudo(key: '__focus' | '__blur' | '__select' | '__scrollIntoView'): void {
     if (this.sent) queuePseudo(['p', this.id, { [key]: true }, []]);
   }
   focus(): void {
@@ -48,16 +49,67 @@ export class KarElement {
   select(): void {
     this.pseudo('__select');
   }
+  scrollIntoView(): void {
+    this.pseudo('__scrollIntoView');
+  }
 
-  // Spike stubs: no layout information is available to JS.
+  /**
+   * The host's layout of this node, read synchronously: the host answers once it has drawn
+   * everything this page committed so far (or after 100 ms). `null` for a node the host does not
+   * know (not sent yet, freed, or not attached).
+   */
+  private layout(): KarLayout | null {
+    if (!this.sent) return null;
+    const read = getBridge().layout;
+    return read ? read(this.id) : null;
+  }
+
+  getBoundingClientRect(): { x: number; y: number; width: number; height: number; top: number; left: number; right: number; bottom: number } {
+    const l = this.layout();
+    const [x, y, width, height] = l ? [l.x, l.y, l.width, l.height] : [0, 0, 0, 0];
+    return { x, y, width, height, top: y, left: x, right: x + width, bottom: y + height };
+  }
   get offsetWidth(): number {
-    return 0;
+    return Math.round(this.layout()?.width ?? 0);
   }
   get offsetHeight(): number {
-    return 0;
+    return Math.round(this.layout()?.height ?? 0);
   }
-  get offsetParent(): object | null {
-    return {};
+  /** The parent for a node that is drawn; `null` when it is hidden (as for `display: none`). */
+  get offsetParent(): KarElement | Container | null {
+    return this.layout()?.visible ? this.parent : null;
+  }
+  get scrollTop(): number {
+    return this.layout()?.scrollTop ?? 0;
+  }
+  /** Scrolls the node (the host clamps to its scroll range). Reads see it once the host drew it. */
+  set scrollTop(value: number) {
+    if (this.sent) queuePseudo(['p', this.id, { __scrollTop: Number(value) || 0 }, []]);
+  }
+  get scrollHeight(): number {
+    return this.layout()?.scrollHeight ?? 0;
+  }
+  get clientHeight(): number {
+    return this.layout()?.clientHeight ?? 0;
+  }
+
+  /** Attached, through its parents, to a container. */
+  get isConnected(): boolean {
+    for (let n: KarElement | Container | null = this; n; n = n instanceof KarElement ? n.parent : null) {
+      if (!(n instanceof KarElement)) return true;
+    }
+    return false;
+  }
+
+  /** `data-*` props, camel-cased (`data-row-index` -> `rowIndex`). A fresh copy each time. */
+  get dataset(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this.props)) {
+      if (k.startsWith('data-') && v != null) {
+        out[k.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())] = String(v);
+      }
+    }
+    return out;
   }
 
   contains(node: unknown): boolean {

@@ -46,7 +46,7 @@ function eventTarget(target, report) {
   return target;
 }
 
-function install({ viewport, platform, title, commit, setTitle, report }) {
+function install({ viewport, platform, title, commit, layout, setTitle, report }) {
   const win = globalThis;
   eventTarget(win, report);
   define(win, 'innerWidth', viewport[0]);
@@ -118,6 +118,8 @@ function install({ viewport, platform, title, commit, setTitle, report }) {
   let dispatcher = null;
   define(win, '__karui', {
     commit: (text) => commit(String(text)),
+    // A node's layout once the host drew this page's last commit (waits up to 100 ms), or null.
+    layout: (id) => layout(Number(id)),
     setDispatcher(fn) {
       dispatcher = typeof fn === 'function' ? fn : null;
     },

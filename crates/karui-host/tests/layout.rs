@@ -1,0 +1,186 @@
+//! The layout store: what the view publishes after each frame, and the renderer's synchronous
+//! read of it (`karuiLayout`), on GPUI's test platform.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{TestAppContext, VisualTestContext};
+use karui_electron::WindowOp;
+use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
+use karui_host::layout_store::{LayoutStore, NodeLayout};
+use karui_host::view::WindowView;
+use karui_renderer::RendererOutput;
+use karui_tree::{StyleTable, Tree, decode_batch};
+use serde_json::Value;
+use tokio::sync::mpsc::unbounded_channel;
+
+const READ: Duration = Duration::from_millis(100);
+
+fn styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "box":{"variant":"base","order":1,"decl":{"position":"absolute","left":{"px":10},"top":{"px":20},"width":{"px":100},"height":{"px":40}}},
+            "scroller":{"variant":"base","order":2,"decl":{"width":{"px":100},"height":{"px":200},"overflowY":"scroll"}},
+            "tall":{"variant":"base","order":3,"decl":{"height":{"px":1000}}},
+            "row":{"variant":"base","order":4,"decl":{"height":{"px":100}}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap()
+}
+
+#[derive(Default)]
+struct Backend(Vec<NodeFocus>);
+
+impl WindowBackend for Backend {
+    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+        self.0.push(op);
+    }
+    fn create(&mut self, _: u32, _: u32, _: &Value) {}
+    fn op(&mut self, _: u32, _: WindowOp) {}
+    fn batch_applied(&mut self, _: u32) {}
+    fn quit(&mut self, _: i32) {}
+}
+
+struct Rig {
+    core: Rc<RefCell<HostCore>>,
+    view: gpui::Entity<WindowView>,
+}
+
+impl Rig {
+    /// The page commits a batch; its node requests (focus, scroll) go to the view, as the real
+    /// backend does.
+    fn batch(&self, cx: &mut VisualTestContext, json: &str) {
+        let mut backend = Backend::default();
+        self.core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(json.into()), &mut backend);
+        for op in backend.0 {
+            cx.update(|window, app| self.view.update(app, |view, cx| view.node_focus(op, window, cx)));
+        }
+    }
+
+    fn store(&self) -> LayoutStore {
+        self.core.borrow().layout_store(1).expect("the page has a layout store")
+    }
+}
+
+fn redraw(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+}
+
+fn open<'a>(cx: &'a mut TestAppContext, batch: &str) -> (&'a mut VisualTestContext, Rig) {
+    let (events, _rx) = unbounded_channel();
+    let mut core = HostCore::new(events, std::sync::Arc::new(|_, _| {}));
+    let mut tree = Tree::new();
+    tree.apply(decode_batch(batch).unwrap()).unwrap();
+    core.attach_static_page(1, 1, tree, styles());
+    let core = Rc::new(RefCell::new(core));
+    let page = core.clone();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = WindowView::new(core, 1);
+        view.attach(window, cx);
+        view
+    });
+    redraw(cx);
+    (cx, Rig { core: page, view })
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.5
+}
+
+#[gpui::test]
+fn layout_reports_bounds_after_paint(cx: &mut TestAppContext) {
+    let (_cx, rig) = open(cx, r#"[["c",3,"div",{"className":"box"}],["a",0,3]]"#);
+    let l = rig.store().read(3, 0, READ).expect("node 3 published");
+    assert!(near(l.x, 10.0) && near(l.y, 20.0) && near(l.w, 100.0) && near(l.h, 40.0), "{l:?}");
+    assert!(l.visible);
+    // A plain box: its scroll size is its own.
+    assert!(near(l.scroll_top, 0.0) && near(l.client_height, 40.0) && near(l.scroll_height, 40.0), "{l:?}");
+}
+
+#[gpui::test]
+fn layout_read_waits_for_pending_batch(cx: &mut TestAppContext) {
+    let (cx, rig) = open(cx, r#"[["c",3,"div",{"className":"box"}],["a",0,3]]"#);
+    // The page's first commit: generation 1. Nothing has drawn it yet.
+    rig.batch(cx, r#"[["c",4,"div",{"className":"row"}],["a",0,4]]"#);
+    assert_eq!(rig.core.borrow().layout_generation(1), Some(1));
+    let store = rig.store();
+    let reader = std::thread::spawn(move || store.read(4, 1, Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(20));
+    redraw(cx);
+    let l = reader.join().unwrap().expect("node 4 once the frame ran");
+    assert!(near(l.h, 100.0), "{l:?}");
+}
+
+#[test]
+fn layout_read_times_out_at_100ms() {
+    let store = LayoutStore::new();
+    let start = Instant::now();
+    assert_eq!(store.read(3, 1, READ), None);
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(150), "{elapsed:?}");
+    // Once a frame with that generation is published, a read answers at once.
+    store.publish(1, [(3, NodeLayout { w: 5.0, visible: true, ..NodeLayout::default() })].into_iter());
+    let start = Instant::now();
+    assert_eq!(store.read(3, 1, READ).map(|l| l.w), Some(5.0));
+    assert!(start.elapsed() < Duration::from_millis(50));
+}
+
+#[gpui::test]
+fn layout_read_of_removed_node_is_null(cx: &mut TestAppContext) {
+    let (cx, rig) = open(cx, r#"[["c",4,"div",{"className":"row"}],["c",3,"div",{"className":"box"}],["a",3,4],["a",0,3]]"#);
+    assert!(rig.store().read(4, 0, READ).is_some());
+    rig.batch(cx, r#"[["r",0,3]]"#);
+    // Forgotten as soon as the batch is applied, before any frame.
+    assert_eq!(rig.store().read(3, 0, READ), None);
+    assert_eq!(rig.store().read(4, 0, READ), None);
+    redraw(cx);
+    assert_eq!(rig.store().read(3, 1, READ), None);
+}
+
+/// A 200 px scroller (node 3) holding ten 100 px rows (nodes 10..=19).
+const SCROLLER: &str = r#"[["c",3,"div",{"className":"scroller"}],
+    ["c",10,"div",{"className":"row"}],["c",11,"div",{"className":"row"}],["c",12,"div",{"className":"row"}],
+    ["c",13,"div",{"className":"row"}],["c",14,"div",{"className":"row"}],["c",15,"div",{"className":"row"}],
+    ["c",16,"div",{"className":"row"}],["c",17,"div",{"className":"row"}],["c",18,"div",{"className":"row"}],
+    ["c",19,"div",{"className":"row"}],
+    ["a",3,10],["a",3,11],["a",3,12],["a",3,13],["a",3,14],["a",3,15],["a",3,16],["a",3,17],["a",3,18],["a",3,19],
+    ["a",0,3]]"#;
+
+#[gpui::test]
+fn scroll_top_pseudo_prop_scrolls_container(cx: &mut TestAppContext) {
+    let (cx, rig) = open(
+        cx,
+        r#"[["c",3,"div",{"className":"scroller"}],["c",4,"div",{"className":"tall"}],["a",3,4],["a",0,3]]"#,
+    );
+    let before = rig.store().read(3, 0, READ).unwrap();
+    assert!(near(before.scroll_top, 0.0) && near(before.client_height, 200.0), "{before:?}");
+    assert!(near(before.scroll_height, 1000.0), "{before:?}");
+    rig.batch(cx, r#"[["p",3,{"__scrollTop":300},[]]]"#);
+    redraw(cx);
+    let after = rig.store().read(3, 1, READ).unwrap();
+    assert!(near(after.scroll_top, 300.0), "{after:?}");
+    // The content moved up with it, in window coordinates.
+    let content = rig.store().read(4, 1, READ).unwrap();
+    assert!(near(content.y, after.y - 300.0), "{content:?} in {after:?}");
+}
+
+#[gpui::test]
+fn scroll_into_view_brings_child_into_viewport(cx: &mut TestAppContext) {
+    let (cx, rig) = open(cx, SCROLLER);
+    let row = rig.store().read(17, 0, READ).unwrap();
+    let scroller = rig.store().read(3, 0, READ).unwrap();
+    assert!(row.y >= scroller.y + scroller.client_height, "row 17 starts out of view: {row:?}");
+    rig.batch(cx, r#"[["p",17,{"__scrollIntoView":true},[]]]"#);
+    redraw(cx);
+    let scroller = rig.store().read(3, 1, READ).unwrap();
+    let row = rig.store().read(17, 1, READ).unwrap();
+    assert!(scroller.scroll_top > 0.0, "{scroller:?}");
+    assert!(
+        row.y >= scroller.y - 0.5 && row.y + row.h <= scroller.y + scroller.client_height + 0.5,
+        "row {row:?} not inside {scroller:?}"
+    );
+}

@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::commands::{Deliver, file_url_path, nonce, platform, read_preload, retire};
+use crate::layout_store::LayoutStore;
 
 /// A page whose renderer is running but which no window has adopted yet.
 pub struct PreparedPage {
@@ -29,6 +30,8 @@ pub struct PreparedPage {
     pub early: Vec<RendererOutput>,
     /// `karui-styles.json` was there but did not parse (the caller counts it as an error).
     pub styles_failed: bool,
+    /// The page's layout, shared with its renderer (`karuiLayout`) and, once adopted, its view.
+    pub layout: LayoutStore,
     /// Holds the renderer's IPC until the page is adopted.
     gate: Arc<IpcGate>,
 }
@@ -118,6 +121,7 @@ pub fn prepare_page(
         .map_err(|err| PageError::Scripts(format!("{}: {err:#}", path.display())))?;
     let preload = preload.and_then(read_preload);
     let nonce = nonce();
+    let layout = LayoutStore::new();
     let boot = RendererBoot {
         web_contents_id: wc,
         user_script: renderer_user_script(&RendererConfig {
@@ -132,6 +136,7 @@ pub fn prepare_page(
         title,
         viewport,
         platform: platform(),
+        layout: Some(Arc::new(layout.clone())),
     };
     let styles_path = base.join("karui-styles.json");
     let mut styles_failed = false;
@@ -167,6 +172,7 @@ pub fn prepare_page(
         styles,
         early: Vec::new(),
         styles_failed,
+        layout,
         gate,
     })
 }

@@ -1,7 +1,22 @@
 // The renderer runtime (Task 8) provides globalThis.__karui; tests provide a fake.
+/** A node's layout as the host last drew it: window coordinates, CSS px. */
+export interface KarLayout {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  /** False when the node is not drawn (hidden, or under a hidden ancestor). */
+  visible: boolean;
+}
+
 export interface KarBridge {
   commit(batch: string): void;
   setDispatcher(fn: (eventJson: string) => void): void;
+  /** The host's layout of node `id` (op `karuiLayout`); blocks up to 100 ms for a pending frame. */
+  layout?(id: number): KarLayout | null;
 }
 
 export function getBridge(): KarBridge {

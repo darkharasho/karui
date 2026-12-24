@@ -8,6 +8,9 @@
 //   ["r", parent, child]         remove, freeing the subtree
 //   ["clear", container]         clear a container
 // Container ids: 0 is the root, 1 is the body layer. Instance ids start at 2.
+// Pseudo-props (in "p" sets, never stored by the host; see `queuePseudo`): `__focus`, `__blur`,
+// `__select` and `__scrollIntoView` (`true`), `__scrollTop` (a number, CSS px), `__restoreValue`
+// (a string) and `__hidden`.
 import { getBridge } from './bridge';
 
 export type Op = unknown[];
@@ -50,7 +53,7 @@ export function emit(op: Op): void {
   else queuePseudo(op);
 }
 
-/** Spike pseudo-ops (focus/blur/select): join the current commit, else commit alone in a microtask. */
+/** Pseudo-ops (focus, blur, select, scroll): join the current commit, else commit alone in a microtask. */
 export function queuePseudo(op: Op): void {
   if (batch) {
     batch.push(op);

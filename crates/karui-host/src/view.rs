@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use gpui::prelude::*;
 use gpui::{
     AlignContent, AnyElement, App, Bounds, Context, ElementId, EntityId, Fill, Hsla,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, SharedString, Subscription, Window,
-    WindowControlArea, canvas, div, px,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
+    WindowControlArea, canvas, div, point, px,
 };
 use karui_tree::{
     AppRegion, BODY, Decl, Display, EventMask, GridCols, Node, NodeKind, Position, ROOT, ResolvedStyle, StyleTable,
@@ -30,6 +30,7 @@ use karui_tree::{
 use crate::commands::{HostCore, NodeFocus};
 use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
+use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of};
 
@@ -60,6 +61,7 @@ pub(crate) struct AutoFillUse {
 }
 
 type SharedBounds = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
+type ScrollHandles = Rc<RefCell<HashMap<u64, ScrollHandle>>>;
 
 /// Sends a host event (JSON) to the page.
 pub type EventSink = Rc<dyn Fn(String)>;
@@ -68,6 +70,10 @@ pub struct WindowView {
     pub(crate) core: Rc<RefCell<HostCore>>,
     pub(crate) wc: u32,
     pub(crate) last_bounds: SharedBounds,
+    /// The nodes laid out in the frame being drawn (their bounds in `last_bounds` are current).
+    pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
+    /// Scroll containers' handles, by node: their offsets, for the layout store and `scrollTop`.
+    pub(crate) scroll: ScrollHandles,
     pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
     /// The text system's family names, read once.
     pub(crate) fonts: Option<Vec<String>>,
@@ -94,6 +100,8 @@ impl WindowView {
             core,
             wc,
             last_bounds: Rc::default(),
+            drawn: Rc::default(),
+            scroll: Rc::default(),
             autofill: Rc::default(),
             fonts: None,
             background: None,
@@ -241,6 +249,40 @@ impl WindowView {
         self.images.apply(done);
     }
 
+    /// Scrolls container `id` to `top` (CSS px from its top; the next frame clamps it). False when
+    /// `id` is not a scroll container that has been drawn.
+    pub(crate) fn scroll_to(&mut self, id: u64, top: f32, cx: &mut Context<Self>) -> bool {
+        let Some(handle) = self.scroll.borrow().get(&id).cloned() else { return false };
+        let offset = handle.offset();
+        handle.set_offset(point(offset.x, px(-top.max(0.0))));
+        cx.notify();
+        true
+    }
+
+    /// Scrolls every scroll container around `id` so that its top shows (as `scrollIntoView()`,
+    /// block `start`). False when `id` was not laid out in the last frame.
+    pub(crate) fn scroll_into_view(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.bounds_of(id) else { return false };
+        let core = self.core.clone();
+        let Ok(core) = core.try_borrow() else { return false };
+        let Some(tree) = core.tree(self.wc) else { return false };
+        let scroll = self.scroll.borrow();
+        let mut top = f32::from(target.top());
+        let mut at = tree.parent(id);
+        while let Some(parent) = at {
+            if let Some(handle) = scroll.get(&parent) {
+                let (offset, max) = (handle.offset(), f32::from(handle.max_offset().y));
+                let old = -f32::from(offset.y);
+                let new = (old + top - f32::from(handle.bounds().top())).clamp(0.0, max);
+                handle.set_offset(point(offset.x, px(-new)));
+                top -= new - old;
+            }
+            at = tree.parent(parent);
+        }
+        cx.notify();
+        true
+    }
+
     /// Tells the host core what the window looks like now.
     fn sync_window(&self, window: &Window) {
         let size = window.bounds().size;
@@ -270,11 +312,22 @@ impl Render for WindowView {
         if self.images.loader.is_none() {
             self.images.schemes = core.image_schemes();
         }
+        let core_layout_store = core.layout_store(self.wc);
+        let core_generation = core.layout_generation(self.wc).unwrap_or(0);
         let Some((tree, styles)) = core.page_mut(self.wc) else {
             self.fonts = Some(fonts);
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
         };
         self.last_bounds.borrow_mut().retain(|id, _| tree.node(*id).is_some());
+        self.drawn.borrow_mut().clear();
+        let publish = Publish {
+            store: core_layout_store,
+            generation: core_generation,
+            elements: element_ids(tree),
+            bounds: self.last_bounds.clone(),
+            drawn: self.drawn.clone(),
+            scroll: self.scroll.clone(),
+        };
         self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
         self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         let view_id = cx.entity_id();
@@ -284,6 +337,9 @@ impl Render for WindowView {
             styles,
             ctx: StyleCtx { rem_px: 16.0, font_fallback: fonts, autofill_cols: 1 },
             last_bounds: self.last_bounds.clone(),
+            drawn: self.drawn.clone(),
+            scroll: self.scroll.clone(),
+            seen_scroll: HashSet::new(),
             autofill: self.autofill.clone(),
             seen_autofill: HashSet::new(),
             viewport_width,
@@ -313,8 +369,9 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let Builder { ctx, seen_autofill, seen_inputs, seen_focus, frame_images, .. } = builder;
+        let Builder { ctx, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, .. } = builder;
         drop(core);
+        self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id));
         self.finish_images(frame_images, window, cx);
         self.autofill.borrow_mut().retain(|id, _| seen_autofill.contains(id));
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
@@ -327,6 +384,8 @@ impl Render for WindowView {
                     match op {
                         NodeFocus::Focus(id) if this.handle_for(id, window, cx).is_none() => {}
                         NodeFocus::Select(id) if !this.interact.inputs.contains_key(&id) => {}
+                        NodeFocus::ScrollTop(id, _) if !this.scroll.borrow().contains_key(&id) => {}
+                        NodeFocus::ScrollIntoView(id) if this.bounds_of(id).is_none() => {}
                         op => this.node_focus(op, window, cx),
                     }
                 }
@@ -369,7 +428,10 @@ impl Render for WindowView {
         .absolute()
         .size_0();
 
+        // Once every node has been laid out (this runs after all of the root's descendants'
+        // prepaint), the frame's layout goes to the page's store.
         let mut root = div()
+            .on_children_prepainted(move |_, _, _| publish.run())
             .id(ElementId::Name("karui-window".into()))
             .relative()
             .size_full()
@@ -382,6 +444,62 @@ impl Render for WindowView {
             None => root_style.background,
         };
         root.child(router).child(page).child(body).child(overlay).into_any_element()
+    }
+}
+
+/// The element nodes reachable from the containers (the containers themselves excluded).
+fn element_ids(tree: &Tree) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut stack: Vec<u64> = tree.children(ROOT).iter().chain(tree.children(BODY)).copied().collect();
+    while let Some(id) = stack.pop() {
+        if let Some(Node { kind: NodeKind::Element { .. }, children, .. }) = tree.node(id) {
+            out.push(id);
+            stack.extend(children.iter().copied());
+        }
+    }
+    out
+}
+
+/// What a frame publishes to the page's layout store once it is laid out.
+struct Publish {
+    store: Option<LayoutStore>,
+    /// The page's generation when the frame was built.
+    generation: u64,
+    elements: Vec<u64>,
+    bounds: SharedBounds,
+    drawn: Rc<RefCell<HashSet<u64>>>,
+    scroll: ScrollHandles,
+}
+
+impl Publish {
+    /// Every element: where it was drawn, or not visible (hidden, or under a hidden ancestor).
+    fn run(&self) {
+        let Some(store) = &self.store else { return };
+        let (bounds, drawn, scroll) = (self.bounds.borrow(), self.drawn.borrow(), self.scroll.borrow());
+        let layout = |id: u64| {
+            let Some(b) = bounds.get(&id).filter(|_| drawn.contains(&id)) else {
+                return NodeLayout::default();
+            };
+            let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+            let (scroll_top, scroll_height, client_height) = match scroll.get(&id) {
+                Some(handle) => {
+                    let client = f32::from(handle.bounds().size.height);
+                    (-f32::from(handle.offset().y), client + f32::from(handle.max_offset().y), client)
+                }
+                None => (0.0, h, h),
+            };
+            NodeLayout {
+                x: f32::from(b.origin.x),
+                y: f32::from(b.origin.y),
+                w,
+                h,
+                scroll_top,
+                scroll_height,
+                client_height,
+                visible: true,
+            }
+        };
+        store.publish(self.generation, self.elements.iter().map(|&id| (id, layout(id))));
     }
 }
 
@@ -407,6 +525,9 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) styles: &'a mut StyleTable,
     pub(crate) ctx: StyleCtx,
     pub(crate) last_bounds: SharedBounds,
+    pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
+    pub(crate) scroll: ScrollHandles,
+    pub(crate) seen_scroll: HashSet<u64>,
     pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
     pub(crate) seen_autofill: HashSet<u64>,
     pub(crate) viewport_width: f32,
@@ -446,7 +567,7 @@ impl Builder<'_, '_> {
     /// layer only the inherited text style, and sits over the page without taking space.
     fn container(&mut self, id: u64, root: &Decl) -> AnyElement {
         let kids = self.children(id, 0.0, None);
-        let mut el = self.element(id, &kids);
+        let mut el = self.element(id, &kids, None);
         let mut style = base_refinement(root, &self.ctx);
         style.display = Some(gpui::Display::Block);
         if id == BODY {
@@ -484,18 +605,23 @@ impl Builder<'_, '_> {
         let ids: Vec<Option<u64>> = built.iter().map(|(_, id, _)| Some(*id)).collect();
         let mut el = div().absolute().top_0().left_0().right_0().bottom_0();
         if !ids.is_empty() {
-            el = el.on_children_prepainted(self.recorder(ids));
+            el = el.on_children_prepainted(self.recorder(ids, None));
         }
         el.children(built.into_iter().map(|(.., e)| e)).into_any_element()
     }
 
-    /// A bare element with the node's id and (when it has children) the bounds recorder.
-    fn element(&self, id: u64, kids: &[(Option<u64>, AnyElement)]) -> gpui::Stateful<gpui::Div> {
+    /// A bare element with the node's id and (when it has children) the bounds recorder. A scroll
+    /// container passes its handle: it tracks the scroll and reports the children's bounds.
+    fn element(&self, id: u64, kids: &[(Option<u64>, AnyElement)], scroll: Option<&ScrollHandle>) -> gpui::Stateful<gpui::Div> {
         let mut el = div();
         if !kids.is_empty() {
-            el = el.on_children_prepainted(self.recorder(kids.iter().map(|(id, _)| *id).collect()));
+            el = el.on_children_prepainted(self.recorder(kids.iter().map(|(id, _)| *id).collect(), scroll.cloned()));
         }
-        el.id(ElementId::Integer(id))
+        let mut el = el.id(ElementId::Integer(id));
+        if let Some(handle) = scroll {
+            el = el.track_scroll(handle);
+        }
+        el
     }
 
     /// How a child takes part in its parent's flow (see `children`).
@@ -538,14 +664,28 @@ impl Builder<'_, '_> {
     }
 
     /// Records the children's bounds, and asks for another frame when an auto-fill grid among
-    /// them now fits a different number of columns than it was built with.
-    fn recorder(&self, ids: Vec<Option<u64>>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    /// them now fits a different number of columns than it was built with. The bounds are where
+    /// the children are drawn: in a scroll container (`scroll`), moved by its offset.
+    fn recorder(&self, ids: Vec<Option<u64>>, scroll: Option<ScrollHandle>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let last = self.last_bounds.clone();
+        let drawn = self.drawn.clone();
         let autofill = self.autofill.clone();
         let watch = self.images.watch.clone();
         let view_id = self.view_id;
         move |bounds, window, _| {
+            // GPUI hands a scroll container's children's bounds to its handle instead, unscrolled.
+            let bounds = match &scroll {
+                Some(handle) => {
+                    let offset = handle.offset();
+                    (0..handle.children_count())
+                        .filter_map(|i| handle.bounds_for_item(i))
+                        .map(|b| Bounds { origin: b.origin + offset, size: b.size })
+                        .collect()
+                }
+                None => bounds,
+            };
             let mut last = last.borrow_mut();
+            let mut drawn = drawn.borrow_mut();
             let mut fills = autofill.borrow_mut();
             let watch = watch.borrow();
             let (viewport, scale) = (window.viewport_size(), window.scale_factor());
@@ -553,6 +693,7 @@ impl Builder<'_, '_> {
             for (id, b) in ids.iter().zip(bounds) {
                 let Some(id) = id else { continue };
                 last.insert(*id, b);
+                drawn.insert(*id);
                 // An image that came into range, left it or changed size needs a new frame.
                 if watch.get(id).is_some_and(|w| w.changed(b, viewport, scale)) {
                     changed = true;
@@ -604,7 +745,7 @@ impl Builder<'_, '_> {
             return;
         }
         let mut row = Self::inline_row(justify);
-        row = row.on_children_prepainted(self.recorder(run.iter().map(|(id, _)| *id).collect()));
+        row = row.on_children_prepainted(self.recorder(run.iter().map(|(id, _)| *id).collect(), None));
         out.push((None, row.children(run.drain(..).map(|(_, e)| e)).into_any_element()));
     }
 
@@ -757,7 +898,11 @@ impl Builder<'_, '_> {
             style.overflow.y == Some(gpui::Overflow::Scroll),
         );
 
-        let mut el = self.element(id, &kids);
+        let handle = (scroll_x || scroll_y).then(|| {
+            self.seen_scroll.insert(id);
+            self.scroll.borrow_mut().entry(id).or_default().clone()
+        });
+        let mut el = self.element(id, &kids, handle.as_ref());
         *el.style() = style;
         // Overflow last: `overflow_*_scroll` writes the same base style.
         if scroll_x {

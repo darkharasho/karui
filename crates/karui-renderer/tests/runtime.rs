@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use karui_electron::{renderer_user_script, RendererConfig, UiEvent};
 use karui_renderer::{
-    page_scripts_from_html, spawn, RendererBoot, RendererHandle, RendererInput, RendererOutput,
+    page_scripts_from_html, spawn, LayoutSource, NodeLayout, RendererBoot, RendererHandle,
+    RendererInput, RendererOutput,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -21,6 +22,14 @@ struct Page {
 
 impl Page {
     fn start(page_script: &str, preload: Option<&str>) -> Page {
+        Page::start_with_layout(page_script, preload, None)
+    }
+
+    fn start_with_layout(
+        page_script: &str,
+        preload: Option<&str>,
+        layout: Option<std::sync::Arc<dyn LayoutSource>>,
+    ) -> Page {
         let nonce = "n0nce".to_owned();
         let user_script = renderer_user_script(&RendererConfig {
             nonce: nonce.clone(),
@@ -37,6 +46,7 @@ impl Page {
             title: None,
             viewport: (1280.0, 720.0),
             platform: "linux",
+            layout,
         };
         let (tx, outputs) = channel();
         let (events, main_events) = unbounded_channel();
@@ -91,6 +101,39 @@ fn event_reaches_dispatcher() {
     let event = r#"{"type":"click","target":2}"#;
     page.send(RendererInput::Event(event.into()));
     assert_eq!(page.next_output(), RendererOutput::Batch(event.into()));
+    page.finish();
+}
+
+/// Answers node 5 only, and records what each read asked for.
+#[derive(Default)]
+struct FakeLayout(std::sync::Mutex<Vec<(u64, u64, Duration)>>);
+
+impl LayoutSource for FakeLayout {
+    fn read(&self, id: u64, want: u64, timeout: Duration) -> Option<NodeLayout> {
+        self.0.lock().unwrap().push((id, want, timeout));
+        (id == 5).then_some(NodeLayout { x: 1.0, y: 2.0, w: 3.0, h: 4.0, visible: true, ..NodeLayout::default() })
+    }
+}
+
+#[test]
+fn layout_read_waits_for_the_pages_last_commit() {
+    let fake = std::sync::Arc::new(FakeLayout::default());
+    let page = Page::start_with_layout(
+        "__karui.commit('one'); __karui.commit('two');\n\
+         __karui.commit(JSON.stringify([__karui.layout(5), __karui.layout(6)]));",
+        None,
+        Some(fake.clone()),
+    );
+    assert_eq!(page.next_output(), RendererOutput::Batch("one".into()));
+    assert_eq!(page.next_output(), RendererOutput::Batch("two".into()));
+    let RendererOutput::Batch(json) = page.next_output() else { panic!("no batch") };
+    let read: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(read[0]["width"], 3.0);
+    assert_eq!(read[0]["visible"], true);
+    assert_eq!(read[1], serde_json::Value::Null);
+    // Both reads wait for the page's second batch, for at most 100 ms.
+    let asked = fake.0.lock().unwrap().clone();
+    assert_eq!(asked, vec![(5, 2, Duration::from_millis(100)), (6, 2, Duration::from_millis(100))]);
     page.finish();
 }
 

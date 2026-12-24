@@ -11,7 +11,9 @@ mod html;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use karui_electron::{transport_text, UiEvent};
 use karui_js::{
@@ -23,6 +25,30 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 pub use html::page_scripts_from_html;
 
 include!(concat!(env!("OUT_DIR"), "/js_sources.rs"));
+
+/// A node's layout as the host last drew it: window coordinates, CSS px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NodeLayout {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub scroll_top: f32,
+    pub scroll_height: f32,
+    pub client_height: f32,
+    /// False when the node is not drawn (hidden, or under a hidden ancestor).
+    pub visible: bool,
+}
+
+/// Where a page reads its layout synchronously (the host's per-page layout store).
+pub trait LayoutSource: Send + Sync {
+    /// Node `id`'s layout once the host has drawn the page's batch `want_generation` (batches
+    /// count from 1), waiting at most `timeout`. `None` for a node the host does not know.
+    fn read(&self, id: u64, want_generation: u64, timeout: Duration) -> Option<NodeLayout>;
+}
+
+/// How long `karuiLayout` waits for the host to draw the page's last commit: a hard cap.
+pub const LAYOUT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// What a renderer starts with.
 pub struct RendererBoot {
@@ -37,6 +63,8 @@ pub struct RendererBoot {
     pub viewport: (f32, f32),
     /// `navigator.platform`.
     pub platform: &'static str,
+    /// The page's layout, for `karuiLayout`; without one every read is `null`.
+    pub layout: Option<Arc<dyn LayoutSource>>,
 }
 
 /// What the host hands a renderer.
@@ -89,6 +117,8 @@ struct Link {
     main_events: UnboundedSender<UiEvent>,
     sink: Rc<dyn Fn(RendererOutput)>,
     next_local_id: u32,
+    /// Batches committed so far: the generation a layout read waits for.
+    committed: u64,
 }
 
 struct Incoming(UnboundedReceiver<RendererInput>);
@@ -119,6 +149,7 @@ pub fn spawn(
                     main_events,
                     sink: link_sink,
                     next_local_id: 1,
+                    committed: 0,
                 });
                 rt.put_state(Incoming(rx));
                 rt.run_main(MainEntry::Eval(String::new()))
@@ -139,6 +170,7 @@ fn extension() -> Extension {
     ops.sync("rendererTitle", title);
     ops.sync("rendererProtocol", protocol);
     ops.sync("karuiCommit", commit);
+    ops.sync("karuiLayout", layout);
     ops.async_op("rendererNext", next);
     Extension {
         ops,
@@ -235,8 +267,35 @@ fn title(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
 /// `karuiCommit(text)`: a batch of ops from `__karui.commit`.
 fn commit(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let batch = string_arg(&args, 0);
-    (link(state)?.sink)(RendererOutput::Batch(batch));
+    let link = link(state)?;
+    link.committed += 1;
+    (link.sink)(RendererOutput::Batch(batch));
     Ok(OpValue::Undefined)
+}
+
+/// `karuiLayout(id)`: node `id`'s layout once the host has drawn every batch this page committed,
+/// or `null`. Blocks this (the renderer's) thread for at most [`LAYOUT_READ_TIMEOUT`].
+fn layout(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let id = match args.first() {
+        Some(OpValue::Number(n)) if *n >= 0.0 && n.fract() == 0.0 => *n as u64,
+        _ => return Ok(OpValue::Null),
+    };
+    let link = link(state)?;
+    let Some(source) = &link.boot.layout else { return Ok(OpValue::Null) };
+    let Some(l) = source.read(id, link.committed, LAYOUT_READ_TIMEOUT) else {
+        return Ok(OpValue::Null);
+    };
+    let number = |v: f32| OpValue::Number(f64::from(v));
+    Ok(OpValue::Object(vec![
+        ("x".into(), number(l.x)),
+        ("y".into(), number(l.y)),
+        ("width".into(), number(l.w)),
+        ("height".into(), number(l.h)),
+        ("scrollTop".into(), number(l.scroll_top)),
+        ("scrollHeight".into(), number(l.scroll_height)),
+        ("clientHeight".into(), number(l.client_height)),
+        ("visible".into(), OpValue::Bool(l.visible)),
+    ]))
 }
 
 /// `rendererProtocol(url, method)`: the page fetched a URL the host must answer; returns the

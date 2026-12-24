@@ -27,6 +27,7 @@ dom.install({
   platform: boot.platform,
   title: boot.title === null ? '' : boot.title,
   commit: (text) => ops.karuiCommit(text),
+  layout: (id) => ops.karuiLayout(id),
   setTitle: (title) => ops.rendererTitle(title),
   report: (err) => ops.rendererConsole('error', `Uncaught ${err && err.stack ? err.stack : String(err)}`),
 });

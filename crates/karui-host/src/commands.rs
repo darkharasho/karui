@@ -24,17 +24,22 @@ use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::images::ImageLoader;
+use crate::layout_store::LayoutStore;
 use crate::prestart::{PageError, PreparedPage, PrestartParts, Prestarted, prepare_page};
 
-/// A change the page asked for on a node (`el.focus()`, `el.blur()`, `el.select()`, or putting a
-/// controlled input's value back).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A change the page asked for on a node (`el.focus()`, `el.blur()`, `el.select()`, putting a
+/// controlled input's value back, `el.scrollTop = y`, `el.scrollIntoView()`).
+#[derive(Clone, Debug, PartialEq)]
 pub enum NodeFocus {
     Focus(u64),
     Blur(u64),
     Select(u64),
     /// Input `id` shows this value again (React DOM's restoreControlledState).
     Restore(u64, String),
+    /// Scroll container `id` scrolls to this offset from its top (CSS px).
+    ScrollTop(u64, f32),
+    /// The scroll containers around `id` scroll so its top shows.
+    ScrollIntoView(u64),
 }
 
 /// What a host window system does for [`HostCore`].
@@ -96,6 +101,10 @@ struct Page {
     tree: Tree,
     /// Tailwind classes -> decls, from `karui-styles.json` next to the page's `index.html`.
     styles: StyleTable,
+    /// What the window drew, for the renderer's synchronous reads.
+    layout: LayoutStore,
+    /// Batches from the renderer so far; the view stamps each frame it publishes with it.
+    generation: u64,
 }
 
 /// A table with no classes: pages without a `karui-styles.json` draw unstyled.
@@ -292,6 +301,16 @@ impl HostCore {
         Some((&page.tree, &mut page.styles))
     }
 
+    /// The layout store of `wc`'s page.
+    pub fn layout_store(&self, wc: u32) -> Option<LayoutStore> {
+        self.contents.get(&wc)?.page.as_ref().map(|p| p.layout.clone())
+    }
+
+    /// How many batches `wc`'s page has sent (the generation a frame of its tree publishes).
+    pub fn layout_generation(&self, wc: u32) -> Option<u64> {
+        self.contents.get(&wc)?.page.as_ref().map(|p| p.generation)
+    }
+
     /// Gives `wc` (shown in window `window_id`) a page that has no renderer, holding `tree`.
     /// For tests and tools that draw a tree without running a page.
     pub fn attach_static_page(&mut self, wc: u32, window_id: u32, tree: Tree, styles: StyleTable) {
@@ -300,7 +319,7 @@ impl HostCore {
             Contents {
                 window_id,
                 preload: None,
-                page: Some(Page { renderer: None, tree, styles }),
+                page: Some(Page { renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0 }),
                 queue: Vec::new(),
             },
         );
@@ -666,6 +685,8 @@ impl HostCore {
             renderer: Some(renderer),
             tree: Tree::new(),
             styles,
+            layout: prepared.layout.clone(),
+            generation: 0,
         });
         // Output that beat the adoption is handled now, in the order it arrived.
         for out in early {
@@ -709,9 +730,14 @@ impl HostCore {
                 let Some(page) = self.contents.get_mut(&wc).and_then(|c| c.page.as_mut()) else {
                     return;
                 };
+                // Every batch counts, applied or not: the renderer counts its commits the same way.
+                page.generation += 1;
                 let applied = decode_batch(&json).and_then(|ops| page.tree.apply(ops));
                 match applied {
                     Ok(applied) => {
+                        for id in &applied.removed {
+                            page.layout.forget(*id);
+                        }
                         ui.batch_applied(wc);
                         if let Some(id) = applied.blur {
                             ui.node_focus(wc, NodeFocus::Blur(id));
@@ -725,8 +751,16 @@ impl HostCore {
                         if let Some((id, value)) = applied.restore {
                             ui.node_focus(wc, NodeFocus::Restore(id, value));
                         }
+                        for (id, top) in applied.scroll_top {
+                            ui.node_focus(wc, NodeFocus::ScrollTop(id, top));
+                        }
+                        for id in applied.scroll_into_view {
+                            ui.node_focus(wc, NodeFocus::ScrollIntoView(id));
+                        }
                     }
                     Err(err) => {
+                        // Nothing changed, so nothing new will be drawn: readers need not wait.
+                        page.layout.advance(page.generation);
                         self.errors += 1;
                         eprintln!("karui: rejected a batch from web contents {wc}: {err}");
                     }
