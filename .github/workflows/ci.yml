@@ -192,6 +192,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test events
 
+      # Transitions and keyframe animations: the Animator's maths and the view drawing them.
+      - name: Test karui-host animate (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test animate -j 4
+
+      - name: Test karui-host animate (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test animate
+
       # Image decode and downscale, lazy loading, load/error events, inline SVG markup.
       - name: Test karui-host images (Linux)
         if: runner.os == 'Linux'

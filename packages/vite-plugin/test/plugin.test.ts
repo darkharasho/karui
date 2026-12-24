@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { build, loadConfigFromFile } from 'vite'
-import karui from '../src/index.ts'
+import karui, { type KarUiOptions } from '../src/index.ts'
 import { hmlGridClasses } from './hmlGridClasses.ts'
 
 const HML_DIR = process.env.HML_DIR
@@ -71,7 +71,7 @@ describe('strict CSS and platform files', () => {
   afterAll(() => rmSync(base, { recursive: true, force: true }))
 
   /** A tiny app under test/ (so `@import 'tailwindcss'` resolves) built with the karui plugin. */
-  async function buildFixture(files: Record<string, string>, strict?: boolean) {
+  async function buildFixture(files: Record<string, string>, strict?: boolean, extra: Partial<KarUiOptions> = {}) {
     mkdirSync(base, { recursive: true })
     const dir = mkdtempSync(join(base, 'app-'))
     files['index.html'] ??= '<!doctype html><script type="module" src="./main.ts"></script>'
@@ -81,7 +81,7 @@ describe('strict CSS and platform files', () => {
       configFile: false,
       root: dir,
       logLevel: 'silent',
-      plugins: [...karui({ cssEntry: 'main.css', ...(strict === undefined ? {} : { strict }) })],
+      plugins: [...karui({ cssEntry: 'main.css', ...(strict === undefined ? {} : { strict }), ...extra })],
       build: { outDir, emptyOutDir: true }
     })
     return outDir
@@ -113,6 +113,31 @@ describe('strict CSS and platform files', () => {
     const report = readFileSync(join(out, 'karui-styles.report.txt'), 'utf8')
     expect(report).toContain('approximated:')
     expect(report).toContain('approximated: backdrop-blur-sm (none)')
+  })
+
+  it('allowUnsupported candidates are reported but do not fail', { timeout: 120_000 }, async () => {
+    const out = await buildFixture(app('skew-x-3'), true, { allowUnsupported: ['skew-x-3'] })
+    const report = readFileSync(join(out, 'karui-styles.report.txt'), 'utf8')
+    expect(report).toContain('skew-x-3')
+    expect(report).toContain('allowed unsupported: skew-x-3')
+    // Exact strings only: another unsupported candidate still fails.
+    await expect(buildFixture(app('skew-x-3 skew-y-3'), true, { allowUnsupported: ['skew-x-3'] })).rejects.toThrow(
+      /skew-y-3/
+    )
+  })
+
+  it('webOnly selector roots are skipped and listed', { timeout: 120_000 }, async () => {
+    const css = `.md {\n  color: red;\n  h1 { margin: 0; }\n}\n.md-x { width: 1px; }\n`
+    const out = await buildFixture(app('flex', css), true, { webOnly: ['.md'] }).catch((e: Error) => e)
+    // `.md-x` is not under the `.md` root: still unsupported.
+    expect(out).toBeInstanceOf(Error)
+    expect((out as Error).message).toContain('.md-x')
+    expect((out as Error).message).not.toMatch(/\s\.md\s/)
+    const ok = await buildFixture(app('flex', `.md {\n  color: red;\n  h1 { margin: 0; }\n}\n.md > p { margin: 0; }\n`), true, {
+      webOnly: ['.md']
+    })
+    const report = readFileSync(join(ok, 'karui-styles.report.txt'), 'utf8')
+    expect(report).toContain('web-only (skipped):\n  .md\n  .md > p\n')
   })
 
   it('strict false and KARUI_CSS_STRICT override', { timeout: 120_000 }, async () => {

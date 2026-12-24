@@ -70,6 +70,10 @@ pub(crate) struct Shared {
     pub(crate) gradients: crate::gradient::Painted,
     /// Each node's own GPUI background as last built (for tests).
     pub(crate) built_background: Rc<RefCell<HashMap<u64, gpui::Fill>>>,
+    /// Each node's own opacity as last built, when it has one (for tests).
+    pub(crate) built_opacity: Rc<RefCell<HashMap<u64, f32>>>,
+    /// Each SVG's rotation (degrees) as last drawn, when its animation rotates it (for tests).
+    pub(crate) rotations: Rc<RefCell<HashMap<u64, f32>>>,
 }
 
 

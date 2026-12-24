@@ -288,6 +288,108 @@ pub struct Shadow {
     pub color: Color,
 }
 
+/// A CSS timing function. Tailwind's `cubic-bezier()` curves compile to the nearest keyword.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ease {
+    #[serde(rename = "linear")]
+    Linear,
+    #[default]
+    #[serde(rename = "ease")]
+    Ease,
+    #[serde(rename = "ease-in")]
+    EaseIn,
+    #[serde(rename = "ease-out")]
+    EaseOut,
+    #[serde(rename = "ease-in-out")]
+    EaseInOut,
+}
+
+/// What the host can transition. `Offset` is the relative offset (`offset_x` / `offset_y`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransitionProp {
+    Opacity,
+    Color,
+    BackgroundColor,
+    BorderColor,
+    Width,
+    Offset,
+}
+
+/// `transition-*`. Each part comes from its own longhand (`transition-colors` sets all three,
+/// `duration-300` only `ms`), so decls merge it part by part (see [`Decl::merge_from`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Transition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub props: Option<Vec<TransitionProp>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ease: Option<Ease>,
+}
+
+impl Transition {
+    /// `self` with the parts `later` sets replaced.
+    pub fn overlaid(&self, later: &Transition) -> Transition {
+        Transition {
+            props: later.props.clone().or_else(|| self.props.clone()),
+            ms: later.ms.or(self.ms),
+            ease: later.ease.or(self.ease),
+        }
+    }
+
+    /// Whether `prop` transitions (a listed property and a non-zero duration).
+    pub fn covers(&self, prop: TransitionProp) -> bool {
+        self.ms.unwrap_or(0) > 0 && self.props.as_ref().is_some_and(|p| p.contains(&prop))
+    }
+}
+
+/// `animation-iteration-count`: a count, or `"infinite"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Iterations {
+    Count(u32),
+    Infinite(InfiniteKeyword),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InfiniteKeyword {
+    #[serde(rename = "infinite")]
+    Infinite,
+}
+
+impl Iterations {
+    pub const INFINITE: Iterations = Iterations::Infinite(InfiniteKeyword::Infinite);
+}
+
+/// `animation: <name> <ms> [<iterations>] [<ease>]`; `name` is a key of the table's keyframes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Animation {
+    pub name: String,
+    pub ms: u32,
+    pub iterations: Iterations,
+    pub ease: Ease,
+}
+
+/// One frame of a `@keyframes` rule: `at` is 0-1 along an iteration; an unset property takes the
+/// element's own value there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Keyframe {
+    pub at: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_y: Option<f32>,
+    /// Degrees, clockwise (drawn on SVGs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<f32>,
+}
+
 macro_rules! decl {
     ($($(#[$m:meta])* $f:ident : $t:ty),* $(,)?) => {
         /// Every field is optional; `merge_from` overlays the fields set in another decl.
@@ -302,9 +404,13 @@ macro_rules! decl {
         }
 
         impl Decl {
-            /// Overlays every field set in `other` onto `self`.
+            /// Overlays every field set in `other` onto `self`; `transition` part by part.
             pub fn merge_from(&mut self, other: &Decl) {
+                let earlier = if other.transition.is_some() { self.transition.take() } else { None };
                 $( if other.$f.is_some() { self.$f = other.$f.clone(); } )*
+                if let (Some(earlier), Some(t)) = (earlier, self.transition.as_mut()) {
+                    *t = earlier.overlaid(t);
+                }
             }
 
             pub fn is_empty(&self) -> bool {
@@ -411,10 +517,16 @@ decl! {
     object_position: [f32; 2],
     z_index: i32,
     translate_y_pct: f32,
+    /// `translate-x/y` in px: a relative offset (D1), which moves the box without moving others.
+    offset_x: f32,
+    offset_y: f32,
     app_region: AppRegion,
     select_text: bool,
     /// `user-select: all` (a click selects the whole text; read by the text selection).
     select_all: bool,
     /// `accent-color`, for checkboxes, radios and ranges.
     accent_color: Color,
+    // Motion (host: crate karui-host's animate.rs).
+    transition: Transition,
+    animation: Animation,
 }

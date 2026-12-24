@@ -10,8 +10,11 @@
 //! Images and inline SVG: see [`crate::images`] and [`crate::svg`]. An `<img>` is its box until its
 //! decoded picture is ready.
 //!
-//! Spike gaps (not drawn): `backdrop-blur`, `letter-spacing`, transitions, animations; an SVG's
-//! colour does not follow `hover:`/`group-hover:` text colours.
+//! Transitions and animations: see [`crate::animate`]; the view asks for the next frame only
+//! while one runs.
+//!
+//! Gaps (not drawn): `backdrop-blur`, `letter-spacing`; an SVG's colour does not follow
+//! `hover:`/`group-hover:` text colours.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -88,6 +91,7 @@ pub struct WindowView {
     pub(crate) shared: Shared,
     pub(crate) interact: Interact,
     pub(crate) images: ImageState,
+    pub(crate) animator: crate::animate::Animator,
     /// Window-level listeners (keys, bounds, activation), kept for as long as the view lives.
     pub(crate) _subs: Vec<Subscription>,
 }
@@ -114,6 +118,7 @@ impl WindowView {
             shared: Shared::default(),
             interact: Interact::default(),
             images: ImageState::default(),
+            animator: Default::default(),
             _subs: Vec::new(),
         }
     }
@@ -169,6 +174,16 @@ impl WindowView {
     /// The background of the `node`'s own style last built (its GPUI background), for tests.
     pub fn background_of(&self, id: u64) -> Option<Fill> {
         self.shared.built_background.borrow().get(&id).cloned()
+    }
+
+    /// Node `id`'s own opacity in the last frame, when it has one (an animation's included).
+    pub fn opacity_of(&self, id: u64) -> Option<f32> {
+        self.shared.built_opacity.borrow().get(&id).copied()
+    }
+
+    /// How far (degrees) SVG node `id`'s animation turned it in the last frame.
+    pub fn rotation_of(&self, id: u64) -> Option<f32> {
+        self.shared.rotations.borrow().get(&id).copied()
     }
 
     /// The background of the `hover` refinement last built for node `id`.
@@ -339,6 +354,9 @@ impl Render for WindowView {
         self.drawn.borrow_mut().clear();
         self.shared.gradients.borrow_mut().clear();
         self.shared.built_background.borrow_mut().clear();
+        self.shared.built_opacity.borrow_mut().clear();
+        self.shared.rotations.borrow_mut().clear();
+        self.animator.begin(cx.background_executor().now());
         let elements = element_ids(tree);
         let page = tree.listeners();
         let wants = ScrollWants {
@@ -403,6 +421,7 @@ impl Render for WindowView {
             move_handler: false,
             wheel_handler: false,
             images: &mut self.images,
+            animator: &mut self.animator,
             frame_images: FrameImages::default(),
             text: TextFlow::default(),
             pending_marker: false,
@@ -428,6 +447,10 @@ impl Render for WindowView {
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
         self.fonts = Some(ctx.font_fallback);
+        // Only while a transition or animation runs: an idle window draws nothing.
+        if self.animator.finish() {
+            window.request_animation_frame();
+        }
         if !self.interact.pending.is_empty() {
             // Requests for nodes that had no handle: the frame just built made them.
             cx.defer_in(window, |this, window, cx| {
@@ -623,6 +646,7 @@ pub(crate) struct Builder<'a, 'c> {
     /// Some ancestor (or this node) has `onWheel`.
     pub(crate) wheel_handler: bool,
     pub(crate) images: &'a mut ImageState,
+    pub(crate) animator: &'a mut crate::animate::Animator,
     pub(crate) frame_images: FrameImages,
     /// The inherited text properties GPUI's text style lacks.
     pub(crate) text: TextFlow,
@@ -856,6 +880,20 @@ impl Builder<'_, '_> {
         let styled = self.styled_decl(id, props);
         let (decl, computed) = (styled.decl(), &styled.computed);
         let disabled = props.disabled;
+        // Transitions and animations: the decl with this frame's animated values in.
+        let hover_decl = if disabled { computed.disabled_hover.as_ref() } else { computed.hover.as_ref() };
+        let hovered = self.shared.hovered.borrow().contains(&id);
+        let styles = &*self.styles;
+        let animated = crate::animate::animate_node(
+            self.animator,
+            id,
+            decl,
+            hover_decl.map(|h| (h, hovered)),
+            |name| styles.keyframes(name).map(<[_]>::to_vec),
+            &self.ctx.vars,
+        );
+        let decl = animated.as_ref().map_or(decl, |a| &a.decl);
+        let rotate = animated.as_ref().and_then(|a| a.rotate);
         if decl.position == Some(Position::Fixed) && !in_overlay {
             self.fixed.push((id, decl.z_index.unwrap_or(0), self.inherited()));
             return None;
@@ -947,7 +985,7 @@ impl Builder<'_, '_> {
                 Vec::new()
             }
             Tag::Svg => {
-                input_child = Some(self.svg_child(id, decl));
+                input_child = Some(self.svg_child(id, decl, rotate));
                 Vec::new()
             }
             Tag::Path | Tag::Rect | Tag::Circle => Vec::new(),
@@ -1030,6 +1068,9 @@ impl Builder<'_, '_> {
         if let Some(fill) = &style.background {
             self.shared.built_background.borrow_mut().insert(id, fill.clone());
         }
+        if let Some(opacity) = style.opacity {
+            self.shared.built_opacity.borrow_mut().insert(id, opacity);
+        }
         let mut el = self.element(id, &kids, handle.as_ref());
         *el.style() = style;
         // Overflow last: `overflow_*_scroll` writes the same base style.
@@ -1047,7 +1088,11 @@ impl Builder<'_, '_> {
         let leave = props.events.contains(EventMask::MOUSE_LEAVE);
         let mut styled_hover = false;
         // Each refinement already leaves out what a later-sorting state variant sets.
-        let hover = if disabled { computed.disabled_hover.as_ref() } else { computed.hover.as_ref() };
+        // A transitioned property is left out of the hover layer: the transition draws it.
+        let hover = match &animated {
+            Some(a) => a.hover.as_ref(),
+            None => hover_decl,
+        };
         match hover.filter(|_| !pointer_none) {
             Some(hover) => {
                 let refinement = state_refinement(decl, hover, &self.ctx);

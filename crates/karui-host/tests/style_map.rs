@@ -227,3 +227,26 @@ fn three_stop_bands_split_at_the_stops() {
     // Two stops, or an angle off the axes: one band over the box.
     assert_eq!(bands(160.0, MixSpace::Srgb, &[(ink, 0.0), (clear, 1.0)]).len(), 1);
 }
+
+#[test]
+fn translate_px_is_a_relative_offset() {
+    // `translate-x-4` on a static box: relative, moved by its left inset.
+    let s = base_refinement(&Decl { offset_x: Some(16.0), ..Default::default() }, &ctx());
+    assert_eq!(s.position, Some(gpui::Position::Relative));
+    assert_eq!(s.inset.left, Some(Length::from(px(16.))));
+    assert_eq!(s.inset.top, None);
+    // HML's switch knob: `absolute top-0.5 left-0.5 translate-x-4`.
+    let knob = Decl {
+        position: Some(karui_tree::Position::Absolute),
+        top: Some(Len::Px(2.0)),
+        left: Some(Len::Px(2.0)),
+        offset_x: Some(16.0),
+        ..Default::default()
+    };
+    let s = base_refinement(&knob, &ctx());
+    assert_eq!(s.position, Some(gpui::Position::Absolute));
+    assert_eq!((s.inset.left, s.inset.top), (Some(Length::from(px(18.))), Some(Length::from(px(2.)))));
+    // Anchored on the right: the offset comes off the right inset.
+    let right = Decl { position: Some(karui_tree::Position::Absolute), right: Some(Len::Px(8.0)), offset_x: Some(4.0), ..Default::default() };
+    assert_eq!(base_refinement(&right, &ctx()).inset.right, Some(Length::from(px(4.))));
+}

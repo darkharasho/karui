@@ -1,7 +1,8 @@
 //! `Decl` (the compiled Tailwind subset) -> `gpui::StyleRefinement`.
 //!
-//! Dropped on purpose in the spike: `backdrop-blur`, `letter-spacing`, transitions and
-//! animations (the style compiler lists them in `karui-styles.report.txt`).
+//! Dropped on purpose: `backdrop-blur`, `letter-spacing` (the style compiler lists them in
+//! `karui-styles.report.txt`). Transitions and animations are worked out per frame by
+//! [`crate::animate`], which hands this mapping a decl with the animated values in.
 //!
 //! Colours are resolved here, at styling time, against the page's CSS variables
 //! ([`StyleCtx::vars`]), so a var or mix colour follows `documentElement.style.setProperty` on the
@@ -222,12 +223,42 @@ fn shadows_of(decl: &Decl, ctx: &StyleCtx) -> Vec<BoxShadow> {
 /// outline gets the list of `base` and `state` together.
 pub fn state_refinement(base: &Decl, state: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     let mut s = base_refinement(state, ctx);
-    if sets_shadows(state) {
+    if sets_shadows(state) || state.offset_x.is_some() || state.offset_y.is_some() {
         let mut both = base.clone();
         both.merge_from(state);
-        s.box_shadow = Some(shadows_of(&both, ctx));
+        if sets_shadows(state) {
+            s.box_shadow = Some(shadows_of(&both, ctx));
+        }
+        // The offset moves the base's own insets.
+        apply_offset(&mut s, &both);
     }
     s
+}
+
+/// `translate-x/y` in px as a relative offset (D1): the box moves by it without moving the boxes
+/// around it. It is added to a px inset on the same side (or taken from the opposite one); a box
+/// with a percentage inset there is not moved along that axis.
+fn apply_offset(s: &mut StyleRefinement, decl: &Decl) {
+    let (dx, dy) = (decl.offset_x.unwrap_or(0.0), decl.offset_y.unwrap_or(0.0));
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    if decl.position.is_none() {
+        s.position = Some(Position::Relative);
+    }
+    let shift = |start: &mut Option<Length>, end: &mut Option<Length>, from: Option<Len>, to: Option<Len>, d: f32| {
+        if d == 0.0 {
+            return;
+        }
+        match (from, to) {
+            (Some(Len::Px(v)), _) => *start = Some(px(v + d).into()),
+            (None | Some(Len::Auto), Some(Len::Px(v))) => *end = Some(px(v - d).into()),
+            (None | Some(Len::Auto), None | Some(Len::Auto)) => *start = Some(px(d).into()),
+            _ => {}
+        }
+    };
+    shift(&mut s.inset.left, &mut s.inset.right, decl.left, decl.right, dx);
+    shift(&mut s.inset.top, &mut s.inset.bottom, decl.top, decl.bottom, dy);
 }
 
 static TABULAR_NUMS: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
@@ -318,6 +349,8 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         s.corner_radii.bottom_left = Some(r);
         s.corner_radii.bottom_right = Some(r);
     }
+
+    apply_offset(&mut s, decl);
 
     // `translateY(p%)` of a box with a definite height is a margin shift (CSS moves the box
     // without affecting layout; this is the closest GPUI has).

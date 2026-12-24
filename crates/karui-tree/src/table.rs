@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::{Decl, TreeError};
+use crate::{Decl, Keyframe, TreeError};
 
 /// A variant the GPUI element state drives (`hover:`, `focus:` ...) or a [`VariantKey`] the host
 /// works out from the tree, the window and the page.
@@ -185,6 +185,8 @@ struct TableJson {
     /// The stylesheet's `:focus-visible` rule (base layer: under every class).
     #[serde(default)]
     focus_visible: Decl,
+    #[serde(default)]
+    keyframes: HashMap<String, Vec<Keyframe>>,
 }
 
 /// The variants GPUI's element state drives, in [`ResolvedStyle::state_entries`].
@@ -369,6 +371,7 @@ pub struct StyleTable {
     classes: HashMap<String, Entry>,
     root: Decl,
     focus_visible: Decl,
+    keyframes: HashMap<String, Vec<Keyframe>>,
     cache: HashMap<String, Cached>,
     seen_unknown: HashSet<String>,
     new_unknown: Vec<String>,
@@ -381,6 +384,7 @@ impl StyleTable {
             classes: t.classes,
             root: t.root,
             focus_visible: t.focus_visible,
+            keyframes: t.keyframes,
             cache: HashMap::new(),
             seen_unknown: HashSet::new(),
             new_unknown: Vec::new(),
@@ -470,6 +474,11 @@ impl StyleTable {
     /// Classes found unknown since the last call; each unknown class is returned once ever.
     pub fn take_unknown(&mut self) -> Vec<String> {
         std::mem::take(&mut self.new_unknown)
+    }
+
+    /// The frames of `@keyframes name`, sorted by `at`.
+    pub fn keyframes(&self, name: &str) -> Option<&[Keyframe]> {
+        self.keyframes.get(name).map(Vec::as_slice)
     }
 
     pub fn root(&self) -> &Decl {

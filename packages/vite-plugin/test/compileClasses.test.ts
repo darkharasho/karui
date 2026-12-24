@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
+import { approximationOf } from '../src/approximations.ts'
 import { compileClasses } from '../src/compileClasses.ts'
 import { hmlGridClasses } from './hmlGridClasses.ts'
 
@@ -487,5 +488,129 @@ describe('compileClasses live theme variables and gradients (Task 7)', () => {
         }
       ]
     })
+  })
+})
+
+describe('compileClasses transitions and keyframe animations (Task 8)', () => {
+  let r: Table
+  const d = (name: string) => {
+    const e = r.table.classes[name]
+    expect(e, `no table entry for ${name}`).toBeDefined()
+    expect(r.dropped.filter((x) => x.candidate === name)).toEqual([])
+    return e.decl as Record<string, any>
+  }
+  const droppedOf = (name: string) => r.dropped.filter((x) => x.candidate === name)
+  const EXTRA_CSS = `
+@keyframes wobble {
+  to { width: 10px; }
+}
+@keyframes slide {
+  0%, 100% { translate: 0 0; }
+  40% { transform: translateX(-4px) rotate(90deg) scale(1.1); opacity: 0.5; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body { font-size: 15px; }
+}
+`
+  beforeAll(async () => {
+    if (!HML_DIR) return
+    r = await compileClasses(entry, readFileSync(entry, 'utf8') + EXTRA_CSS, [
+      '[animation:dialog-in_160ms_ease-out]',
+      '[animation:toast-in_180ms_ease-out]',
+      'animate-pulse',
+      'animate-spin',
+      'duration-300',
+      'ease-out',
+      'transition-[width]',
+      'transition-colors',
+      'transition-opacity',
+      'transition-transform',
+      'transition-none',
+      '[transition-property:filter]',
+      '[animation:nope_1s_linear]',
+      '[animation:wobble_1s]',
+      '[animation:slide_2s_3]',
+      'translate-x-4',
+      '-translate-y-2',
+      'motion-safe:opacity-50',
+      'motion-reduce:opacity-50'
+    ])
+  })
+
+  hmlIt("HML's @keyframes toast-in and dialog-in compile (scale approximated away)", () => {
+    expect(r.table.keyframes?.['toast-in']).toEqual([{ at: 0, opacity: 0, offsetY: 8 }])
+    expect(r.table.keyframes?.['dialog-in']).toEqual([{ at: 0, opacity: 0 }])
+    // The keyframes are no longer unsupported at-rule blocks; dialog-in's scale is reported.
+    expect(r.dropped.filter((x) => x.declaration === '(at-rule block)' && x.candidate.startsWith('@keyframes'))).toEqual([])
+    const scale = r.dropped.filter((x) => x.candidate === '@keyframes dialog-in')
+    expect(scale).toEqual([{ candidate: '@keyframes dialog-in', declaration: 'transform: scale(.97)' }])
+    expect(approximationOf(scale[0])).toBe('none')
+  })
+  hmlIt('arbitrary animations name a keyframes rule', () => {
+    expect(d('[animation:dialog-in_160ms_ease-out]')).toEqual({
+      animation: { name: 'dialog-in', ms: 160, iterations: 1, ease: 'ease-out' }
+    })
+    expect(d('[animation:toast-in_180ms_ease-out]')).toEqual({
+      animation: { name: 'toast-in', ms: 180, iterations: 1, ease: 'ease-out' }
+    })
+  })
+  hmlIt('animate-pulse and animate-spin bring their Tailwind keyframes', () => {
+    expect(d('animate-pulse')).toEqual({ animation: { name: 'pulse', ms: 2000, iterations: 'infinite', ease: 'ease-in-out' } })
+    expect(r.table.keyframes?.pulse).toEqual([{ at: 0.5, opacity: 0.5 }])
+    expect(d('animate-spin')).toEqual({ animation: { name: 'spin', ms: 1000, iterations: 'infinite', ease: 'linear' } })
+    expect(r.table.keyframes?.spin).toEqual([{ at: 1, rotate: 360 }])
+  })
+  hmlIt('transition-[width] and its duration', () => {
+    expect(d('transition-[width]')).toEqual({ transition: { props: ['width'], ms: 150, ease: 'ease-in-out' } })
+    expect(d('duration-300')).toEqual({ transition: { ms: 300 } })
+    expect(d('ease-out')).toEqual({ transition: { ease: 'ease-out' } })
+  })
+  hmlIt('transition lists keep the properties the host can transition', () => {
+    expect(d('transition-colors')).toEqual({
+      transition: { props: ['color', 'backgroundColor', 'borderColor'], ms: 150, ease: 'ease-in-out' }
+    })
+    expect(d('transition-opacity')).toEqual({ transition: { props: ['opacity'], ms: 150, ease: 'ease-in-out' } })
+    expect(d('transition-transform')).toEqual({ transition: { props: ['offset'], ms: 150, ease: 'ease-in-out' } })
+    expect(d('transition-none').transition.props).toEqual([])
+    // Nothing left that the host can transition: reported.
+    expect(droppedOf('[transition-property:filter]').map((x) => x.declaration)).toEqual(['transition-property: filter'])
+  })
+  hmlIt('unknown keyframes and keyframes of other properties are reported', () => {
+    expect(droppedOf('[animation:nope_1s_linear]').map((x) => x.declaration)).toEqual(['animation: nope 1s linear'])
+    expect(r.dropped).toContainEqual({ candidate: '@keyframes wobble', declaration: 'width: 10px' })
+    expect(approximationOf({ candidate: '@keyframes wobble', declaration: 'width: 10px' })).toBeUndefined()
+    expect(r.table.keyframes?.wobble).toBeUndefined()
+    expect(droppedOf('[animation:wobble_1s]').map((x) => x.declaration)).toEqual(['animation: wobble 1s'])
+  })
+  hmlIt('keyframe selector lists, translate, rotate and iteration counts', () => {
+    expect(r.table.keyframes?.slide).toEqual([
+      { at: 0, offsetX: 0, offsetY: 0 },
+      { at: 0.4, offsetX: -4, rotate: 90, opacity: 0.5 },
+      { at: 1, offsetX: 0, offsetY: 0 }
+    ])
+    expect(r.dropped).toContainEqual({ candidate: '@keyframes slide', declaration: 'transform: scale(1.1)' })
+    expect(d('[animation:slide_2s_3]')).toEqual({ animation: { name: 'slide', ms: 2000, iterations: 3, ease: 'ease' } })
+  })
+  hmlIt('translate in px is an offset', () => {
+    expect(d('translate-x-4')).toEqual({ offsetX: 16 })
+    expect(d('-translate-y-2')).toEqual({ offsetY: -8 })
+  })
+  hmlIt('prefers-reduced-motion: no-preference always matches, reduce never does', () => {
+    expect(r.table.classes['motion-safe:opacity-50']).toMatchObject({ variant: 'base', decl: { opacity: 0.5 } })
+    expect(r.table.classes['motion-reduce:opacity-50']?.decl).toEqual({})
+    const reduce = droppedOf('motion-reduce:opacity-50')
+    expect(reduce).toHaveLength(1)
+    expect(approximationOf(reduce[0])).toBe('never matches')
+    // main.css's no-preference block is compiled as if it were not in a media query.
+    expect(r.table.root.fontSize).toBe(15)
+    expect(r.dropped.filter((x) => x.candidate.includes('no-preference'))).toEqual([])
+  })
+  hmlIt('webOnly selector roots are skipped and listed', async () => {
+    const w = await compileClasses(entry, readFileSync(entry, 'utf8'), ['flex'], { webOnly: ['.md'] })
+    expect(w.dropped.filter((x) => x.candidate.startsWith('.md'))).toEqual([])
+    expect(w.webOnly).toEqual(['.md'])
+    const all = await compileClasses(entry, readFileSync(entry, 'utf8'), ['flex'])
+    expect(all.dropped.some((x) => x.candidate === '.md')).toBe(true)
+    expect(all.webOnly).toEqual([])
   })
 })

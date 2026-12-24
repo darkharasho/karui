@@ -39,7 +39,11 @@ describe('approximationOf (D1 allow-list)', () => {
     ['resize', 'resize: both'],
     ['resize-none', 'resize: none'],
     ['underline-offset-2', 'text-underline-offset: 2px'],
-    ['list-none', 'list-style-type: none']
+    ['list-none', 'list-style-type: none'],
+    // Task 8 controller rulings: main.css rules the window already behaves like.
+    ['html', 'height: 100%'],
+    ['input, textarea', 'user-select: text'],
+    ['motion-reduce:opacity-50', '@media (prefers-reduced-motion: reduce)']
   ]
   for (const [c, d] of accepted) it(`accepts ${c || d}`, () => expect(ok(c, d)).toBe(true))
 
@@ -60,7 +64,16 @@ describe('approximationOf (D1 allow-list)', () => {
     ['overscroll-none', 'overscroll-behavior: none'],
     ['resize-y', 'resize: vertical'],
     ['decoration-2', 'text-decoration-thickness: 2px'],
-    ['list-decimal', 'list-style-type: decimal']
+    ['list-decimal', 'list-style-type: decimal'],
+    // `no-preference` always matches: it is compiled, not approximated away.
+    ['@media (prefers-reduced-motion: no-preference)', '(at-rule block)'],
+    ['motion-safe:opacity-50', ''],
+    // The Task 8 rulings are scoped to the exact selector and declaration.
+    ['html', 'width: 100%'],
+    ['body', 'height: 100%'],
+    ['input, textarea', 'user-select: none'],
+    ['input', 'user-select: text'],
+    ['x', 'user-select: text']
   ]
   for (const [c, d] of rejected) it(`rejects ${c || d}`, () => expect(ok(c, d)).toBe(false))
 })

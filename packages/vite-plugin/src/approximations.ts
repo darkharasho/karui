@@ -3,9 +3,12 @@
 // are still listed in karui-styles.report.txt, under `approximated:`.
 //
 // `match` is tested against a dropped item's declaration text (`prop: value`) and against its
-// candidate (a Tailwind class, or the selector / at-rule prelude of a main.css rule).
+// candidate (a Tailwind class, or the selector / at-rule prelude of a main.css rule). `item`, when
+// given instead, is tested against the pair: a ruling scoped to one selector and declaration.
 
-export const APPROXIMATED: { match: (decl: string) => boolean; note: string }[] = [
+type Item = { candidate: string; declaration: string }
+
+export const APPROXIMATED: ({ match: (decl: string) => boolean; note: string } | { item: (i: Item) => boolean; note: string })[] = [
   { match: (d) => /^(?:-webkit-)?backdrop-filter\s*:/.test(d) || /^(?:[\w-]+:)*backdrop-blur(?:-|$)/.test(d), note: 'none' },
   {
     match: (d) =>
@@ -19,7 +22,8 @@ export const APPROXIMATED: { match: (decl: string) => boolean; note: string }[] 
   { match: (d) => /^letter-spacing\s*:/.test(d) || /^(?:[\w-]+:)*tracking-[\w.[\]%-]+$/.test(d), note: 'none (GPUI has no letter spacing)' },
   { match: (d) => /::-webkit-scrollbar/.test(d), note: 'ignored' },
   { match: (d) => /^(?:-webkit-|-moz-(?:osx-)?)font-smoothing\s*:/.test(d) || /^(?:[\w-]+:)*antialiased$/.test(d), note: 'ignored' },
-  { match: (d) => /^@media\b.*\bprefers-reduced-motion\b/.test(d), note: 'never matches' },
+  // `reduce` never matches; `no-preference` (motion-safe:) always does, so it is compiled instead.
+  { match: (d) => /^@media\b.*\bprefers-reduced-motion\s*:\s*reduce\b/.test(d), note: 'never matches' },
   { match: (d) => /^(?:[\w-]+:)*-?translate-[xy]-[\w.[\]%/-]+$/.test(d), note: 'relative offset' },
   { match: (d) => /^(?:[\w-]+:)*ring(?:-(?!offset|inset)[\w.[\]%#-]+(?:\/[\w.[\]%]+)?)?$/.test(d), note: 'spread shadow' },
   // Task 6 controller rulings: features with nothing to draw in a GPUI window.
@@ -34,10 +38,18 @@ export const APPROXIMATED: { match: (decl: string) => boolean; note: string }[] 
     match: (d) => /^text-underline-offset\s*:/.test(d) || /^(?:[\w-]+:)*underline-offset-[\w.[\]%-]+$/.test(d),
     note: 'none (GPUI underlines at a fixed offset)'
   },
-  { match: (d) => /^list-style-type\s*:\s*none$/.test(d) || /^(?:[\w-]+:)*list-none$/.test(d), note: 'none (no marker is the default)' }
+  { match: (d) => /^list-style-type\s*:\s*none$/.test(d) || /^(?:[\w-]+:)*list-none$/.test(d), note: 'none (no marker is the default)' },
+  // Task 8 controller rulings: main.css rules a KarUI window already behaves like.
+  { item: (i) => i.candidate === 'html' && i.declaration === 'height: 100%', note: 'none (the root fills the window)' },
+  {
+    item: (i) => i.candidate === 'input, textarea' && i.declaration === 'user-select: text',
+    note: 'none (text fields are selectable natively)'
+  }
 ]
 
-export function approximationOf(item: { candidate: string; declaration: string }): string | undefined {
-  for (const a of APPROXIMATED) if (a.match(item.declaration) || a.match(item.candidate)) return a.note
+export function approximationOf(item: Item): string | undefined {
+  for (const a of APPROXIMATED) {
+    if ('item' in a ? a.item(item) : a.match(item.declaration) || a.match(item.candidate)) return a.note
+  }
   return undefined
 }

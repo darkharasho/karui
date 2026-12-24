@@ -4,6 +4,7 @@
 import { dirname } from 'node:path'
 import { __unstable__loadDesignSystem } from '@tailwindcss/node'
 import { transform } from 'lightningcss'
+import { astToCss, compileKeyframes, keyframesIn, mapAnimation, mapTransition, type KeyframeJson } from './animation.ts'
 import { parseColor, type Rgba } from './color.ts'
 import { liveColor, themeTokens, type ColorJson } from './liveColor.ts'
 import {
@@ -35,6 +36,12 @@ export interface StyleTableJson {
   root: DeclJson
   /** main.css's `:focus-visible` rule, laid under each focusable node's own focus-visible style. */
   focusVisible?: DeclJson
+  /** `@keyframes` rules by name (main.css's, and Tailwind's that an `animate-*` class uses). */
+  keyframes?: Record<string, KeyframeJson[]>
+}
+export interface CompileOptions {
+  /** Selector roots of main.css rules that only the web build uses (HML: `.md`); skipped. */
+  webOnly?: string[]
 }
 export interface Dropped {
   candidate: string
@@ -85,6 +92,9 @@ const NOTHING_VARIANTS = new Set(['[&::-webkit-details-marker]'])
 
 /** A variant prefix's `variant` key, or undefined when the host cannot express it. */
 function variantKey(prefix: string): string | undefined {
+  // `motion-safe:` is `@media (prefers-reduced-motion: no-preference)`, which always matches (D1).
+  if (prefix === 'motion-safe') return 'base'
+  if (prefix.startsWith('motion-safe:')) return variantKey(prefix.slice('motion-safe:'.length))
   const known = VARIANTS[prefix]
   if (known !== undefined) return known
   // `max-[1000px]:` is `@media (width < 1000px)`, `min-[640px]:` is `@media (width >= 640px)`.
@@ -150,6 +160,8 @@ interface Ctx {
   isLeading: boolean
   /** Font size in px set by the same rule, for turning a unitless line-height into px. */
   fontSizePx: number | undefined
+  /** Whether a usable `@keyframes` rule of this name exists (an `animation` must name one). */
+  keyframes: (name: string) => boolean
 }
 
 type Fields = DeclJson | 'ignore'
@@ -564,11 +576,23 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       const m = v().match(/^grayscale\((.*)\)$/i)
       return { grayscale: m && m[1].trim() ? toNumber(m[1]) : 1 }
     }
+    case '--tw-translate-x':
     case '--tw-translate-y': {
+      // px: a relative offset (D1); a percentage of the height: `translateYPct`.
       const q = evalLength(v())
-      if (q.unit === '%') return { translateYPct: round4(q.n) }
-      throw new UnsupportedValue(`translate-y must be a percentage: ${raw}`)
+      const axis = prop.slice(-1).toUpperCase()
+      if (q.unit === 'px' || (q.unit === '' && q.n === 0)) return { [`offset${axis}`]: round4(q.n) }
+      if (q.unit === '%' && axis === 'Y') return { translateYPct: round4(q.n) }
+      throw new UnsupportedValue(`translate must be px${axis === 'Y' ? ' or a percentage' : ''}: ${raw}`)
     }
+    case 'transition-property':
+    case 'transition-duration':
+    case 'transition-timing-function':
+    case 'transition-delay':
+    case 'transition-behavior':
+      return mapTransition(prop, v())
+    case 'animation':
+      return mapAnimation(v(), ctx.keyframes)
     default:
       throw new UnsupportedValue(`unsupported property ${prop}`)
   }
@@ -624,14 +648,15 @@ function camel(prop: string): string {
 
 /** Tailwind custom properties that carry styling nothing here maps; all other `--tw-*` are helpers. */
 const DROPPED_TW_VARS =
-  /^--tw-(?:shadow-color|gradient-(?:from|via|to)-position|inset-|ring-offset-|ring-inset|inset-ring|blur|brightness|contrast|hue-rotate|invert|saturate|sepia|drop-shadow|translate-x|scale|rotate|skew)/
+  /^--tw-(?:shadow-color|gradient-(?:from|via|to)-position|inset-|ring-offset-|ring-inset|inset-ring|blur|brightness|contrast|hue-rotate|invert|saturate|sepia|drop-shadow|scale|rotate|skew)/
 
 /** Turns one rule's declarations into Decl fields; unsupported ones are returned as `dropped`. */
 function declare(
   props: [string, string][],
   theme: ThemeLookup,
   lineHeightInPx: boolean,
-  live: (name: string) => boolean
+  live: (name: string) => boolean,
+  keyframes: (name: string) => boolean = () => false
 ): { decl: DeclJson; dropped: string[] } {
   const decl: DeclJson = {}
   const dropped: string[] = []
@@ -643,7 +668,8 @@ function declare(
     // A rule's own custom property shadows the theme token of the same name.
     live: (name) => !locals.has(name) && live(name),
     isLeading: props.some(([p]) => p === '--tw-leading'),
-    fontSizePx: undefined
+    fontSizePx: undefined,
+    keyframes
   }
   if (lineHeightInPx) {
     const fs = props.filter(([p]) => p === 'font-size').pop()
@@ -663,7 +689,10 @@ function declare(
     }
     try {
       const fields = mapDeclaration(prop, raw, ctx)
-      if (fields !== 'ignore') Object.assign(decl, fields)
+      if (fields === 'ignore') continue
+      // A rule's transition longhands add up to one `transition` field.
+      if (fields.transition && decl.transition) fields.transition = { ...(decl.transition as object), ...(fields.transition as object) }
+      Object.assign(decl, fields)
     } catch (e) {
       if (!(e instanceof UnsupportedValue)) throw e
       dropped.push(`${prop}: ${raw}`)
@@ -677,6 +706,7 @@ const MAPPED_VARS = new Set([
   '--tw-ring-shadow',
   '--tw-ring-color',
   '--tw-grayscale',
+  '--tw-translate-x',
   '--tw-translate-y',
   '--tw-gradient-from',
   '--tw-gradient-via',
@@ -736,15 +766,26 @@ function compileRoot(
   ds: Awaited<ReturnType<typeof __unstable__loadDesignSystem>>,
   theme: ThemeLookup,
   live: (name: string) => boolean,
-  dropped: Dropped[]
-): { root: DeclJson; focusVisible: DeclJson } {
+  dropped: Dropped[],
+  webOnly: string[]
+): { root: DeclJson; focusVisible: DeclJson; skipped: string[] } {
   const rules: Block[] = []
   const focusRules: Block[] = []
+  const skipped: string[] = []
+  // A selector under a web-only root: the root itself, or it followed by a combinator, pseudo-class,
+  // attribute or compound part (`.md h1`, `.md > p`, `.md:hover`), not `.md-x`.
+  const underRoot = (sel: string): boolean =>
+    webOnly.some((root) => sel === root || (sel.startsWith(root) && /^[\s>+~:[.#]/.test(sel.slice(root.length))))
   const walk = (blocks: Block[]): void => {
     for (const b of blocks) {
       if (b.prelude.startsWith('@layer') && b.children) walk(b.children)
-      else if (!b.children || CONFIG_AT_RULES.test(b.prelude)) continue
-      else if (b.prelude.startsWith('@')) {
+      // `prefers-reduced-motion: no-preference` always matches (D1): its rules apply as they are.
+      else if (/^@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)$/.test(b.prelude) && b.children) walk(b.children)
+      else if (!b.children || CONFIG_AT_RULES.test(b.prelude) || b.prelude.startsWith('@keyframes')) continue
+      else if (splitTop(b.prelude, ',').every(underRoot)) {
+        const selector = b.prelude.replace(/\s+/g, ' ')
+        if (!skipped.includes(selector)) skipped.push(selector)
+      } else if (b.prelude.startsWith('@')) {
         dropped.push({ candidate: b.prelude.replace(/\s+/g, ' '), declaration: '(at-rule block)' })
       } else if (b.prelude.trim() === ':focus-visible') {
         // The page-wide keyboard-focus style: the host lays it under every focusable node's own.
@@ -819,21 +860,50 @@ function compileRoot(
       for (const declaration of r.dropped) dropped.push({ candidate: ':focus-visible', declaration })
     }
   }
-  return { root, focusVisible }
+  return { root, focusVisible, skipped }
 }
 
 export async function compileClasses(
   cssEntry: string,
   cssText: string,
-  candidates: string[]
-): Promise<{ table: StyleTableJson; dropped: Dropped[]; cssDropped: Dropped[] }> {
+  candidates: string[],
+  options: CompileOptions = {}
+): Promise<{ table: StyleTableJson; dropped: Dropped[]; cssDropped: Dropped[]; webOnly: string[] }> {
   const ds = await __unstable__loadDesignSystem(cssText, { base: dirname(cssEntry) })
   const theme: ThemeLookup = (name) => ds.resolveThemeValue(name)
   // The app's own `--color-*` tokens stay live: the page may set them on documentElement.
-  const tokens = themeTokens(parseBlocks(cssText))
+  const cssBlocks = parseBlocks(cssText)
+  const tokens = themeTokens(cssBlocks)
   const live = (name: string): boolean => name.startsWith('--color-') && tokens.has(name)
   const dropped: Dropped[] = []
   const classes: Record<string, ClassEntry> = {}
+
+  // Keyframes: main.css's are all compiled (their drops are reported with the stylesheet's);
+  // Tailwind's (`spin`, `pulse`, ...) only once an animation names them.
+  const keyframes: Record<string, KeyframeJson[]> = {}
+  const keyframeDrops: Dropped[] = []
+  const usable = new Map<string, boolean>()
+  for (const [name, text] of keyframesIn(cssBlocks)) {
+    const k = compileKeyframes(name, text)
+    for (const declaration of k.dropped) keyframeDrops.push({ candidate: `@keyframes ${name}`, declaration })
+    usable.set(name, k.usable)
+    if (k.usable) keyframes[name] = k.frames
+  }
+  const themeKeyframes = new Map<string, string>()
+  for (const node of (ds.theme as unknown as { getKeyframes(): Parameters<typeof astToCss>[0][] }).getKeyframes()) {
+    if (node.kind === 'at-rule' && node.name === '@keyframes' && node.params) themeKeyframes.set(node.params.trim(), astToCss(node))
+  }
+  const hasKeyframes = (name: string): boolean => {
+    const known = usable.get(name)
+    if (known !== undefined) return known
+    const text = themeKeyframes.get(name)
+    if (text === undefined) return false
+    const k = compileKeyframes(name, text)
+    for (const declaration of k.dropped) dropped.push({ candidate: `@keyframes ${name}`, declaration })
+    usable.set(name, k.usable)
+    if (k.usable) keyframes[name] = k.frames
+    return k.usable
+  }
 
   // Classify each candidate: marker classes, supported variants, and everything else (dropped).
   const compilable: { candidate: string; variant: string }[] = []
@@ -849,6 +919,12 @@ export async function compileClasses(
     const [prefix] = splitCandidate(candidate)
     if (NOTHING_VARIANTS.has(prefix)) {
       classes[candidate] = { variant: 'base', order: 0, decl: {} }
+      continue
+    }
+    if (prefix === 'motion-reduce' || prefix.startsWith('motion-reduce:')) {
+      // `prefers-reduced-motion: reduce` never matches (D1): tabled empty, listed as approximated.
+      classes[candidate] = { variant: 'base', order: 0, decl: {} }
+      dropped.push({ candidate, declaration: '@media (prefers-reduced-motion: reduce)' })
       continue
     }
     const variant = variantKey(prefix)
@@ -880,7 +956,7 @@ export async function compileClasses(
     }
     if (/ > :not\(:last-child\)\)/.test(css)) {
       // A rule for the element's children (`divide-*`, `space-*`).
-      const divide = divideDecl(utility, declare(declarationsOf(css), theme, true, live))
+      const divide = divideDecl(utility, declare(declarationsOf(css), theme, true, live, hasKeyframes))
       if (!divide) {
         dropped.push({ candidate, declaration: '(rule for the children: unsupported)' })
         return
@@ -888,7 +964,7 @@ export async function compileClasses(
       classes[candidate] = { variant, order, decl: divide }
       return
     }
-    const { decl, dropped: drops } = declare(declarationsOf(css), theme, true, live)
+    const { decl, dropped: drops } = declare(declarationsOf(css), theme, true, live, hasKeyframes)
     if (GPUI_STATES.has(variant) && GRADIENT_FIELDS.some((f) => f in decl)) {
       // The host draws gradients from the node's own (table-resolved) decl only.
       dropped.push({ candidate, declaration: `(gradient in a ${variant}: variant: unsupported)` })
@@ -900,8 +976,10 @@ export async function compileClasses(
 
   // The tail of `dropped` comes from the entry stylesheet's own rules, not from scanned classes.
   const cssStart = dropped.length
-  const { root, focusVisible } = compileRoot(cssText, ds, theme, live, dropped)
+  dropped.push(...keyframeDrops)
+  const { root, focusVisible, skipped } = compileRoot(cssText, ds, theme, live, dropped, options.webOnly ?? [])
   const table: StyleTableJson = { classes, root }
   if (Object.keys(focusVisible).length > 0) table.focusVisible = focusVisible
-  return { table, dropped, cssDropped: dropped.slice(cssStart) }
+  if (Object.keys(keyframes).length > 0) table.keyframes = keyframes
+  return { table, dropped, cssDropped: dropped.slice(cssStart), webOnly: skipped }
 }

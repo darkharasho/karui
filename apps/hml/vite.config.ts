@@ -21,7 +21,16 @@ export default defineConfig({
   base: './', // loaded from disk, like electron-vite's renderer
   cacheDir: resolve(here, '../../target/.vite-cache-hml'),
   resolve: { alias: { '@renderer': join(hml, 'src/renderer/src') } },
-  // strict: false until Task 8 turns it on, while Tasks 5-8 burn down docs/notes/m2-css-backlog.md.
-  plugins: [react(), ...karui({ cssEntry: 'src/assets/main.css', strict: false })],
+  plugins: [
+    react(),
+    ...karui({
+      cssEntry: 'src/assets/main.css',
+      strict: true,
+      // Removed by the HML karui branch (Task 20): GithubDialog's switch dot.
+      allowUnsupported: ['after:bg-ember', 'after:opacity-0', 'after:rounded-full', 'after:size-2', 'peer-checked:after:opacity-100'],
+      // HML's Electron Markdown view (components/Markdown.tsx) styles its HTML with `.md` rules.
+      webOnly: ['.md']
+    })
+  ],
   build: { outDir: out, emptyOutDir: true }
 })

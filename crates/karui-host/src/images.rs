@@ -719,7 +719,9 @@ impl Builder<'_, '_> {
     /// The drawing inside an `<svg>` node's box: its markup, as a tinted mask when monochrome and
     /// as a raster at the laid-out size otherwise (kept in the same cache as covers, so it is
     /// released the same way). The markup is rebuilt only when the subtree's props changed.
-    pub(crate) fn svg_child(&mut self, id: u64, decl: &Decl) -> AnyElement {
+    /// `rotate` (degrees, from an animation) turns it about its centre; only a monochrome SVG
+    /// (GPUI's svg element) can be turned, a raster one is drawn unturned.
+    pub(crate) fn svg_child(&mut self, id: u64, decl: &Decl, rotate: Option<f32>) -> AnyElement {
         self.frame_images.seen_svgs.insert(id);
         let fingerprint = svg_fingerprint(self.tree, id);
         let stale = self.images.svgs.get(&id).is_none_or(|e| e.fingerprint != fingerprint);
@@ -730,7 +732,12 @@ impl Builder<'_, '_> {
         if self.images.svgs[&id].monochrome {
             let markup = self.images.svgs[&id].markup.clone();
             let tint = self.text_color(id, decl);
-            return gpui::svg().data(&markup).text_color(tint).size_full().into_any_element();
+            let mut svg = gpui::svg().data(&markup).text_color(tint).size_full();
+            if let Some(degrees) = rotate {
+                self.shared.rotations.borrow_mut().insert(id, degrees);
+                svg = svg.with_transformation(gpui::Transformation::rotate(gpui::radians(degrees.to_radians())));
+            }
+            return svg.into_any_element();
         }
 
         let scale = self.window.scale_factor();

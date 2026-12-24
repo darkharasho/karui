@@ -318,3 +318,24 @@ fn css_colour_values_parse() {
     assert!(parse_css_color("nonsense").is_none());
     assert!(parse_css_color("color-mix(in hsl, red, blue)").is_none());
 }
+
+#[test]
+fn transition_merges_part_by_part() {
+    let mut t = StyleTable::from_json(
+        r#"{"classes":{
+            "transition-[width]":{"variant":"base","order":1,"decl":{"transition":{"props":["width"],"ms":150,"ease":"ease-in-out"}}},
+            "duration-300":{"variant":"base","order":2,"decl":{"transition":{"ms":300}}},
+            "animate-spin":{"variant":"base","order":3,"decl":{"animation":{"name":"spin","ms":1000,"iterations":"infinite","ease":"linear"}}}
+        },"keyframes":{"spin":[{"at":1,"rotate":360}]}}"#,
+    )
+    .unwrap();
+    let r = t.resolve("duration-300 transition-[width] animate-spin");
+    let tr = r.base.transition.clone().expect("a transition");
+    assert_eq!(tr.props, Some(vec![karui_tree::TransitionProp::Width]));
+    assert_eq!((tr.ms, tr.ease), (Some(300), Some(karui_tree::Ease::EaseInOut)));
+    assert!(tr.covers(karui_tree::TransitionProp::Width) && !tr.covers(karui_tree::TransitionProp::Opacity));
+    let anim = r.base.animation.clone().expect("an animation");
+    assert_eq!(anim.iterations, karui_tree::Iterations::INFINITE);
+    assert_eq!(t.keyframes("spin").unwrap()[0].rotate, Some(360.0));
+    assert!(t.keyframes("pulse").is_none());
+}

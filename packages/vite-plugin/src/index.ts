@@ -19,6 +19,18 @@ export interface KarUiOptions {
    * it: KARUI_CSS_STRICT=0 turns it off, KARUI_CSS_STRICT=1 turns it on.
    */
   strict?: boolean
+  /**
+   * Exact candidates (classes) that are unsupported but must not fail a strict build: they are
+   * still listed in the report, as `allowed unsupported: <candidate>` too. For CSS an app is about
+   * to remove, so the strict build can be on meanwhile.
+   */
+  allowUnsupported?: string[]
+  /**
+   * Selector roots of entry-stylesheet rules that only the app's web build uses (`.md` matches
+   * `.md`, `.md h1`, `.md > p`, not `.md-x`). They are skipped, and listed in the report under
+   * `web-only (skipped):`.
+   */
+  webOnly?: string[]
 }
 
 const isStrict = (opt: boolean | undefined): boolean => {
@@ -170,7 +182,7 @@ export default function karui(opts: KarUiOptions): Plugin[] {
       const candidates = new Scanner({ sources: [] }).scanFiles(
         live.map((file) => ({ content: readFileSync(file, 'utf8'), extension: file.split('.').pop() ?? '' }))
       )
-      const { table, dropped, cssDropped } = await compileClasses(entry, text, candidates)
+      const { table, dropped, cssDropped, webOnly } = await compileClasses(entry, text, candidates, { webOnly: opts.webOnly })
       this.emitFile({ type: 'asset', fileName: 'karui-styles.json', source: JSON.stringify(table) })
       // Scanned words that are not utilities at all (identifiers, strings) are not reports.
       const real = dropped.filter((d) => d.declaration !== '(not a Tailwind utility)')
@@ -181,18 +193,26 @@ export default function karui(opts: KarUiOptions): Plugin[] {
         if (note === undefined) unsupported.push(d)
         else approximated.add(`approximated: ${d.candidate} (${note})`)
       }
-      const lines = [...unsupported.map((d) => `${d.candidate}\t${d.declaration}`), ...approximated]
+      const allow = new Set(opts.allowUnsupported ?? [])
+      const allowed = [...new Set(unsupported.filter((d) => allow.has(d.candidate)).map((d) => `allowed unsupported: ${d.candidate}`))]
+      const failing = unsupported.filter((d) => !allow.has(d.candidate))
+      const lines = [
+        ...unsupported.map((d) => `${d.candidate}\t${d.declaration}`),
+        ...allowed,
+        ...approximated,
+        ...(webOnly.length ? ['web-only (skipped):', ...webOnly.map((s) => `  ${s}`)] : [])
+      ]
       this.emitFile({
         type: 'asset',
         fileName: 'karui-styles.report.txt',
         source: lines.length ? lines.join('\n') + '\n' : ''
       })
-      if (unsupported.length && isStrict(opts.strict)) {
-        const items = unsupported.map(
+      if (failing.length && isStrict(opts.strict)) {
+        const items = failing.map(
           (d) => `  ${locate(d, cssDropped.includes(d), scanner, live, entry, text, root)}  ${d.candidate}  ${d.declaration}`
         )
         this.error(
-          `karui: ${unsupported.length} unsupported CSS item(s) (set strict: false or KARUI_CSS_STRICT=0 to only report):\n` +
+          `karui: ${failing.length} unsupported CSS item(s) (set strict: false or KARUI_CSS_STRICT=0 to only report):\n` +
             items.join('\n')
         )
       }

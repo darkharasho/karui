@@ -1100,7 +1100,17 @@
     "transition-colors": {
       "variant": "base",
       "order": 144,
-      "decl": {}
+      "decl": {
+        "transition": {
+          "props": [
+            "color",
+            "backgroundColor",
+            "borderColor"
+          ],
+          "ease": "ease-in-out",
+          "ms": 150
+        }
+      }
     },
     "hover:bg-raised": {
       "variant": "hover",
@@ -1377,7 +1387,14 @@
     "[animation:toast-in_180ms_ease-out]": {
       "variant": "base",
       "order": 58,
-      "decl": {}
+      "decl": {
+        "animation": {
+          "name": "toast-in",
+          "ms": 180,
+          "iterations": 1,
+          "ease": "ease-out"
+        }
+      }
     },
     "w-1": {
       "variant": "base",
@@ -1560,7 +1577,14 @@
     "animate-spin": {
       "variant": "base",
       "order": 59,
-      "decl": {}
+      "decl": {
+        "animation": {
+          "name": "spin",
+          "ms": 1000,
+          "iterations": "infinite",
+          "ease": "linear"
+        }
+      }
     },
     "my-1": {
       "variant": "base",
@@ -1671,5 +1695,26 @@
       "fallback": "#ff9a3cff"
     },
     "outlineOffset": 2
+  },
+  "keyframes": {
+    "toast-in": [
+      {
+        "at": 0,
+        "opacity": 0,
+        "offsetY": 8
+      }
+    ],
+    "dialog-in": [
+      {
+        "at": 0,
+        "opacity": 0
+      }
+    ],
+    "spin": [
+      {
+        "at": 1,
+        "rotate": 360
+      }
+    ]
   }
 }

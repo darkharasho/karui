@@ -1,5 +1,6 @@
 //! The KarUI host: GPUI windows and the SpiderMonkey runtime in one process.
 
+pub mod animate;
 pub mod bench;
 pub mod commands;
 pub mod events;
