@@ -191,9 +191,18 @@ impl Builder<'_, '_> {
 
     /// The `TextInput` of `<input>` node `id`, made on first sight and kept in step with the
     /// node's props.
-    pub(crate) fn input_entity(&mut self, id: u64, props: &karui_tree::Props, hint: Option<Hsla>) -> Entity<TextInput> {
+    pub(crate) fn input_entity(
+        &mut self,
+        id: u64,
+        props: &karui_tree::Props,
+        hint: Option<Hsla>,
+        transform: Option<karui_tree::TextTransform>,
+    ) -> Entity<TextInput> {
         self.seen_inputs.insert(id);
-        let placeholder = props.placeholder.clone().unwrap_or_default();
+        let placeholder = props.placeholder.as_deref().unwrap_or_default();
+        // The placeholder follows `text-transform` (the typed text does not yet).
+        let placeholder =
+            crate::text_flow::shape_text(placeholder, Some(karui_tree::WhiteSpace::Pre), transform).into_owned();
         if !self.interact.inputs.contains_key(&id) {
             let value = props.value.clone().unwrap_or_default();
             let entity = self.cx.new(|cx| {

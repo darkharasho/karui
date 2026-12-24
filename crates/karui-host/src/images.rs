@@ -57,6 +57,18 @@ pub struct ImageKey {
     pub height_px: u32,
     /// `object-fit: cover` (fill the size and crop) rather than contain (fit inside it).
     pub cover: bool,
+    /// `object-position` in permille of the slack, [x, y]: where a cover crop is taken.
+    pub position: [u16; 2],
+}
+
+impl ImageKey {
+    /// `object-position: center`.
+    pub const CENTER: [u16; 2] = [500, 500];
+
+    /// The key form of a decl's `object-position` (percentages).
+    pub fn position_of(pct: Option<[f32; 2]>) -> [u16; 2] {
+        pct.map_or(Self::CENTER, |p| p.map(|v| (v.clamp(0.0, 100.0) * 10.0).round() as u16))
+    }
 }
 
 #[derive(Debug)]
@@ -89,10 +101,30 @@ pub fn decode_to_render_image(
     target: (u32, u32),
     cover: bool,
 ) -> anyhow::Result<RenderImage> {
+    decode_to_render_image_at(bytes, target, cover, ImageKey::CENTER)
+}
+
+/// [`decode_to_render_image`] with a cover crop taken at `position` (permille of the slack,
+/// as [`ImageKey::position`]) rather than the middle.
+pub fn decode_to_render_image_at(
+    bytes: &[u8],
+    target: (u32, u32),
+    cover: bool,
+    position: [u16; 2],
+) -> anyhow::Result<RenderImage> {
     let decoded = image::load_from_memory(bytes).context("decoding the image")?;
     let (width, height) = (target.0.max(1), target.1.max(1));
-    let resized = if cover {
+    let resized = if cover && position == ImageKey::CENTER {
         decoded.resize_to_fill(width, height, FilterType::Triangle)
+    } else if cover {
+        // Scale to cover, then crop at the position.
+        let (iw, ih) = (decoded.width().max(1) as f32, decoded.height().max(1) as f32);
+        let scale = (width as f32 / iw).max(height as f32 / ih);
+        let (sw, sh) = (((iw * scale).ceil() as u32).max(width), ((ih * scale).ceil() as u32).max(height));
+        let scaled = decoded.resize_exact(sw, sh, FilterType::Triangle);
+        let x = ((sw - width) as f32 * position[0].min(1000) as f32 / 1000.0).round() as u32;
+        let y = ((sh - height) as f32 * position[1].min(1000) as f32 / 1000.0).round() as u32;
+        scaled.crop_imm(x, y, width, height)
     } else {
         decoded.resize(width, height, FilterType::Triangle)
     };
@@ -304,7 +336,7 @@ fn run(agent: &ureq::Agent, key: &ImageKey, source: Source, shared: &Shared) -> 
     if !shared.is_wanted(key) {
         return Err(Stop::Cancelled);
     }
-    decode_to_render_image(&bytes, (key.width_px, key.height_px), key.cover).map_err(Stop::Failed)
+    decode_to_render_image_at(&bytes, (key.width_px, key.height_px), key.cover, key.position).map_err(Stop::Failed)
 }
 
 fn wait_for_answer(shared: &Shared, rx: mpsc::Receiver<(u16, Vec<u8>)>, id: u32) -> Result<Vec<u8>, Stop> {
@@ -639,7 +671,8 @@ impl Builder<'_, '_> {
                 node.shown = None;
             }
             (Zone::Near, Some((width_px, height_px))) => {
-                let key = ImageKey { url: src.to_owned(), width_px, height_px, cover };
+                let position = if cover { ImageKey::position_of(decl.object_position) } else { ImageKey::CENTER };
+                let key = ImageKey { url: src.to_owned(), width_px, height_px, cover, position };
                 if node.key.as_ref() != Some(&key) {
                     node.key = Some(key);
                 }
@@ -708,7 +741,7 @@ impl Builder<'_, '_> {
             Watch { lazy: false, sizing: Sizing::Exact, zone: Zone::Near, target },
         );
         let Some((width_px, height_px)) = target else { return gpui::div().into_any_element() };
-        let key = ImageKey { url: format!("svg:{fingerprint:x}"), width_px, height_px, cover: false };
+        let key = ImageKey { url: format!("svg:{fingerprint:x}"), width_px, height_px, cover: false, position: ImageKey::CENTER };
         if !self.images.cache.contains_key(&key) {
             let sized = svg_markup_sized(self.tree, id, (width_px, height_px));
             // GPUI renders an SVG at twice the scale it is given (and marks the raster 2x).

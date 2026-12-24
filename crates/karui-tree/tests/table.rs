@@ -170,3 +170,103 @@ fn unknown_variant_is_a_table_error() {
     let bad = r#"{"classes":{"x":{"variant":"root-attr:class","order":1,"decl":{}}},"root":{}}"#;
     assert!(StyleTable::from_json(bad).is_err());
 }
+
+// Task 6: the per-node resolve cache, CSS order across GPUI-state slots, the page-wide
+// `:focus-visible` rule and the new `Decl` fields.
+
+fn cascade_table() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+        "w-1":{"variant":"base","order":1,"decl":{"width":{"px":1}}},
+        "outline-none":{"variant":"base","order":2,"decl":{"outlineStyle":"none"}},
+        "focus:outline-none":{"variant":"focus","order":20,"decl":{"outlineStyle":"none"}},
+        "hover:bg-raised":{"variant":"hover","order":30,"decl":{"background":{"color":[0.1,0.1,0.12,1.0]},"opacity":0.5}},
+        "has-[:checked]:bg-ember/[0.07]":{"variant":"has-checked","order":40,"decl":{"background":{"color":[1.0,0.6,0.24,0.07]}}},
+        "md:w-5":{"variant":"min-w:768","order":50,"decl":{"width":{"px":5}}},
+        "root:w-7":{"variant":"root-attr:data-game-colors","order":51,"decl":{"width":{"px":7}}}
+      },"root":{},
+      "focusVisible":{"outlineWidth":2,"outlineStyle":"solid","outlineColor":[1,0.6,0.24,1],"outlineOffset":2}}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn resolve_cache_hits_for_same_class_string() {
+    use karui_tree::{NodeState, PageState};
+    let mut t = cascade_table();
+    let attrs = std::collections::BTreeMap::new();
+    let page = PageState { width: 1200.0, root_attrs: &attrs };
+    let a = t.computed("w-1 md:w-5", NodeState::default(), &page);
+    let b = t.computed("w-1 md:w-5", NodeState::default(), &page);
+    assert!(Arc::ptr_eq(&a, &b), "the same class string and states reuse one computed style");
+    // A state no variant of the string tests does not make a new entry.
+    let c = t.computed("w-1 md:w-5", NodeState::LAST, &page);
+    assert!(Arc::ptr_eq(&a, &c));
+    assert_eq!(a.decl.width, Some(Len::Px(5.0)));
+}
+
+#[test]
+fn resolve_cache_rekeys_on_resize() {
+    use karui_tree::{NodeState, PageState};
+    let mut t = cascade_table();
+    let mut attrs = std::collections::BTreeMap::new();
+    let wide = t.computed("w-1 md:w-5 root:w-7", NodeState::default(), &PageState { width: 1200.0, root_attrs: &attrs });
+    assert_eq!(wide.decl.width, Some(Len::Px(5.0)));
+    let narrow = t.computed("w-1 md:w-5 root:w-7", NodeState::default(), &PageState { width: 700.0, root_attrs: &attrs });
+    assert_eq!(narrow.decl.width, Some(Len::Px(1.0)), "the window shrank past md:");
+    let again = t.computed("w-1 md:w-5 root:w-7", NodeState::default(), &PageState { width: 1200.0, root_attrs: &attrs });
+    assert!(Arc::ptr_eq(&wide, &again));
+    attrs.insert("data-game-colors".into(), String::new());
+    let attr = t.computed("w-1 md:w-5 root:w-7", NodeState::default(), &PageState { width: 1200.0, root_attrs: &attrs });
+    assert_eq!(attr.decl.width, Some(Len::Px(7.0)), "a root attribute change re-resolves");
+}
+
+#[test]
+fn later_state_variant_beats_earlier_hover() {
+    use karui_tree::{NodeState, PageState};
+    let mut t = cascade_table();
+    let attrs = std::collections::BTreeMap::new();
+    let page = PageState { width: 1200.0, root_attrs: &attrs };
+    let class = "hover:bg-raised has-[:checked]:bg-ember/[0.07]";
+    let plain = t.computed(class, NodeState::default(), &page);
+    assert_eq!(plain.hover.as_ref().unwrap().background, Some(Background::Color(Rgba([0.1, 0.1, 0.12, 1.0]))));
+    let checked = t.computed(class, NodeState::HAS_CHECKED, &page);
+    let hover = checked.hover.as_ref().expect("the opacity still hovers");
+    assert_eq!(hover.background, None, "has-[:checked]: sorts after hover:, so its tint stays on hover");
+    assert_eq!(hover.opacity, Some(0.5));
+    assert_eq!(checked.decl.background, Some(Background::Color(Rgba([1.0, 0.6, 0.24, 0.07]))));
+}
+
+#[test]
+fn page_focus_visible_rule_sits_under_utilities() {
+    use karui_tree::{NodeState, OutlineStyle, PageState};
+    let mut t = cascade_table();
+    let attrs = std::collections::BTreeMap::new();
+    let page = PageState { width: 1200.0, root_attrs: &attrs };
+    let bare = t.computed("", NodeState::default(), &page);
+    let fv = bare.focus_visible.as_ref().expect("every focusable node gets the page rule");
+    assert_eq!((fv.outline_width, fv.outline_style, fv.outline_offset), (Some(2.0), Some(OutlineStyle::Solid), Some(2.0)));
+    // A utility, in any variant that applies while focused, beats the base-layer rule.
+    let none = t.computed("outline-none", NodeState::default(), &page);
+    assert_eq!(none.focus_visible.as_ref().and_then(|d| d.outline_style), None);
+    assert_eq!(none.decl.outline_style, Some(OutlineStyle::None));
+    let focus_none = t.computed("focus:outline-none", NodeState::default(), &page);
+    assert_eq!(focus_none.focus_visible.as_ref().unwrap().outline_style, Some(OutlineStyle::None));
+}
+
+#[test]
+fn task6_decl_fields_round_trip() {
+    let j = r#"{"flexBasis":{"pct":0},"fontVariantNumeric":"tabular-nums","textTransform":"uppercase","whiteSpace":"pre-wrap",
+      "width":"fit","height":{"vh":50},"maxWidth":{"calc":[{"px":-32},{"vw":100}]},"objectPosition":[50,35],"aspectRatio":0.75,
+      "outlineWidth":2,"outlineColor":[1,0,0,1],"outlineOffset":2,"outlineStyle":"solid","divideY":1,"divideColor":[0,0,0,1],
+      "borderStyle":"dashed","alignItems":"baseline","gridRow":1,"gridColumn":1,"overflowWrap":"anywhere","listStyle":"disc",
+      "accentColor":[1,0.6,0.24,1],"selectAll":true}"#;
+    let d: Decl = serde_json::from_str(j).unwrap();
+    assert_eq!(d.width, Some(Len::Fit));
+    assert_eq!(d.height, Some(Len::Vh(50.0)));
+    assert_eq!(d.max_width, Some(Len::Calc(karui_tree::CalcLen { px: -32.0, vw: 100.0, ..Default::default() })));
+    assert_eq!(d.accent_color, Some(Rgba([1.0, 0.6, 0.24, 1.0])));
+    assert_eq!(d.select_all, Some(true));
+    let back: Decl = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+    assert_eq!(d, back);
+}

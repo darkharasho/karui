@@ -377,3 +377,141 @@ fn focus_visible_variants_follow_keyboard_focus(cx: &mut TestAppContext) {
     rig.redraw();
     assert_eq!((rig.width(2), rig.width(4)), (10.0, 10.0), "the mouse moved");
 }
+
+// Task 6: lengths, inherited text-align, CSS order across the GPUI-state slots, divide, grid
+// stacking, fit sizes and list markers.
+
+fn task6_styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "w-full":{"variant":"base","order":1,"decl":{"width":{"pct":100}}},
+            "max-w-[calc(100vw-2rem)]":{"variant":"base","order":2,"decl":{"maxWidth":{"calc":[{"px":-32},{"vw":100}]}}},
+            "h-4":{"variant":"base","order":3,"decl":{"height":{"px":16}}},
+            "text-center":{"variant":"base","order":4,"decl":{"textAlign":"center"}},
+            "flex":{"variant":"base","order":5,"decl":{"display":"flex"}},
+            "flex-col":{"variant":"base","order":6,"decl":{"flexDirection":"column"}},
+            "grid":{"variant":"base","order":7,"decl":{"display":"grid"}},
+            "[grid-area:1/1]":{"variant":"base","order":8,"decl":{"gridRow":1,"gridColumn":1}},
+            "w-fit":{"variant":"base","order":9,"decl":{"width":"fit"}},
+            "divide-y":{"variant":"base","order":10,"decl":{"divideY":1}},
+            "divide-line":{"variant":"base","order":11,"decl":{"divideColor":[0.16,0.25,0.29,1]}},
+            "list-disc":{"variant":"base","order":12,"decl":{"listStyle":"disc"}},
+            "w-10":{"variant":"base","order":13,"decl":{"width":{"px":40}}},
+            "w-20":{"variant":"base","order":14,"decl":{"width":{"px":80}}},
+            "hover:bg-raised":{"variant":"hover","order":30,"decl":{"background":{"color":[0.1,0.1,0.12,1.0]}}},
+            "has-[:checked]:bg-ember/[0.07]":{"variant":"has-checked","order":40,"decl":{"background":{"color":[1.0,0.6,0.24,0.07]}}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap()
+}
+
+struct Rig<'a> {
+    view: gpui::Entity<WindowView>,
+    cx: &'a mut gpui::VisualTestContext,
+    core: Rc<RefCell<HostCore>>,
+}
+
+impl Rig<'_> {
+    fn open<'a>(cx: &'a mut TestAppContext, batch: &str) -> Rig<'a> {
+        let core = core_with(task6_styles(), batch);
+        let page = core.clone();
+        let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
+        cx.run_until_parked();
+        Rig { view, cx, core: page }
+    }
+
+    fn batch(&mut self, json: &str) {
+        self.core
+            .borrow_mut()
+            .on_renderer_output(1, karui_renderer::RendererOutput::Batch(json.into()), &mut NoWindows);
+        self.redraw();
+    }
+
+    fn redraw(&mut self) {
+        for _ in 0..2 {
+            self.cx.update(|window, _| window.refresh());
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn bounds(&mut self, id: u64) -> Bounds<Pixels> {
+        self.view.read_with(self.cx, |v, _| v.bounds_of(id)).unwrap_or_else(|| panic!("node {id} not laid out"))
+    }
+}
+
+#[gpui::test]
+fn calc_vw_resolves_against_viewport(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"w-full max-w-[calc(100vw-2rem)] h-4"}],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    rig.cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    rig.redraw();
+    assert_eq!(size(rig.bounds(3)), (968.0, 16.0));
+    rig.cx.simulate_resize(gpui::size(px(800.), px(700.)));
+    rig.redraw();
+    assert_eq!(size(rig.bounds(3)).0, 768.0, "the viewport length follows a resize");
+}
+
+#[gpui::test]
+fn text_align_inherits_into_nested_rows(cx: &mut TestAppContext) {
+    // The centred block holds a plain block whose inline run must be centred too.
+    let batch = r#"[["c",3,"div",{"className":"text-center"}],["c",4,"div",{}],["t",5,"a"],["c",6,"span",{}],["t",7,"b"],
+        ["a",6,7],["a",4,5],["a",4,6],["a",3,4],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    let (outer, first, last) = (rig.bounds(4), rig.bounds(5), rig.bounds(6));
+    let left = first.origin.x - outer.origin.x;
+    let right = (outer.origin.x + outer.size.width) - (last.origin.x + last.size.width);
+    assert!(left > px(50.) && (left - right).abs() < px(1.), "left gap {left:?}, right gap {right:?}");
+}
+
+#[gpui::test]
+fn later_has_checked_keeps_its_tint_on_hover(cx: &mut TestAppContext) {
+    // HML GithubDialog.tsx:17: hovering a checked option keeps the ember tint.
+    let batch = r#"[["c",3,"label",{"className":"hover:bg-raised has-[:checked]:bg-ember/[0.07]"}],["c",4,"input",{"type":"radio"}],["a",3,4],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    let raised = karui_host::style_map::color(karui_tree::Rgba([0.1, 0.1, 0.12, 1.0]));
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.hover_background(3)), Some(raised), "unchecked: hover paints");
+    rig.batch(r#"[["p",4,{"checked":true},[]]]"#);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.hover_background(3)), None, "checked: the later variant wins");
+    rig.batch(r#"[["p",4,{},["checked"]]]"#);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.hover_background(3)), Some(raised));
+}
+
+#[gpui::test]
+fn divide_y_borders_every_child_but_the_first(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"ul",{"className":"divide-y divide-line"}],
+        ["c",4,"li",{}],["c",5,"div",{"className":"h-4"}],["a",4,5],
+        ["c",6,"li",{}],["c",7,"div",{"className":"h-4"}],["a",6,7],
+        ["c",8,"li",{}],["c",9,"div",{"className":"h-4"}],["a",8,9],
+        ["a",3,4],["a",3,6],["a",3,8],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    let heights: Vec<f32> = [4, 6, 8].iter().map(|id| size(rig.bounds(*id)).1).collect();
+    assert_eq!(heights, [16.0, 17.0, 17.0]);
+}
+
+#[gpui::test]
+fn grid_area_children_share_one_cell(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"span",{"className":"grid"}],["c",4,"span",{"className":"[grid-area:1/1] w-10 h-4"}],["c",5,"span",{"className":"[grid-area:1/1] w-20 h-4"}],
+        ["a",3,4],["a",3,5],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    let (a, b) = (rig.bounds(4), rig.bounds(5));
+    assert_eq!(a.origin, b.origin, "both labels sit in the one cell");
+}
+
+#[gpui::test]
+fn fit_width_shrink_wraps_in_a_column(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"flex flex-col"}],["c",4,"label",{"className":"flex w-fit"}],["c",5,"div",{"className":"w-10 h-4"}],
+        ["a",4,5],["a",3,4],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    assert_eq!(size(rig.bounds(4)).0, 40.0);
+}
+
+#[gpui::test]
+fn list_disc_items_get_a_marker(cx: &mut TestAppContext) {
+    // In a row, each item is as wide as its text; the marked one is wider.
+    let batch = r#"[["c",3,"ul",{"className":"flex"}],["c",4,"li",{}],["t",5,"x"],["a",4,5],["a",3,4],
+        ["c",6,"ul",{"className":"flex list-disc"}],["c",7,"li",{}],["t",8,"x"],["a",7,8],["a",6,7],
+        ["a",0,3],["a",0,6]]"#;
+    let mut rig = Rig::open(cx, batch);
+    let (plain, marked) = (size(rig.bounds(4)).0, size(rig.bounds(7)).0);
+    assert!(marked > plain + 2.0, "plain {plain}, marked {marked}");
+}

@@ -128,11 +128,25 @@ pub struct Props {
 }
 
 /// The `Decl` keys that hold a length.
-const LEN_KEYS: [&str; 22] = [
+const LEN_KEYS: [&str; 23] = [
     "top", "right", "bottom", "left", "columnGap", "rowGap", "width", "height", "minWidth", "minHeight",
     "maxWidth", "maxHeight", "marginTop", "marginRight", "marginBottom", "marginLeft", "paddingTop",
-    "paddingRight", "paddingBottom", "paddingLeft", "lineHeight", "leading",
+    "paddingRight", "paddingBottom", "paddingLeft", "lineHeight", "leading", "flexBasis",
 ];
+
+/// A React `lineHeight`: a number (or a unitless string) is a multiple of the font size, as in
+/// React DOM; anything else is a length.
+fn line_height_of(v: &Value) -> Option<Value> {
+    let factor = match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match factor {
+        Some(f) => Some(serde_json::json!({ "pct": f * 100.0 })),
+        None => len_of(v),
+    }
+}
 
 /// A React `style` value as a length: `12` and `"12px"` are px (as in React DOM), `"50%"` is a
 /// percentage, `"2rem"` is 16 px a rem, `"auto"` is auto. Anything else is left for `Decl` to
@@ -165,6 +179,10 @@ fn react_style(v: &Value) -> Value {
     for (key, value) in map {
         if key == "visibility" {
             out.insert("visibilityHidden".into(), Value::Bool(value.as_str() == Some("hidden")));
+        } else if key == "lineHeight"
+            && let Some(len) = line_height_of(value)
+        {
+            out.insert(key.clone(), len);
         } else if LEN_KEYS.contains(&key.as_str())
             && let Some(len) = len_of(value)
         {

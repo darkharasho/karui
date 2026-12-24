@@ -322,3 +322,19 @@ fn checked_and_open_props() {
     apply(&mut t, r#"[["p",2,{"checked":false},[]],["p",3,{},["open"]]]"#);
     assert!(!props(&t, 2).checked && !props(&t, 3).open);
 }
+
+#[test]
+fn inline_numeric_line_height_is_unitless() {
+    // React DOM: a numeric `lineHeight` is a multiple of the font size (1.5 at 14 px is 21 px);
+    // other lengths stay px, and a string percentage keeps working.
+    let mut t = Tree::new();
+    apply(
+        &mut t,
+        r#"[["c",2,"div",{"style":{"lineHeight":1.5,"fontSize":14,"width":"37%","flexBasis":0}}],["c",3,"div",{"style":{"lineHeight":"20px"}}]]"#,
+    );
+    let style = props(&t, 2).style.as_ref().expect("a style");
+    assert_eq!(style.line_height, Some(Len::Pct(150.0)));
+    assert_eq!(style.width, Some(Len::Pct(37.0)));
+    assert_eq!(style.flex_basis, Some(Len::Px(0.0)));
+    assert_eq!(props(&t, 3).style.as_ref().unwrap().line_height, Some(Len::Px(20.0)));
+}

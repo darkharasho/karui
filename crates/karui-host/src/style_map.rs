@@ -3,11 +3,13 @@
 //! Dropped on purpose in the spike: `backdrop-blur`, `letter-spacing`, transitions and
 //! animations (the style compiler lists them in `karui-styles.report.txt`).
 
+use std::sync::{Arc, LazyLock};
+
 use gpui::{
-    AbsoluteLength, AlignContent, AlignItems, BoxShadow, CursorStyle, DefiniteLength,
-    FlexDirection, FlexWrap, Fill, GridTemplate, GridTemplateMinSize, Hsla, Length, Overflow,
-    Position, Rgba, StyleRefinement, TextAlign, TextOverflow, UnderlineStyle, Visibility,
-    WhiteSpace, FontWeight, point, px, relative,
+    AbsoluteLength, AlignContent, AlignItems, BorderStyle, BoxShadow, CursorStyle, DefiniteLength,
+    FlexDirection, FlexWrap, Fill, FontFeatures, GridLocation, GridPlacement, GridTemplate,
+    GridTemplateMinSize, Hsla, Length, Overflow, Position, Rgba, StyleRefinement, TextAlign,
+    TextOverflow, UnderlineStyle, Visibility, WhiteSpace, FontWeight, point, px, relative,
 };
 use karui_tree as kt;
 use karui_tree::{Decl, Len};
@@ -21,12 +23,24 @@ pub struct StyleCtx {
     pub font_fallback: Vec<String>,
     /// The column count an `auto-fill` grid gets this frame.
     pub autofill_cols: u16,
+    /// The window's inner size (CSS px), for `vw` / `vh` lengths.
+    pub viewport: (f32, f32),
+    /// The parent's last laid-out size, for a `calc()` that adds a percentage to px.
+    pub parent_size: Option<(f32, f32)>,
 }
 
 impl Default for StyleCtx {
     fn default() -> Self {
-        StyleCtx { rem_px: 16.0, font_fallback: Vec::new(), autofill_cols: 1 }
+        StyleCtx { rem_px: 16.0, font_fallback: Vec::new(), autofill_cols: 1, viewport: (0.0, 0.0), parent_size: None }
     }
+}
+
+/// Which parent size a percentage refers to: the width (also for margins and padding, as in
+/// CSS) or the height.
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
 }
 
 /// The CSS rule for `repeat(auto-fill, minmax(min, 1fr))`: as many columns as fit.
@@ -43,20 +57,34 @@ pub fn color(c: kt::Rgba) -> Hsla {
     Rgba { r, g, b, a }.into()
 }
 
-fn length(l: Len) -> Length {
+/// `fit-content` is an auto size here; the view keeps the box from stretching.
+fn length(l: Len, ctx: &StyleCtx, axis: Axis) -> Length {
     match l {
-        Len::Px(v) => px(v).into(),
-        Len::Pct(p) => relative(p / 100.0).into(),
-        Len::Auto => Length::Auto,
+        Len::Auto | Len::Fit => Length::Auto,
+        l => definite(l, ctx, axis).into(),
     }
 }
 
-/// `auto` has no definite form; it counts as 0 (padding, gaps).
-fn definite(l: Len) -> DefiniteLength {
+/// `auto` has no definite form; it counts as 0 (padding, gaps). Viewport units resolve against
+/// the window; a `calc()` mixing a percentage with px against the parent's last size (the
+/// percentage alone before the parent was first laid out).
+fn definite(l: Len, ctx: &StyleCtx, axis: Axis) -> DefiniteLength {
+    let (vw, vh) = ctx.viewport;
     match l {
         Len::Px(v) => px(v).into(),
         Len::Pct(p) => relative(p / 100.0),
-        Len::Auto => px(0.).into(),
+        Len::Vw(v) => px(vw * v / 100.0).into(),
+        Len::Vh(v) => px(vh * v / 100.0).into(),
+        Len::Calc(c) => {
+            let abs = c.px + vw * c.vw / 100.0 + vh * c.vh / 100.0;
+            match ctx.parent_size {
+                _ if c.pct == 0.0 => px(abs).into(),
+                _ if abs == 0.0 => relative(c.pct / 100.0),
+                Some((w, h)) => px(abs + c.pct / 100.0 * if matches!(axis, Axis::X) { w } else { h }).into(),
+                None => relative(c.pct / 100.0),
+            }
+        }
+        Len::Auto | Len::Fit => px(0.).into(),
     }
 }
 
@@ -70,12 +98,13 @@ fn align_items(a: kt::Align) -> AlignItems {
         kt::Align::Center => AlignItems::Center,
         kt::Align::End => AlignItems::FlexEnd,
         kt::Align::Stretch | kt::Align::Between => AlignItems::Stretch,
+        kt::Align::Baseline => AlignItems::Baseline,
     }
 }
 
 fn justify(a: kt::Align) -> AlignContent {
     match a {
-        kt::Align::Start => AlignContent::FlexStart,
+        kt::Align::Start | kt::Align::Baseline => AlignContent::FlexStart,
         kt::Align::Center => AlignContent::Center,
         kt::Align::End => AlignContent::FlexEnd,
         kt::Align::Stretch => AlignContent::Stretch,
@@ -99,9 +128,75 @@ pub fn px_of(l: Option<Len>) -> Option<f32> {
     }
 }
 
-/// Maps one decl to a refinement. Hover/focus variants are not handled here.
+/// Whether `decl` sets anything the box shadows are made of.
+fn sets_shadows(decl: &Decl) -> bool {
+    decl.shadow.is_some()
+        || decl.ring_width.is_some()
+        || decl.ring_color.is_some()
+        || decl.outline_style.is_some()
+        || decl.outline_width.is_some()
+        || decl.outline_color.is_some()
+        || decl.outline_offset.is_some()
+}
+
+/// The box shadows of `decl`: its own, then the ring and the outline as spread shadows (the
+/// outline reaching `offset + width` out, where the outline's outer edge is).
+fn shadows_of(decl: &Decl) -> Vec<BoxShadow> {
+    let spread = |width: f32, c: kt::Rgba| BoxShadow {
+        color: color(c),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(width),
+        inset: false,
+    };
+    let mut shadows: Vec<BoxShadow> = decl
+        .shadow
+        .iter()
+        .flatten()
+        .map(|sh| BoxShadow {
+            color: color(sh.color),
+            offset: point(px(sh.x), px(sh.y)),
+            blur_radius: px(sh.blur),
+            spread_radius: px(sh.spread),
+            inset: false,
+        })
+        .collect();
+    // Tailwind's ring colour and the outline colour default to currentColor.
+    if let (Some(ring), Some(c)) = (decl.ring_width, decl.ring_color.or(decl.color)) {
+        shadows.push(spread(ring, c));
+    }
+    if decl.outline_style == Some(kt::OutlineStyle::Solid)
+        && let Some(c) = decl.outline_color.or(decl.color)
+    {
+        // `outline-style` alone gets the CSS initial width, `medium`.
+        let reach = decl.outline_width.unwrap_or(3.0) + decl.outline_offset.unwrap_or(0.0);
+        if reach > 0.0 {
+            shadows.push(spread(reach, c));
+        }
+    }
+    shadows
+}
+
+/// The refinement of a GPUI-state variant (`hover:`, `focus:` ...) laid over a node whose decl is
+/// `base`. GPUI replaces the whole shadow list, so a state that touches shadows, the ring or the
+/// outline gets the list of `base` and `state` together.
+pub fn state_refinement(base: &Decl, state: &Decl, ctx: &StyleCtx) -> StyleRefinement {
+    let mut s = base_refinement(state, ctx);
+    if sets_shadows(state) {
+        let mut both = base.clone();
+        both.merge_from(state);
+        s.box_shadow = Some(shadows_of(&both));
+    }
+    s
+}
+
+static TABULAR_NUMS: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+
+/// Maps one decl to a refinement. Hover/focus variants are not handled here (see
+/// [`state_refinement`]).
 pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     let mut s = StyleRefinement::default();
+    let (x, y) = (Axis::X, Axis::Y);
 
     // Layout and box.
     s.display = decl.display.map(|d| match d {
@@ -115,10 +210,10 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         kt::Position::Relative => Position::Relative,
         kt::Position::Absolute | kt::Position::Fixed => Position::Absolute,
     });
-    s.inset.top = decl.top.map(length);
-    s.inset.right = decl.right.map(length);
-    s.inset.bottom = decl.bottom.map(length);
-    s.inset.left = decl.left.map(length);
+    s.inset.top = decl.top.map(|l| length(l, ctx, y));
+    s.inset.right = decl.right.map(|l| length(l, ctx, x));
+    s.inset.bottom = decl.bottom.map(|l| length(l, ctx, y));
+    s.inset.left = decl.left.map(|l| length(l, ctx, x));
     s.flex_direction = decl.flex_direction.map(|d| match d {
         kt::FlexDirection::Row => FlexDirection::Row,
         kt::FlexDirection::Column => FlexDirection::Column,
@@ -126,37 +221,56 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     s.flex_wrap = decl.flex_wrap.map(|w| if w { FlexWrap::Wrap } else { FlexWrap::NoWrap });
     s.flex_grow = decl.flex_grow;
     s.flex_shrink = decl.flex_shrink;
+    s.flex_basis = decl.flex_basis.map(|l| length(l, ctx, x));
     s.align_items = decl.align_items.map(align_items);
     s.align_self = decl.align_self.map(align_items);
     s.justify_content = decl.justify_content.map(justify);
-    s.gap.width = decl.column_gap.map(definite);
-    s.gap.height = decl.row_gap.map(definite);
+    s.gap.width = decl.column_gap.map(|l| definite(l, ctx, x));
+    s.gap.height = decl.row_gap.map(|l| definite(l, ctx, y));
     s.grid_cols = decl.grid_cols.map(|g| match g {
         kt::GridCols::Repeat(n) => GridTemplate { repeat: n, min_size: GridTemplateMinSize::Zero },
         kt::GridCols::AutoFill { .. } => {
             GridTemplate { repeat: ctx.autofill_cols.max(1), min_size: GridTemplateMinSize::Zero }
         }
     });
-    s.size.width = decl.width.map(length);
-    s.size.height = decl.height.map(length);
-    s.min_size.width = decl.min_width.map(length);
-    s.min_size.height = decl.min_height.map(length);
-    s.max_size.width = decl.max_width.map(length);
-    s.max_size.height = decl.max_height.map(length);
+    if decl.grid_row.is_some() || decl.grid_column.is_some() {
+        let line = |l: Option<i16>| l.map_or(GridPlacement::Auto, GridPlacement::Line);
+        s.grid_location = Some(GridLocation {
+            row: line(decl.grid_row)..GridPlacement::Auto,
+            column: line(decl.grid_column)..GridPlacement::Auto,
+        });
+    }
+    s.size.width = decl.width.map(|l| length(l, ctx, x));
+    s.size.height = decl.height.map(|l| length(l, ctx, y));
+    s.min_size.width = decl.min_width.map(|l| length(l, ctx, x));
+    s.min_size.height = decl.min_height.map(|l| length(l, ctx, y));
+    s.max_size.width = decl.max_width.map(|l| length(l, ctx, x));
+    s.max_size.height = decl.max_height.map(|l| length(l, ctx, y));
+    // `overflow-wrap: anywhere / break-word`: the box may shrink below its longest word (GPUI
+    // already breaks a word that does not fit the line).
+    if matches!(decl.overflow_wrap, Some(kt::OverflowWrap::Anywhere | kt::OverflowWrap::BreakWord))
+        && s.min_size.width.is_none()
+    {
+        s.min_size.width = Some(px(0.).into());
+    }
     s.aspect_ratio = decl.aspect_ratio;
-    s.margin.top = decl.margin_top.map(length);
-    s.margin.right = decl.margin_right.map(length);
-    s.margin.bottom = decl.margin_bottom.map(length);
-    s.margin.left = decl.margin_left.map(length);
-    s.padding.top = decl.padding_top.map(definite);
-    s.padding.right = decl.padding_right.map(definite);
-    s.padding.bottom = decl.padding_bottom.map(definite);
-    s.padding.left = decl.padding_left.map(definite);
+    s.margin.top = decl.margin_top.map(|l| length(l, ctx, x));
+    s.margin.right = decl.margin_right.map(|l| length(l, ctx, x));
+    s.margin.bottom = decl.margin_bottom.map(|l| length(l, ctx, x));
+    s.margin.left = decl.margin_left.map(|l| length(l, ctx, x));
+    s.padding.top = decl.padding_top.map(|l| definite(l, ctx, x));
+    s.padding.right = decl.padding_right.map(|l| definite(l, ctx, x));
+    s.padding.bottom = decl.padding_bottom.map(|l| definite(l, ctx, x));
+    s.padding.left = decl.padding_left.map(|l| definite(l, ctx, x));
     s.border_widths.top = decl.border_top_width.map(width);
     s.border_widths.right = decl.border_right_width.map(width);
     s.border_widths.bottom = decl.border_bottom_width.map(width);
     s.border_widths.left = decl.border_left_width.map(width);
     s.border_color = decl.border_color.map(color);
+    s.border_style = decl.border_style.map(|b| match b {
+        kt::BorderStyle::Solid => BorderStyle::Solid,
+        kt::BorderStyle::Dashed => BorderStyle::Dashed,
+    });
     if let Some(r) = decl.radius {
         let r = width(r);
         s.corner_radii.top_left = Some(r);
@@ -181,32 +295,8 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
             gpui::linear_color_stop(color(to), 1.0),
         )),
     });
-    let mut shadows: Vec<BoxShadow> = decl
-        .shadow
-        .iter()
-        .flatten()
-        .map(|sh| BoxShadow {
-            color: color(sh.color),
-            offset: point(px(sh.x), px(sh.y)),
-            blur_radius: px(sh.blur),
-            spread_radius: px(sh.spread),
-            inset: false,
-        })
-        .collect();
-    if let Some(ring) = decl.ring_width {
-        // Tailwind's ring colour defaults to currentColor.
-        if let Some(c) = decl.ring_color.or(decl.color) {
-            shadows.push(BoxShadow {
-                color: color(c),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(ring),
-                inset: false,
-            });
-        }
-    }
-    if decl.shadow.is_some() || !shadows.is_empty() {
-        s.box_shadow = Some(shadows);
+    if sets_shadows(decl) {
+        s.box_shadow = Some(shadows_of(decl));
     }
     s.opacity = decl.opacity;
     s.visibility = decl.visibility_hidden.map(|hidden| if hidden { Visibility::Hidden } else { Visibility::Visible });
@@ -228,8 +318,8 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     // `leading-*` overrides `line-height`.
     t.line_height = match (decl.leading, decl.line_height) {
         (Some(l), _) | (None, Some(l)) => match l {
-            Len::Auto => None,
-            l => Some(definite(l)),
+            Len::Auto | Len::Fit => None,
+            l => Some(definite(l, ctx, y)),
         },
         _ => None,
     };
@@ -238,9 +328,17 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         kt::TextAlign::Center => TextAlign::Center,
         kt::TextAlign::Right => TextAlign::Right,
     });
-    if decl.nowrap == Some(true) || decl.truncate == Some(true) {
+    t.white_space = decl.white_space.map(|w| match w {
+        kt::WhiteSpace::Nowrap | kt::WhiteSpace::Pre => WhiteSpace::Nowrap,
+        kt::WhiteSpace::Normal | kt::WhiteSpace::PreWrap | kt::WhiteSpace::PreLine => WhiteSpace::Normal,
+    });
+    if decl.truncate == Some(true) {
         t.white_space = Some(WhiteSpace::Nowrap);
     }
+    t.font_features = decl.font_variant_numeric.map(|f| match f {
+        kt::FontVariantNumeric::TabularNums => TABULAR_NUMS.clone(),
+        kt::FontVariantNumeric::Normal => FontFeatures::default(),
+    });
     if decl.truncate == Some(true) {
         t.text_overflow = Some(TextOverflow::Truncate("…".into()));
     }

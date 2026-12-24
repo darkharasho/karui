@@ -31,6 +31,8 @@ export interface ClassEntry {
 export interface StyleTableJson {
   classes: Record<string, ClassEntry>
   root: DeclJson
+  /** main.css's `:focus-visible` rule, laid under each focusable node's own focus-visible style. */
+  focusVisible?: DeclJson
 }
 export interface Dropped {
   candidate: string
@@ -113,7 +115,8 @@ const ALIGN: Record<string, string> = {
   end: 'end',
   'flex-end': 'end',
   stretch: 'stretch',
-  'space-between': 'between'
+  'space-between': 'between',
+  baseline: 'baseline'
 }
 
 type Sides = [string, string, string, string] // top, right, bottom, left
@@ -196,8 +199,10 @@ function parseLineHeight(value: string, ctx: Ctx): DeclJson {
   if (q.unit === '') {
     const px = !ctx.isLeading && ctx.fontSizePx !== undefined
     len = px ? { px: round4(q.n * ctx.fontSizePx!) } : { pct: round4(q.n * 100) }
-  } else {
+  } else if (q.unit === 'px' || q.unit === '%') {
     len = q.unit === 'px' ? { px: round4(q.n) } : { pct: round4(q.n) }
+  } else {
+    throw new UnsupportedValue(`line-height ${value}`)
   }
   return ctx.isLeading ? { leading: len } : { lineHeight: len }
 }
@@ -245,13 +250,19 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       return { flexShrink: toNumber(v()) }
     case 'flex': {
       const t = v().toLowerCase()
-      if (t === 'none') return { flexGrow: 0, flexShrink: 0 }
-      if (t === 'auto') return { flexGrow: 1, flexShrink: 1 }
-      const nums = splitTop(t, ' ')
-      const grow = toNumber(nums[0])
-      const shrink = nums[1] === undefined ? 1 : toNumber(nums[1])
-      return { flexGrow: grow, flexShrink: shrink }
+      if (t === 'none') return { flexGrow: 0, flexShrink: 0, flexBasis: 'auto' }
+      if (t === 'auto') return { flexGrow: 1, flexShrink: 1, flexBasis: 'auto' }
+      const parts = splitTop(t, ' ')
+      // `flex: <grow> [<shrink>] [<basis>]`; a number-only form has a 0% basis (CSS flexbox 7.2).
+      const isNum = (x: string | undefined): boolean => x !== undefined && /^[\d.]+$/.test(x)
+      const grow = toNumber(parts[0])
+      const shrink = isNum(parts[1]) ? toNumber(parts[1]) : 1
+      const basis = parts.slice(1).find((x) => !isNum(x))
+      if (parts.length > 3 || (parts[2] !== undefined && isNum(parts[2]))) throw new UnsupportedValue(`flex ${t}`)
+      return { flexGrow: grow, flexShrink: shrink, flexBasis: basis === undefined ? { pct: 0 } : toLen(basis) }
     }
+    case 'flex-basis':
+      return { flexBasis: len() }
     case 'align-items':
       return { alignItems: pick(v(), ALIGN) }
     case 'align-self':
@@ -274,6 +285,9 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       return parseGridCols(v())
     case 'width':
     case 'height':
+      // `fit-content`: shrink-wrap the content (the host keeps the box from stretching).
+      if (v().toLowerCase() === 'fit-content') return { [prop]: 'fit' }
+      return { [prop]: len() }
     case 'min-width':
     case 'min-height':
     case 'max-width':
@@ -337,9 +351,10 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
     case 'border-left-style':
     case 'border-inline-style':
     case 'border-block-style':
-      // Solid is the only style the border widths above can draw; Tailwind emits it via a variable.
-      if (/^(var\(--tw-border-style\)|solid)$/.test(raw.trim())) return 'ignore'
-      throw new UnsupportedValue(`border style ${raw}`)
+      // Tailwind emits the style through a variable that defaults to solid, alongside every width.
+      if (raw.trim() === 'var(--tw-border-style)') return 'ignore'
+      // GPUI has one style per box: a dashed side makes the whole border dashed.
+      return { borderStyle: pick(v(), { solid: 'solid', dashed: 'dashed' }) }
     case 'border-color': {
       const c = colorField(v())
       return c ? { borderColor: c } : {}
@@ -376,7 +391,49 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
     case 'text-align':
       return { textAlign: pick(v(), { left: 'left', start: 'left', center: 'center', right: 'right', end: 'right' }) }
     case 'white-space':
-      return { nowrap: pick(v(), { nowrap: true, normal: false }) }
+      return {
+        whiteSpace: pick(v(), { normal: 'normal', nowrap: 'nowrap', pre: 'pre', 'pre-wrap': 'pre-wrap', 'pre-line': 'pre-line' })
+      }
+    case 'text-transform':
+      return { textTransform: pick(v(), { uppercase: 'uppercase', lowercase: 'lowercase', none: 'none' }) }
+    case 'font-variant-numeric': {
+      // Tailwind composes it from --tw-ordinal ... --tw-numeric-fraction; only the figure
+      // spacing is drawn (GPUI's `tnum` feature).
+      const parts = splitTop(v(), ' ').filter(Boolean)
+      if (parts.length === 1 && parts[0] === 'normal') return { fontVariantNumeric: 'normal' }
+      if (parts.length === 1 && parts[0] === 'tabular-nums') return { fontVariantNumeric: 'tabular-nums' }
+      throw new UnsupportedValue(`font-variant-numeric ${v()}`)
+    }
+    case 'overflow-wrap':
+    case 'word-wrap':
+      return { overflowWrap: pick(v(), { normal: 'normal', anywhere: 'anywhere', 'break-word': 'break-word' }) }
+    case 'list-style-type':
+      // `none` is Tailwind's preflight default, and approximated (karui never draws a marker for it).
+      return { listStyle: pick(v(), { disc: 'disc' }) }
+    case 'accent-color': {
+      const c = colorField(v())
+      return c ? { accentColor: c } : {}
+    }
+    case 'object-position':
+      return { objectPosition: parseObjectPosition(v()) }
+    case 'grid-area': {
+      // `<row-start> / <column-start>` line numbers only (what stacks items in one cell).
+      const parts = splitTop(v().replace(/\//g, ' / '), ' ').filter((x) => x !== '/')
+      if (parts.length !== 2 || !parts.every((x) => /^-?\d+$/.test(x))) throw new UnsupportedValue(`grid-area ${v()}`)
+      return { gridRow: parseInt(parts[0], 10), gridColumn: parseInt(parts[1], 10) }
+    }
+    case 'outline-style':
+      return { outlineStyle: pick(v(), { solid: 'solid', none: 'none' }) }
+    case 'outline-width':
+      return { outlineWidth: toPx(v()) }
+    case 'outline-color': {
+      const c = colorField(v())
+      return c ? { outlineColor: c } : {}
+    }
+    case 'outline-offset':
+      return { outlineOffset: toPx(v()) }
+    case 'outline':
+      return parseOutline(v())
     case 'text-overflow':
       return { truncate: pick(v(), { ellipsis: true }) }
     case 'text-decoration-line':
@@ -402,6 +459,7 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
     case '-webkit-app-region':
       return { appRegion: pick(v(), { drag: 'drag', 'no-drag': 'noDrag' }) }
     case 'user-select':
+      if (v() === 'all') return { selectText: true, selectAll: true }
       return { selectText: pick(v(), { text: true, none: false, auto: false }) }
     case '-webkit-user-select':
       return 'ignore' // vendor twin of user-select
@@ -429,6 +487,38 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
   }
 }
 
+/** `object-position: <x> [<y>]` as [x%, y%] (keywords left/center/right, top/center/bottom). */
+function parseObjectPosition(value: string): [number, number] {
+  const parts = splitTop(value, ' ')
+  const X: Record<string, number> = { left: 0, center: 50, right: 100 }
+  const Y: Record<string, number> = { top: 0, center: 50, bottom: 100 }
+  if (parts.length < 1 || parts.length > 2) throw new UnsupportedValue(`object-position ${value}`)
+  // A vertical keyword first (`top left`) swaps the pair.
+  if (parts[0] in Y && parts[0] !== 'center') parts.reverse()
+  const pct = (tok: string | undefined, keys: Record<string, number>): number => {
+    if (tok === undefined) return 50
+    if (tok in keys) return keys[tok]
+    const q = evalLength(tok)
+    if (q.unit === '%') return round4(q.n)
+    throw new UnsupportedValue(`object-position ${value}`)
+  }
+  return [pct(parts[0], X), pct(parts[1], Y)]
+}
+
+/** `outline: [<width>] [<style>] [<colour>]` in any order. */
+function parseOutline(value: string): DeclJson {
+  const out: DeclJson = {}
+  for (const tok of splitTop(value, ' ')) {
+    if (tok === 'none' || tok === 'solid') out.outlineStyle = tok
+    else if (/^[\d.]/.test(tok)) out.outlineWidth = toPx(tok)
+    else {
+      const c = parseColor(tok)
+      if (c !== 'current') out.outlineColor = c
+    }
+  }
+  return out
+}
+
 const hasVisibleShadow = (s: DeclJson): boolean => (s.color as Rgba)[3] > 0
 
 function unsupported(raw: string): never {
@@ -451,8 +541,11 @@ function declare(
 ): { decl: DeclJson; dropped: string[] } {
   const decl: DeclJson = {}
   const dropped: string[] = []
+  // The rule's own custom properties (`--tw-numeric-spacing: tabular-nums`) come before the theme.
+  const locals = new Map(props.filter(([p]) => p.startsWith('--')))
+  const lookup: ThemeLookup = locals.size === 0 ? theme : (name) => locals.get(name) ?? theme(name)
   const ctx: Ctx = {
-    theme,
+    theme: lookup,
     isLeading: props.some(([p]) => p === '--tw-leading'),
     fontSizePx: undefined
   }
@@ -475,14 +568,6 @@ function declare(
     try {
       const fields = mapDeclaration(prop, raw, ctx)
       if (fields !== 'ignore') Object.assign(decl, fields)
-      if (prop === 'flex') {
-        // Decl has no flex-basis: `flex: 1` means a 0% basis, which is lost; say so.
-        const t = splitTop(resolveVars(raw, theme).trim().toLowerCase(), ' ')
-        const basis = t[0] === 'none' || t[0] === 'auto' ? undefined : t.length <= 2 && /^[\d.]+$/.test(t[t.length - 1]) ? '0%' : t[2]
-        if (basis !== undefined && basis !== 'auto') {
-          dropped.push(`flex-basis: ${basis} (from flex: ${raw})`)
-        }
-      }
     } catch (e) {
       if (!(e instanceof UnsupportedValue)) throw e
       dropped.push(`${prop}: ${raw}`)
@@ -498,6 +583,23 @@ const MAPPED_VARS = new Set([
   '--tw-grayscale',
   '--tw-translate-y'
 ])
+
+/**
+ * `divide-y` / `divide-<colour>`: the host draws a top border of `divideY` px on every element
+ * child but the first (Tailwind's bottom border on all but the last looks the same). Undefined
+ * for anything else (`divide-x`, `space-*`, a lost declaration).
+ */
+function divideDecl(utility: string, r: { decl: DeclJson; dropped: string[] }): DeclJson | undefined {
+  if (r.dropped.length > 0 || !utility.startsWith('divide-')) return undefined
+  const { borderTopWidth, borderBottomWidth, borderColor, ...rest } = r.decl
+  if (Object.keys(rest).length > 0) return undefined
+  const out: DeclJson = {}
+  if (borderTopWidth !== undefined || borderBottomWidth !== undefined) {
+    out.divideY = Math.max(Number(borderTopWidth ?? 0), Number(borderBottomWidth ?? 0))
+  }
+  if (borderColor !== undefined) out.divideColor = borderColor
+  return Object.keys(out).length > 0 ? out : undefined
+}
 
 /** All declarations of every style rule in `blocks` (looking through `@media` and friends). */
 function collectDeclarations(blocks: Block[], out: [string, string][] = []): [string, string][] {
@@ -528,20 +630,25 @@ function declarationsOf(css: string): [string, string][] {
 /** At-rules that configure Tailwind rather than style anything. */
 const CONFIG_AT_RULES = /^@(?:theme|import|source|plugin|config|utility|custom-variant|variant)\b/
 
-/** Lowers `@apply` and plain declarations of the entry's `body` / `#root` rules to a Decl. */
+/** Lowers `@apply` and plain declarations of the entry's `body` / `#root` rules to a Decl, and its
+ * `:focus-visible` rule to the page-wide focus-visible Decl. */
 function compileRoot(
   cssText: string,
   ds: Awaited<ReturnType<typeof __unstable__loadDesignSystem>>,
   theme: ThemeLookup,
   dropped: Dropped[]
-): DeclJson {
+): { root: DeclJson; focusVisible: DeclJson } {
   const rules: Block[] = []
+  const focusRules: Block[] = []
   const walk = (blocks: Block[]): void => {
     for (const b of blocks) {
       if (b.prelude.startsWith('@layer') && b.children) walk(b.children)
       else if (!b.children || CONFIG_AT_RULES.test(b.prelude)) continue
       else if (b.prelude.startsWith('@')) {
         dropped.push({ candidate: b.prelude.replace(/\s+/g, ' '), declaration: '(at-rule block)' })
+      } else if (b.prelude.trim() === ':focus-visible') {
+        // The page-wide keyboard-focus style: the host lays it under every focusable node's own.
+        focusRules.push(b)
       } else if (splitTop(b.prelude, ',').some((s) => s === 'body' || s === '#root')) {
         rules.push(b)
         // The other selectors of the list (`html` in `html, body, #root`) are not compiled.
@@ -599,7 +706,20 @@ function compileRoot(
     Object.assign(root, r.decl)
     for (const declaration of r.dropped) dropped.push({ candidate: labels[i], declaration })
   })
-  return root
+  const focusVisible: DeclJson = {}
+  for (const rule of focusRules) {
+    for (const item of rule.children ?? []) {
+      const d = item.children ? null : parseDeclaration(item.prelude)
+      if (!d) {
+        dropped.push({ candidate: ':focus-visible', declaration: item.children ? `${item.prelude} { ... } (nested rule)` : item.prelude })
+        continue
+      }
+      const r = declare([d], theme, false)
+      Object.assign(focusVisible, r.decl)
+      for (const declaration of r.dropped) dropped.push({ candidate: ':focus-visible', declaration })
+    }
+  }
+  return { root, focusVisible }
 }
 
 export async function compileClasses(
@@ -655,6 +775,16 @@ export async function compileClasses(
       classes[candidate] = { variant, order, decl: { display: 'none' } }
       return
     }
+    if (/ > :not\(:last-child\)\)/.test(css)) {
+      // A rule for the element's children (`divide-*`, `space-*`).
+      const divide = divideDecl(utility, declare(declarationsOf(css), theme, true))
+      if (!divide) {
+        dropped.push({ candidate, declaration: '(rule for the children: unsupported)' })
+        return
+      }
+      classes[candidate] = { variant, order, decl: divide }
+      return
+    }
     const { decl, dropped: drops } = declare(declarationsOf(css), theme, true)
     classes[candidate] = { variant, order, decl }
     for (const declaration of new Set(drops)) dropped.push({ candidate, declaration })
@@ -662,6 +792,8 @@ export async function compileClasses(
 
   // The tail of `dropped` comes from the entry stylesheet's own rules, not from scanned classes.
   const cssStart = dropped.length
-  const root = compileRoot(cssText, ds, theme, dropped)
-  return { table: { classes, root }, dropped, cssDropped: dropped.slice(cssStart) }
+  const { root, focusVisible } = compileRoot(cssText, ds, theme, dropped)
+  const table: StyleTableJson = { classes, root }
+  if (Object.keys(focusVisible).length > 0) table.focusVisible = focusVisible
+  return { table, dropped, cssDropped: dropped.slice(cssStart) }
 }

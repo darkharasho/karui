@@ -36,7 +36,8 @@ use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
 use crate::scroll_events::{ScrollWants, ScrollWatch};
 use crate::window_events::{frame_mask, key_up_listener, paint_listeners};
-use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of};
+use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of, state_refinement};
+use crate::text_flow::{DISC_MARKER, TextFlow, fit_content, shape_text};
 
 static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -350,13 +351,20 @@ impl Render for WindowView {
         self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
         self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         let view_id = cx.entity_id();
-        let viewport_width = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
         let focused = crate::variants::focused_node(&self.interact, window, cx);
         let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard());
         let mut builder = Builder {
             tree,
             styles,
-            ctx: StyleCtx { rem_px: 16.0, font_fallback: fonts, autofill_cols: 1 },
+            ctx: StyleCtx {
+                rem_px: 16.0,
+                font_fallback: fonts,
+                autofill_cols: 1,
+                viewport: (viewport_width, f32::from(viewport.height)),
+                parent_size: None,
+            },
             last_bounds: self.last_bounds.clone(),
             drawn: self.drawn.clone(),
             scroll: self.scroll.clone(),
@@ -382,9 +390,13 @@ impl Render for WindowView {
             wheel_handler: false,
             images: &mut self.images,
             frame_images: FrameImages::default(),
+            text: TextFlow::default(),
+            pending_marker: false,
+            parent_flex: None,
         };
 
         let root_decl = builder.styles.root().clone();
+        builder.text = TextFlow::default().child(&root_decl);
         let root_style = base_refinement(&root_decl, &builder.ctx);
 
         let page = builder.container(ROOT, &root_decl);
@@ -557,6 +569,7 @@ pub(crate) struct Inherited {
     groups: Vec<SharedString>,
     move_handler: bool,
     wheel_handler: bool,
+    text: TextFlow,
 }
 
 pub(crate) struct Builder<'a, 'c> {
@@ -597,6 +610,12 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) wheel_handler: bool,
     pub(crate) images: &'a mut ImageState,
     pub(crate) frame_images: FrameImages,
+    /// The inherited text properties GPUI's text style lacks.
+    pub(crate) text: TextFlow,
+    /// A `list-disc` item's marker waits for the item's first text.
+    pub(crate) pending_marker: bool,
+    /// The parent's flex direction (`None` when it is not a flex box), for `fit-content`.
+    pub(crate) parent_flex: Option<gpui::FlexDirection>,
 }
 
 impl Builder<'_, '_> {
@@ -607,6 +626,7 @@ impl Builder<'_, '_> {
             groups: self.groups.clone(),
             move_handler: self.move_handler,
             wheel_handler: self.wheel_handler,
+            text: self.text,
         }
     }
 
@@ -616,6 +636,7 @@ impl Builder<'_, '_> {
         self.groups = from.groups;
         self.move_handler = from.move_handler;
         self.wheel_handler = from.wheel_handler;
+        self.text = from.text;
     }
 
     /// Container 0 (the page) or 1 (the body layer). The page carries the root decl; the body
@@ -690,7 +711,8 @@ impl Builder<'_, '_> {
         if props.hidden {
             return Flow::Skip;
         }
-        let (_, decl) = self.styled_decl(id, props);
+        let styled = self.styled_decl(id, props);
+        let decl = styled.decl();
         if decl.position == Some(Position::Fixed) {
             return Flow::Skip;
         }
@@ -804,13 +826,21 @@ impl Builder<'_, '_> {
         let tree = self.tree;
         let Node { kind, .. } = tree.node(id)?;
         let (tag, props) = match kind {
-            NodeKind::Text(text) => return Some(SharedString::from(text.clone()).into_any_element()),
+            NodeKind::Text(text) => {
+                let shaped = shape_text(text, self.text.white_space, self.text.transform);
+                let text = match std::mem::take(&mut self.pending_marker) {
+                    true => format!("{DISC_MARKER}{shaped}"),
+                    false => shaped.into_owned(),
+                };
+                return Some(SharedString::from(text).into_any_element());
+            }
             NodeKind::Element { tag, props } => (tag, props),
         };
         if props.hidden {
             return None;
         }
-        let (resolved, decl) = self.styled_decl(id, props);
+        let styled = self.styled_decl(id, props);
+        let (decl, computed) = (styled.decl(), &styled.computed);
         let disabled = props.disabled;
         if decl.position == Some(Position::Fixed) && !in_overlay {
             self.fixed.push((id, decl.z_index.unwrap_or(0), self.inherited()));
@@ -845,7 +875,7 @@ impl Builder<'_, '_> {
         // What the children inherit from this node.
         let saved = self.inherited();
         let nearest_group = saved.groups.last().cloned();
-        let own_group = resolved.as_ref().filter(|r| r.is_group).map(|_| SharedString::from(format!("karui-group-{id}")));
+        let own_group = computed.resolved.is_group.then(|| SharedString::from(format!("karui-group-{id}")));
         let pointer_none = decl.pointer_events_none.unwrap_or(self.pointer_none);
         let parent_region = self.region;
         let region = decl.app_region.or(parent_region);
@@ -866,11 +896,10 @@ impl Builder<'_, '_> {
         // Without a `display`, a CSS element is a block. GPUI has no inline flow, so a block
         // whose children are all inline-level becomes a baseline row (and shrink-wraps them),
         // and in a mixed block each run of inline children gets an anonymous row.
-        let justify = match decl.text_align {
-            Some(karui_tree::TextAlign::Center) => Some(AlignContent::Center),
-            Some(karui_tree::TextAlign::Right) => Some(AlignContent::FlexEnd),
-            _ => None,
-        };
+        // `text-align` is inherited: a nested block lines its inline run up the same way.
+        let flow = self.text.for_element(tag, decl);
+        let justify = flow.justify();
+        self.text = flow;
         let (mut as_row, mut wrap) = (false, None);
         if decl.display.is_none() {
             let flows: Vec<Flow> = tree.children(id).iter().map(|&c| self.flow(c)).collect();
@@ -884,35 +913,60 @@ impl Builder<'_, '_> {
                 wrap = Some(justify);
             }
         }
+        // The parent of the children, for their `fit-content` sizes.
+        let own_flex = match decl.display {
+            Some(Display::Flex) => Some(match decl.flex_direction {
+                Some(karui_tree::FlexDirection::Column) => gpui::FlexDirection::Column,
+                _ => gpui::FlexDirection::Row,
+            }),
+            None if as_row => Some(gpui::FlexDirection::Row),
+            _ => None,
+        };
+        let parent_flex = std::mem::replace(&mut self.parent_flex, own_flex);
+        let marker = matches!(tag, Tag::Li) && flow.list == Some(karui_tree::ListStyle::Disc);
+        if marker {
+            self.pending_marker = true;
+        }
         let kids: Vec<(Option<u64>, AnyElement)> = match tag {
             Tag::Img => {
-                input_child = self.image_child(id, props, &decl);
+                input_child = self.image_child(id, props, decl);
                 Vec::new()
             }
             Tag::Svg => {
-                input_child = Some(self.svg_child(id, &decl));
+                input_child = Some(self.svg_child(id, decl));
                 Vec::new()
             }
             Tag::Path | Tag::Rect | Tag::Circle => Vec::new(),
             Tag::Input if text_input => {
-                let hint = resolved.as_ref().and_then(|r| r.placeholder.as_ref()).and_then(|d| d.color).map(color);
-                input_child = Some(self.input_entity(id, props, hint).into_any_element());
+                let placeholder = computed.placeholder.as_ref();
+                let hint = placeholder.and_then(|d| d.color).map(color);
+                let transform = placeholder.and_then(|d| d.text_transform).or(flow.transform);
+                input_child = Some(self.input_entity(id, props, hint, transform).into_any_element());
                 Vec::new()
             }
             Tag::Input => {
                 let shown = props.value.as_deref().filter(|v| !v.is_empty());
-                let text = SharedString::from(shown.or(props.placeholder.as_deref()).unwrap_or("").to_owned());
+                let text = shown.or(props.placeholder.as_deref()).unwrap_or("");
+                let text = SharedString::from(shape_text(text, Some(karui_tree::WhiteSpace::Pre), flow.transform).into_owned());
                 input_child = Some(text.into_any_element());
                 Vec::new()
             }
             _ => self.children(id, pad + own_pad, wrap),
         };
+        if marker {
+            self.pending_marker = false;
+        }
+        self.parent_flex = parent_flex;
         self.inherit(saved);
 
         let saved_cols = self.ctx.autofill_cols;
         self.ctx.autofill_cols = ctx_cols.unwrap_or(saved_cols);
-        let mut style = base_refinement(&decl, &self.ctx);
+        self.ctx.parent_size = tree
+            .parent(id)
+            .and_then(|p| self.last_bounds.borrow().get(&p).map(|b| (f32::from(b.size.width), f32::from(b.size.height))));
+        let mut style = base_refinement(decl, &self.ctx);
         self.ctx.autofill_cols = saved_cols;
+        fit_content(&mut style, decl, parent_flex);
         if style.display.is_none() {
             if text_input {
                 // The text sits in the middle of the box, as in a browser's input.
@@ -964,20 +1018,26 @@ impl Builder<'_, '_> {
         let enter = props.events.contains(EventMask::MOUSE_ENTER);
         let leave = props.events.contains(EventMask::MOUSE_LEAVE);
         let mut styled_hover = false;
-        if let Some(r) = resolved.as_ref().filter(|_| !pointer_none) {
-            let hover = if disabled { r.disabled_hover.as_ref() } else { r.hover.as_ref() };
-            if let Some(hover) = hover {
-                let refinement = base_refinement(hover, &self.ctx);
+        // Each refinement already leaves out what a later-sorting state variant sets.
+        let hover = if disabled { computed.disabled_hover.as_ref() } else { computed.hover.as_ref() };
+        match hover.filter(|_| !pointer_none) {
+            Some(hover) => {
+                let refinement = state_refinement(decl, hover, &self.ctx);
                 self.shared.hover_built.borrow_mut().insert(id, refinement.clone());
                 el = el.hover(move |_| refinement);
                 styled_hover = true;
             }
-            if !disabled && let Some(active) = &r.active {
-                let refinement = base_refinement(active, &self.ctx);
+            None => {
+                self.shared.hover_built.borrow_mut().remove(&id);
+            }
+        }
+        if !pointer_none {
+            if !disabled && let Some(active) = &computed.active {
+                let refinement = state_refinement(decl, active, &self.ctx);
                 el = el.active(move |_| refinement);
             }
-            if let (Some(group_hover), Some(group)) = (&r.group_hover, nearest_group) {
-                let refinement = base_refinement(group_hover, &self.ctx);
+            if let (Some(group_hover), Some(group)) = (&computed.group_hover, nearest_group) {
+                let refinement = state_refinement(decl, group_hover, &self.ctx);
                 el = el.group_hover(group, move |_| refinement);
             }
         }
@@ -1000,21 +1060,21 @@ impl Builder<'_, '_> {
         if let Some(group) = own_group {
             el = el.group(group);
         }
-        let wants_focus = resolved.as_ref().is_some_and(|r| r.focus.is_some() || r.focus_visible.is_some())
+        let wants_focus = computed.resolved.focus.is_some()
+            || computed.resolved.focus_visible.is_some()
             || props.events.contains(EventMask::FOCUS)
             || props.events.contains(EventMask::BLUR)
             || props.auto_focus;
         if !pointer_none && let Some(handle) = self.focus_handle(id, wants_focus) {
             el = el.track_focus(&handle);
-            if let Some(r) = &resolved {
-                if let Some(focus) = &r.focus {
-                    let refinement = base_refinement(focus, &self.ctx);
-                    el = el.focus(move |_| refinement);
-                }
-                if let Some(focus) = &r.focus_visible {
-                    let refinement = base_refinement(focus, &self.ctx);
-                    el = el.focus_visible(move |_| refinement);
-                }
+            if let Some(focus) = &computed.focus {
+                let refinement = state_refinement(decl, focus, &self.ctx);
+                el = el.focus(move |_| refinement);
+            }
+            // With the stylesheet's `:focus-visible` rule under the class's own.
+            if let Some(focus) = &computed.focus_visible {
+                let refinement = state_refinement(decl, focus, &self.ctx);
+                el = el.focus_visible(move |_| refinement);
             }
             if props.auto_focus && self.interact.auto_focused.insert(id) {
                 self.window.defer(self.cx, move |window, cx| window.focus(&handle, cx));

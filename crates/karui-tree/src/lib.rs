@@ -10,7 +10,7 @@ mod tree;
 pub use decl::*;
 pub use ops::{Op, decode_batch};
 pub use props::{EventMask, Props};
-pub use table::{NodeState, PageState, ResolvedStyle, StyleTable, VariantKey};
+pub use table::{ComputedStyle, NodeState, PageState, ResolvedStyle, StyleTable, VariantKey};
 pub use tree::{Applied, BODY, Node, NodeKind, ROOT, Tag, Tree};
 
 #[derive(Debug, thiserror::Error)]

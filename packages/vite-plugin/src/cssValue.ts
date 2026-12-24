@@ -10,7 +10,12 @@ export const REM_PX = 16
 /** Tailwind's own initial values for variables a candidate can reference without declaring. */
 const TAILWIND_DEFAULTS: Record<string, string> = {
   '--spacing': '0.25rem',
-  '--tw-ring-offset-width': '0px'
+  '--tw-ring-offset-width': '0px',
+  // `@property` initial values Tailwind declares for the variables below.
+  '--tw-outline-style': 'solid',
+  '--tw-border-style': 'solid',
+  '--tw-divide-y-reverse': '0',
+  '--tw-divide-x-reverse': '0'
 }
 
 export type ThemeLookup = (name: string) => string | undefined
@@ -56,11 +61,16 @@ export function resolveVars(value: string, theme: ThemeLookup, depth = 0): strin
   return out
 }
 
-/** A computed length: px, a percentage, or a unitless number. */
+/** A computed length: px, a percentage, a viewport unit, or a unitless number. */
 export interface Qty {
   n: number
-  unit: 'px' | '%' | ''
+  unit: Unit
 }
+
+export type Unit = 'px' | '%' | 'vw' | 'vh' | ''
+
+/** A length as a sum of terms, one per unit (calc(100vw - 2rem) is {vw: 100, px: -32}). */
+export type Terms = Map<Unit, number>
 
 const NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/i
 
@@ -116,42 +126,50 @@ function atom(tok: string): Qty {
       return { n: n * REM_PX, unit: 'px' }
     case '%':
       return { n, unit: '%' }
+    case 'vw':
+      return { n, unit: 'vw' }
+    case 'vh':
+      return { n, unit: 'vh' }
     default:
       throw new UnsupportedValue(`unsupported unit in ${tok}`)
   }
 }
 
-/** Evaluates a length expression: numbers with px/rem/%, `calc()`, + - * / and parentheses. */
-export function evalLength(expr: string): Qty {
+const isPlain = (t: Terms): boolean => [...t.keys()].every((u) => u === '')
+const plain = (t: Terms): number => t.get('') ?? 0
+
+/** Evaluates a length expression to a sum of terms: numbers with px/rem/%/vw/vh, `calc()`,
+ * + - * / and parentheses. A product needs one unitless side; a divisor must be unitless. */
+export function evalTerms(expr: string): Terms {
   const toks = tokenize(expr)
   let pos = 0
   const peek = (): string | undefined => toks[pos]
-  const sum = (): Qty => {
-    let acc = product()
+  const sum = (): Terms => {
+    const acc = new Map(product())
     while (peek() === '+' || peek() === '-') {
-      const op = toks[pos++]
-      const rhs = product()
-      if (acc.unit !== rhs.unit) throw new UnsupportedValue(`mixed units in ${expr}`)
-      acc = { n: op === '+' ? acc.n + rhs.n : acc.n - rhs.n, unit: acc.unit }
+      const sign = toks[pos++] === '+' ? 1 : -1
+      for (const [u, n] of product()) acc.set(u, (acc.get(u) ?? 0) + sign * n)
     }
     return acc
   }
-  const product = (): Qty => {
+  const scale = (t: Terms, k: number): Terms => new Map([...t].map(([u, n]) => [u, n * k]))
+  const product = (): Terms => {
     let acc = primary()
     while (peek() === '*' || peek() === '/') {
       const op = toks[pos++]
       const rhs = primary()
       if (op === '*') {
-        if (acc.unit !== '' && rhs.unit !== '') throw new UnsupportedValue(`px*px in ${expr}`)
-        acc = { n: acc.n * rhs.n, unit: acc.unit || rhs.unit }
+        if (isPlain(acc)) acc = scale(rhs, plain(acc))
+        else if (isPlain(rhs)) acc = scale(acc, plain(rhs))
+        else throw new UnsupportedValue(`length*length in ${expr}`)
       } else {
-        if (rhs.unit !== '') throw new UnsupportedValue(`dividing by a length in ${expr}`)
-        acc = { n: acc.n / rhs.n, unit: acc.unit }
+        if (!isPlain(rhs)) throw new UnsupportedValue(`dividing by a length in ${expr}`)
+        acc = scale(acc, 1 / plain(rhs))
       }
     }
     return acc
   }
-  const primary = (): Qty => {
+  const primary = (): Terms => {
     const tok = toks[pos++]
     if (tok === undefined) throw new UnsupportedValue(`unexpected end of ${expr}`)
     if (tok === 'calc' && peek() === '(') return primary()
@@ -160,11 +178,21 @@ export function evalLength(expr: string): Qty {
       if (toks[pos++] !== ')') throw new UnsupportedValue(`missing ) in ${expr}`)
       return inner
     }
-    return atom(tok)
+    const q = atom(tok)
+    return new Map([[q.unit, q.n]])
   }
   const result = sum()
   if (pos !== toks.length) throw new UnsupportedValue(`trailing tokens in ${expr}`)
   return result
+}
+
+/** Evaluates a length expression in one unit (see `evalTerms`); mixed units are unsupported. */
+export function evalLength(expr: string): Qty {
+  const terms = evalTerms(expr)
+  const live = [...terms].filter(([, n]) => n !== 0)
+  if (live.length > 1) throw new UnsupportedValue(`mixed units in ${expr}`)
+  const [unit, n] = live[0] ?? [...terms][0]
+  return { n, unit }
 }
 
 export const round4 = (n: number): number => Math.round(n * 10000) / 10000
@@ -183,13 +211,25 @@ export function toNumber(expr: string): number {
   throw new UnsupportedValue(`not a number: ${expr}`)
 }
 
-/** `Len` JSON: `{"px":n}`, `{"pct":n}` or `"auto"`. */
-export function toLen(expr: string): { px: number } | { pct: number } | 'auto' {
+type LenTerm = { px: number } | { pct: number } | { vw: number } | { vh: number }
+export type LenJson = LenTerm | { calc: LenTerm[] } | 'auto' | 'fit'
+
+const LEN_KEY: Record<Exclude<Unit, ''>, string> = { px: 'px', '%': 'pct', vw: 'vw', vh: 'vh' }
+
+/** `Len` JSON: `{"px":n}`, `{"pct":n}`, `{"vw":n}`, `{"vh":n}`, `"auto"`, or a sum of mixed units
+ * as `{"calc":[{"px":n},{"pct":n},{"vw":n},{"vh":n}]}` (resolved by the host at layout). */
+export function toLen(expr: string): LenJson {
   if (expr.trim().toLowerCase() === 'auto') return 'auto'
-  const q = evalLength(expr)
-  if (q.unit === '%') return { pct: round4(q.n) }
-  if (q.unit === 'px' || (q.unit === '' && q.n === 0)) return { px: round4(q.n) }
-  throw new UnsupportedValue(`not a length: ${expr}`)
+  const terms = evalTerms(expr)
+  if (plain(terms) !== 0) throw new UnsupportedValue(`not a length: ${expr}`)
+  const live = (['px', '%', 'vw', 'vh'] as const)
+    .filter((u) => (terms.get(u) ?? 0) !== 0)
+    .map((u) => ({ [LEN_KEY[u]]: round4(terms.get(u)!) }) as LenTerm)
+  if (live.length === 0) {
+    const unit = [...terms.keys()].find((u) => u !== '') ?? 'px'
+    return { [LEN_KEY[unit]]: 0 } as LenTerm
+  }
+  return live.length === 1 ? live[0] : { calc: live }
 }
 
 export interface Block {

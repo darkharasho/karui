@@ -14,6 +14,7 @@ pub mod prestart;
 mod scroll_events;
 pub mod style_map;
 pub mod svg;
+pub mod text_flow;
 pub mod text_input;
 mod variants;
 pub mod view;

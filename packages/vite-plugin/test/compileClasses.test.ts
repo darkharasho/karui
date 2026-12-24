@@ -153,22 +153,24 @@ describe('compileClasses (HML main.css)', () => {
     const snap = JSON.parse(readFileSync(join(import.meta.dirname, '__snapshots__/hml-grid.json'), 'utf8'))
     expect(r.table).toEqual(snap)
   })
-  hmlIt('rules outside the subset and lossy flex are reported in dropped', () => {
+  hmlIt('rules outside the subset are reported in dropped', () => {
     const d = out.dropped
     expect(d.filter((x) => x.candidate === '::-webkit-scrollbar').map((x) => x.declaration)).toContain('width: 10px')
     expect(d.some((x) => x.candidate === '::-webkit-scrollbar-thumb')).toBe(true)
-    expect(d.some((x) => x.candidate === ':focus-visible')).toBe(true)
     expect(d.some((x) => x.candidate === 'input, textarea')).toBe(true)
     expect(d.some((x) => x.candidate.startsWith('@media') || x.candidate.startsWith('@keyframes'))).toBe(true)
-    expect(d).toContainEqual({ candidate: 'flex-1', declaration: 'flex-basis: 0% (from flex: 1)' })
+    expect(d.some((x) => x.candidate === 'flex-1')).toBe(false)
   })
   hmlIt('the html selector of a shared body/#root rule is reported', () => {
     expect(out.dropped).toContainEqual({ candidate: 'html', declaration: 'height: 100%' })
   })
-  hmlIt('two-token flex implies a lost 0% basis', async () => {
-    const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['[flex:1_1]'])
-    expect(r.table.classes['[flex:1_1]'].decl).toEqual({ flexGrow: 1, flexShrink: 1 })
-    expect(r.dropped).toContainEqual({ candidate: '[flex:1_1]', declaration: 'flex-basis: 0% (from flex: 1 1)' })
+  hmlIt('two-token flex implies a 0% basis, three tokens name it', async () => {
+    const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['[flex:1_1]', '[flex:2_0_3rem]', 'flex-auto', 'flex-none'])
+    expect(r.table.classes['[flex:1_1]'].decl).toEqual({ flexGrow: 1, flexShrink: 1, flexBasis: { pct: 0 } })
+    expect(r.table.classes['[flex:2_0_3rem]'].decl).toEqual({ flexGrow: 2, flexShrink: 0, flexBasis: { px: 48 } })
+    expect(r.table.classes['flex-auto'].decl).toEqual({ flexGrow: 1, flexShrink: 1, flexBasis: 'auto' })
+    expect(r.table.classes['flex-none'].decl).toEqual({ flexGrow: 0, flexShrink: 0, flexBasis: 'auto' })
+    expect(r.dropped.filter((x) => x.candidate.includes('flex'))).toEqual([])
   })
   hmlIt('unsupported variants are dropped, not tabled', async () => {
     const r = await compileClasses(entry, readFileSync(entry, 'utf8'), ['print:flex', 'flex'])
@@ -236,5 +238,121 @@ describe('compileClasses state and width variants (Task 5)', () => {
     expect(dropped).toContain('after:bg-ember')
     expect(dropped).toContain('peer-checked:after:opacity-100')
     expect(r.table.classes['after:bg-ember']).toBeUndefined()
+  })
+})
+
+describe('compileClasses missing properties and length forms (Task 6)', () => {
+  const EMBER = [1, 0.6039, 0.2353, 1]
+  let r: Table
+  const d = (name: string) => {
+    const e = r.table.classes[name]
+    expect(e, `no table entry for ${name}`).toBeDefined()
+    expect(r.dropped.filter((x) => x.candidate === name)).toEqual([])
+    return e.decl as Record<string, any>
+  }
+  beforeAll(async () => {
+    if (!HML_DIR) return
+    r = await compileClasses(entry, readFileSync(entry, 'utf8'), [
+      'basis-0',
+      'flex-1',
+      'tabular-nums',
+      'uppercase',
+      'lowercase',
+      'normal-case',
+      'placeholder:normal-case',
+      'whitespace-pre',
+      'whitespace-pre-wrap',
+      'whitespace-pre-line',
+      'whitespace-nowrap',
+      'truncate',
+      'w-fit',
+      'h-fit',
+      'object-[center_35%]',
+      'aspect-[3/4]',
+      'max-w-[calc(100vw-2rem)]',
+      'h-[50vh]',
+      'w-[calc(100%-2rem)]',
+      'outline-2',
+      'outline-ember',
+      'outline-none',
+      'focus:outline-none',
+      'has-[:focus-visible]:outline-2',
+      'outline-offset-2',
+      'divide-y',
+      'divide-line',
+      'border-dashed',
+      'items-baseline',
+      '[grid-area:1/1]',
+      '[overflow-wrap:anywhere]',
+      'break-words',
+      'list-disc',
+      'accent-ember',
+      'select-all',
+      'blur',
+      'blur-2xl'
+    ])
+  })
+  hmlIt('basis-0', () => expect(d('basis-0')).toEqual({ flexBasis: { px: 0 } }))
+  hmlIt('flex-1 has a zero basis', () => expect(d('flex-1')).toEqual({ flexGrow: 1, flexShrink: 1, flexBasis: { pct: 0 } }))
+  hmlIt('tabular-nums', () => expect(d('tabular-nums')).toEqual({ fontVariantNumeric: 'tabular-nums' }))
+  hmlIt('text-transform', () => {
+    expect(d('uppercase')).toEqual({ textTransform: 'uppercase' })
+    expect(d('lowercase')).toEqual({ textTransform: 'lowercase' })
+    expect(d('normal-case')).toEqual({ textTransform: 'none' })
+    expect(r.table.classes['placeholder:normal-case']).toEqual(expect.objectContaining({ variant: 'placeholder' }))
+  })
+  hmlIt('white-space', () => {
+    expect(d('whitespace-pre')).toEqual({ whiteSpace: 'pre' })
+    expect(d('whitespace-pre-wrap')).toEqual({ whiteSpace: 'pre-wrap' })
+    expect(d('whitespace-pre-line')).toEqual({ whiteSpace: 'pre-line' })
+    expect(d('whitespace-nowrap')).toEqual({ whiteSpace: 'nowrap' })
+    expect(d('truncate')).toEqual({ overflowX: 'hidden', overflowY: 'hidden', truncate: true, whiteSpace: 'nowrap' })
+  })
+  hmlIt('fit sizes', () => {
+    expect(d('w-fit')).toEqual({ width: 'fit' })
+    expect(d('h-fit')).toEqual({ height: 'fit' })
+  })
+  hmlIt('object-position', () => expect(d('object-[center_35%]')).toEqual({ objectPosition: [50, 35] }))
+  hmlIt('aspect ratio', () => expect(d('aspect-[3/4]')).toEqual({ aspectRatio: 0.75 }))
+  hmlIt('calc and viewport lengths', () => {
+    expect(d('max-w-[calc(100vw-2rem)]')).toEqual({ maxWidth: { calc: [{ px: -32 }, { vw: 100 }] } })
+    expect(d('h-[50vh]')).toEqual({ height: { vh: 50 } })
+    expect(d('w-[calc(100%-2rem)]')).toEqual({ width: { calc: [{ px: -32 }, { pct: 100 }] } })
+  })
+  hmlIt('outline', () => {
+    const o = { ...d('outline-2'), ...d('outline-ember') }
+    expect(o.outlineWidth).toBe(2)
+    expect(o.outlineStyle).toBe('solid')
+    near(o.outlineColor, EMBER)
+    expect(d('outline-none')).toEqual({ outlineStyle: 'none' })
+    expect(d('focus:outline-none')).toEqual({ outlineStyle: 'none' })
+    expect(r.table.classes['has-[:focus-visible]:outline-2'].variant).toBe('has-focus-visible')
+    expect(d('outline-offset-2')).toEqual({ outlineOffset: 2 })
+  })
+  hmlIt(':focus-visible outline from main.css', () => {
+    const fv = (r.table as any).focusVisible
+    expect(fv.outlineWidth).toBe(2)
+    expect(fv.outlineStyle).toBe('solid')
+    expect(fv.outlineOffset).toBe(2)
+    near(fv.outlineColor, EMBER)
+    expect(r.dropped.some((x) => x.candidate === ':focus-visible')).toBe(false)
+  })
+  hmlIt('divide', () => {
+    expect(d('divide-y')).toEqual({ divideY: 1 })
+    near(d('divide-line').divideColor, [0.1608, 0.251, 0.2902, 1])
+  })
+  hmlIt('border-dashed', () => expect(d('border-dashed')).toEqual({ borderStyle: 'dashed' }))
+  hmlIt('items-baseline', () => expect(d('items-baseline')).toEqual({ alignItems: 'baseline' }))
+  hmlIt('grid-area', () => expect(d('[grid-area:1/1]')).toEqual({ gridRow: 1, gridColumn: 1 }))
+  hmlIt('overflow-wrap', () => {
+    expect(d('[overflow-wrap:anywhere]')).toEqual({ overflowWrap: 'anywhere' })
+    expect(d('break-words')).toEqual({ overflowWrap: 'break-word' })
+  })
+  hmlIt('list-disc', () => expect(d('list-disc')).toEqual({ listStyle: 'disc' }))
+  hmlIt('accent-ember', () => near(d('accent-ember').accentColor, EMBER))
+  hmlIt('select-all', () => expect(d('select-all')).toEqual({ selectText: true, selectAll: true }))
+  hmlIt('blur is dropped (approximated as none)', () => {
+    expect(r.dropped.map((x) => x.candidate)).toContain('blur')
+    expect(r.dropped.map((x) => x.candidate)).toContain('blur-2xl')
   })
 })

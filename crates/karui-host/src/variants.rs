@@ -1,16 +1,15 @@
 //! State variants: once a frame, before styling, one pass over the tree works out each element's
 //! [`NodeState`] (disabled, open, parent open, last child, group focus, peer checked, has-*), and
 //! the builder lays the matching variants of its style over the base (see
-//! [`ResolvedStyle::decl_for`]). Width and root-attribute variants read the [`PageState`].
+//! `StyleTable::computed`, used by `text_flow`'s `styled_decl`). Width and root-attribute
+//! variants read the `PageState`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use gpui::{App, Focusable as _, Window};
-use karui_tree::{BODY, Decl, Node, NodeKind, NodeState, PageState, Props, ROOT, ResolvedStyle, StyleTable, Tree};
+use karui_tree::{BODY, Node, NodeKind, NodeState, ROOT, StyleTable, Tree};
 
 use crate::interact::Interact;
-use crate::view::Builder;
 
 /// The node whose focus handle has focus, if any.
 pub(crate) fn focused_node(interact: &Interact, window: &Window, cx: &App) -> Option<u64> {
@@ -114,25 +113,5 @@ impl Pass<'_> {
             }
         }
         holds
-    }
-}
-
-impl Builder<'_, '_> {
-    /// Node `id`'s resolved classes and its decl: the base, the state and width variants that
-    /// apply now, then the inline style.
-    pub(crate) fn styled_decl(&mut self, id: u64, props: &Props) -> (Option<Arc<ResolvedStyle>>, Decl) {
-        let resolved = props.class_name.as_deref().map(|c| self.styles.resolve(c));
-        let mut decl = match &resolved {
-            Some(r) if r.variants.is_empty() => r.base.clone(),
-            Some(r) => {
-                let node = self.states.get(&id).copied().unwrap_or_default();
-                r.decl_for(node, &PageState { width: self.viewport_width, root_attrs: self.tree.root_attrs() })
-            }
-            None => Decl::default(),
-        };
-        if let Some(inline) = &props.style {
-            decl.merge_from(inline);
-        }
-        (resolved, decl)
     }
 }

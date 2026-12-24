@@ -30,7 +30,16 @@ describe('approximationOf (D1 allow-list)', () => {
     ['ring-2', ''],
     ['ring-ember', ''],
     ['ring-ember/50', ''],
-    ['focus:ring-2', '']
+    ['focus:ring-2', ''],
+    // Task 6 controller rulings: no-op approximations.
+    ['blur', '--tw-blur: blur(8px)'],
+    ['blur-2xl', '--tw-blur: blur(40px)'],
+    ['isolate', 'isolation: isolate'],
+    ['overscroll-contain', 'overscroll-behavior: contain'],
+    ['resize', 'resize: both'],
+    ['resize-none', 'resize: none'],
+    ['underline-offset-2', 'text-underline-offset: 2px'],
+    ['list-none', 'list-style-type: none']
   ]
   for (const [c, d] of accepted) it(`accepts ${c || d}`, () => expect(ok(c, d)).toBe(true))
 
@@ -43,9 +52,15 @@ describe('approximationOf (D1 allow-list)', () => {
     ['ring-inset', ''],
     ['@media (min-width: 400px)', '(at-rule block)'],
     ['@container (min-width: 400px)', '(at-rule block)'],
-    ['blur-2xl', '--tw-blur: blur(40px)'],
     ['uppercase', 'text-transform: uppercase'],
-    ['animate-spin', 'animation: var(--animate-spin)']
+    ['animate-spin', 'animation: var(--animate-spin)'],
+    // Near misses of the Task 6 rulings.
+    ['[filter:blur(4px)]', 'filter: blur(4px)'],
+    ['isolation-auto', 'isolation: auto'],
+    ['overscroll-none', 'overscroll-behavior: none'],
+    ['resize-y', 'resize: vertical'],
+    ['decoration-2', 'text-decoration-thickness: 2px'],
+    ['list-decimal', 'list-style-type: decimal']
   ]
   for (const [c, d] of rejected) it(`rejects ${c || d}`, () => expect(ok(c, d)).toBe(false))
 })

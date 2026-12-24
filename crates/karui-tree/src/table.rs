@@ -177,10 +177,26 @@ struct Entry {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TableJson {
     classes: HashMap<String, Entry>,
     #[serde(default)]
     root: Decl,
+    /// The stylesheet's `:focus-visible` rule (base layer: under every class).
+    #[serde(default)]
+    focus_visible: Decl,
+}
+
+/// The variants GPUI's element state drives, in [`ResolvedStyle::state_entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateSlot {
+    Hover,
+    GroupHover,
+    Focus,
+    FocusVisible,
+    Active,
+    DisabledHover,
+    Placeholder,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -198,6 +214,31 @@ pub struct ResolvedStyle {
     pub variants: Vec<(VariantKey, Decl)>,
     pub is_group: bool,
     pub is_peer: bool,
+    /// The table order of each `variants` entry (of its last class).
+    variant_orders: Vec<u32>,
+    /// Each GPUI-state class, in table order: which slot, its order and decl.
+    state_entries: Vec<(StateSlot, u32, Decl)>,
+}
+
+/// A class string's style for one node state and page state (see [`StyleTable::computed`]): the
+/// decl with the matching state and width variants laid over the base, and the refinements of
+/// the GPUI-driven states. A state refinement leaves out what a matching variant that sorts after
+/// it sets, as the later CSS rule wins (`hover:bg-raised has-[:checked]:bg-ember/[0.07]` keeps the
+/// tint on hover).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ComputedStyle {
+    pub resolved: Arc<ResolvedStyle>,
+    pub decl: Decl,
+    pub hover: Option<Decl>,
+    pub group_hover: Option<Decl>,
+    pub focus: Option<Decl>,
+    /// The class's `focus:` and `focus-visible:` styles over the stylesheet's `:focus-visible`
+    /// rule (minus what this node's classes set: a utility beats the base layer). GPUI applies it
+    /// after `focus`.
+    pub focus_visible: Option<Decl>,
+    pub active: Option<Decl>,
+    pub disabled_hover: Option<Decl>,
+    pub placeholder: Option<Decl>,
 }
 
 impl ResolvedStyle {
@@ -214,11 +255,71 @@ impl ResolvedStyle {
             Variant::State(key) => {
                 if self.variants.last().is_none_or(|(k, _)| k != key) {
                     self.variants.push((key.clone(), Decl::default()));
+                    self.variant_orders.push(0);
                 }
                 return &mut self.variants.last_mut().expect("pushed").1;
             }
         };
         opt.get_or_insert_with(Decl::default)
+    }
+
+    /// Records entry `e` (classes arrive in table order).
+    fn add(&mut self, e: &Entry) {
+        self.slot(&e.variant).merge_from(&e.decl);
+        let slot = match &e.variant {
+            Variant::Base => return,
+            Variant::State(_) => {
+                *self.variant_orders.last_mut().expect("slot pushed it") = e.order;
+                return;
+            }
+            Variant::Hover => StateSlot::Hover,
+            Variant::GroupHover => StateSlot::GroupHover,
+            Variant::Focus => StateSlot::Focus,
+            Variant::FocusVisible => StateSlot::FocusVisible,
+            Variant::Active => StateSlot::Active,
+            Variant::DisabledHover => StateSlot::DisabledHover,
+            Variant::Placeholder => StateSlot::Placeholder,
+        };
+        self.state_entries.push((slot, e.order, e.decl.clone()));
+    }
+
+    /// Which `variants` apply, one bit each (`None` past 64 variants).
+    fn match_mask(&self, node: NodeState, page: &PageState) -> Option<u64> {
+        if self.variants.len() > 64 {
+            return None;
+        }
+        let mut mask = 0u64;
+        for (i, (key, _)) in self.variants.iter().enumerate() {
+            if key.matches(node, page) {
+                mask |= 1 << i;
+            }
+        }
+        Some(mask)
+    }
+
+    /// `start` with the entries of `slots` laid over it in table order, each field cleared again
+    /// by a matching state variant (`matching[i]` for `variants[i]`) that sorts after the entry
+    /// that set it.
+    fn state_decl(&self, slots: &[StateSlot], matching: &[bool], start: Option<Decl>) -> Option<Decl> {
+        let mut out = start;
+        let mut variants = self.variant_orders.iter().enumerate().filter(|(i, _)| matching[*i]).peekable();
+        for (slot, order, decl) in &self.state_entries {
+            if !slots.contains(slot) {
+                continue;
+            }
+            while let Some((i, _)) = variants.next_if(|(_, o)| **o < *order) {
+                if let Some(d) = out.as_mut() {
+                    d.clear_set_in(&self.variants[i].1);
+                }
+            }
+            out.get_or_insert_with(Decl::default).merge_from(decl);
+        }
+        if let Some(d) = out.as_mut() {
+            for (i, _) in variants {
+                d.clear_set_in(&self.variants[i].1);
+            }
+        }
+        out.filter(|d| !d.is_empty())
     }
 
     /// The base decl with every state and width variant that applies laid over it, in order.
@@ -255,11 +356,20 @@ impl ResolvedStyle {
     }
 }
 
+/// One class string's cache entry: its resolved classes and its computed styles by which of its
+/// variants match (a bit each; this covers node states, window width and root attributes).
+#[derive(Debug)]
+struct Cached {
+    resolved: Arc<ResolvedStyle>,
+    computed: HashMap<u64, Arc<ComputedStyle>>,
+}
+
 #[derive(Debug)]
 pub struct StyleTable {
     classes: HashMap<String, Entry>,
     root: Decl,
-    cache: HashMap<String, Arc<ResolvedStyle>>,
+    focus_visible: Decl,
+    cache: HashMap<String, Cached>,
     seen_unknown: HashSet<String>,
     new_unknown: Vec<String>,
 }
@@ -270,6 +380,7 @@ impl StyleTable {
         Ok(StyleTable {
             classes: t.classes,
             root: t.root,
+            focus_visible: t.focus_visible,
             cache: HashMap::new(),
             seen_unknown: HashSet::new(),
             new_unknown: Vec::new(),
@@ -280,7 +391,7 @@ impl StyleTable {
     /// ascending `order` (Tailwind's CSS order), not className order. Unknown classes are skipped.
     pub fn resolve(&mut self, class_name: &str) -> Arc<ResolvedStyle> {
         if let Some(hit) = self.cache.get(class_name) {
-            return hit.clone();
+            return hit.resolved.clone();
         }
         let mut found: Vec<&Entry> = Vec::new();
         for class in class_name.split_whitespace() {
@@ -296,13 +407,64 @@ impl StyleTable {
         found.sort_by_key(|e| e.order); // stable: ties keep className order
         let mut out = ResolvedStyle::default();
         for e in found {
-            out.slot(&e.variant).merge_from(&e.decl);
+            out.add(e);
             out.is_group |= e.group;
             out.is_peer |= e.peer;
         }
         let out = Arc::new(out);
-        self.cache.insert(class_name.to_owned(), out.clone());
+        self.cache.insert(class_name.to_owned(), Cached { resolved: out.clone(), computed: HashMap::new() });
         out
+    }
+
+    /// The style of a node with classes `class_name` (`""` for none) in state `node` on a page in
+    /// state `page`. Cached per class string and per set of matching variants, so a node drawn
+    /// again in the same states costs a lookup; a resize or root-attribute change that flips a
+    /// variant computes (and caches) the other set.
+    pub fn computed(&mut self, class_name: &str, node: NodeState, page: &PageState) -> Arc<ComputedStyle> {
+        let resolved = self.resolve(class_name);
+        let Some(mask) = resolved.match_mask(node, page) else {
+            return Arc::new(self.compute(resolved, node, page));
+        };
+        if let Some(hit) = self.cache.get(class_name).and_then(|c| c.computed.get(&mask)) {
+            return hit.clone();
+        }
+        let out = Arc::new(self.compute(resolved, node, page));
+        if let Some(c) = self.cache.get_mut(class_name) {
+            c.computed.insert(mask, out.clone());
+        }
+        out
+    }
+
+    fn compute(&self, resolved: Arc<ResolvedStyle>, node: NodeState, page: &PageState) -> ComputedStyle {
+        let r = &*resolved;
+        let matching: Vec<bool> = r.variants.iter().map(|(key, _)| key.matches(node, page)).collect();
+        let decl = if r.variants.is_empty() { r.base.clone() } else { r.decl_for(node, page) };
+        let has = |slot: StateSlot| r.state_entries.iter().any(|(s, ..)| *s == slot);
+        let state = |slots: &[StateSlot]| {
+            if slots.iter().any(|s| has(*s)) { r.state_decl(slots, &matching, None) } else { None }
+        };
+        // The stylesheet's rule is in the base layer: every class that applies beats it.
+        let page_rule = (!self.focus_visible.is_empty()).then(|| {
+            let mut d = self.focus_visible.clone();
+            d.clear_set_in(&decl);
+            d
+        });
+        let focus_visible = if has(StateSlot::Focus) || has(StateSlot::FocusVisible) {
+            r.state_decl(&[StateSlot::Focus, StateSlot::FocusVisible], &matching, page_rule)
+        } else {
+            page_rule.filter(|d| !d.is_empty())
+        };
+        ComputedStyle {
+            hover: state(&[StateSlot::Hover]),
+            group_hover: state(&[StateSlot::GroupHover]),
+            focus: state(&[StateSlot::Focus]),
+            focus_visible,
+            active: state(&[StateSlot::Active]),
+            disabled_hover: state(&[StateSlot::DisabledHover]),
+            placeholder: state(&[StateSlot::Placeholder]),
+            decl,
+            resolved,
+        }
     }
 
     /// Classes found unknown since the last call; each unknown class is returned once ever.

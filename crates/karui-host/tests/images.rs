@@ -11,7 +11,7 @@ use base64::Engine as _;
 use gpui::{TestAppContext, VisualTestContext, px, size};
 use karui_electron::{Scheme, UiCommand, UiEvent, WindowOp};
 use karui_host::commands::{HostCore, WindowBackend};
-use karui_host::images::{ImageDone, ImageKey, ImageLoader, ImageStatus, decode_to_render_image};
+use karui_host::images::{ImageDone, ImageKey, ImageLoader, ImageStatus, decode_to_render_image, decode_to_render_image_at};
 use karui_host::view::{EventSink, WindowView};
 use karui_tree::{StyleTable, Tree, decode_batch};
 use serde_json::Value;
@@ -94,7 +94,19 @@ fn key(url: &str, w: u32, h: u32) -> ImageKey {
         width_px: w,
         height_px: h,
         cover: true,
+        position: ImageKey::CENTER,
     }
+}
+
+#[test]
+fn object_position_picks_the_cover_crop() {
+    // 200 x 100: the left half red, the right half blue. A 100 x 100 cover keeps one half.
+    let img = image::RgbaImage::from_fn(200, 100, |x, _| if x < 100 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) });
+    let png = encode(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png);
+    let first = |pos: [u16; 2]| decode_to_render_image_at(&png, (100, 100), true, pos).unwrap().as_bytes(0).unwrap()[..4].to_vec();
+    // BGRA.
+    assert_eq!(first([0, 500]), [0, 0, 255, 255], "object-position: left keeps the red half");
+    assert_eq!(first([1000, 500]), [255, 0, 0, 255], "object-position: right keeps the blue half");
 }
 
 fn wait_done(rx: &async_channel::Receiver<ImageDone>) -> ImageDone {

@@ -43,7 +43,10 @@
       "order": 55,
       "decl": {
         "flexGrow": 1,
-        "flexShrink": 1
+        "flexShrink": 1,
+        "flexBasis": {
+          "pct": 0
+        }
       }
     },
     "grid": {
@@ -383,7 +386,9 @@
     "focus:outline-none": {
       "variant": "focus",
       "order": 162,
-      "decl": {}
+      "decl": {
+        "outlineStyle": "none"
+      }
     },
     "overflow-y-auto": {
       "variant": "base",
@@ -733,7 +738,9 @@
     "tabular-nums": {
       "variant": "base",
       "order": 133,
-      "decl": {}
+      "decl": {
+        "fontVariantNumeric": "tabular-nums"
+      }
     },
     "inset-x-2": {
       "variant": "base",
@@ -1330,7 +1337,18 @@
     "max-w-[calc(100vw-2rem)]": {
       "variant": "base",
       "order": 51,
-      "decl": {}
+      "decl": {
+        "maxWidth": {
+          "calc": [
+            {
+              "px": -32
+            },
+            {
+              "vw": 100
+            }
+          ]
+        }
+      }
     },
     "pointer-events-auto": {
       "variant": "base",
@@ -1467,7 +1485,7 @@
       "variant": "base",
       "order": 125,
       "decl": {
-        "nowrap": true
+        "whiteSpace": "nowrap"
       }
     },
     "py-1": {
@@ -1693,5 +1711,16 @@
       "pct": 145
     },
     "selectText": false
+  },
+  "focusVisible": {
+    "outlineWidth": 2,
+    "outlineStyle": "solid",
+    "outlineColor": [
+      1,
+      0.6039,
+      0.2353,
+      1
+    ],
+    "outlineOffset": 2
   }
 }
