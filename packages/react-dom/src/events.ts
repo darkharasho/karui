@@ -2,7 +2,7 @@
 // `{"type": ..., "target": <node id> | null, ...}`; `dispatchHostEvent` bubbles it from the target
 // through its parents' `onXxx` props, with `window` and `document` capture listeners before that
 // and `document` and `window` bubble listeners after it (spec §5.6).
-import { instances, KarElement, KarInputElement, KarTextAreaElement } from './elements';
+import { instances, KarElement, KarInputElement, KarSelectElement, KarTextAreaElement } from './elements';
 import { reconciler } from './hostConfig';
 import { getBridge } from './bridge';
 import { queuePseudo } from './ops';
@@ -186,6 +186,10 @@ export function dispatchHostEvent(json: string): void {
     target.typed = native.value;
     if (typeof native.seq === 'number') target.answering = native.seq;
   }
+  if (type === 'change' && target instanceof KarSelectElement && typeof native.value === 'string') {
+    // A select's choice, read back by the handler until the next commit carries the prop.
+    target.typed = native.value;
+  }
   const { selectionStart, selectionEnd } = native;
   if (
     (target instanceof KarInputElement || target instanceof KarTextAreaElement) &&
@@ -238,6 +242,10 @@ export function dispatchHostEvent(json: string): void {
       const answer = typeof native.seq === 'number' ? { __answer: native.seq } : {};
       queuePseudo(['p', target.id, { __restoreValue: value, ...answer }, []]);
     }
+  }
+  // The same for a controlled select: the host shows the option its `value` prop names again.
+  if (type === 'change' && target instanceof KarSelectElement && target.controlled !== null) {
+    if (target.controlled !== native.value) queuePseudo(['p', target.id, { __restoreValue: target.controlled }, []]);
   }
   // The same for a controlled checkbox or radio's `checked`.
   if (type === 'change' && target instanceof KarInputElement && typeof target.props.checked === 'boolean') {

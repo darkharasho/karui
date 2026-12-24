@@ -19,6 +19,7 @@ fn styles() -> StyleTable {
             "box":{"variant":"base","order":1,"decl":{"width":{"px":120},"height":{"px":40}}},
             "sr-only":{"variant":"base","order":2,"decl":{"display":"none"}},
             "w-116":{"variant":"base","order":3,"decl":{"width":{"px":116}}},
+            "far":{"variant":"base","order":5,"decl":{"width":{"px":120},"height":{"px":40},"marginLeft":{"px":300}}},
             "ta":{"variant":"base","order":4,"decl":{"width":{"px":120}}}
         },"root":{"fontSize":14}}"#,
     )
@@ -658,4 +659,144 @@ fn input_controlled_rewrite_keeps_caret_while_ahead(cx: &mut TestAppContext) {
     answer(keys.len() - 1, &view, cx);
     assert_eq!(text_of(&view, cx, 3), keys.to_uppercase());
     assert_eq!(caret_of(&view, cx, 3), keys.len());
+}
+
+// ---- select and option ----
+
+const SELECT: &str = r#"[
+    ["c",3,"select",{"className":"box","value":"b","onChange":true}],
+    ["c",4,"option",{"value":"a"}],["t",14,"Alpha"],["a",4,14],
+    ["c",5,"option",{"value":"b"}],["t",15,"Bravo"],["a",5,15],
+    ["c",6,"option",{"value":"c","disabled":true}],["t",16,"Charlie"],["a",6,16],
+    ["c",7,"option",{"value":"d"}],["t",17,"Delta"],["a",7,17],
+    ["a",3,4],["a",3,5],["a",3,6],["a",3,7],["a",0,3]
+]"#;
+
+fn click_option(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, index: usize) {
+    let at = view.read_with(cx, |v, _| v.select_option_center(index)).expect("popup row");
+    cx.simulate_click(at, Modifiers::none());
+    redraw(cx);
+}
+
+#[gpui::test]
+fn select_click_opens_popup_listing_options(cx: &mut TestAppContext) {
+    let (view, cx, _rig) = open(cx, SELECT);
+    assert_eq!(view.read_with(cx, |v, _| v.select_label(3)).as_deref(), Some("Bravo"), "the controlled value picks the shown option");
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    click(&view, cx, 3);
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)));
+    let listed = view.read_with(cx, |v, _| v.select_popup_options(3)).unwrap();
+    let want = |l: &str, v: &str, d: bool| (l.to_owned(), v.to_owned(), d);
+    assert_eq!(listed, vec![want("Alpha", "a", false), want("Bravo", "b", false), want("Charlie", "c", true), want("Delta", "d", false)]);
+    let select = bounds(&view, cx, 3);
+    let popup = view.read_with(cx, |v, _| v.select_popup_bounds()).expect("the popup was drawn");
+    assert!(popup.top() >= select.bottom(), "below the select: {popup:?} vs {select:?}");
+    assert_eq!(popup.left(), select.left());
+}
+
+#[gpui::test]
+fn choosing_option_sends_change_with_value(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SELECT);
+    click(&view, cx, 3);
+    redraw(cx);
+    click_option(&view, cx, 3);
+    let changes = rig.events("change");
+    assert_eq!(changes.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!((changes[0]["target"].clone(), changes[0]["value"].clone()), (Value::from(3), Value::from("d")));
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)), "choosing closes the popup");
+    assert_eq!(view.read_with(cx, |v, _| v.select_label(3)).as_deref(), Some("Delta"), "shown at once");
+    // The page kept `value="b"`: the box shows Bravo again.
+    rig.batch(&view, cx, r#"[["p",3,{"__restoreValue":"b"},[]]]"#);
+    assert_eq!(view.read_with(cx, |v, _| v.select_value(3)).as_deref(), Some("b"));
+    // A page that accepts commits the prop; it stays through the echo.
+    click(&view, cx, 3);
+    redraw(cx);
+    click_option(&view, cx, 0);
+    assert_eq!(rig.events("change").last().unwrap()["value"], "a");
+    rig.batch(&view, cx, r#"[["p",3,{"value":"a"},[]]]"#);
+    assert_eq!(view.read_with(cx, |v, _| v.select_value(3)).as_deref(), Some("a"));
+    // Choosing what is shown is no change.
+    let before = rig.events("change").len();
+    click(&view, cx, 3);
+    redraw(cx);
+    click_option(&view, cx, 0);
+    assert_eq!(rig.events("change").len(), before);
+}
+
+#[gpui::test]
+fn disabled_option_not_choosable(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SELECT);
+    click(&view, cx, 3);
+    redraw(cx);
+    click_option(&view, cx, 2);
+    assert!(rig.events("change").is_empty(), "{:?}", rig.sent.borrow());
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)), "the popup stays open");
+    // Arrow keys skip it: from Bravo, Down lands on Delta.
+    cx.simulate_keystrokes("down");
+    assert_eq!(view.read_with(cx, |v, _| v.select_active()), Some(3));
+}
+
+#[gpui::test]
+fn disabled_select_does_not_open(cx: &mut TestAppContext) {
+    let disabled = SELECT.replace(r#""className":"box","value":"b""#, r#""className":"box","disabled":true,"value":"b""#);
+    let (view, cx, rig) = open(cx, &disabled);
+    click(&view, cx, 3);
+    redraw(cx);
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    cx.simulate_keystrokes("down");
+    assert!(rig.events("change").is_empty());
+}
+
+#[gpui::test]
+fn escape_closes_popup_without_change(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SELECT);
+    click(&view, cx, 3);
+    redraw(cx);
+    cx.simulate_keystrokes("down escape");
+    redraw(cx);
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    assert!(rig.events("change").is_empty(), "{:?}", rig.sent.borrow());
+    assert_eq!(view.read_with(cx, |v, _| v.select_value(3)).as_deref(), Some("b"));
+    let keys: Vec<Value> = rig.events("keydown");
+    assert!(keys.is_empty(), "the open popup took the keys: {keys:?}");
+    // Closed, Escape goes to the page (an enclosing dialog closes on it).
+    cx.simulate_keystrokes("escape");
+    assert_eq!(rig.events("keydown").len(), 1);
+}
+
+#[gpui::test]
+fn outside_press_closes_popup_and_reaches_the_page(cx: &mut TestAppContext) {
+    let batch = SELECT.replace(r#"["a",0,3]"#, r#"["c",8,"div",{"className":"far","onMouseDown":true}],["a",0,3],["a",0,8]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    click(&view, cx, 3);
+    redraw(cx);
+    let at = bounds(&view, cx, 8).center();
+    assert!(view.read_with(cx, |v, _| v.select_popup_bounds()).is_some_and(|p| !p.contains(&at)), "test setup: node 8 is outside the popup");
+    cx.simulate_click(at, Modifiers::none());
+    redraw(cx);
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    assert!(rig.events("change").is_empty());
+    assert!(!rig.events("mousedown").is_empty(), "the press reached the page: {:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn arrow_down_on_closed_select_changes_value(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, SELECT);
+    click(&view, cx, 3);
+    redraw(cx);
+    cx.simulate_keystrokes("escape");
+    redraw(cx);
+    cx.simulate_keystrokes("down");
+    // Charlie is disabled: Down from Bravo goes to Delta.
+    let changes = rig.events("change");
+    assert_eq!(changes.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!((changes[0]["target"].clone(), changes[0]["value"].clone()), (Value::from(3), Value::from("d")));
+    cx.simulate_keystrokes("up");
+    assert_eq!(rig.events("change").last().unwrap()["value"], "b");
+    assert!(!view.read_with(cx, |v, _| v.select_is_open(3)));
+    // Space opens it.
+    cx.simulate_keystrokes("space");
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)));
 }

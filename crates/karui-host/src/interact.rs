@@ -79,6 +79,8 @@ pub(crate) struct Interact {
     pub(crate) pending: Vec<NodeFocus>,
     /// Checkboxes, radios and ranges (see `controls`).
     pub(crate) controls: crate::controls::Controls,
+    /// Selects and their open popup (see `select`).
+    pub(crate) selects: crate::select::Selects,
 }
 
 /// Window-wide state the node listeners share.
@@ -97,6 +99,9 @@ pub(crate) struct Shared {
     /// Who handles the click being routed as a checkbox or radio toggle: the control itself, or
     /// (when the click is not on it) the label around it.
     pub(crate) toggle: Rc<Pointer>,
+    /// The select whose popup is open: it takes Escape, Enter, Space and the arrows (the key
+    /// interceptor does not forward them to the page).
+    pub(crate) select_open: Rc<Cell<Option<u64>>>,
     /// The range whose thumb is being dragged.
     pub(crate) dragging: Rc<Cell<Option<u64>>>,
     /// At most one range `input` event a frame while dragging.
@@ -167,7 +172,9 @@ impl WindowView {
                     state.prop = Some(state.entity.read(cx).as_shown(&value).into_owned());
                     state.replace(&value, cx);
                 } else {
-                    self.restore_range(id, &value, cx);
+                    if !self.restore_range(id, &value, cx) {
+                        self.restore_select(id, &value, cx);
+                    }
                 }
             }
             NodeFocus::Answer(id, seq, value) => {

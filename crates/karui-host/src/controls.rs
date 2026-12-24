@@ -457,6 +457,13 @@ impl Builder<'_, '_> {
                     }),
                 );
             }
+            _ if *tag == Tag::Select => {
+                el = el.on_click(self.cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if toggle.claim(None, id) && !blocked {
+                        this.select_click(id, cx);
+                    }
+                }));
+            }
             _ if *tag == Tag::Label => {
                 el = el.on_click(self.cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if toggle.claim(None, id) {
@@ -629,6 +636,9 @@ impl WindowView {
         let Some(id) = self.shared.focused.get() else { return };
         let m = &ev.keystroke.modifiers;
         if m.control || m.alt || m.platform || m.function {
+            return;
+        }
+        if self.select_key(ev, cx) {
             return;
         }
         let key = ev.keystroke.key.as_str();

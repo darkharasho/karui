@@ -337,6 +337,38 @@ describe('host events', () => {
     await tick();
     expect(batches).toEqual([[['p', 2, { __restoreValue: '30' }, []]]]);
   });
+  it('a select change reads the chosen value, and a controlled select that keeps its value is put back', async () => {
+    const seen: string[] = [];
+    await mount(
+      <select value="a" onChange={(e) => seen.push((e.target as any).value)}>
+        <option value="a">A</option>
+        <option value="b">B</option>
+      </select>,
+    );
+    batches.length = 0;
+    send({ type: 'change', target: 6, value: 'b' });
+    await tick();
+    expect(seen).toEqual(['b']);
+    expect(batches).toEqual([[['p', 6, { __restoreValue: 'a' }, []]]]);
+  });
+
+  it('a controlled select that takes the choice needs no restore', async () => {
+    function Pick() {
+      const [v, setV] = React.useState('a');
+      return (
+        <select value={v} onChange={(e) => setV(e.target.value)}>
+          <option value="a">A</option>
+          <option value="b">B</option>
+        </select>
+      );
+    }
+    await mount(<Pick />);
+    batches.length = 0;
+    send({ type: 'change', target: 6, value: 'b' });
+    await tick();
+    expect(JSON.stringify(batches)).not.toContain('__restoreValue');
+  });
+
   it('document capture keydown runs before element handler', async () => {
     const order: string[] = [];
     await mount(<div onKeyDown={() => order.push('react')} />);

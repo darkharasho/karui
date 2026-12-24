@@ -218,12 +218,16 @@ impl WindowView {
     /// Hooks the view to its window: key events, window size and focus changes. Call once, when
     /// the window opens.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (sink, focused) = (self.sink.clone(), self.shared.focused.clone());
+        let (sink, focused, select_open) = (self.sink.clone(), self.shared.focused.clone(), self.shared.select_open.clone());
         let this_window = window.window_handle().window_id();
         // An interceptor, not `on_key_down`: it sees every key, including those a binding
         // (Backspace in a text field) consumes.
         self._subs.push(cx.intercept_keystrokes(move |event, window, _| {
-            if window.window_handle().window_id() == this_window && !events::is_modifier_key(&event.keystroke) {
+            // An open select's popup takes these keys: the page must not see them (Escape would
+            // close a dialog around the select too).
+            let taken = select_open.get().is_some()
+                && matches!(event.keystroke.key.as_str(), "escape" | "up" | "down" | "home" | "end" | "enter" | "space");
+            if window.window_handle().window_id() == this_window && !taken && !events::is_modifier_key(&event.keystroke) {
                 sink(events::key_json(focused.get(), &event.keystroke));
             }
         }));
@@ -455,6 +459,7 @@ impl Render for WindowView {
         let page = builder.container(ROOT, &root_decl);
         let body = builder.container(BODY, &root_decl);
         let overlay = builder.overlay();
+        let select_popup = builder.select_popup();
 
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
@@ -466,6 +471,7 @@ impl Render for WindowView {
         self.autofill.borrow_mut().retain(|id, _| seen_autofill.contains(id));
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
         self.interact.controls.prune();
+        self.interact.selects.prune(&self.shared);
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
         self.fonts = Some(ctx.font_fallback);
         // Only while a transition or animation runs: an idle window draws nothing.
@@ -548,7 +554,7 @@ impl Render for WindowView {
             Some(color) => Some(Fill::from(color)),
             None => root_style.background,
         };
-        root.child(router).child(page).child(body).child(overlay).into_any_element()
+        root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element()
     }
 }
 
@@ -787,7 +793,7 @@ impl Builder<'_, '_> {
         }
         let inline_tag = matches!(
             tag,
-            Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input | Tag::Textarea | Tag::A | Tag::Code | Tag::Output
+            Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input | Tag::Textarea | Tag::Select | Tag::A | Tag::Code | Tag::Output
         );
         if inline_tag && decl.display.is_none() { Flow::Inline } else { Flow::Block }
     }
@@ -1032,6 +1038,10 @@ impl Builder<'_, '_> {
                 input_child = Some(self.input_entity(id, props, hint, transform, mode, *tag == Tag::Textarea).into_any_element());
                 Vec::new()
             }
+            Tag::Select => {
+                input_child = Some(self.select_child(id, props, disabled));
+                Vec::new()
+            }
             Tag::Input if control.is_some() => {
                 input_child = control.and_then(|kind| self.control(id, kind, props, decl, disabled));
                 Vec::new()
@@ -1074,6 +1084,13 @@ impl Builder<'_, '_> {
                 }
                 if textarea && style.overflow.y.is_none() {
                     style.overflow.y = Some(gpui::Overflow::Hidden);
+                }
+            } else if *tag == Tag::Select {
+                // The chosen option's text and the chevron, in a row in the middle of the box.
+                style.display = Some(gpui::Display::Flex);
+                style.align_items = Some(gpui::AlignItems::Center);
+                if style.overflow.x.is_none() {
+                    style.overflow.x = Some(gpui::Overflow::Hidden);
                 }
             } else if as_row {
                 style.display = Some(gpui::Display::Flex);
@@ -1186,7 +1203,8 @@ impl Builder<'_, '_> {
             || props.events.contains(EventMask::FOCUS)
             || props.events.contains(EventMask::BLUR)
             || props.auto_focus
-            || control.is_some();
+            || control.is_some()
+            || *tag == Tag::Select;
         let blocked = disabled || inert;
         self.apply_blocked(id, blocked);
         if !pointer_none && !blocked && let Some(handle) = self.focus_handle(id, wants_focus) {
