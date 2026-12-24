@@ -127,7 +127,14 @@ class KarValueElement extends KarElement {
     return v == null ? '' : String(v);
   }
 }
-export class KarInputElement extends KarValueElement {}
+export class KarInputElement extends KarValueElement {
+  /** The state a checkbox or radio was clicked to, set while its `change` event is dispatched. */
+  typedChecked: boolean | null = null;
+  get checked(): boolean {
+    if (this.typedChecked !== null) return this.typedChecked;
+    return this.props.checked === true;
+  }
+}
 export class KarTextAreaElement extends KarValueElement {}
 export class KarSelectElement extends KarValueElement {}
 

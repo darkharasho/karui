@@ -313,6 +313,27 @@ fn refocus_pseudo_prop_is_reported_not_stored() {
 }
 
 #[test]
+fn restore_checked_pseudo_prop_is_reported_not_stored() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"input",{"type":"checkbox","checked":true}]]"#);
+    let before = props(&t, 2).clone();
+    assert_eq!(apply(&mut t, r#"[["p",2,{"__restoreChecked":false},[]]]"#).restore_checked, Some((2, false)));
+    assert_eq!(props(&t, 2), &before);
+}
+
+#[test]
+fn control_props_id_for_and_bounds() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"input",{"id":"vol","type":"range","min":0,"max":"1","step":"any"}],["c",3,"label",{"htmlFor":"vol"}]]"#);
+    let p = props(&t, 2);
+    assert_eq!((p.id.as_deref(), p.min.as_deref(), p.max.as_deref(), p.step.as_deref()), (Some("vol"), Some("0"), Some("1"), Some("any")));
+    assert_eq!(props(&t, 3).html_for.as_deref(), Some("vol"));
+    apply(&mut t, r#"[["p",2,{},["min","step","id"]]]"#);
+    let p = props(&t, 2);
+    assert_eq!((p.id.as_deref(), p.min.as_deref(), p.step.as_deref()), (None, None, None));
+}
+
+#[test]
 fn refocus_on_a_container_survives_a_freed_target() {
     let mut t = Tree::new();
     apply(&mut t, r#"[["c",2,"button",{}],["a",0,2]]"#);

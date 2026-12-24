@@ -5,7 +5,8 @@
 //! APIs; `disabled`, open, last, peer, has-*, group-focus-*, width and root-attribute variants
 //! come from a per-frame state pass (see [`crate::variants`]); pointer and key events go to the
 //! page as JSON (see [`crate::events`]);
-//! `<input>` is a [`TextInput`] entity; `-webkit-app-region` drags the window.
+//! a text-like `<input>` is a [`TextInput`] entity; checkbox, radio and range inputs and labels
+//! are in [`crate::controls`]; `-webkit-app-region` drags the window.
 //!
 //! Images and inline SVG: see [`crate::images`] and [`crate::svg`]. An `<img>` is its box until its
 //! decoded picture is ready.
@@ -198,6 +199,16 @@ impl WindowView {
         Some(self.interact.inputs.get(&id)?.entity.read(cx).text().to_owned())
     }
 
+    /// The text of `<input>` node `id` as drawn (a password's mask).
+    pub fn input_display(&self, id: u64, cx: &App) -> Option<String> {
+        Some(self.interact.inputs.get(&id)?.entity.read(cx).display_text().to_string())
+    }
+
+    /// Where the caret of `<input>` node `id` is (a byte offset into its text).
+    pub fn input_caret(&self, id: u64, cx: &App) -> Option<usize> {
+        Some(self.interact.inputs.get(&id)?.entity.read(cx).caret())
+    }
+
     /// Hooks the view to its window: key events, window size and focus changes. Call once, when
     /// the window opens.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -386,7 +397,8 @@ impl Render for WindowView {
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         let focused = crate::variants::focused_node(&self.interact, window, cx);
-        let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard());
+        let shown_checked = self.shown_checked();
+        let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard(), &shown_checked);
         let mut builder = Builder {
             tree,
             styles,
@@ -447,6 +459,7 @@ impl Render for WindowView {
         self.finish_images(frame_images, window, cx);
         self.autofill.borrow_mut().retain(|id, _| seen_autofill.contains(id));
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
+        self.interact.controls.prune();
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
         self.fonts = Some(ctx.font_fallback);
         // Only while a transition or animation runs: an idle window draws nothing.
@@ -471,11 +484,14 @@ impl Render for WindowView {
         // Pointer routing: before any node's listener sees a mouse event, forget who claimed
         // the last one; after all of them, start a window drag if the claimer is a drag region.
         let shared = self.shared.clone();
+        let view = cx.entity().downgrade();
         let router = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 paint_listeners(&shared, window);
-                let (down, up, click) = (shared.down.clone(), shared.up.clone(), shared.click.clone());
+                crate::controls::paint_listeners(&shared, view.clone(), window);
+                let (down, up, click, toggle) =
+                    (shared.down.clone(), shared.up.clone(), shared.click.clone(), shared.toggle.clone());
                 let (focused, before) = (shared.focused.clone(), shared.focus_before.clone());
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
                     if phase.capture() {
@@ -488,6 +504,7 @@ impl Render for WindowView {
                     if phase.capture() {
                         up.reset();
                         click.reset();
+                        toggle.reset();
                     }
                 });
                 #[cfg(target_os = "linux")]
@@ -512,6 +529,7 @@ impl Render for WindowView {
         // prepaint), the frame's layout goes to the page's store.
         let mut root = div()
             .on_key_up(key_up_listener(&self.shared, &self.sink))
+            .on_key_down(cx.listener(|this, ev, window, cx| this.control_key(ev, window, cx)))
             .on_children_prepainted(move |_, _, _| publish.run())
             .id(ElementId::Name("karui-window".into()))
             .relative()
@@ -953,8 +971,9 @@ impl Builder<'_, '_> {
 
         // Children: a text field for a text input, the picture of a replaced element.
         let mut input_child: Option<AnyElement> = None;
-        let text_input = matches!(tag, Tag::Input)
-            && matches!(props.input_type.as_deref(), None | Some("" | "text" | "search"));
+        let text_mode = crate::controls::text_mode(tag, props);
+        let text_input = text_mode.is_some();
+        let control = crate::controls::Kind::of(tag, props);
         // Without a `display`, a CSS element is a block. GPUI has no inline flow, so a block
         // whose children are all inline-level becomes a baseline row (and shrink-wraps them),
         // and in a mixed block each run of inline children gets an anonymous row.
@@ -1003,7 +1022,12 @@ impl Builder<'_, '_> {
                 let placeholder = computed.placeholder.as_ref();
                 let hint = placeholder.and_then(|d| d.color.as_ref()).map(|c| paint(c, &self.ctx));
                 let transform = placeholder.and_then(|d| d.text_transform).or(flow.transform);
-                input_child = Some(self.input_entity(id, props, hint, transform).into_any_element());
+                let mode = text_mode.unwrap_or_default();
+                input_child = Some(self.input_entity(id, props, hint, transform, mode).into_any_element());
+                Vec::new()
+            }
+            Tag::Input if control.is_some() => {
+                input_child = control.and_then(|kind| self.control(id, kind, props, decl, disabled));
                 Vec::new()
             }
             Tag::Input => {
@@ -1029,6 +1053,9 @@ impl Builder<'_, '_> {
         let mut style = base_refinement(decl, &self.ctx);
         self.ctx.autofill_cols = saved_cols;
         fit_content(&mut style, decl, parent_flex);
+        if let Some(kind) = control {
+            crate::controls::default_size(kind, &mut style);
+        }
         if style.display.is_none() {
             if text_input {
                 // The text sits in the middle of the box, as in a browser's input.
@@ -1147,7 +1174,8 @@ impl Builder<'_, '_> {
             || computed.resolved.focus_visible.is_some()
             || props.events.contains(EventMask::FOCUS)
             || props.events.contains(EventMask::BLUR)
-            || props.auto_focus;
+            || props.auto_focus
+            || control.is_some();
         let blocked = disabled || inert;
         self.apply_blocked(id, blocked);
         if !pointer_none && !blocked && let Some(handle) = self.focus_handle(id, wants_focus) {
@@ -1175,6 +1203,7 @@ impl Builder<'_, '_> {
         if !pointer_none {
             let click = props.events.contains(EventMask::CLICK) || self.page.contains(EventMask::CLICK) || disabled;
             el = self.pointer_listeners(el, id, region, click, disabled);
+            el = self.control_listeners(el, id, tag, control, blocked);
             el = self.move_listener(el, id, move_relevant);
             el = self.wheel_listener(el, id, wheel_relevant);
         }

@@ -529,6 +529,8 @@ decl! {
     select_all: bool,
     /// `accent-color`, for checkboxes, radios and ranges.
     accent_color: Color,
+    /// `appearance: none`: a checkbox, radio or range draws no native box (its own styles show).
+    appearance_none: bool,
     // Motion (host: crate karui-host's animate.rs).
     transition: Transition,
     animation: Animation,

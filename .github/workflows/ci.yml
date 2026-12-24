@@ -192,6 +192,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test events
 
+      # Checkbox, radio, password, number and range inputs on GPUI's test platform.
+      - name: Test karui-host controls (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test controls -j 4
+
+      - name: Test karui-host controls (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test controls
+
       # Transitions and keyframe animations: the Animator's maths and the view drawing them.
       - name: Test karui-host animate (Linux)
         if: runner.os == 'Linux'

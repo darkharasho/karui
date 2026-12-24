@@ -119,6 +119,8 @@ pub struct Applied {
     /// From `__restoreValue`: the page wants input `id` to show this value again (a controlled
     /// input whose handler kept the old value).
     pub restore: Option<(u64, String)>,
+    /// From `__restoreChecked`: the page wants checkbox or radio `id` to show this state again.
+    pub restore_checked: Option<(u64, bool)>,
     /// From `__scrollTop` (CSS px), in batch order.
     pub scroll_top: Vec<(u64, f32)>,
     /// From `__scrollIntoView`, in batch order.
@@ -440,6 +442,9 @@ impl Tree {
         }
         if let Some(value) = set.get("__restoreValue").and_then(serde_json::Value::as_str) {
             applied.restore = Some((id, value.to_owned()));
+        }
+        if let Some(checked) = set.get("__restoreChecked").and_then(serde_json::Value::as_bool) {
+            applied.restore_checked = Some((id, checked));
         }
         if let Some(top) = set.get("__scrollTop").and_then(serde_json::Value::as_f64) {
             applied.scroll_top.push((id, top as f32));

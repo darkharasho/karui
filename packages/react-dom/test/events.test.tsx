@@ -243,6 +243,48 @@ describe('host events', () => {
     await tick();
     expect(batches).toEqual([[['p', 2, { value: 'a' }, []]]]);
   });
+
+  it('checkbox change exposes target.checked', async () => {
+    const seen: boolean[] = [];
+    function Box() {
+      const [on, setOn] = React.useState(false);
+      return (
+        <input
+          type="checkbox"
+          checked={on}
+          onChange={(e) => {
+            seen.push((e.target as any).checked);
+            setOn((e.target as any).checked);
+          }}
+        />
+      );
+    }
+    await mount(<Box />);
+    batches.length = 0;
+    send({ type: 'change', target: 2, checked: true });
+    await tick();
+    expect(seen).toEqual([true]);
+    // The handler took the new state: the commit carries the prop, no restore is needed.
+    expect(batches).toEqual([[['p', 2, { checked: true }, []]]]);
+  });
+
+  it('a controlled checkbox that keeps its state is put back', async () => {
+    const seen: boolean[] = [];
+    await mount(<input type="checkbox" checked={false} onChange={(e) => seen.push((e.target as any).checked)} />);
+    batches.length = 0;
+    send({ type: 'change', target: 2, checked: true });
+    await tick();
+    expect(seen).toEqual([true]);
+    expect(batches).toEqual([[['p', 2, { __restoreChecked: false }, []]]]);
+  });
+
+  it('a controlled range whose numeric value is kept is put back', async () => {
+    await mount(<input type="range" value={30} onChange={() => {}} />);
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: '40' });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { __restoreValue: '30' }, []]]]);
+  });
   it('document capture keydown runs before element handler', async () => {
     const order: string[] = [];
     await mount(<div onKeyDown={() => order.push('react')} />);

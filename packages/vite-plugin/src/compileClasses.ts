@@ -536,6 +536,8 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       return 'ignore' // part of line-clamp
     case 'cursor':
       return { cursor: pick(v(), { default: 'default', pointer: 'pointer', 'not-allowed': 'notAllowed', text: 'text' }) }
+    case 'appearance':
+      return { appearanceNone: pick(v(), { none: true, auto: false }) }
     case 'pointer-events':
       return { pointerEventsNone: pick(v(), { none: true, auto: false }) }
     case 'visibility':

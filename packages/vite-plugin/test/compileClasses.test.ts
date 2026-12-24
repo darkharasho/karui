@@ -299,6 +299,7 @@ describe('compileClasses missing properties and length forms (Task 6)', () => {
       'list-disc',
       'accent-ember',
       'select-all',
+      'appearance-none',
       'blur',
       'blur-2xl'
     ])
@@ -362,6 +363,7 @@ describe('compileClasses missing properties and length forms (Task 6)', () => {
   hmlIt('list-disc', () => expect(d('list-disc')).toEqual({ listStyle: 'disc' }))
   hmlIt('accent-ember', () => near(d('accent-ember').accentColor, EMBER))
   hmlIt('select-all', () => expect(d('select-all')).toEqual({ selectText: true, selectAll: true }))
+  hmlIt('appearance-none', () => expect(d('appearance-none')).toEqual({ appearanceNone: true }))
   hmlIt('blur is dropped (approximated as none)', () => {
     expect(r.dropped.map((x) => x.candidate)).toContain('blur')
     expect(r.dropped.map((x) => x.candidate)).toContain('blur-2xl')

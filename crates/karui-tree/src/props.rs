@@ -123,6 +123,14 @@ pub struct Props {
     pub href: Option<String>,
     /// A form control's `name`.
     pub name: Option<String>,
+    /// The element's `id` (what a label's `htmlFor` names).
+    pub id: Option<String>,
+    /// A `<label>`'s `htmlFor`: the id of the control it is for.
+    pub html_for: Option<String>,
+    /// A number or range input's `min`, `max` and `step`, as written (`step` may be `"any"`).
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub step: Option<String>,
     /// `inert` (a React 19 boolean): the subtree takes no pointer or keyboard input and has no focus.
     pub inert: bool,
     pub title: Option<String>,
@@ -252,6 +260,11 @@ impl Props {
             "autoFocus" => self.auto_focus = false,
             "href" => self.href = None,
             "name" => self.name = None,
+            "id" => self.id = None,
+            "htmlFor" => self.html_for = None,
+            "min" => self.min = None,
+            "max" => self.max = None,
+            "step" => self.step = None,
             "inert" => self.inert = false,
             "title" => self.title = None,
             "loading" => self.lazy = false,
@@ -290,6 +303,11 @@ impl Props {
             "autoFocus" => self.auto_focus = truthy(v),
             "href" => self.href = text_of(v),
             "name" => self.name = text_of(v),
+            "id" => self.id = text_of(v),
+            "htmlFor" => self.html_for = text_of(v),
+            "min" => self.min = text_of(v),
+            "max" => self.max = text_of(v),
+            "step" => self.step = text_of(v),
             // React 19 renders `inert=""` for true; accept the empty string and "true" too.
             "inert" => self.inert = truthy(v) || matches!(v.as_str(), Some("" | "true")),
             "title" => self.title = text_of(v),

@@ -43,18 +43,27 @@ struct Pass<'a> {
     /// The focused node, when it was focused from the keyboard.
     visible: Option<u64>,
     out: HashMap<u64, NodeState>,
+    /// The checked state the view shows for its controls (ahead of the props while the page catches up).
+    shown_checked: &'a HashMap<u64, bool>,
 }
 
 /// Every element's state this frame (elements in the default state are left out). `focused` is
-/// the focused node; `keyboard` says the last input came from the keyboard (`:focus-visible`).
-pub(crate) fn node_states(tree: &Tree, styles: &mut StyleTable, focused: Option<u64>, keyboard: bool) -> HashMap<u64, NodeState> {
+/// the focused node; `keyboard` says the last input came from the keyboard (`:focus-visible`);
+/// `shown_checked` overrides the `checked` prop of the controls it has.
+pub(crate) fn node_states(
+    tree: &Tree,
+    styles: &mut StyleTable,
+    focused: Option<u64>,
+    keyboard: bool,
+    shown_checked: &HashMap<u64, bool>,
+) -> HashMap<u64, NodeState> {
     let mut focus_path = HashSet::new();
     let mut at = focused;
     while let Some(id) = at {
         focus_path.insert(id);
         at = tree.parent(id);
     }
-    let mut pass = Pass { tree, styles, focus_path, visible: focused.filter(|_| keyboard), out: HashMap::new() };
+    let mut pass = Pass { tree, styles, focus_path, visible: focused.filter(|_| keyboard), out: HashMap::new(), shown_checked };
     for container in [ROOT, BODY] {
         pass.children(container, false, false, false, false);
     }
@@ -91,6 +100,7 @@ impl Pass<'_> {
             };
             let focused_visible = self.visible == Some(child);
             let tag = tag_of(child);
+            let checked = self.shown_checked.get(&child).copied().unwrap_or(props.checked);
             // A control in a disabled fieldset is disabled as if it had the prop.
             let disabled = props.disabled || (fieldset_off && tag.is_some_and(crate::tags::is_control));
             let sub = self.children(
@@ -114,11 +124,11 @@ impl Pass<'_> {
             if state != NodeState::default() {
                 self.out.insert(child, state);
             }
-            holds.checked |= props.checked || sub.checked;
+            holds.checked |= checked || sub.checked;
             holds.disabled |= disabled || sub.disabled;
             holds.focus_visible |= focused_visible || sub.focus_visible;
             if is_peer {
-                peer_checked = props.checked;
+                peer_checked = checked;
             }
         }
         holds

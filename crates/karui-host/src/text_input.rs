@@ -1,5 +1,5 @@
 //! Single-line text field with IME support, selection, undo, clipboard and mouse, for `<input>`
-//! (types `text` and `search`).
+//! (types `text` and `search`, and in a [`Mode`] `password` and `number`).
 //!
 //! Copied from sai-rs (`crates/ui/src/text_input.rs`, itself adapted from GPUI's `input`
 //! example) and trimmed to one line: no multi-line layout, scrolling, Submit/Up/Down actions or
@@ -91,6 +91,19 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// What kind of field: plain text, a password (shown as one `•` per grapheme, no copy or cut)
+/// or a number (typing keeps only digits, one leading `-` and one `.`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Text,
+    Password,
+    Number,
+}
+
+/// The mask character of a password field.
+const MASK: &str = "\u{2022}";
+
 pub enum InputEvent {
     /// The user changed the text.
     Changed,
@@ -113,6 +126,7 @@ pub struct TextInput {
     next_edit: Option<(EditKind, usize)>,
     /// The field is disabled or inert: a click does not focus it.
     blocked: bool,
+    mode: Mode,
 }
 /// What the field looked like before an edit.
 #[derive(Clone)]
@@ -156,6 +170,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             blocked: false,
+            mode: Mode::Text,
             content: SharedString::default(),
             placeholder: placeholder.into(),
             placeholder_color: None,
@@ -200,6 +215,18 @@ impl TextInput {
     /// Replace `range` with `text` as one edit: records history, moves the
     /// cursor after the text, and tells listeners.
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let filtered;
+        let text = if self.mode == Mode::Number {
+            filtered = self.number_filter(&range, text);
+            // A rejected key (a letter) changes nothing, not even the selection.
+            if filtered.is_empty() && !text.is_empty() {
+                self.next_edit = None;
+                return;
+            }
+            filtered.as_str()
+        } else {
+            text
+        };
         let (kind, cursor) = self.next_edit.take().unwrap_or_else(|| {
             let typing = range.is_empty() && text.graphemes(true).count() == 1 && text != "\n";
             (
@@ -225,6 +252,30 @@ impl TextInput {
         self.history.last_cursor = end;
         cx.emit(InputEvent::Changed);
         cx.notify();
+    }
+
+    /// What of `text` a number field keeps when it replaces `range`: digits, a `-` only at the
+    /// very start (when the rest has none), a `.` only when the rest has none.
+    fn number_filter(&self, range: &Range<usize>, text: &str) -> String {
+        let (before, after) = (&self.content[..range.start], &self.content[range.end..]);
+        let mut minus = before.contains('-') || after.contains('-');
+        let mut point = before.contains('.') || after.contains('.');
+        let mut out = String::new();
+        for c in text.chars() {
+            match c {
+                '0'..='9' => out.push(c),
+                '-' if !minus && before.is_empty() && out.is_empty() && !after.starts_with('-') => {
+                    minus = true;
+                    out.push(c);
+                }
+                '.' if !point => {
+                    point = true;
+                    out.push(c);
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Delete the selection, or (with none) up to `to` from the cursor.
@@ -290,6 +341,59 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// The text as drawn: in a password field, one mask character per grapheme.
+    pub fn display_text(&self) -> SharedString {
+        match self.mode {
+            Mode::Password => MASK.repeat(self.content.graphemes(true).count()).into(),
+            _ => self.content.clone(),
+        }
+    }
+
+    /// Where the caret is (a byte offset into [`TextInput::text`]).
+    pub fn caret(&self) -> usize {
+        self.cursor_offset()
+    }
+
+    pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            cx.notify();
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Replaces the whole text as a user edit (an undo step; listeners hear it): what a number
+    /// field's arrow keys do.
+    pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content.as_ref() == text {
+            return;
+        }
+        self.next_edit = Some((EditKind::Other, 0));
+        self.edit(0..self.content.len(), text, cx);
+    }
+
+    /// A text offset as an offset into the drawn text (they differ in a password field).
+    fn to_display(&self, offset: usize) -> usize {
+        match self.mode {
+            Mode::Password => self.content[..offset.min(self.content.len())].graphemes(true).count() * MASK.len(),
+            _ => offset,
+        }
+    }
+
+    /// An offset into the drawn text as a text offset.
+    fn from_display(&self, offset: usize) -> usize {
+        match self.mode {
+            Mode::Password => {
+                let n = offset / MASK.len();
+                self.content.grapheme_indices(true).nth(n).map_or(self.content.len(), |(i, _)| i)
+            }
+            _ => offset,
+        }
     }
 
     /// Follows the page's `value` prop: replaces the text without telling listeners and without
@@ -463,7 +567,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && self.mode != Mode::Password {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -471,7 +575,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && self.mode != Mode::Password {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -507,7 +611,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        self.from_display(line.closest_index_for_x(position.x - bounds.left()))
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -705,17 +809,17 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_text() {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + last_layout.x_for_index(self.to_display(range.start)),
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + last_layout.x_for_index(self.to_display(range.end)),
                 bounds.bottom(),
             ),
         ))
@@ -741,10 +845,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.display_text() {
             return None;
         }
-        Some(self.offset_to_utf16(last_layout.closest_index_for_x(line_point.x)))
+        Some(self.offset_to_utf16(self.from_display(last_layout.closest_index_for_x(line_point.x))))
     }
 }
 
@@ -793,9 +897,9 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
+        let content = input.display_text();
+        let selected_range = input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end);
+        let cursor = input.to_display(input.cursor_offset());
         let style = window.text_style();
         let caret = style.color;
 
@@ -813,7 +917,8 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked) = input.marked_range.as_ref() {
+        let marked = input.marked_range.as_ref().map(|m| input.to_display(m.start)..input.to_display(m.end));
+        let runs = if let Some(marked) = marked.as_ref() {
             vec![
                 TextRun {
                     len: marked.start,

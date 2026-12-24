@@ -16,6 +16,8 @@ const HANDLERS: Record<string, string[]> = {
   mousedown: ['onMouseDown'],
   mouseup: ['onMouseUp'],
   input: ['onChange', 'onInput'],
+  /** A checkbox or radio was clicked (`checked` is its new state). */
+  change: ['onChange'],
   keydown: ['onKeyDown'],
   error: ['onError'],
   load: ['onLoad'],
@@ -39,7 +41,7 @@ const HANDLERS: Record<string, string[]> = {
 const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle']);
 
 /** Events React runs at discrete priority. */
-const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop']);
+const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop']);
 
 export class SyntheticEvent {
   type: string;
@@ -183,6 +185,9 @@ export function dispatchHostEvent(json: string): void {
     // The value the handler reads back, until the next commit carries the prop.
     target.typed = native.value;
   }
+  if (type === 'change' && target instanceof KarInputElement && typeof native.checked === 'boolean') {
+    target.typedChecked = native.checked;
+  }
   const doc = (globalThis as { document?: { body?: unknown; activeElement?: unknown } }).document;
   // The node that had focus when the press began (the host says; else what the page tracked).
   const focusedBefore =
@@ -198,6 +203,7 @@ export function dispatchHostEvent(json: string): void {
     else go();
   } finally {
     if (target) target.typed = null;
+    if (target instanceof KarInputElement) target.typedChecked = null;
   }
   reconciler.flushSyncWork();
   // A pressed button must not steal focus when the page says so (`preventDefault` on the
@@ -208,7 +214,13 @@ export function dispatchHostEvent(json: string): void {
   }
   // React DOM puts a controlled input's value back after every event (restoreControlledState):
   // when the handler kept the old value no commit follows, so tell the host what to show.
-  if (type === 'input' && target instanceof KarInputElement && typeof target.props.value === 'string') {
-    if (target.props.value !== native.value) queuePseudo(['p', target.id, { __restoreValue: target.props.value }, []]);
+  // A range's `value` is usually a number: compare it as the text the host shows.
+  const value = target instanceof KarInputElement ? target.props.value : undefined;
+  if (type === 'input' && (typeof value === 'string' || typeof value === 'number')) {
+    if (String(value) !== native.value) queuePseudo(['p', target!.id, { __restoreValue: String(value) }, []]);
+  }
+  // The same for a controlled checkbox or radio's `checked`.
+  if (type === 'change' && target instanceof KarInputElement && typeof target.props.checked === 'boolean') {
+    if (target.props.checked !== native.checked) queuePseudo(['p', target.id, { __restoreChecked: target.props.checked }, []]);
   }
 }

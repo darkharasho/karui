@@ -36,6 +36,8 @@ pub enum NodeFocus {
     Select(u64),
     /// Input `id` shows this value again (React DOM's restoreControlledState).
     Restore(u64, String),
+    /// Checkbox or radio `id` shows this state again (restoreControlledState for `checked`).
+    RestoreChecked(u64, bool),
     /// Scroll container `id` scrolls to this offset from its top (CSS px).
     ScrollTop(u64, f32),
     /// The scroll containers around `id` scroll so its top shows.
@@ -781,6 +783,9 @@ impl HostCore {
                         }
                         if let Some((id, value)) = applied.restore {
                             ui.node_focus(wc, NodeFocus::Restore(id, value));
+                        }
+                        if let Some((id, checked)) = applied.restore_checked {
+                            ui.node_focus(wc, NodeFocus::RestoreChecked(id, checked));
                         }
                         if let Some(id) = applied.refocus {
                             ui.node_focus(wc, NodeFocus::Refocus(id));

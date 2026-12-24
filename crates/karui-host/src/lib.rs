@@ -3,6 +3,7 @@
 pub mod animate;
 pub mod bench;
 pub mod commands;
+mod controls;
 pub mod events;
 pub mod gradient;
 pub mod gpu_pin;

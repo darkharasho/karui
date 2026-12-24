@@ -43,6 +43,8 @@ pub(crate) struct Interact {
     pub(crate) auto_focused: HashSet<u64>,
     /// Focus requests for nodes that have no handle yet; retried after the next frame.
     pub(crate) pending: Vec<NodeFocus>,
+    /// Checkboxes, radios and ranges (see `controls`).
+    pub(crate) controls: crate::controls::Controls,
 }
 
 /// Window-wide state the node listeners share.
@@ -58,6 +60,13 @@ pub(crate) struct Shared {
     /// The topmost node under the pointer for the `mousemove` being routed.
     pub(crate) moved: Rc<Pointer>,
     pub(crate) throttle: Rc<MoveThrottle>,
+    /// Who handles the click being routed as a checkbox or radio toggle: the control itself, or
+    /// (when the click is not on it) the label around it.
+    pub(crate) toggle: Rc<Pointer>,
+    /// The range whose thumb is being dragged.
+    pub(crate) dragging: Rc<Cell<Option<u64>>>,
+    /// At most one range `input` event a frame while dragging.
+    pub(crate) range_throttle: Rc<MoveThrottle>,
     /// The topmost node under the pointer for the wheel event being routed.
     pub(crate) wheeled: Rc<Pointer>,
     /// Scroll offsets as of the last frame (`scroll` events are the changes).
@@ -124,8 +133,11 @@ impl WindowView {
                     state.in_flight.clear();
                     state.prop = Some(value.clone());
                     state.entity.update(cx, |input, cx| input.apply_value(&value, cx));
+                } else {
+                    self.restore_range(id, &value, cx);
                 }
             }
+            NodeFocus::RestoreChecked(id, checked) => self.restore_checked(id, checked, cx),
         }
     }
 
@@ -209,6 +221,7 @@ impl Builder<'_, '_> {
         props: &karui_tree::Props,
         hint: Option<Hsla>,
         transform: Option<karui_tree::TextTransform>,
+        mode: crate::text_input::Mode,
     ) -> Entity<TextInput> {
         self.seen_inputs.insert(id);
         let placeholder = props.placeholder.as_deref().unwrap_or_default();
@@ -256,7 +269,10 @@ impl Builder<'_, '_> {
                 }
             }
         }
-        entity.update(self.cx, |input, cx| input.set_placeholder(placeholder, hint, cx));
+        entity.update(self.cx, |input, cx| {
+            input.set_mode(mode, cx);
+            input.set_placeholder(placeholder, hint, cx);
+        });
         entity
     }
 
