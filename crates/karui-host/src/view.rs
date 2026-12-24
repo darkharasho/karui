@@ -5,8 +5,8 @@
 //! APIs; `disabled`, open, last, peer, has-*, group-focus-*, width and root-attribute variants
 //! come from a per-frame state pass (see [`crate::variants`]); pointer and key events go to the
 //! page as JSON (see [`crate::events`]);
-//! a text-like `<input>` is a [`TextInput`] entity; checkbox, radio and range inputs and labels
-//! are in [`crate::controls`]; `-webkit-app-region` drags the window.
+//! a text-like `<input>` or a `<textarea>` is a [`TextInput`] entity; checkbox, radio and range
+//! inputs and labels are in [`crate::controls`]; `-webkit-app-region` drags the window.
 //!
 //! Images and inline SVG: see [`crate::images`] and [`crate::svg`]. An `<img>` is its box until its
 //! decoded picture is ready.
@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use gpui::prelude::*;
 use gpui::{
     AlignContent, AnyElement, App, Bounds, Context, ElementId, EntityId, Fill, Hsla,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
+    MouseDownEvent, MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
     WindowControlArea, canvas, div, point, px,
 };
 use karui_tree::{
@@ -517,7 +517,7 @@ impl Render for WindowView {
                 {
                     let down = shared.down.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
-                        if phase.bubble() && event.button == MouseButton::Left && down.region() == Some(AppRegion::Drag) {
+                        if phase.bubble() && event.button == gpui::MouseButton::Left && down.region() == Some(AppRegion::Drag) {
                             if event.click_count == 2 {
                                 window.zoom_window();
                             } else {
@@ -787,7 +787,7 @@ impl Builder<'_, '_> {
         }
         let inline_tag = matches!(
             tag,
-            Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input | Tag::A | Tag::Code | Tag::Output
+            Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input | Tag::Textarea | Tag::A | Tag::Code | Tag::Output
         );
         if inline_tag && decl.display.is_none() { Flow::Inline } else { Flow::Block }
     }
@@ -1024,12 +1024,12 @@ impl Builder<'_, '_> {
                 Vec::new()
             }
             Tag::Path | Tag::Rect | Tag::Circle => Vec::new(),
-            Tag::Input if text_input => {
+            Tag::Input | Tag::Textarea if text_input => {
                 let placeholder = computed.placeholder.as_ref();
                 let hint = placeholder.and_then(|d| d.color.as_ref()).map(|c| paint(c, &self.ctx));
                 let transform = placeholder.and_then(|d| d.text_transform).or(flow.transform);
                 let mode = text_mode.unwrap_or_default();
-                input_child = Some(self.input_entity(id, props, hint, transform, mode).into_any_element());
+                input_child = Some(self.input_entity(id, props, hint, transform, mode, *tag == Tag::Textarea).into_any_element());
                 Vec::new()
             }
             Tag::Input if control.is_some() => {
@@ -1064,11 +1064,16 @@ impl Builder<'_, '_> {
         }
         if style.display.is_none() {
             if text_input {
-                // The text sits in the middle of the box, as in a browser's input.
+                // The text sits in the middle of an input's box, as in a browser; a textarea's
+                // fills its box (and scrolls inside it).
+                let textarea = *tag == Tag::Textarea;
                 style.display = Some(gpui::Display::Flex);
-                style.align_items = Some(gpui::AlignItems::Center);
+                style.align_items = Some(if textarea { gpui::AlignItems::Stretch } else { gpui::AlignItems::Center });
                 if style.overflow.x.is_none() {
                     style.overflow.x = Some(gpui::Overflow::Hidden);
+                }
+                if textarea && style.overflow.y.is_none() {
+                    style.overflow.y = Some(gpui::Overflow::Hidden);
                 }
             } else if as_row {
                 style.display = Some(gpui::Display::Flex);

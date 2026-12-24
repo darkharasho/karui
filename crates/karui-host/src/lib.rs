@@ -11,6 +11,7 @@ pub mod gpu_pin;
 pub mod headless;
 pub mod idle;
 pub mod images;
+mod in_flight;
 mod interact;
 pub mod launch;
 pub mod layout_store;

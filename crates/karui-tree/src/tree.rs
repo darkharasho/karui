@@ -119,6 +119,10 @@ pub struct Applied {
     /// From `__restoreValue`: the page wants input `id` to show this value again (a controlled
     /// input whose handler kept the old value).
     pub restore: Option<(u64, String)>,
+    /// From `__answer` (the number of an `input` event), in batch order, as (id, number, value):
+    /// what the page made of the text the event carried. The value is the op's `__restoreValue`
+    /// (the page kept the old one), else its `value`.
+    pub answers: Vec<(u64, u64, String)>,
     /// From `__restoreChecked`: the page wants checkbox or radio `id` to show this state again.
     pub restore_checked: Option<(u64, bool)>,
     /// From `__scrollTop` (CSS px), in batch order.
@@ -440,7 +444,11 @@ impl Tree {
         if on("__select") {
             applied.select = Some(id);
         }
-        if let Some(value) = set.get("__restoreValue").and_then(serde_json::Value::as_str) {
+        if let Some(seq) = set.get("__answer").and_then(serde_json::Value::as_u64) {
+            if let Some(value) = set.get("__restoreValue").or(set.get("value")).and_then(crate::props::text_of) {
+                applied.answers.push((id, seq, value));
+            }
+        } else if let Some(value) = set.get("__restoreValue").and_then(serde_json::Value::as_str) {
             applied.restore = Some((id, value.to_owned()));
         }
         if let Some(checked) = set.get("__restoreChecked").and_then(serde_json::Value::as_bool) {

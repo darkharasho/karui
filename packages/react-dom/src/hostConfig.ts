@@ -152,6 +152,11 @@ export const hostConfig = {
     instance.props = newProps;
     if (!instance.sent) return;
     const d = diffProps(oldProps, newProps);
+    if (d && 'value' in d.set && instance.answering !== null) {
+      // The handler's own answer to what was typed: the host puts later typing on top of it.
+      d.set.__answer = instance.answering;
+      instance.answered = d.set.value;
+    }
     if (d) emit(['p', instance.id, d.set, d.unset]);
   },
   commitTextUpdate: (text: KarText, _old: string, next: string) => {

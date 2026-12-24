@@ -1,4 +1,4 @@
-//! Checkbox, radio, password, number and range inputs, on GPUI's test platform.
+//! Checkbox, radio, password, number and range inputs and textareas, on GPUI's test platform.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,7 +18,8 @@ fn styles() -> StyleTable {
         r#"{"classes":{
             "box":{"variant":"base","order":1,"decl":{"width":{"px":120},"height":{"px":40}}},
             "sr-only":{"variant":"base","order":2,"decl":{"display":"none"}},
-            "w-116":{"variant":"base","order":3,"decl":{"width":{"px":116}}}
+            "w-116":{"variant":"base","order":3,"decl":{"width":{"px":116}}},
+            "ta":{"variant":"base","order":4,"decl":{"width":{"px":120}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -374,4 +375,177 @@ fn range_thumb_follows_the_pointer_when_max_is_off_the_step_grid(cx: &mut TestAp
     redraw(cx);
     assert_eq!(rig.events("input").last().unwrap()["value"], "90");
     assert_eq!(view.read_with(cx, |v, _| v.range_thumb(3)), Some(1.0));
+}
+
+/// The text of field `id`.
+fn text_of(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, id: u64) -> String {
+    view.read_with(cx, |v, cx| v.input_text(id, cx)).expect("a text field")
+}
+
+fn caret_of(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, id: u64) -> usize {
+    view.read_with(cx, |v, cx| v.input_caret(id, cx)).expect("a text field")
+}
+
+#[gpui::test]
+fn textarea_enter_inserts_newline(cx: &mut TestAppContext) {
+    let batch = r#"[["c",2,"form",{"onSubmit":true}],["c",3,"textarea",{"className":"ta","value":"","onChange":true,"autoFocus":true}],["a",2,3],["a",0,2]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("ab");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("c");
+    cx.simulate_keystrokes("shift-enter");
+    redraw(cx);
+    assert_eq!(text_of(&view, cx, 3), "ab\nc\n");
+    assert_eq!(caret_of(&view, cx, 3), 5);
+    let values: Vec<Value> = rig.events("input").iter().map(|e| e["value"].clone()).collect();
+    assert_eq!(values, ["a", "ab", "ab\n", "ab\nc", "ab\nc\n"], "Enter is an edit the page hears");
+    assert!(rig.events("submit").is_empty(), "Enter in a textarea never submits: {:?}", rig.sent.borrow());
+    // Backspace over the line break joins the lines; Left crosses it.
+    cx.simulate_keystrokes("backspace left left");
+    cx.simulate_input("X");
+    assert_eq!(text_of(&view, cx, 3), "abX\nc");
+}
+
+#[gpui::test]
+fn textarea_down_moves_by_visual_line(cx: &mut TestAppContext) {
+    // A 120 px box: the first (logical) line of 60 letters wraps over several visual rows.
+    let long = "a".repeat(60);
+    let batch = format!(
+        r#"[["c",3,"textarea",{{"className":"ta","value":"{long}\nbb","onChange":true,"autoFocus":true}}],["a",0,3]]"#
+    );
+    let (view, cx, _rig) = open(cx, &batch);
+    cx.simulate_keystrokes("ctrl-home");
+    assert_eq!(caret_of(&view, cx, 3), 0);
+    cx.simulate_keystrokes("down");
+    let row = caret_of(&view, cx, 3);
+    assert!(row > 0 && row < 60, "Down goes to the next visual row of the wrapped line, not the next line: {row}");
+    // Down again goes one more row; Up comes back the same way.
+    cx.simulate_keystrokes("down");
+    let second = caret_of(&view, cx, 3);
+    assert_eq!(second, (2 * row).min(60), "rows are the same width");
+    cx.simulate_keystrokes("up up");
+    assert_eq!(caret_of(&view, cx, 3), 0);
+    // End goes to the end of the visual row (before its last character at a soft wrap, as the
+    // row's end is drawn at the start of the next), Home back to its start.
+    cx.simulate_keystrokes("down end");
+    assert_eq!(caret_of(&view, cx, 3), 2 * row - 1);
+    cx.simulate_keystrokes("home");
+    assert_eq!(caret_of(&view, cx, 3), row);
+    // Past the last row: the end of the text. Past the first: its start.
+    cx.simulate_keystrokes("pagedown pagedown pagedown pagedown");
+    assert_eq!(caret_of(&view, cx, 3), 63);
+    cx.simulate_keystrokes("up");
+    assert!(caret_of(&view, cx, 3) < 60, "Up from the last line lands in the wrapped line above");
+    cx.simulate_keystrokes("shift-up");
+    let field = view.read_with(cx, |v, _| v.input_field(3)).unwrap();
+    let selection = field.read_with(cx, |f, _| f.selection_utf16());
+    assert!(!selection.is_empty(), "Shift+Up selects: {selection:?}");
+    cx.simulate_keystrokes("ctrl-end");
+    assert_eq!(caret_of(&view, cx, 3), 63);
+}
+
+#[gpui::test]
+fn textarea_controlled_rewrite_keeps_caret(cx: &mut TestAppContext) {
+    // The page uppercases what each `input` event carries, and answers three keys late: the
+    // field must never drop a typed character or move the caret off the end.
+    let batch = r#"[["c",3,"textarea",{"className":"ta","value":"","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let keys = "abcdefghijklmnopqrst";
+    let answer = |n: usize, view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| {
+        let event = rig.events("input")[n].clone();
+        let value = event["value"].as_str().unwrap().to_uppercase();
+        let seq = event["seq"].as_u64().expect("text field input events are numbered");
+        rig.batch(view, cx, &format!(r#"[["p",3,{{"value":"{value}","__answer":{seq}}},[]]]"#));
+    };
+    for (i, key) in keys.chars().enumerate() {
+        cx.simulate_input(&key.to_string());
+        if i >= 3 {
+            answer(i - 3, &view, cx);
+        }
+        let text = text_of(&view, cx, 3);
+        assert_eq!(text.len(), i + 1, "nothing typed is lost: {text:?}");
+        assert_eq!(text.to_lowercase(), keys[..=i]);
+        assert_eq!(caret_of(&view, cx, 3), i + 1, "the caret stays at the end of {text:?}");
+    }
+    for n in keys.len() - 3..keys.len() {
+        answer(n, &view, cx);
+        assert_eq!(caret_of(&view, cx, 3), keys.len());
+    }
+    assert_eq!(text_of(&view, cx, 3), keys.to_uppercase());
+    // Typing after the page caught up starts from its text.
+    cx.simulate_input("u");
+    assert_eq!(rig.events("input").last().unwrap()["value"], "ABCDEFGHIJKLMNOPQRSTu");
+}
+
+#[gpui::test]
+fn textarea_rejected_key_while_ahead_keeps_later_keys(cx: &mut TestAppContext) {
+    // A page that refuses a key (a digit-only field) answers with the old value for its event.
+    let batch = r#"[["c",3,"textarea",{"className":"ta","value":"12","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("x");
+    cx.simulate_input("3");
+    let seqs: Vec<u64> = rig.events("input").iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    rig.batch(&view, cx, &format!(r#"[["p",3,{{"__restoreValue":"12","__answer":{}}},[]]]"#, seqs[0]));
+    assert_eq!(text_of(&view, cx, 3), "123");
+    assert_eq!(caret_of(&view, cx, 3), 3);
+    rig.batch(&view, cx, &format!(r#"[["p",3,{{"value":"123","__answer":{}}},[]]]"#, seqs[1]));
+    assert_eq!(text_of(&view, cx, 3), "123");
+    // A value the page sets on its own replaces the text.
+    rig.batch(&view, cx, r#"[["p",3,{"value":"done"},[]]]"#);
+    assert_eq!(text_of(&view, cx, 3), "done");
+}
+
+#[gpui::test]
+fn textarea_paste_normalises_crlf_and_rows_set_the_height(cx: &mut TestAppContext) {
+    let batch = r#"[
+        ["c",3,"textarea",{"className":"ta","value":"","onChange":true,"autoFocus":true}],["a",0,3],
+        ["c",4,"textarea",{"className":"ta","rows":4,"value":"","onChange":true}],["a",0,4],
+        ["c",5,"input",{"className":"ta","value":"","onChange":true}],["a",0,5]
+    ]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("one\r\ntwo\rthree\n".into())));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(text_of(&view, cx, 3), "one\ntwo\nthree\n");
+    // A single-line field keeps its paste behaviour: line breaks become spaces.
+    click(&view, cx, 5);
+    cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("a\nb".into())));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(text_of(&view, cx, 5), "a b");
+    let (two, four) = (bounds(&view, cx, 3).size.height, bounds(&view, cx, 4).size.height);
+    assert!(f32::from(two) > 0.0);
+    assert!((f32::from(four) - 2.0 * f32::from(two)).abs() < 1.0, "rows=4 is twice the default 2 rows: {two:?} {four:?}");
+}
+
+#[gpui::test]
+fn textarea_50k_chars_edits_under_16ms(cx: &mut TestAppContext) {
+    // HML's raw config editor: a controlled textarea over a config file tens of KB long.
+    let line = format!("{}\\n", "k".repeat(79));
+    let value = line.repeat(625);
+    let batch = format!(r#"[["c",3,"textarea",{{"className":"ta","value":"{value}","onChange":true,"autoFocus":true}}],["a",0,3]]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    assert_eq!(text_of(&view, cx, 3).len(), 50_000);
+    let mut times = Vec::new();
+    for i in 0..15 {
+        let start = std::time::Instant::now();
+        cx.simulate_input("x");
+        // The page accepts the key: its echo is part of handling it.
+        let event = rig.events("input").last().unwrap().clone();
+        let seq = event["seq"].as_u64().unwrap();
+        let echoed = serde_json::to_string(&event["value"]).unwrap();
+        rig.batch(&view, cx, &format!(r#"[["p",3,{{"value":{echoed},"__answer":{seq}}},[]]]"#));
+        let took = start.elapsed();
+        if i >= 5 {
+            times.push(took);
+        }
+    }
+    assert_eq!(text_of(&view, cx, 3).len(), 50_015);
+    times.sort();
+    let median = times[times.len() / 2];
+    eprintln!("50k textarea keystroke: median {median:?}, max {:?}", times.last().unwrap());
+    if !cfg!(debug_assertions) {
+        assert!(median < std::time::Duration::from_millis(16), "a keystroke took {median:?}");
+    }
+    // The caret is at the end, so the field scrolled to it.
+    let field = view.read_with(cx, |v, _| v.input_field(3)).unwrap();
+    assert!(field.read_with(cx, |f, _| f.scroll_top()) > px(0.), "the box scrolls to the caret");
 }

@@ -57,9 +57,12 @@ impl Kind {
     }
 }
 
-/// The text-field mode of an `<input>` drawn as a [`crate::text_input::TextInput`], or `None` for
-/// one that is not a text field.
+/// The text-field mode of an `<input>` or `<textarea>` drawn as a [`crate::text_input::TextInput`],
+/// or `None` for one that is not a text field.
 pub(crate) fn text_mode(tag: &Tag, props: &Props) -> Option<Mode> {
+    if *tag == Tag::Textarea {
+        return Some(Mode::Text);
+    }
     if *tag != Tag::Input {
         return None;
     }

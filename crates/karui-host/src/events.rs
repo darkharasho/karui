@@ -83,6 +83,12 @@ pub fn input_json(target: u64, value: &str) -> String {
     json!({"type": "input", "target": target, "value": value}).to_string()
 }
 
+/// `input` on text field `target`. `seq` numbers the event: the page's answer names it (see
+/// `in_flight`).
+pub fn field_input_json(target: u64, value: &str, seq: u64) -> String {
+    json!({"type": "input", "target": target, "value": value, "seq": seq}).to_string()
+}
+
 /// `focus`, `blur`, `error` or `load` on node `target`.
 pub fn node_json(kind: &str, target: u64) -> String {
     json!({"type": kind, "target": target}).to_string()

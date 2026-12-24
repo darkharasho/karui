@@ -6,27 +6,59 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, FocusHandle, Hsla, MouseButton, StyleRefinement, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Hsla, MouseButton, SharedString, StyleRefinement, Subscription, Window};
 use gpui::Focusable as _;
 use karui_tree::{AppRegion, EventMask, NodeKind};
 
 use crate::commands::NodeFocus;
 use crate::edit::{selection_of, with_selection};
 use crate::events::{self, Pointer};
+use crate::in_flight::{Change, InFlight};
 use crate::text_input::{InputEvent, TextInput};
 use crate::view::{Builder, WindowView};
 use crate::window_events::MoveThrottle;
 
-/// One `<input>`: its entity, and what the page last heard from it.
+/// One text field (`<input>` or `<textarea>`): its entity, and what the page last heard from it.
 pub(crate) struct InputState {
     pub(crate) entity: Entity<TextInput>,
-    /// Values sent to the page that its `value` prop has not echoed yet, oldest first. A prop
-    /// that matches one of them is an echo (a fast typist is ahead of it), not a new value.
-    pub(crate) in_flight: Vec<String>,
+    /// Edits sent to the page that it has not answered yet: a fast typist is ahead of it.
+    pub(crate) in_flight: InFlight,
+    /// The text as the page and the field last agreed on or changed it: what the next edit starts
+    /// from.
+    pub(crate) shown: SharedString,
     /// The `value` prop as last applied.
     pub(crate) prop: Option<String>,
     pub(crate) _changed: Subscription,
     pub(crate) _focus: [Subscription; 2],
+}
+
+impl InputState {
+    /// The page set `value` on its own: it replaces the text.
+    fn replace(&mut self, value: &str, cx: &mut Context<WindowView>) {
+        self.in_flight.clear();
+        self.shown = self.entity.update(cx, |input, cx| {
+            input.apply_value(value, cx);
+            input.content()
+        });
+    }
+
+    /// The page kept `value` for edit `seq`: the field shows it, with what was typed since.
+    fn answer(&mut self, seq: u64, value: &str, cx: &mut Context<WindowView>) {
+        let value = self.entity.read(cx).as_shown(value).into_owned();
+        match self.in_flight.answer(seq, &value) {
+            Some(text) => {
+                let old = std::mem::replace(&mut self.shown, text.clone());
+                if old != text {
+                    let change = Change::between(&old, &text);
+                    self.entity.update(cx, |input, cx| input.follow(text, |at| change.map(at), cx));
+                }
+            }
+            // Its edit is no longer in the text. A later edit's answer will say what is; with none
+            // to come, this is the page's value.
+            None if self.in_flight.is_empty() => self.replace(&value, cx),
+            None => {}
+        }
+    }
 }
 
 /// A focusable node's handle, and the listeners that report its focus and blur.
@@ -131,11 +163,16 @@ impl WindowView {
             }
             NodeFocus::Restore(id, value) => {
                 if let Some(state) = self.interact.inputs.get_mut(&id) {
-                    state.in_flight.clear();
                     state.prop = Some(value.clone());
-                    state.entity.update(cx, |input, cx| input.apply_value(&value, cx));
+                    state.replace(&value, cx);
                 } else {
                     self.restore_range(id, &value, cx);
+                }
+            }
+            NodeFocus::Answer(id, seq, value) => {
+                if let Some(state) = self.interact.inputs.get_mut(&id) {
+                    state.answer(seq, &value, cx);
+                    state.prop = Some(value);
                 }
             }
             NodeFocus::RestoreChecked(id, checked) => self.restore_checked(id, checked, cx),
@@ -220,7 +257,7 @@ impl Builder<'_, '_> {
         el
     }
 
-    /// The `TextInput` of `<input>` node `id`, made on first sight and kept in step with the
+    /// The `TextInput` of `<input>` or `<textarea>` node `id` (`multi_line`), made on first sight and kept in step with the
     /// node's props.
     pub(crate) fn input_entity(
         &mut self,
@@ -229,6 +266,7 @@ impl Builder<'_, '_> {
         hint: Option<Hsla>,
         transform: Option<karui_tree::TextTransform>,
         mode: crate::text_input::Mode,
+        multi_line: bool,
     ) -> Entity<TextInput> {
         self.seen_inputs.insert(id);
         let placeholder = props.placeholder.as_deref().unwrap_or_default();
@@ -238,42 +276,34 @@ impl Builder<'_, '_> {
         if !self.interact.inputs.contains_key(&id) {
             let value = props.value.clone().unwrap_or_default();
             let entity = self.cx.new(|cx| {
-                let mut input = TextInput::new(placeholder.clone(), cx);
+                let mut input = TextInput::new(placeholder.clone(), cx).multi_line(multi_line);
                 input.apply_value(&value, cx);
                 input
             });
             let changed = self.cx.subscribe(&entity, move |this, input, _: &InputEvent, cx| {
-                let text = input.read(cx).text().to_owned();
-                if let Some(state) = this.interact.inputs.get_mut(&id) {
-                    state.in_flight.push(text.clone());
-                    if state.in_flight.len() > 64 {
-                        state.in_flight.remove(0);
-                    }
-                }
+                let Some(state) = this.interact.inputs.get_mut(&id) else { return };
+                let text = input.read(cx).content();
+                let seq = state.in_flight.push(&state.shown, text.clone());
+                state.shown = text.clone();
                 let selection = input.read(cx).selection_utf16();
-                (this.sink)(with_selection(events::input_json(id, &text), Some(selection)));
+                (this.sink)(with_selection(events::field_input_json(id, &text, seq), Some(selection)));
             });
             let handle = entity.read(self.cx).focus_handle(self.cx);
             let focus = focus_listeners(id, &handle, self.window, self.cx);
-            self.interact.inputs.insert(
-                id,
-                InputState { entity, in_flight: Vec::new(), prop: props.value.clone(), _changed: changed, _focus: focus },
-            );
+            let shown = entity.read(self.cx).content();
+            let (in_flight, prop) = (InFlight::default(), props.value.clone());
+            self.interact.inputs.insert(id, InputState { entity, in_flight, shown, prop, _changed: changed, _focus: focus });
         }
         let state = self.interact.inputs.get_mut(&id).expect("just inserted");
         let entity = state.entity.clone();
         if state.prop != props.value {
             state.prop = props.value.clone();
             if let Some(value) = &props.value {
-                match state.in_flight.iter().position(|sent| sent == value) {
+                let echoed = state.in_flight.echoed(&entity.read(self.cx).as_shown(value));
+                match echoed {
                     // The page caught up with what was typed.
-                    Some(i) => {
-                        state.in_flight.drain(..=i);
-                    }
-                    None => {
-                        state.in_flight.clear();
-                        entity.update(self.cx, |input, cx| input.apply_value(value, cx));
-                    }
+                    Some(seq) => state.answer(seq, value, self.cx),
+                    None => state.replace(value, self.cx),
                 }
             }
         }
@@ -281,6 +311,7 @@ impl Builder<'_, '_> {
             input.set_read_only(props.read_only);
             input.set_mode(mode, cx);
             input.set_placeholder(placeholder, hint, cx);
+            input.set_rows(props.rows.map_or(crate::text_input::DEFAULT_ROWS, |rows| rows as usize), cx);
         });
         entity
     }

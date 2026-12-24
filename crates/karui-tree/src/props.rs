@@ -133,6 +133,8 @@ pub struct Props {
     pub min: Option<String>,
     pub max: Option<String>,
     pub step: Option<String>,
+    /// A `<textarea>`'s `rows`.
+    pub rows: Option<u32>,
     /// `inert` (a React 19 boolean): the subtree takes no pointer or keyboard input and has no focus.
     pub inert: bool,
     pub title: Option<String>,
@@ -210,7 +212,7 @@ fn react_style(v: &Value) -> Value {
     Value::Object(out)
 }
 
-fn text_of(v: &Value) -> Option<String> {
+pub(crate) fn text_of(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -268,6 +270,7 @@ impl Props {
             "min" => self.min = None,
             "max" => self.max = None,
             "step" => self.step = None,
+            "rows" => self.rows = None,
             "inert" => self.inert = false,
             "title" => self.title = None,
             "loading" => self.lazy = false,
@@ -312,6 +315,7 @@ impl Props {
             "min" => self.min = text_of(v),
             "max" => self.max = text_of(v),
             "step" => self.step = text_of(v),
+            "rows" => self.rows = text_of(v).and_then(|rows| rows.trim().parse().ok()).filter(|rows| *rows > 0),
             // React 19 renders `inert=""` for true; accept the empty string and "true" too.
             "inert" => self.inert = truthy(v) || matches!(v.as_str(), Some("" | "true")),
             "title" => self.title = text_of(v),

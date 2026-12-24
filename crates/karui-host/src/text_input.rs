@@ -1,13 +1,14 @@
-//! Single-line text field with IME support, selection, undo, clipboard and mouse, for `<input>`
-//! (types `text` and `search`, and in a [`Mode`] `password` and `number`).
+//! Text field with IME support, selection, undo, clipboard and mouse: one line for `<input>`
+//! (types `text` and `search`, and in a [`Mode`] `password` and `number`), several for
+//! `<textarea>` ([`TextInput::multi_line`]; its layout and vertical movement are in `multi_line`).
 //!
 //! Copied from sai-rs (`crates/ui/src/text_input.rs`, itself adapted from GPUI's `input`
-//! example) and trimmed to one line: no multi-line layout, scrolling, Submit/Up/Down actions or
-//! sai-rs theme. Colours come from the page's style table: the text colour is the inherited text
+//! example) without its Submit actions, `max_lines` and theme. Colours come from the page's style table: the text colour is the inherited text
 //! style, the caret and selection use it too, and the placeholder colour is set by the view from
 //! the `placeholder:` variant. Emits [`InputEvent::Changed`] on every edit the user makes (not on
 //! [`TextInput::apply_value`], which the view uses to follow the `value` prop).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use karui_electron::EditCommand;
@@ -19,6 +20,11 @@ use gpui::{
     fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+mod multi_line;
+
+pub use multi_line::DEFAULT_ROWS;
+use multi_line::unix_breaks;
 
 actions!(
     karui_input,
@@ -90,6 +96,7 @@ pub fn bind_keys(cx: &mut App) {
         K::new("home", Home, c),
         K::new("end", End, c),
     ]);
+    multi_line::bind_keys(cx);
 }
 
 /// What kind of field: plain text, a password (shown as one `•` per grapheme, no copy or cut)
@@ -130,7 +137,10 @@ pub struct TextInput {
     mode: Mode,
     /// `readOnly`: the text can be selected and copied, not changed by the user.
     read_only: bool,
+    /// Several lines (a `<textarea>`).
+    multi: Option<Box<multi_line::Multi>>,
 }
+
 /// What the field looked like before an edit.
 #[derive(Clone)]
 struct Snapshot {
@@ -175,6 +185,7 @@ impl TextInput {
             blocked: false,
             mode: Mode::Text,
             read_only: false,
+            multi: None,
             content: SharedString::default(),
             placeholder: placeholder.into(),
             placeholder_color: None,
@@ -219,10 +230,12 @@ impl TextInput {
     /// Replace `range` with `text` as one edit: records history, moves the
     /// cursor after the text, and tells listeners.
     fn edit(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.locked() {
             self.next_edit = None;
             return;
         }
+        let text = self.clean(text);
+        let text = text.as_ref();
         let filtered;
         let text = if self.mode == Mode::Number {
             filtered = number_filter(&self.content, &range, text);
@@ -260,13 +273,14 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.history.last_cursor = end;
+        self.caret_moved();
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
 
     /// Delete the selection, or (with none) up to `to` from the cursor.
     fn delete_to(&mut self, to: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.locked() {
             return;
         }
         if self.selected_range.is_empty() {
@@ -297,12 +311,13 @@ impl TextInput {
         self.selection_reversed = s.selection_reversed;
         self.marked_range = None;
         self.history.last = None;
+        self.caret_moved();
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.read_only && let Some(s) = self.history.undo.pop() {
+        if !self.locked() && let Some(s) = self.history.undo.pop() {
             let now = self.snapshot();
             self.history.redo.push(now);
             self.restore(s, cx);
@@ -310,18 +325,48 @@ impl TextInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.read_only && let Some(s) = self.history.redo.pop() {
+        if !self.locked() && let Some(s) = self.history.redo.pop() {
             let now = self.snapshot();
             self.history.undo.push(now);
             self.restore(s, cx);
         }
     }
 
+    /// The user cannot change the text: it is read-only, or the field takes no input at all.
+    fn locked(&self) -> bool {
+        self.read_only || self.blocked
+    }
+
+    /// `text` as it may go into the field: a multi-line one has only `\n` line breaks, a
+    /// single-line one none (paste turns them into spaces first).
+    fn clean<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.multi.is_some() {
+            unix_breaks(text)
+        } else if text.contains(['\r', '\n']) {
+            Cow::Owned(text.replace(['\r', '\n'], ""))
+        } else {
+            Cow::Borrowed(text)
+        }
+    }
+
+    /// The page's `value` as the field holds it.
+    pub(crate) fn as_shown<'a>(&self, value: &'a str) -> Cow<'a, str> {
+        if self.multi.is_some() { unix_breaks(value) } else { Cow::Borrowed(value) }
+    }
+
+    /// The caret moved, or the text changed under it.
+    fn caret_moved(&mut self) {
+        if let Some(multi) = &mut self.multi {
+            multi.caret_moved();
+        }
+    }
+
     /// The word (or run of spaces/punctuation) around `offset`.
     fn word_range(&self, offset: usize) -> Range<usize> {
-        for (idx, w) in self.content.split_word_bound_indices() {
-            let end = idx + w.len();
-            if offset < end || end == self.content.len() {
+        let span = self.line_span(offset);
+        for (idx, w) in self.content[span.clone()].split_word_bound_indices() {
+            let (idx, end) = (span.start + idx, span.start + idx + w.len());
+            if offset < end || end == span.end {
                 return idx..end;
             }
         }
@@ -330,6 +375,10 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    pub(crate) fn content(&self) -> SharedString {
+        self.content.clone()
     }
 
     /// The text as drawn: in a password field, one mask character per grapheme.
@@ -410,19 +459,40 @@ impl TextInput {
     /// Follows the page's `value` prop: replaces the text without telling listeners and without
     /// an undo step, cursor at the end. Does nothing when the text is already `text`.
     pub fn apply_value(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = self.as_shown(text);
         if self.content.as_ref() == text {
             return;
         }
-        self.content = text.to_owned().into();
+        self.content = text.into_owned().into();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
         self.history.last = None;
+        if let Some(multi) = &mut self.multi {
+            // As in a browser, a value the page sets does not scroll the field.
+            multi.caret_moved();
+            multi.keep_scroll();
+        }
         cx.notify();
     }
 
-    /// Selects everything (what `input.select()` does).
+    /// Follows the page's answer to what was typed: `text` replaces the text, without telling
+    /// listeners and without an undo step, and `map` says where an offset of the old text is in it
+    /// (for the caret, the selection and what an input method is composing).
+    pub(crate) fn follow(&mut self, text: SharedString, map: impl Fn(usize) -> usize, cx: &mut Context<Self>) {
+        if self.content == text {
+            return;
+        }
+        let map_range = |range: &Range<usize>| map(range.start)..map(range.end);
+        self.selected_range = map_range(&self.selected_range);
+        self.marked_range = self.marked_range.as_ref().map(map_range).filter(|m| !m.is_empty());
+        self.content = text;
+        self.history.last = None;
+        self.caret_moved();
+        cx.notify();
+    }
+
     /// A disabled or inert field takes no clicks (the view blurs it when it is focused).
     pub fn set_blocked(&mut self, blocked: bool, cx: &mut Context<Self>) {
         if self.blocked != blocked {
@@ -431,6 +501,7 @@ impl TextInput {
         }
     }
 
+    /// Selects everything (what `input.select()` does).
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
@@ -489,7 +560,10 @@ impl TextInput {
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, cx);
-        self.select_to(self.content.len(), cx)
+        self.select_to(self.content.len(), cx);
+        if let Some(multi) = &mut self.multi {
+            multi.keep_scroll();
+        }
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -500,19 +574,19 @@ impl TextInput {
         self.select_to(self.next_word(self.cursor_offset()), cx);
     }
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, cx);
+        self.to_row_edge(false, false, cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.content.len(), cx);
+        self.to_row_edge(true, false, cx);
     }
 
     fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(0, cx);
+        self.to_row_edge(false, true, cx);
     }
 
     fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.content.len(), cx);
+        self.to_row_edge(true, true, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -543,7 +617,7 @@ impl TextInput {
         }
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
-        let ix = self.index_for_mouse_position(event.position);
+        let ix = self.index_at(event.position);
         match event.click_count {
             2 => {
                 let word = self.word_range(ix);
@@ -552,12 +626,12 @@ impl TextInput {
                 self.is_selecting = false;
             }
             n if n >= 3 => {
-                self.move_to(0, cx);
-                self.select_to(self.content.len(), cx);
+                let line = self.line_span(ix);
+                self.move_to(line.start, cx);
+                self.select_to(line.end, cx);
                 self.is_selecting = false;
             }
-            _ if event.modifiers.shift => self.select_to(ix, cx),
-            _ => self.move_to(ix, cx),
+            _ => self.point_at(event.position, event.modifiers.shift, cx),
         }
     }
 
@@ -566,14 +640,17 @@ impl TextInput {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
+        // (A multi-line field follows the drag outside itself too, see `multi_line`.)
+        if self.is_selecting && self.multi.is_none() {
             self.select_to(self.index_for_mouse_position(event.position), cx);
         }
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            let text = unix_breaks(&text);
+            let text = if self.multi.is_some() { text } else { Cow::Owned(text.replace('\n', " ")) };
+            self.replace_text_in_range(None, &text, window, cx);
         }
     }
 
@@ -586,7 +663,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.read_only && !self.selected_range.is_empty() && self.mode != Mode::Password {
+        if !self.locked() && !self.selected_range.is_empty() && self.mode != Mode::Password {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -597,6 +674,7 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.caret_moved();
         cx.notify()
     }
 
@@ -635,6 +713,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.caret_moved();
         cx.notify()
     }
 
@@ -673,36 +752,53 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content
+        let span = self.line_span(offset);
+        self.content[span.clone()]
             .grapheme_indices(true)
             .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+            .find_map(|(idx, _)| (span.start + idx < offset).then_some(span.start + idx))
+            // At a line's start: over the line break before it.
+            .unwrap_or(span.start.saturating_sub(1))
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content
+        let span = self.line_span(offset);
+        self.content[span.clone()]
             .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
+            .find_map(|(idx, _)| (span.start + idx > offset).then_some(span.start + idx))
+            .unwrap_or(if offset < span.end { span.end } else { (span.end + 1).min(self.content.len()) })
     }
 
     fn previous_word(&self, offset: usize) -> usize {
-        self.content
-            .split_word_bound_indices()
-            .rev()
-            .find_map(|(idx, w)| (idx < offset && !w.trim().is_empty()).then_some(idx))
-            .unwrap_or(0)
+        let mut offset = offset;
+        loop {
+            let span = self.line_span(offset);
+            let word = self.content[span.clone()]
+                .split_word_bound_indices()
+                .rev()
+                .find_map(|(idx, w)| (span.start + idx < offset && !w.trim().is_empty()).then_some(span.start + idx));
+            match word {
+                Some(word) => return word,
+                None if span.start == 0 => return 0,
+                None => offset = span.start - 1,
+            }
+        }
     }
 
     fn next_word(&self, offset: usize) -> usize {
-        self.content
-            .split_word_bound_indices()
-            .find_map(|(idx, w)| {
-                let end = idx + w.len();
+        let mut offset = offset;
+        loop {
+            let span = self.line_span(offset);
+            let word = self.content[span.clone()].split_word_bound_indices().find_map(|(idx, w)| {
+                let end = span.start + idx + w.len();
                 (end > offset && !w.trim().is_empty()).then_some(end)
-            })
-            .unwrap_or(self.content.len())
+            });
+            match word {
+                Some(word) => return word,
+                None if span.end == self.content.len() => return span.end,
+                None => offset = span.end + 1,
+            }
+        }
     }
 }
 
@@ -774,6 +870,7 @@ impl EntityInputHandler for TextInput {
     ) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.caret_moved();
         cx.notify();
     }
 
@@ -819,9 +916,11 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only {
+        if self.locked() {
             return;
         }
+        let new_text = self.clean(new_text);
+        let new_text = new_text.as_ref();
         if self.mode == Mode::Number {
             // A number field shows no composition: what would the page do with a half-composed
             // `あ`? Only the committed text arrives (`replace_text_in_range`), and is filtered.
@@ -851,6 +950,7 @@ impl EntityInputHandler for TextInput {
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
+        self.caret_moved();
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -862,6 +962,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.multi.is_some() {
+            return self.wrapped_bounds(self.range_from_utf16(&range_utf16), bounds);
+        }
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.display_text() {
             return None;
@@ -897,6 +1000,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.multi.is_some() {
+            return Some(self.offset_to_utf16(self.place(point)));
+        }
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.display_text() {
@@ -1090,8 +1196,7 @@ impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
-            .w_full()
-            .key_context(CONTEXT)
+            .key_context(if self.multi.is_some() { multi_line::CONTEXTS } else { CONTEXT })
             // A blocked field is not tracked, or the element would focus itself on a click.
             .when(!self.blocked, |field| field.track_focus(&self.focus_handle))
             .cursor(CursorStyle::IBeam)
@@ -1120,7 +1225,10 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(TextElement { input: cx.entity() })
+            .map(|field| match self.multi {
+                Some(_) => self.render_multi(field, cx),
+                None => field.w_full().child(TextElement { input: cx.entity() }),
+            })
     }
 }
 

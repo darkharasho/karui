@@ -184,6 +184,7 @@ export function dispatchHostEvent(json: string): void {
   if (type === 'input' && target && typeof native.value === 'string') {
     // The value the handler reads back, until the next commit carries the prop.
     target.typed = native.value;
+    if (typeof native.seq === 'number') target.answering = native.seq;
   }
   const { selectionStart, selectionEnd } = native;
   if (
@@ -192,7 +193,7 @@ export function dispatchHostEvent(json: string): void {
     typeof selectionEnd === 'number'
   ) {
     // An `input` event's offsets are in the value it carries.
-    target.noteSelection(selectionStart, selectionEnd, type === 'input' ? native.value : undefined);
+    target.noteSelection(selectionStart, selectionEnd, type === 'input' && typeof native.value === 'string' ? native.value : undefined);
   }
   if (type === 'change' && target instanceof KarInputElement && typeof native.checked === 'boolean') {
     target.typedChecked = native.checked;
@@ -214,7 +215,11 @@ export function dispatchHostEvent(json: string): void {
     if (target) target.typed = null;
     if (target instanceof KarInputElement) target.typedChecked = null;
   }
-  reconciler.flushSyncWork();
+  try {
+    reconciler.flushSyncWork();
+  } finally {
+    if (target) target.answering = null;
+  }
   // A pressed button must not steal focus when the page says so (`preventDefault` on the
   // mousedown): the host puts it back on the node that had it (0: on none, so it blurs).
   if (type === 'mousedown' && event.defaultPrevented) {
@@ -223,10 +228,16 @@ export function dispatchHostEvent(json: string): void {
   }
   // React DOM puts a controlled input's value back after every event (restoreControlledState):
   // when the handler kept the old value no commit follows, so tell the host what to show.
-  // A range's `value` is usually a number: compare it as the text the host shows.
-  const value = target instanceof KarInputElement ? target.props.value : undefined;
-  if (type === 'input' && (typeof value === 'string' || typeof value === 'number')) {
-    if (String(value) !== native.value) queuePseudo(['p', target!.id, { __restoreValue: String(value) }, []]);
+  // A range's `value` is usually a number: compare it as the text the host shows. A commit that
+  // set the value has told the host already, when it numbers its events.
+  if (type === 'input' && (target instanceof KarInputElement || target instanceof KarTextAreaElement)) {
+    const value = target.controlled;
+    const told = target.answered !== undefined && String(target.answered) === String(target.props.value);
+    target.answered = undefined;
+    if (value !== null && value !== native.value && !told) {
+      const answer = typeof native.seq === 'number' ? { __answer: native.seq } : {};
+      queuePseudo(['p', target.id, { __restoreValue: value, ...answer }, []]);
+    }
   }
   // The same for a controlled checkbox or radio's `checked`.
   if (type === 'change' && target instanceof KarInputElement && typeof target.props.checked === 'boolean') {

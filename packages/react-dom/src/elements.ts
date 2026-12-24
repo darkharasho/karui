@@ -35,6 +35,9 @@ export class KarElement {
   isContentEditable: false = false;
   /** What the user typed, set while an `input` event is dispatched (see `dispatchHostEvent`). */
   typed: string | null = null;
+  /** The `seq` of the `input` event being handled, for the commits it causes, and the `value` they set. */
+  answering: number | null = null;
+  answered: unknown = undefined;
 
   constructor(id: number, tagName: string, props: Record<string, unknown>) {
     this.id = id;
@@ -157,10 +160,13 @@ class KarButtonElement extends KarControlElement {
 }
 
 class KarValueElement extends KarControlElement {
-  get value(): string {
-    if (this.typed !== null) return this.typed;
+  /** The controlled value as the field holds it; `null` without a `value` prop. */
+  get controlled(): string | null {
     const v = this.props.value;
-    return v == null ? '' : String(v);
+    return v == null ? null : String(v);
+  }
+  get value(): string {
+    return this.typed ?? this.controlled ?? '';
   }
 }
 /** The `input` types there are; any other reads as `text`. */
@@ -176,19 +182,19 @@ class KarTextFieldElement extends KarValueElement {
   /** UTF-16 offsets, and the value they are in (`undefined`: an uncontrolled field). */
   private selected: { start: number; end: number; value: string | undefined } | null = null;
 
-  noteSelection(start: number, end: number, value: unknown = this.props.value): void {
-    this.selected = { start, end, value: value == null ? undefined : String(value) };
+  noteSelection(start: number, end: number, value: string | null = this.controlled): void {
+    this.selected = { start, end, value: value ?? undefined };
   }
 
   private selection(edge: 'start' | 'end'): number | null {
     if (this instanceof KarInputElement && !SELECTABLE.has(this.type)) return null;
-    const now = this.typed ?? this.props.value;
+    const now = this.typed ?? this.controlled;
     const known = this.selected;
     // A value the host has not reported a selection for (the first, or one the page set since)
     // has the caret at its end.
-    if (!known || (now != null && known.value !== undefined && String(now) !== known.value)) return this.value.length;
+    if (!known || (now !== null && known.value !== undefined && now !== known.value)) return this.value.length;
     // The host may be ahead of a controlled value.
-    return now == null ? known[edge] : Math.min(known[edge], String(now).length);
+    return now === null ? known[edge] : Math.min(known[edge], now.length);
   }
   get selectionStart(): number | null {
     return this.selection('start');
@@ -202,8 +208,8 @@ class KarTextFieldElement extends KarValueElement {
   select(): void {
     super.select();
     // What the handler reads; an uncontrolled field's text is only known during its `input`.
-    const value = this.typed ?? this.props.value;
-    if (value != null) this.noteSelection(0, String(value).length, value);
+    const value = this.typed ?? this.controlled;
+    if (value !== null) this.noteSelection(0, value.length, value);
   }
 }
 export class KarInputElement extends KarTextFieldElement {
@@ -218,7 +224,15 @@ export class KarInputElement extends KarTextFieldElement {
     return this.props.checked === true;
   }
 }
-export class KarTextAreaElement extends KarTextFieldElement {}
+export class KarTextAreaElement extends KarTextFieldElement {
+  get type(): string {
+    return 'textarea';
+  }
+  /** Its line breaks are `\n` whatever the prop has, as in the DOM (and in the host). */
+  get controlled(): string | null {
+    return super.controlled?.replace(/\r\n?/g, '\n') ?? null;
+  }
+}
 export class KarSelectElement extends KarValueElement {}
 
 export function createElementFor(id: number, type: string, props: Record<string, unknown>): KarElement {

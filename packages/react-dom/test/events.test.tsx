@@ -244,6 +244,41 @@ describe('host events', () => {
     expect(batches).toEqual([[['p', 2, { value: 'a' }, []]]]);
   });
 
+  it('numbered_input_events_are_answered_with_their_number', async () => {
+    // A textarea whose handler rewrites what it gets (uppercases it), and one that refuses keys.
+    const Upper = () => {
+      const [v, setV] = React.useState('');
+      return <textarea value={v} onChange={(e) => setV(e.target.value.toUpperCase())} />;
+    };
+    await mount(<Upper />);
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'a', seq: 1 });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { value: 'A', __answer: 1 }, []]]]);
+    // The host is ahead: the next event carries text typed before the answer arrived.
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'ab', seq: 2 });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { value: 'AB', __answer: 2 }, []]]]);
+  });
+
+  it('numbered_input_a_textarea_refuses_is_restored_with_its_number', async () => {
+    const Digits = () => {
+      const [v, setV] = React.useState('12');
+      return <textarea value={v} onChange={(e) => /^\d*$/.test(e.target.value) && setV(e.target.value)} />;
+    };
+    await mount(<Digits />);
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: '12x', seq: 7 });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { __restoreValue: '12', __answer: 7 }, []]]]);
+    // An event the handler takes as it is needs no answer beyond the prop.
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: '123', seq: 8 });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { value: '123', __answer: 8 }, []]]]);
+  });
+
   it('checkbox change exposes target.checked', async () => {
     const seen: boolean[] = [];
     function Box() {

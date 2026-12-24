@@ -14,7 +14,8 @@
 // Container ids: 0 is the root, 1 is the body layer. Instance ids start at 2.
 // Pseudo-props (in "p" sets, never stored by the host; see `queuePseudo`): `__focus`, `__blur`,
 // `__select` and `__scrollIntoView` (`true`), `__scrollTop` (a number, CSS px), `__restoreValue`
-// (a string), `__restoreChecked` (a boolean: a controlled checkbox or radio's `checked` to show
+// (a string), `__answer` (the `seq` of an `input` event: this op's `value` or `__restoreValue` is
+// what the page made of that event's text), `__restoreChecked` (a boolean: a controlled checkbox or radio's `checked` to show
 // again), `__refocus` (a node id, 0 for none: a prevented mousedown's focus to restore) and
 // `__hidden`.
 import { getBridge } from './bridge';
