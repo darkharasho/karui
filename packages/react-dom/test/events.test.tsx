@@ -262,6 +262,23 @@ describe('host events', () => {
     expect(batches).toEqual([[['p', 2, { value: 'AB', __answer: 2 }, []]]]);
   });
 
+  it('numbered_input_events_on_a_single_line_input_are_answered', async () => {
+    const Upper = () => {
+      const [v, setV] = React.useState('');
+      return <input value={v} onChange={(e) => setV(e.target.value.toUpperCase())} />;
+    };
+    await mount(<Upper />);
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'a', seq: 1 });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { value: 'A', __answer: 1 }, []]]]);
+    // Ahead of the page: the second key's event carries the field's own text.
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'ab', seq: 2 });
+    await tick();
+    expect(batches).toEqual([[['p', 2, { value: 'AB', __answer: 2 }, []]]]);
+  });
+
   it('numbered_input_a_textarea_refuses_is_restored_with_its_number', async () => {
     const Digits = () => {
       const [v, setV] = React.useState('12');
@@ -777,6 +794,21 @@ describe('host events', () => {
       keydown(2, 'Enter');
       expect(submits).toBe(1);
       keydown(3, 'Enter'); // a checkbox does not submit
+      expect(submits).toBe(1);
+    });
+
+    it('Enter in a textarea never submits its form', async () => {
+      let submits = 0;
+      await mount(
+        <form onSubmit={() => submits++}>
+          <textarea />
+          <input />
+        </form>,
+      );
+      keydown(2, 'Enter');
+      expect(submits).toBe(0);
+      // The input in the same form still submits it, so the form is wired.
+      keydown(3, 'Enter');
       expect(submits).toBe(1);
     });
 

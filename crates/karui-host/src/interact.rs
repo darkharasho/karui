@@ -26,7 +26,8 @@ pub(crate) struct InputState {
     /// The text as the page and the field last agreed on or changed it: what the next edit starts
     /// from.
     pub(crate) shown: SharedString,
-    /// The `value` prop as last applied.
+    /// The `value` prop as last applied, as the field holds it (a textarea's line breaks are
+    /// `\n`); `None` for an uncontrolled field.
     pub(crate) prop: Option<String>,
     pub(crate) _changed: Subscription,
     pub(crate) _focus: [Subscription; 2],
@@ -163,7 +164,7 @@ impl WindowView {
             }
             NodeFocus::Restore(id, value) => {
                 if let Some(state) = self.interact.inputs.get_mut(&id) {
-                    state.prop = Some(value.clone());
+                    state.prop = Some(state.entity.read(cx).as_shown(&value).into_owned());
                     state.replace(&value, cx);
                 } else {
                     self.restore_range(id, &value, cx);
@@ -172,7 +173,7 @@ impl WindowView {
             NodeFocus::Answer(id, seq, value) => {
                 if let Some(state) = self.interact.inputs.get_mut(&id) {
                     state.answer(seq, &value, cx);
-                    state.prop = Some(value);
+                    state.prop = Some(state.entity.read(cx).as_shown(&value).into_owned());
                 }
             }
             NodeFocus::RestoreChecked(id, checked) => self.restore_checked(id, checked, cx),
@@ -283,21 +284,28 @@ impl Builder<'_, '_> {
             let changed = self.cx.subscribe(&entity, move |this, input, _: &InputEvent, cx| {
                 let Some(state) = this.interact.inputs.get_mut(&id) else { return };
                 let text = input.read(cx).content();
-                let seq = state.in_flight.push(&state.shown, text.clone());
-                state.shown = text.clone();
+                // Only a controlled field's edits wait for an answer: an uncontrolled one gets none.
+                let json = match state.prop.is_some() {
+                    true => events::field_input_json(id, &text, state.in_flight.push(&state.shown, text.clone())),
+                    false => events::input_json(id, &text),
+                };
+                state.shown = text;
                 let selection = input.read(cx).selection_utf16();
-                (this.sink)(with_selection(events::field_input_json(id, &text, seq), Some(selection)));
+                (this.sink)(with_selection(json, Some(selection)));
             });
             let handle = entity.read(self.cx).focus_handle(self.cx);
             let focus = focus_listeners(id, &handle, self.window, self.cx);
             let shown = entity.read(self.cx).content();
-            let (in_flight, prop) = (InFlight::default(), props.value.clone());
+            let prop = props.value.as_deref().map(|v| entity.read(self.cx).as_shown(v).into_owned());
+            let in_flight = InFlight::default();
             self.interact.inputs.insert(id, InputState { entity, in_flight, shown, prop, _changed: changed, _focus: focus });
         }
         let state = self.interact.inputs.get_mut(&id).expect("just inserted");
         let entity = state.entity.clone();
-        if state.prop != props.value {
-            state.prop = props.value.clone();
+        // Compared as the field holds it: a CRLF prop matches the LF text the page restored.
+        let now = props.value.as_deref().map(|v| entity.read(self.cx).as_shown(v));
+        if state.prop.as_deref() != now.as_deref() {
+            state.prop = now.map(|v| v.into_owned());
             if let Some(value) = &props.value {
                 let echoed = state.in_flight.echoed(&entity.read(self.cx).as_shown(value));
                 match echoed {

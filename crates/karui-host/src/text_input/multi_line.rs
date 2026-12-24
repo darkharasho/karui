@@ -90,6 +90,9 @@ pub(super) struct Multi {
     autoscroll: bool,
     /// The x Up/Down keep to while moving through shorter lines.
     goal_x: Option<Pixels>,
+    /// The caret sits at a soft wrap and is drawn at the end of the row it ends (End, or a click
+    /// or Up/Down past the end of a row), not at the start of the next. Any other move clears it.
+    upstream: bool,
 }
 
 impl Multi {
@@ -102,6 +105,7 @@ impl Multi {
             content_h: px(0.),
             autoscroll: false,
             goal_x: None,
+            upstream: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl Multi {
     pub(super) fn caret_moved(&mut self) {
         self.autoscroll = true;
         self.goal_x = None;
+        self.upstream = false;
     }
 
     /// Leave the scroll where it is at the next frame.
@@ -116,30 +121,38 @@ impl Multi {
         self.autoscroll = false;
     }
 
-    /// Where byte `offset` is drawn, in the content (before scrolling).
-    fn position(&self, offset: usize) -> Point<Pixels> {
-        locate(&self.lines, offset, self.line_height)
+    /// Where byte `offset` is drawn, in the content (before scrolling); `upstream`: at a soft
+    /// wrap, at the end of the row it ends.
+    fn position(&self, offset: usize, upstream: bool) -> Point<Pixels> {
+        locate(&self.lines, offset, self.line_height, upstream)
     }
 
-    /// The byte offset closest to `pos`, in the content (before scrolling).
-    fn index(&self, pos: Point<Pixels>, len: usize) -> usize {
+    /// The byte offset closest to `pos` (in the content, before scrolling), and whether it is the
+    /// end of a soft-wrapped row (the caret then stays on that row: see `upstream`). Below the
+    /// last line: the end of the text.
+    fn index(&self, pos: Point<Pixels>, len: usize) -> (usize, bool) {
+        let Some(first) = self.lines.first() else { return (0, false) };
+        if pos.y >= self.content_h {
+            return (len, false);
+        }
         let lh = self.line_height;
-        let Some((start, y, line)) = self.lines.iter().rev().find(|(_, y, _)| *y <= pos.y).or(self.lines.first()) else {
-            return 0;
-        };
-        let local = point(pos.x.max(px(0.)), (pos.y - *y).max(px(0.)));
-        let ix = match line.closest_index_for_position(local, lh) {
-            Ok(i) | Err(i) => i,
-        };
-        (start + ix).min(len)
+        let (start, y, line) = self.lines.iter().rev().find(|(_, y, _)| *y <= pos.y).unwrap_or(first);
+        let ends = row_ends(line);
+        let i = (((pos.y - *y).max(px(0.)) / lh) as usize).min(ends.len() - 1);
+        let row_start = if i == 0 { 0 } else { ends[i - 1] };
+        let layout = &line.unwrapped_layout;
+        let x = pos.x.max(px(0.)) + layout.x_for_index(row_start);
+        let ix = layout.closest_index_for_x(x).clamp(row_start, ends[i]);
+        let upstream = ix == ends[i] && i + 1 < ends.len();
+        ((start + ix).min(len), upstream)
     }
 
-    /// The visual row holding `offset`, as byte offsets, and whether it ends at a soft wrap (not
-    /// at a line break or the end of the text).
-    fn row(&self, offset: usize) -> Option<(Range<usize>, bool)> {
+    /// The visual row holding `offset` (see `upstream`), as byte offsets, and whether it ends at a
+    /// soft wrap (not at a line break or the end of the text).
+    fn row(&self, offset: usize, upstream: bool) -> Option<(Range<usize>, bool)> {
         let (start, _, line) = self.lines.iter().rev().find(|(start, _, _)| *start <= offset)?;
         let ends = row_ends(line);
-        let i = row_of(&ends, offset - start);
+        let i = row_of(&ends, offset - start, upstream);
         let row_start = if i == 0 { 0 } else { ends[i - 1] };
         Some((start + row_start..start + ends[i], i + 1 < ends.len()))
     }
@@ -190,10 +203,10 @@ impl TextInput {
     /// Home/End: to the start or end of the visual row (of the text, in a single-line field).
     pub(super) fn to_row_edge(&mut self, end: bool, select: bool, cx: &mut Context<Self>) {
         let cursor = self.cursor_offset();
-        let target = match self.multi.as_ref().and_then(|m| m.row(cursor)) {
-            // At a soft wrap the end of the row is the start of the next one (where the caret
-            // would be drawn): End stops before the row's last character (the space it wrapped at).
-            Some((row, true)) if end => self.previous_boundary(row.end).max(row.start),
+        let row = self.multi.as_ref().and_then(|m| m.row(cursor, m.upstream));
+        // End of a soft-wrapped row: its true end, drawn at the end of that row.
+        let upstream = end && matches!(row, Some((_, true)));
+        let target = match row {
             Some((row, _)) => if end { row.end } else { row.start },
             None if self.multi.is_some() => {
                 let line = self.line_span(cursor);
@@ -201,14 +214,29 @@ impl TextInput {
             }
             None => if end { self.content.len() } else { 0 },
         };
+        self.go(target, select, upstream, cx);
+    }
+
+    /// Moves the caret to `target` (or, `select`, the selection's moving end), drawn at the end of
+    /// the row before when it is a soft wrap and `upstream`.
+    fn go(&mut self, target: usize, select: bool, upstream: bool, cx: &mut Context<Self>) {
         if select { self.select_to(target, cx) } else { self.move_to(target, cx) }
+        if let Some(multi) = &mut self.multi {
+            multi.upstream = upstream;
+        }
     }
 
     /// The byte offset under window position `position` in a multi-line field.
     pub(super) fn place(&self, position: Point<Pixels>) -> usize {
-        let (Some(multi), Some(bounds)) = (self.multi.as_ref(), self.last_bounds) else { return 0 };
+        self.hit(position).0
+    }
+
+    /// The byte offset under window position `position` in a multi-line field, and whether it is
+    /// the end of a soft-wrapped row.
+    fn hit(&self, position: Point<Pixels>) -> (usize, bool) {
+        let (Some(multi), Some(bounds)) = (self.multi.as_ref(), self.last_bounds) else { return (0, false) };
         if self.content.is_empty() {
-            return 0;
+            return (0, false);
         }
         let local = point(position.x - bounds.left(), position.y - bounds.top() + multi.scroll_y);
         multi.index(local, self.content.len())
@@ -216,8 +244,16 @@ impl TextInput {
 
     /// A click at `position`: the caret goes there, or (`extend`) the selection grows to it.
     pub(super) fn point_at(&mut self, position: Point<Pixels>, extend: bool, cx: &mut Context<Self>) {
-        let ix = self.index_at(position);
-        if extend { self.select_to(ix, cx) } else { self.move_to(ix, cx) }
+        match self.multi {
+            Some(_) => {
+                let (ix, upstream) = self.hit(position);
+                self.go(ix, extend, upstream, cx);
+            }
+            None => {
+                let ix = self.index_for_mouse_position(position);
+                if extend { self.select_to(ix, cx) } else { self.move_to(ix, cx) }
+            }
+        }
     }
 
     /// The byte offset under window position `position`.
@@ -233,7 +269,7 @@ impl TextInput {
         let multi = self.multi.as_ref()?;
         let lh = multi.line_height;
         let origin = bounds.origin - point(px(0.), multi.scroll_y);
-        let (a, b) = (multi.position(range.start), multi.position(range.end));
+        let (a, b) = (multi.position(range.start, false), multi.position(range.end, false));
         let end = if b.y > a.y { point(bounds.size.width, a.y + lh) } else { point(b.x, b.y + lh) };
         Some(Bounds::from_corners(origin + a, origin + end))
     }
@@ -243,23 +279,17 @@ impl TextInput {
     fn vertical(&mut self, rows: f32, select: bool, cx: &mut Context<Self>) {
         let Some(multi) = self.multi.as_ref() else { return };
         let len = self.content.len();
-        let (target, goal) = if multi.lines.is_empty() {
-            (if rows < 0. { 0 } else { len }, None)
+        let (target, upstream, goal) = if multi.lines.is_empty() {
+            (if rows < 0. { 0 } else { len }, false, None)
         } else {
-            let p = multi.position(self.cursor_offset());
+            let p = multi.position(self.cursor_offset(), multi.upstream);
             let goal = multi.goal_x.unwrap_or(p.x);
             let lh = multi.line_height;
             let y = p.y + lh * rows + lh / 2.;
-            let target = if y < px(0.) {
-                0
-            } else if y >= multi.content_h {
-                len
-            } else {
-                multi.index(point(goal, y), len)
-            };
-            (target, Some(goal))
+            let (target, upstream) = if y < px(0.) { (0, false) } else { multi.index(point(goal, y), len) };
+            (target, upstream, Some(goal))
         };
-        if select { self.select_to(target, cx) } else { self.move_to(target, cx) }
+        self.go(target, select, upstream, cx);
         if let Some(multi) = &mut self.multi {
             multi.goal_x = goal;
         }
@@ -366,19 +396,20 @@ fn row_ends(line: &WrappedLine) -> Vec<usize> {
 }
 
 /// The row of `offset` (in the line) given the rows' `ends`. An offset at a soft wrap is at the
-/// start of the next row, as a browser draws the caret.
-fn row_of(ends: &[usize], offset: usize) -> usize {
-    ends.iter().position(|end| offset < *end).unwrap_or(ends.len() - 1)
+/// start of the next row, as a browser draws the caret, unless `upstream`: then it ends the row.
+fn row_of(ends: &[usize], offset: usize, upstream: bool) -> usize {
+    let i = ends.iter().position(|end| offset < *end).unwrap_or(ends.len() - 1);
+    if upstream && i > 0 && offset == ends[i - 1] { i - 1 } else { i }
 }
 
 /// Where byte `offset` of the text laid out as `lines` is drawn, in the content.
-fn locate(lines: &[(usize, Pixels, WrappedLine)], offset: usize, lh: Pixels) -> Point<Pixels> {
+fn locate(lines: &[(usize, Pixels, WrappedLine)], offset: usize, lh: Pixels, upstream: bool) -> Point<Pixels> {
     let Some((start, y, line)) = lines.iter().rev().find(|(start, _, _)| *start <= offset) else {
         return point(px(0.), px(0.));
     };
     let at = (offset - start).min(line.len());
     let ends = row_ends(line);
-    let i = row_of(&ends, at);
+    let i = row_of(&ends, at, upstream);
     let row_start = if i == 0 { 0 } else { ends[i - 1] };
     let layout = &line.unwrapped_layout;
     let x = layout.x_for_index(at) - layout.x_for_index(row_start);
@@ -483,11 +514,13 @@ impl Element for MultiLineElement {
         }
         let content_h = y.max(lh);
         // Positions in the content, from this frame's layout.
-        let pos = |offset: usize| locate(&lines, offset, lh);
+        let pos = |offset: usize| locate(&lines, offset, lh, false);
+        // The caret keeps to the row it ends at a soft wrap when it went there that way.
+        let caret_at = locate(&lines, input.cursor_offset(), lh, multi.upstream);
         let view_h = bounds.size.height;
         let mut scroll = multi.scroll_y;
         if multi.autoscroll && !placeholder {
-            let c = pos(input.cursor_offset()).y;
+            let c = caret_at.y;
             if c < scroll {
                 scroll = c;
             } else if c + lh > scroll + view_h {
@@ -500,7 +533,7 @@ impl Element for MultiLineElement {
         let mut selection = Vec::new();
         let mut cursor = None;
         if placeholder || sel.is_empty() {
-            let p = if placeholder { point(px(0.), px(0.)) } else { pos(input.cursor_offset()) };
+            let p = if placeholder { point(px(0.), px(0.)) } else { caret_at };
             cursor = Some(fill(Bounds::new(origin + p, size(px(1.), lh)), caret));
         } else {
             let (a, b) = (pos(sel.start), pos(sel.end));
@@ -558,8 +591,8 @@ impl Element for MultiLineElement {
             if phase.bubble() && event.dragging() {
                 input.update(cx, |input, cx| {
                     if input.is_selecting {
-                        let ix = input.place(event.position);
-                        input.select_to(ix, cx);
+                        let (ix, upstream) = input.hit(event.position);
+                        input.go(ix, true, upstream, cx);
                     }
                 });
             }

@@ -425,10 +425,10 @@ fn textarea_down_moves_by_visual_line(cx: &mut TestAppContext) {
     assert_eq!(second, (2 * row).min(60), "rows are the same width");
     cx.simulate_keystrokes("up up");
     assert_eq!(caret_of(&view, cx, 3), 0);
-    // End goes to the end of the visual row (before its last character at a soft wrap, as the
-    // row's end is drawn at the start of the next), Home back to its start.
+    // End goes to the end of the visual row (the caret stays drawn on that row), Home back to its
+    // start.
     cx.simulate_keystrokes("down end");
-    assert_eq!(caret_of(&view, cx, 3), 2 * row - 1);
+    assert_eq!(caret_of(&view, cx, 3), 2 * row, "End inside a word broken at the wrap goes to the row's true end");
     cx.simulate_keystrokes("home");
     assert_eq!(caret_of(&view, cx, 3), row);
     // Past the last row: the end of the text. Past the first: its start.
@@ -548,4 +548,114 @@ fn textarea_50k_chars_edits_under_16ms(cx: &mut TestAppContext) {
     // The caret is at the end, so the field scrolled to it.
     let field = view.read_with(cx, |v, _| v.input_field(3)).unwrap();
     assert!(field.read_with(cx, |f, _| f.scroll_top()) > px(0.), "the box scrolls to the caret");
+}
+
+#[gpui::test]
+fn textarea_click_below_the_last_line_goes_to_the_end(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"textarea",{"className":"ta","rows":6,"value":"ab\ncd","onChange":true}],["a",0,3]]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    let b = bounds(&view, cx, 3);
+    cx.simulate_click(point(b.left() + px(2.), b.bottom() - px(2.)), Modifiers::none());
+    assert_eq!(caret_of(&view, cx, 3), 5, "a click under the text puts the caret at its end, not at the last line's start");
+    // A drag that ends under the text selects to the end.
+    cx.simulate_click(point(b.left() + px(1.), b.top() + px(2.)), Modifiers::none());
+    assert_eq!(caret_of(&view, cx, 3), 0);
+    let field = view.read_with(cx, |v, _| v.input_field(3)).unwrap();
+    cx.simulate_mouse_down(point(b.left() + px(1.), b.top() + px(2.)), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(point(b.left() + px(3.), b.bottom() - px(2.)), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(point(b.left() + px(3.), b.bottom() - px(2.)), MouseButton::Left, Modifiers::none());
+    assert_eq!(field.read_with(cx, |f, _| f.selection_utf16()), 0..5);
+}
+
+#[gpui::test]
+fn textarea_vertical_moves_and_clicks_keep_to_short_wrapped_rows(cx: &mut TestAppContext) {
+    // Word wrap makes ragged rows: a long word, a short one, a long one. The middle row is short,
+    // so a column past its end lands at its end (a soft wrap), which must stay on that row.
+    let text = "aaaaaaaaaaaaa bbbb ccccccccccccc";
+    let batch = format!(r#"[["c",3,"textarea",{{"className":"ta","rows":6,"value":"{text}","onChange":true,"autoFocus":true}}],["a",0,3]]"#);
+    let (view, cx, _rig) = open(cx, &batch);
+    cx.simulate_keystrokes("ctrl-home end");
+    let first_end = caret_of(&view, cx, 3);
+    assert!(first_end >= 13 && first_end < 19, "End of the first row: {first_end}");
+    cx.simulate_keystrokes("down");
+    let short_end = caret_of(&view, cx, 3);
+    assert!(short_end > first_end && short_end <= 19, "Down lands at the end of the short row: {short_end}");
+    // Up comes back to the first row (a caret drawn a row too low would stay put).
+    cx.simulate_keystrokes("up");
+    assert_eq!(caret_of(&view, cx, 3), first_end);
+    // Down twice: the short row, then the last row (not skipping it, not stuck).
+    cx.simulate_keystrokes("down down");
+    let last = caret_of(&view, cx, 3);
+    assert!(last > 19, "the second Down reaches the last row: {last}");
+    // Home there goes to the start of the last row; a click right of the short row's text puts
+    // the caret at that row's end, and Home then goes to the short row's start.
+    cx.simulate_keystrokes("home");
+    let last_start = caret_of(&view, cx, 3);
+    let b = bounds(&view, cx, 3);
+    let field = view.read_with(cx, |v, _| v.input_field(3)).unwrap();
+    let lh = f32::from(b.size.height) / 6.0;
+    cx.simulate_click(point(b.right() - px(2.), b.top() + px(lh * 1.5)), Modifiers::none());
+    let clicked = caret_of(&view, cx, 3);
+    assert_eq!(clicked, last_start, "the end of the short row is the wrap before the last row");
+    cx.simulate_keystrokes("home");
+    let short_start = caret_of(&view, cx, 3);
+    // (The first row's end is the wrap the short row starts at.)
+    assert!(short_start == first_end && short_start < clicked, "Home stays on the short row: {short_start}");
+    assert!(field.read_with(cx, |f, _| f.selection_utf16()).is_empty());
+}
+
+#[gpui::test]
+fn textarea_crlf_prop_restore_keeps_typed_ahead_keys(cx: &mut TestAppContext) {
+    // The page's value has CRLF; the field holds LF. A refused key while ahead must not make the
+    // next frame think the prop changed (which would drop the key typed after it).
+    let batch = r#"[["c",3,"textarea",{"className":"ta","value":"a\r\nb","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    assert_eq!(text_of(&view, cx, 3), "a\nb");
+    cx.simulate_input("!");
+    cx.simulate_input("c");
+    let seqs: Vec<u64> = rig.events("input").iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    rig.batch(&view, cx, &format!(r#"[["p",3,{{"__restoreValue":"a\nb","__answer":{}}},[]]]"#, seqs[0]));
+    redraw(cx);
+    assert_eq!(text_of(&view, cx, 3), "a\nbc");
+    rig.batch(&view, cx, &format!(r#"[["p",3,{{"value":"a\r\nbc","__answer":{}}},[]]]"#, seqs[1]));
+    redraw(cx);
+    assert_eq!(text_of(&view, cx, 3), "a\nbc");
+    assert_eq!(caret_of(&view, cx, 3), 4);
+}
+
+#[gpui::test]
+fn uncontrolled_textarea_events_are_not_numbered(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"textarea",{"className":"ta","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("hi");
+    assert_eq!(text_of(&view, cx, 3), "hi");
+    let events = rig.events("input");
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.get("seq").is_none()), "nothing answers an uncontrolled field: {events:?}");
+}
+
+#[gpui::test]
+fn input_controlled_rewrite_keeps_caret_while_ahead(cx: &mut TestAppContext) {
+    // The same flow for a single-line field: the page uppercases, two keys late.
+    let batch = r#"[["c",3,"input",{"value":"","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let keys = "abcdefghij";
+    let answer = |n: usize, view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| {
+        let event = rig.events("input")[n].clone();
+        let value = event["value"].as_str().unwrap().to_uppercase();
+        let seq = event["seq"].as_u64().expect("numbered");
+        rig.batch(view, cx, &format!(r#"[["p",3,{{"value":"{value}","__answer":{seq}}},[]]]"#));
+    };
+    for (i, key) in keys.chars().enumerate() {
+        cx.simulate_input(&key.to_string());
+        if i >= 2 {
+            answer(i - 2, &view, cx);
+        }
+        assert_eq!(text_of(&view, cx, 3).to_lowercase(), keys[..=i]);
+        assert_eq!(caret_of(&view, cx, 3), i + 1);
+    }
+    answer(keys.len() - 2, &view, cx);
+    answer(keys.len() - 1, &view, cx);
+    assert_eq!(text_of(&view, cx, 3), keys.to_uppercase());
+    assert_eq!(caret_of(&view, cx, 3), keys.len());
 }
