@@ -164,7 +164,8 @@ export function dispatchHostEvent(json: string): void {
   // A pressed button must not steal focus when the page says so (`preventDefault` on the
   // mousedown): the host puts it back on the node that had it (0: on none, so it blurs).
   if (type === 'mousedown' && event.defaultPrevented) {
-    queuePseudo(['p', typeof id === 'number' ? id : 0, { __refocus: focusedBefore ?? 0 }, []]);
+    // Addressed to the page container (always live): the target may be freed by now.
+    queuePseudo(['p', 0, { __refocus: focusedBefore ?? 0 }, []]);
   }
   // React DOM puts a controlled input's value back after every event (restoreControlledState):
   // when the handler kept the old value no commit follows, so tell the host what to show.

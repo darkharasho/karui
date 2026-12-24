@@ -546,3 +546,25 @@ fn refocus_op_reaches_the_view(cx: &mut TestAppContext) {
     assert_eq!(rig.batch(r#"[["p",3,{"__refocus":0},[]]]"#), [NodeFocus::Refocus(0)]);
     assert_eq!(rig.batch(r#"[["p",3,{"__refocus":7},[]]]"#), [NodeFocus::Refocus(7)]);
 }
+
+#[gpui::test]
+fn refocus_addressed_to_the_page_container_restores_focus(cx: &mut TestAppContext) {
+    // The pressed node (4) is gone by the time the page answers; the op names container 0.
+    let batch = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true,"onFocus":true}],
+        ["c",4,"div",{"className":"box","onFocus":true}],["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let run = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, op: NodeFocus| {
+        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
+        for _ in 0..2 {
+            redraw(cx);
+        }
+    };
+    run(&view, cx, NodeFocus::Focus(4));
+    assert_eq!(rig.events("focus").last().unwrap()["target"], 4);
+    let ops = rig.batch(r#"[["r",0,4],["p",0,{"__refocus":3},[]]]"#);
+    assert_eq!(ops, [NodeFocus::Refocus(3)]);
+    for op in ops {
+        run(&view, cx, op);
+    }
+    assert_eq!(rig.events("focus").last().unwrap()["target"], 3, "{:?}", rig.sent.borrow());
+}

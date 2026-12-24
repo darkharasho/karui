@@ -288,3 +288,12 @@ fn refocus_pseudo_prop_is_reported_not_stored() {
     assert_eq!(apply(&mut t, r#"[["p",2,{"__refocus":0},[]]]"#).refocus, Some(0));
     assert_eq!(props(&t, 2), &before);
 }
+
+#[test]
+fn refocus_on_a_container_survives_a_freed_target() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"button",{}],["a",0,2]]"#);
+    // The button is removed in the same batch; the refocus names container 0.
+    let a = apply(&mut t, r#"[["r",0,2],["p",0,{"__refocus":7},[]]]"#);
+    assert_eq!(a.refocus, Some(7));
+}

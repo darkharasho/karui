@@ -333,12 +333,41 @@ describe('host events', () => {
     batches.length = 0;
     send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0 });
     await tick();
-    expect(batches).toEqual([[['p', 3, { __refocus: 2 }, []]]]);
+    expect(batches).toEqual([[['p', 0, { __refocus: 2 }, []]]]);
     // The host says what had focus when the press began; none means blur.
     batches.length = 0;
     send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0, focused: null });
     await tick();
-    expect(batches).toEqual([[['p', 3, { __refocus: 0 }, []]]]);
+    expect(batches).toEqual([[['p', 0, { __refocus: 0 }, []]]]);
+  });
+
+  it('refocus survives the mousedown target unmounting in its own handler', async () => {
+    const Chips = () => {
+      const [shown, setShown] = React.useState(true);
+      return (
+        <div>
+          <input />
+          {shown && (
+            <button
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setShown(false);
+              }}
+            />
+          )}
+        </div>
+      );
+    };
+    await mount(<Chips />);
+    send({ type: 'focus', target: 2 });
+    batches.length = 0;
+    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0 });
+    await tick();
+    const ops = batches.flat();
+    expect(ops).toContainEqual(['r', 4, 3]);
+    // The refocus names the page container, not the freed button.
+    expect(ops).toContainEqual(['p', 0, { __refocus: 2 }, []]);
+    expect(ops.some((op) => op[0] === 'p' && op[1] === 3)).toBe(false);
   });
 
   it('a mousedown nobody prevented sends no __refocus', async () => {
