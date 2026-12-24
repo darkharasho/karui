@@ -163,7 +163,12 @@ impl WindowView {
 
     /// The nodes whose title tooltip GPUI built (it builds one when the hover delay passes), in order.
     pub fn tooltips_shown(&self) -> Vec<u64> {
-        self.shared.tooltips.borrow().clone()
+        self.shared.tooltips.borrow().iter().map(|(id, _)| *id).collect()
+    }
+
+    /// The font size (px) the last tooltip built for node `id` was drawn in.
+    pub fn tooltip_font_size(&self, id: u64) -> Option<f32> {
+        self.shared.tooltips.borrow().iter().rev().find(|(n, _)| *n == id).map(|(_, size)| *size)
     }
 
     /// Whether the pointer is over node `id` (known for nodes with a `hover:` style).
@@ -406,6 +411,7 @@ impl Render for WindowView {
             watch: self.shared.scroll_watch.clone(),
             wants,
             sink: self.sink.clone(),
+            after: self.interact.disclosure.take_queued(),
         };
         self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
         self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
@@ -590,6 +596,8 @@ struct Publish {
     watch: Rc<ScrollWatch>,
     wants: ScrollWants,
     sink: EventSink,
+    /// Events that wait for this frame's layout (see `disclosure`).
+    after: Vec<String>,
 }
 
 impl Publish {
@@ -598,6 +606,9 @@ impl Publish {
     /// the new `scrollTop` from the store it was just published to.
     fn run(&self) {
         self.publish();
+        for event in &self.after {
+            (self.sink)(event.clone());
+        }
         self.watch.check(&self.scroll.borrow(), &self.drawn.borrow(), &self.wants, &self.sink);
     }
 
@@ -1143,7 +1154,7 @@ impl Builder<'_, '_> {
         if let Some(opacity) = style.opacity {
             self.shared.built_opacity.borrow_mut().insert(id, opacity);
         }
-        let own_text = if props.title.is_some() { style.text.clone() } else { Default::default() };
+        let mut tip_probe = None;
         let mut el = self.element(id, &kids, handle.as_ref());
         *el.style() = style;
         // Overflow last: `overflow_*_scroll` writes the same base style.
@@ -1242,7 +1253,7 @@ impl Builder<'_, '_> {
             el = self.pointer_listeners(el, id, region, click, disabled);
             el = self.control_listeners(el, id, tag, control, blocked);
             el = self.summary_listener(el, id, tag, blocked);
-            el = self.title_tooltip(el, id, props.title.as_deref(), &own_text);
+            (el, tip_probe) = self.title_tooltip(el, id, props.title.as_deref());
             el = self.move_listener(el, id, move_relevant);
             el = self.wheel_listener(el, id, wheel_relevant);
         }
@@ -1250,7 +1261,7 @@ impl Builder<'_, '_> {
         if decl.position == Some(Position::Fixed) && !pointer_none {
             el = el.occlude();
         }
-        let built = el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).into_any_element();
+        let built = el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).children(tip_probe).into_any_element();
         // A positioned icon sits over the field next to it (CSS paints positioned boxes above
         // in-flow ones; GPUI paints in tree order).
         if matches!(tag, Tag::Svg) && decl.position == Some(Position::Absolute) {

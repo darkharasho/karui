@@ -790,6 +790,10 @@ impl HostCore {
                             );
                         }
                         ui.batch_applied(wc);
+                        // Before the focus requests: `dialog.show(); input.focus()` in one commit.
+                        for (id, open, close) in applied.open {
+                            ui.node_focus(wc, NodeFocus::SetOpen(id, open, close));
+                        }
                         if let Some(id) = applied.blur {
                             ui.node_focus(wc, NodeFocus::Blur(id));
                         }
@@ -816,9 +820,6 @@ impl HostCore {
                         }
                         for id in applied.scroll_into_view {
                             ui.node_focus(wc, NodeFocus::ScrollIntoView(id));
-                        }
-                        for (id, open, close) in applied.open {
-                            ui.node_focus(wc, NodeFocus::SetOpen(id, open, close));
                         }
                     }
                     Err(err) => {

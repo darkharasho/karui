@@ -11,7 +11,7 @@
 //! a `details` sends the same (as a browser does); `dialog.close()` of an open dialog sends
 //! `{"type":"close","target":dialogId}`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{ClickEvent, Context, Window};
 use karui_tree::{Node, NodeKind, Tag, Tree};
@@ -31,6 +31,9 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct Disclosures {
     entries: HashMap<u64, Entry>,
+    /// Events (JSON) waiting for the frame that draws the new state: the page reads layout in
+    /// its handler (`offsetWidth` of a menu's body), and a browser fires `toggle` after layout.
+    queued: Vec<String>,
 }
 
 impl Disclosures {
@@ -38,7 +41,7 @@ impl Disclosures {
     /// prop replaces what is shown), forgets the ones that are gone, and returns the shown state
     /// of each.
     pub(crate) fn sync(&mut self, tree: &Tree, elements: &[u64]) -> HashMap<u64, bool> {
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         for &id in elements {
             let Some(Node { kind: NodeKind::Element { tag, props }, .. }) = tree.node(id) else { continue };
             if !matches!(tag, Tag::Details | Tag::Dialog) {
@@ -49,10 +52,15 @@ impl Disclosures {
                 entry.prop = props.open;
                 entry.shown = props.open;
             }
-            seen.push(id);
+            seen.insert(id);
         }
         self.entries.retain(|id, _| seen.contains(id));
         self.entries.iter().map(|(id, e)| (*id, e.shown)).collect()
+    }
+
+    /// The events to send once the frame being built is laid out and published.
+    pub(crate) fn take_queued(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.queued)
     }
 
     pub(crate) fn is_open(&self, id: u64) -> bool {
@@ -121,7 +129,8 @@ impl WindowView {
         };
         let Some(entry) = details.and_then(|id| self.interact.disclosure.entries.get_mut(&id).map(|e| (id, e))) else { return };
         entry.1.shown = !entry.1.shown;
-        (self.sink)(toggle_json(entry.0, entry.1.shown));
+        let event = toggle_json(entry.0, entry.1.shown);
+        self.interact.disclosure.queued.push(event);
         cx.notify();
     }
 
@@ -131,11 +140,12 @@ impl WindowView {
         let Some(entry) = self.interact.disclosure.entries.get_mut(&id) else { return false };
         let was = std::mem::replace(&mut entry.shown, open);
         if was != open {
-            if entry.details {
-                (self.sink)(toggle_json(id, open));
-            } else if close {
-                (self.sink)(crate::events::node_json("close", id));
-            }
+            let event = if entry.details {
+                Some(toggle_json(id, open))
+            } else {
+                close.then(|| crate::events::node_json("close", id))
+            };
+            self.interact.disclosure.queued.extend(event);
             cx.notify();
         }
         true

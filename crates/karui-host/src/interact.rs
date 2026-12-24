@@ -124,8 +124,8 @@ pub(crate) struct Shared {
     pub(crate) built_opacity: Rc<RefCell<HashMap<u64, f32>>>,
     /// Each SVG's rotation (degrees) as last drawn, when its animation rotates it (for tests).
     pub(crate) rotations: Rc<RefCell<HashMap<u64, f32>>>,
-    /// The node of each title tooltip GPUI built, in order (for tests).
-    pub(crate) tooltips: Rc<RefCell<Vec<u64>>>,
+    /// The node and font size (px) of the last title tooltips GPUI built, in order (for tests).
+    pub(crate) tooltips: Rc<RefCell<Vec<(u64, f32)>>>,
 }
 
 

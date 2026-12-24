@@ -24,6 +24,9 @@ fn styles() -> StyleTable {
             "auto":{"variant":"base","order":5,"decl":{"pointerEventsNone":false}},
             "scroller":{"variant":"base","order":8,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"scroll"}},
             "tall":{"variant":"base","order":9,"decl":{"width":{"px":80},"height":{"px":1000}}},
+            "big":{"variant":"base","order":30,"decl":{"fontSize":22}},
+            "[&[open]]:bg-open":{"variant":"open","order":31,"decl":{"background":{"color":[0,1,0,1]}}},
+            "[[open]>&]:bg-open":{"variant":"parent-open","order":32,"decl":{"background":{"color":[1,0,1,1]}}},
             "dis":{"variant":"disabled","order":10,"decl":{"width":{"px":77}}},
             "focus:border":{"variant":"focus","order":6,"decl":{"borderColor":[1,1,0,1]}}
         },"root":{"fontSize":14}}"#,
@@ -34,6 +37,8 @@ fn styles() -> StyleTable {
 struct Rig {
     /// The store's `scroll_top` for the target of each `scroll` event, read as the event was sent.
     store_at_send: Rc<RefCell<Vec<f32>>>,
+    /// Whether node 5 (a details' body in the tests) is laid out in the store as each `toggle` is sent.
+    body_visible: Rc<RefCell<Vec<bool>>>,
     sent: Rc<RefCell<Vec<Value>>>,
     core: Rc<RefCell<HostCore>>,
 }
@@ -84,13 +89,18 @@ fn open<'a>(
     let page = core.clone();
     let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
     let store_at_send: Rc<RefCell<Vec<f32>>> = Rc::default();
+    let body_visible: Rc<RefCell<Vec<bool>>> = Rc::default();
     let sink: EventSink = {
-        let (sent, seen) = (sent.clone(), store_at_send.clone());
+        let (sent, seen, body) = (sent.clone(), store_at_send.clone(), body_visible.clone());
         Rc::new(move |json| {
             let event: Value = serde_json::from_str(&json).unwrap();
             if event["type"] == "scroll" {
                 let at = store.read(event["target"].as_u64().unwrap(), 0, std::time::Duration::ZERO);
                 seen.borrow_mut().push(at.map_or(f32::NAN, |l| l.scroll_top));
+            }
+            if event["type"] == "toggle" {
+                let at = store.read(5, 0, std::time::Duration::ZERO);
+                body.borrow_mut().push(at.is_some_and(|l| l.visible));
             }
             sent.borrow_mut().push(event);
         })
@@ -108,7 +118,7 @@ fn open<'a>(
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
     }
-    (view, cx, Rig { sent, core: page, store_at_send })
+    (view, cx, Rig { sent, core: page, store_at_send, body_visible })
 }
 
 #[gpui::test]
@@ -967,10 +977,14 @@ fn summary_click_toggles_details_and_sends_toggle(cx: &mut TestAppContext) {
     let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
     cx.simulate_click(at, Modifiers::none());
     assert_eq!(shown(&view, cx), Some(true));
+    redraw(cx);
+    // The page hears it once the body is laid out (HML's onToggle reads its width).
+    assert_eq!(*rig.body_visible.borrow(), [true], "the body had a layout when `toggle` was sent");
     assert_eq!(rig.events("toggle"), [serde_json::json!({"type": "toggle", "target": 3, "open": true})]);
     assert!(view.read_with(cx, |v, _| v.bounds_of(5)).is_some(), "the body is drawn once open");
     cx.simulate_click(at, Modifiers::none());
     assert_eq!(shown(&view, cx), Some(false));
+    redraw(cx);
     assert_eq!(rig.events("toggle").last().unwrap()["open"], false);
     // A page that ignores the toggle (an `open` prop that did not change) does not undo it; a
     // changed prop does replace what is shown.
@@ -998,6 +1012,7 @@ fn closed_details_hides_body(cx: &mut TestAppContext) {
     redraw(cx);
     assert!(view.read_with(cx, |v, _| v.bounds_of(5)).is_some());
     assert_eq!(rig.events("toggle").len(), 1);
+    assert_eq!(*rig.body_visible.borrow(), [true]);
     // The `open` prop (React) does too, and `[open]` styles read the shown state.
     rig.batch(r#"[["p",3,{"__open":false},[]]]"#);
     rig.batch(r#"[["p",3,{"open":true},[]]]"#);
@@ -1053,4 +1068,52 @@ fn title_shows_tooltip_after_hover_delay(cx: &mut TestAppContext) {
     cx.executor().advance_clock(std::time::Duration::from_millis(700));
     redraw(cx);
     assert_eq!(tips(&view, cx), [3, 5]);
+}
+
+#[gpui::test]
+fn open_variants_follow_the_shown_state(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"details",{"className":"box [&[open]]:bg-open"}],["c",4,"summary",{"className":"box [[open]>&]:bg-open"}],
+        ["c",5,"div",{"className":"box"}],["a",0,3],["a",3,4],["a",3,5]]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    let bg = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, id| view.read_with(cx, |v, _| v.background_of(id));
+    assert_eq!((bg(&view, cx, 3), bg(&view, cx, 4)), (None, None));
+    // The user opens it: the prop never changed, the variants follow what is shown.
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    redraw(cx);
+    assert!(bg(&view, cx, 3).is_some(), "[&[open]]: on the details");
+    assert!(bg(&view, cx, 4).is_some(), "[[open]>&]: on the summary");
+    cx.simulate_click(at, Modifiers::none());
+    redraw(cx);
+    assert_eq!((bg(&view, cx, 3), bg(&view, cx, 4)), (None, None));
+}
+
+#[gpui::test]
+fn dialog_show_then_focus_in_one_batch_focuses_once_drawn(cx: &mut TestAppContext) {
+    // HML's Modal: `dialog.show()` and `field.focus()` in one commit.
+    let batch = r#"[["c",3,"dialog",{"className":"box"}],["c",4,"input",{"className":"box","value":"","onFocus":true}],["a",0,3],["a",3,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let ops = rig.batch(r#"[["p",3,{"__open":true},[]],["p",4,{"__focus":true},[]]]"#);
+    assert_eq!(ops, [NodeFocus::SetOpen(3, true, false), NodeFocus::Focus(4)], "the dialog opens first");
+    for op in ops {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    for _ in 0..3 {
+        redraw(cx);
+    }
+    assert_eq!(rig.events("focus").iter().map(|e| e["target"].clone()).collect::<Vec<_>>(), [4], "{:?}", rig.sent.borrow());
+    // Typing goes to the field.
+    cx.simulate_input("x");
+    assert_eq!(rig.events("input").len(), 1, "{:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn tooltip_uses_the_inherited_text_style(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box big"}],["c",4,"button",{"className":"box","title":"Hi"}],["a",0,3],["a",3,4]]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_millis(600));
+    redraw(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.tooltip_font_size(4)), Some(22.0), "the parent's size, not the root's 14");
 }
