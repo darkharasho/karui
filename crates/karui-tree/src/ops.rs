@@ -18,6 +18,9 @@ pub enum Op {
     Listen { event: String, on: bool },
     /// An attribute of the document root (`document.documentElement`) set, or removed (`None`).
     RootAttr { name: String, value: Option<String> },
+    /// A CSS variable of the document root (`documentElement.style.setProperty`) set, or
+    /// removed (`None`). Its value is CSS text.
+    Var { name: String, value: Option<String> },
 }
 
 fn bad(index: usize, reason: impl Into<String>) -> TreeError {
@@ -92,14 +95,15 @@ fn decode_op(v: &Value, index: usize) -> Result<Op, TreeError> {
             let on = a[2].as_bool().ok_or_else(|| bad(index, "argument 2 must be a boolean"))?;
             Op::Listen { event: str_at(a, 1, index)?, on }
         }
-        "rattr" => {
+        "rattr" | "v" => {
             want(3)?;
             let value = match &a[2] {
                 Value::Null => None,
                 Value::String(s) => Some(s.clone()),
                 _ => return Err(bad(index, "argument 2 must be a string or null")),
             };
-            Op::RootAttr { name: str_at(a, 1, index)?, value }
+            let name = str_at(a, 1, index)?;
+            if code == "v" { Op::Var { name, value } } else { Op::RootAttr { name, value } }
         }
         other => return Err(bad(index, format!("unknown op `{other}`"))),
     })

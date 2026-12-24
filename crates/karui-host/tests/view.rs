@@ -515,3 +515,130 @@ fn list_disc_items_get_a_marker(cx: &mut TestAppContext) {
     let (plain, marked) = (size(rig.bounds(4)).0, size(rig.bounds(7)).0);
     assert!(marked > plain + 2.0, "plain {plain}, marked {marked}");
 }
+
+// Task 7: live CSS variables, color-mix and gradients.
+
+const INK_VAR: &str = r##"{"var":"--color-ink","fallback":"#0f191dff"}"##;
+
+fn task7_styles() -> StyleTable {
+    let ink = INK_VAR;
+    let launch_bar_top = format!(
+        r##"{{"angle":90,"space":"srgb","stops":[{{"color":{ink},"at":0}},{{"color":{{"var":"--color-ink","fallback":"#0f191dff","alpha":0.65}},"at":45}},{{"color":[0,0,0,0],"at":90}}]}}"##
+    );
+    let launch_bar_bottom = format!(r##"{{"angle":0,"space":"srgb","stops":[{{"color":{ink},"at":0}},{{"color":[0,0,0,0],"at":75}}]}}"##);
+    StyleTable::from_json(&format!(
+        r##"{{"classes":{{
+            "box":{{"variant":"base","order":1,"decl":{{"width":{{"px":200}},"height":{{"px":40}}}}}},
+            "bg-ember":{{"variant":"base","order":2,"decl":{{"background":{{"color":{{"var":"--color-ember","fallback":"#ff9a3cff"}}}}}}}},
+            "bg-ember-hover":{{"variant":"base","order":3,"decl":{{"background":{{"color":{{"mix":[{{"var":"--color-ember","fallback":"#ff9a3cff"}},[1,1,1,1],50],"space":"srgb"}}}}}}}},
+            "three-stops":{{"variant":"base","order":4,"decl":{{"backgroundImage":[{launch_bar_top}]}}}},
+            "launch-bar":{{"variant":"base","order":5,"decl":{{"backgroundImage":[{launch_bar_top},{launch_bar_bottom}]}}}},
+            "bg-gradient-to-b":{{"variant":"base","order":6,"decl":{{"backgroundImage":[{{"angle":180,"space":"oklab","stops":"tw"}}]}}}},
+            "from-panel/30":{{"variant":"base","order":7,"decl":{{"gradientFrom":{{"var":"--color-panel","fallback":"#15232aff","alpha":0.3}}}}}},
+            "to-panel":{{"variant":"base","order":8,"decl":{{"gradientTo":{{"var":"--color-panel","fallback":"#15232aff"}}}}}}
+        }},"root":{{"fontSize":14}}}}"##
+    ))
+    .unwrap()
+}
+
+fn hex(s: &str) -> gpui::Hsla {
+    karui_host::style_map::color(karui_tree::parse_css_color(s).unwrap())
+}
+
+fn near_hsla(got: gpui::Hsla, want: gpui::Hsla) {
+    let (g, w) = (gpui::Rgba::from(got), gpui::Rgba::from(want));
+    let close = [(g.r, w.r), (g.g, w.g), (g.b, w.b), (g.a, w.a)].iter().all(|(a, b)| (a - b).abs() < 0.003);
+    assert!(close, "{g:?} != {w:?}");
+}
+
+impl Rig<'_> {
+    fn open_with<'a>(cx: &'a mut TestAppContext, styles: StyleTable, batch: &str) -> Rig<'a> {
+        let core = core_with(styles, batch);
+        let page = core.clone();
+        let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
+        cx.run_until_parked();
+        Rig { view, cx, core: page }
+    }
+
+    fn solid_background(&mut self, id: u64) -> Option<gpui::Hsla> {
+        let fill = self.view.read_with(self.cx, |v, _| v.background_of(id))?;
+        let gpui::Fill::Color(background) = fill;
+        background.as_solid()
+    }
+
+    fn bands(&mut self, id: u64) -> Vec<karui_host::gradient::PaintedBand> {
+        self.view.read_with(self.cx, |v, _| v.painted_gradients(id))
+    }
+}
+
+#[gpui::test]
+fn setting_var_restyles_bg(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box bg-ember"}],["c",4,"div",{"className":"box bg-ember-hover"}],["a",0,3],["a",0,4]]"#;
+    let mut rig = Rig::open_with(cx, task7_styles(), batch);
+    assert_eq!(rig.solid_background(3), Some(hex("#ff9a3c")), "the build-time value until the page sets the token");
+    rig.batch(r##"[["v","--color-ember","#00ff00"]]"##);
+    assert_eq!(rig.solid_background(3), Some(hex("#00ff00")), "the next frame paints the page's colour");
+    near_hsla(rig.solid_background(4).unwrap(), hex("#80ff80"));
+    rig.batch(r#"[["v","--color-ember",null]]"#);
+    assert_eq!(rig.solid_background(3), Some(hex("#ff9a3c")), "removing the variable brings the fallback back");
+}
+
+#[gpui::test]
+fn three_stop_gradient_has_its_middle_colour_at_45_percent(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box three-stops"}],["a",0,3]]"#;
+    let mut rig = Rig::open_with(cx, task7_styles(), batch);
+    let node = rig.bounds(3);
+    let bands = rig.bands(3);
+    assert_eq!(bands.len(), 2, "three stops paint as two two-stop bands: {bands:?}");
+    let middle = hex("#0f191d").opacity(0.65);
+    // The first band ends, and the second starts, 45% along (90 of 200 px), in the middle colour.
+    assert_eq!(bands[0].bounds.origin, node.origin);
+    assert_eq!(bands[0].bounds.size.width, px(90.));
+    assert_eq!(bands[1].bounds.origin.x, node.origin.x + px(90.));
+    assert_eq!(bands[1].bounds.size.width, px(110.));
+    near_hsla(bands[0].to, middle);
+    near_hsla(bands[1].from, middle);
+    near_hsla(bands[0].from, hex("#0f191d"));
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(3)), None, "the overlay paints it, not the node's background");
+}
+
+#[gpui::test]
+fn two_gradient_layers_both_paint(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box launch-bar"}],["c",4,"div",{"className":"box"}],["a",3,4],["a",0,3]]"#;
+    let mut rig = Rig::open_with(cx, task7_styles(), batch);
+    let node = rig.bounds(3);
+    let bands = rig.bands(3);
+    assert_eq!(bands.len(), 3, "the bottom layer's band, then the top layer's two: {bands:?}");
+    // The last layer is painted first, over the whole box.
+    assert_eq!(bands[0].bounds, node);
+    near_hsla(bands[0].from, hex("#0f191d"));
+    near_hsla(bands[0].to, hex("transparent"));
+    assert_eq!(bands[1].bounds.size.width, px(90.));
+    // The overlay sits behind the children: the child still lays out at the box's origin.
+    assert_eq!(rig.bounds(4).origin, node.origin);
+}
+
+#[gpui::test]
+fn var_gradient_stop_restyles_after_the_var_changes(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box launch-bar"}],["c",5,"div",{"className":"box bg-gradient-to-b from-panel/30 to-panel"}],["a",0,3],["a",0,5]]"#;
+    let mut rig = Rig::open_with(cx, task7_styles(), batch);
+    // Bands: the bottom layer's, then the top layer's two (0-45%, 45-100%).
+    near_hsla(rig.bands(3)[1].from, hex("#0f191d"));
+    rig.batch(r##"[["v","--color-ink","#ff0000"],["v","--color-panel","#0000ff"]]"##);
+    let bands = rig.bands(3);
+    near_hsla(bands[0].from, hex("#ff0000"));
+    near_hsla(bands[1].from, hex("#ff0000"));
+    near_hsla(bands[2].from, hex("#ff0000").opacity(0.65));
+    // A two-stop Tailwind gradient is the node's own GPUI background, and follows the variable too.
+    let fill = rig.view.read_with(rig.cx, |v, _| v.background_of(5)).expect("a gradient background");
+    let gpui::Fill::Color(background) = fill;
+    assert_eq!(background.as_solid(), None, "a gradient, not a solid colour");
+    assert!(rig.bands(5).is_empty(), "no overlay for a two-stop gradient");
+    let want = gpui::linear_gradient(
+        180.0,
+        gpui::linear_color_stop(hex("#0000ff").opacity(0.3), 0.0),
+        gpui::linear_color_stop(hex("#0000ff"), 1.0),
+    )
+    .color_space(gpui::ColorSpace::Oklab);
+    assert_eq!(background, want);
+}

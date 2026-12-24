@@ -66,6 +66,10 @@ pub(crate) struct Shared {
     pub(crate) mask: Rc<Cell<EventMask>>,
     /// The focused node when the current mouse press began (the press may move focus).
     pub(crate) focus_before: Rc<Cell<Option<u64>>>,
+    /// The gradient bands each node's overlay painted in the last frame.
+    pub(crate) gradients: crate::gradient::Painted,
+    /// Each node's own GPUI background as last built (for tests).
+    pub(crate) built_background: Rc<RefCell<HashMap<u64, gpui::Fill>>>,
 }
 
 

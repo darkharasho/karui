@@ -21,13 +21,18 @@ const TAILWIND_DEFAULTS: Record<string, string> = {
 export type ThemeLookup = (name: string) => string | undefined
 
 /** Index of the `)` matching the `(` at `open`. */
-function closeParen(s: string, open: number): number {
+export function closeParen(s: string, open: number): number {
   let depth = 0
   for (let i = open; i < s.length; i++) {
     if (s[i] === '(') depth++
     else if (s[i] === ')' && --depth === 0) return i
   }
   throw new UnsupportedValue(`unbalanced parentheses in ${s}`)
+}
+
+/** A variable's value: the theme's (with the rule's own custom properties), then Tailwind's default. */
+export function lookupVar(name: string, theme: ThemeLookup): string | undefined {
+  return theme(name) ?? TAILWIND_DEFAULTS[name]
 }
 
 /**
@@ -52,7 +57,7 @@ export function resolveVars(value: string, theme: ThemeLookup, depth = 0): strin
     const comma = inner.indexOf(',')
     const name = (comma < 0 ? inner : inner.slice(0, comma)).trim()
     const fallback = comma < 0 ? undefined : inner.slice(comma + 1).trim()
-    const found = theme(name) ?? TAILWIND_DEFAULTS[name]
+    const found = lookupVar(name, theme)
     if (found !== undefined) out += resolveVars(found, theme, depth + 1)
     else if (fallback !== undefined) out += resolveVars(fallback, theme, depth + 1)
     else throw new UnsupportedValue(`unresolved ${name}`)

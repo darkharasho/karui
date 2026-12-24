@@ -36,7 +36,7 @@ use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
 use crate::scroll_events::{ScrollWants, ScrollWatch};
 use crate::window_events::{frame_mask, key_up_listener, paint_listeners};
-use crate::style_map::{StyleCtx, autofill_columns, base_refinement, color, px_of, state_refinement};
+use crate::style_map::{StyleCtx, autofill_columns, base_refinement, paint, px_of, state_refinement};
 use crate::text_flow::{DISC_MARKER, TextFlow, fit_content, shape_text};
 
 static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -158,6 +158,17 @@ impl WindowView {
     /// Whether the pointer is over node `id` (known for nodes with a `hover:` style).
     pub fn is_hovered(&self, id: u64) -> bool {
         self.shared.hovered.borrow().contains(&id)
+    }
+
+    /// The gradient bands node `id`'s overlay painted in the last frame (empty when it has none:
+    /// no gradient, or one GPUI draws as the node's own background).
+    pub fn painted_gradients(&self, id: u64) -> Vec<crate::gradient::PaintedBand> {
+        self.shared.gradients.borrow().get(&id).cloned().unwrap_or_default()
+    }
+
+    /// The background of the `node`'s own style last built (its GPUI background), for tests.
+    pub fn background_of(&self, id: u64) -> Option<Fill> {
+        self.shared.built_background.borrow().get(&id).cloned()
     }
 
     /// The background of the `hover` refinement last built for node `id`.
@@ -326,6 +337,8 @@ impl Render for WindowView {
         };
         self.last_bounds.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         self.drawn.borrow_mut().clear();
+        self.shared.gradients.borrow_mut().clear();
+        self.shared.built_background.borrow_mut().clear();
         let elements = element_ids(tree);
         let page = tree.listeners();
         let wants = ScrollWants {
@@ -364,6 +377,7 @@ impl Render for WindowView {
                 autofill_cols: 1,
                 viewport: (viewport_width, f32::from(viewport.height)),
                 parent_size: None,
+                vars: tree.vars().clone(),
             },
             last_bounds: self.last_bounds.clone(),
             drawn: self.drawn.clone(),
@@ -927,7 +941,7 @@ impl Builder<'_, '_> {
         if marker {
             self.pending_marker = true;
         }
-        let kids: Vec<(Option<u64>, AnyElement)> = match tag {
+        let mut kids: Vec<(Option<u64>, AnyElement)> = match tag {
             Tag::Img => {
                 input_child = self.image_child(id, props, decl);
                 Vec::new()
@@ -939,7 +953,7 @@ impl Builder<'_, '_> {
             Tag::Path | Tag::Rect | Tag::Circle => Vec::new(),
             Tag::Input if text_input => {
                 let placeholder = computed.placeholder.as_ref();
-                let hint = placeholder.and_then(|d| d.color).map(color);
+                let hint = placeholder.and_then(|d| d.color.as_ref()).map(|c| paint(c, &self.ctx));
                 let transform = placeholder.and_then(|d| d.text_transform).or(flow.transform);
                 input_child = Some(self.input_entity(id, props, hint, transform).into_any_element());
                 Vec::new()
@@ -1002,6 +1016,13 @@ impl Builder<'_, '_> {
             self.seen_scroll.insert(id);
             self.scroll.borrow_mut().entry(id).or_default().clone()
         });
+        // Gradients GPUI cannot draw as the node's background: painted over it, behind the children.
+        if crate::gradient::needs_overlay(decl) {
+            kids.insert(0, (None, crate::gradient::overlay(id, decl, &self.ctx, &self.shared.gradients)));
+        }
+        if let Some(fill) = &style.background {
+            self.shared.built_background.borrow_mut().insert(id, fill.clone());
+        }
         let mut el = self.element(id, &kids, handle.as_ref());
         *el.style() = style;
         // Overflow last: `overflow_*_scroll` writes the same base style.

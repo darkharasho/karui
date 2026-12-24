@@ -30,7 +30,15 @@ const cls = (name: string) => {
   return e
 }
 const decl = (name: string) => cls(name).decl as Record<string, any>
-const near = (got: number[], want: number[], tol = 0.002) => {
+/** A colour as [r,g,b,a]: a live `{var, fallback, alpha?}` form reads as its fallback. */
+const rgba = (c: any): number[] => {
+  if (Array.isArray(c) || typeof c?.fallback !== 'string') return c
+  const h = c.fallback.slice(1)
+  const v = [0, 2, 4, 6].map((i) => parseInt(h.slice(i, i + 2), 16) / 255)
+  return [v[0], v[1], v[2], v[3] * (c.alpha ?? 1)]
+}
+const near = (colour: any, want: number[], tol = 0.002) => {
+  const got = rgba(colour)
   expect(got).toHaveLength(want.length)
   want.forEach((w, i) => expect(Math.abs(got[i] - w)).toBeLessThan(tol))
 }
@@ -96,10 +104,12 @@ describe('compileClasses (HML main.css)', () => {
   hmlIt('aspect-[3/4]', () => expect(decl('aspect-[3/4]')).toEqual({ aspectRatio: 0.75 }))
   hmlIt('line-clamp-2', () => expect(decl('line-clamp-2').lineClamp).toBe(2))
   hmlIt('linear gradient', () => {
-    const g = decl('bg-[linear-gradient(160deg,#1f3a43,#132329)]').background.linear
+    const [g, ...rest] = decl('bg-[linear-gradient(160deg,#1f3a43,#132329)]').backgroundImage
+    expect(rest).toEqual([])
     expect(g.angle).toBe(160)
-    near(g.from, [0.1216, 0.2275, 0.2627, 1])
-    near(g.to, [0.0745, 0.1373, 0.1608, 1])
+    expect(g.stops.map((s: any) => s.at)).toEqual([0, 100])
+    near(g.stops[0].color, [0.1216, 0.2275, 0.2627, 1])
+    near(g.stops[1].color, [0.0745, 0.1373, 0.1608, 1])
   })
   hmlIt('arbitrary shadow', () => {
     const [s, ...rest] = decl('shadow-[0_16px_40px_-12px_rgba(0,0,0,0.7)]').shadow
@@ -354,5 +364,91 @@ describe('compileClasses missing properties and length forms (Task 6)', () => {
   hmlIt('blur is dropped (approximated as none)', () => {
     expect(r.dropped.map((x) => x.candidate)).toContain('blur')
     expect(r.dropped.map((x) => x.candidate)).toContain('blur-2xl')
+  })
+})
+
+describe('compileClasses live theme variables and gradients (Task 7)', () => {
+  const LAUNCH_BAR =
+    'bg-[linear-gradient(90deg,var(--color-ink)_0%,color-mix(in_srgb,var(--color-ink)_65%,transparent)_45%,transparent_90%),linear-gradient(0deg,var(--color-ink)_0%,transparent_75%)]'
+  let r: Table
+  const d = (name: string) => {
+    const e = r.table.classes[name]
+    expect(e, `no table entry for ${name}`).toBeDefined()
+    expect(r.dropped.filter((x) => x.candidate === name)).toEqual([])
+    return e.decl as Record<string, any>
+  }
+  beforeAll(async () => {
+    if (!HML_DIR) return
+    r = await compileClasses(entry, readFileSync(entry, 'utf8'), [
+      'bg-ember',
+      'bg-ember/30',
+      'text-red-500',
+      '[color:color-mix(in_oklab,var(--color-ember)_82%,white)]',
+      '[color:color-mix(in_oklab,#ff0000_50%,#0000ff)]',
+      'bg-gradient-to-b',
+      'bg-gradient-to-r',
+      'from-panel/30',
+      'via-ember',
+      'to-panel',
+      'from-10%',
+      LAUNCH_BAR
+    ])
+  })
+  hmlIt('theme colour referencing @theme token compiles to var form', () => {
+    expect(d('bg-ember')).toEqual({ background: { color: { var: '--color-ember', fallback: '#ff9a3cff' } } })
+    // Tailwind's own palette is not an @theme token of the app: it stays baked.
+    expect(Array.isArray(d('text-red-500').color)).toBe(true)
+  })
+  hmlIt('an opacity modifier on a token is the var form with alpha', () => {
+    expect(d('bg-ember/30')).toEqual({ background: { color: { var: '--color-ember', fallback: '#ff9a3cff', alpha: 0.3 } } })
+  })
+  hmlIt('color-mix with a var compiles to mix form', () => {
+    expect(d('[color:color-mix(in_oklab,var(--color-ember)_82%,white)]')).toEqual({
+      color: { mix: [{ var: '--color-ember', fallback: '#ff9a3cff' }, [1, 1, 1, 1], 82], space: 'oklab' }
+    })
+  })
+  hmlIt('color-mix of constants is baked', () => {
+    const c = d('[color:color-mix(in_oklab,#ff0000_50%,#0000ff)]').color
+    expect(Array.isArray(c)).toBe(true)
+    expect(c[3]).toBe(1)
+    expect(c[0]).toBeGreaterThan(0.3)
+    expect(c[2]).toBeGreaterThan(0.3)
+  })
+  hmlIt('main.css :focus-visible outline follows the ember token live', () => {
+    expect((r.table as any).focusVisible.outlineColor).toEqual({ var: '--color-ember', fallback: '#ff9a3cff' })
+  })
+  hmlIt('tailwind gradient: direction class and stop classes', () => {
+    expect(d('bg-gradient-to-b')).toEqual({ backgroundImage: [{ angle: 180, space: 'oklab', stops: 'tw' }] })
+    expect(d('bg-gradient-to-r')).toEqual({ backgroundImage: [{ angle: 90, space: 'oklab', stops: 'tw' }] })
+    expect(d('from-panel/30')).toEqual({ gradientFrom: { var: '--color-panel', fallback: '#15232aff', alpha: 0.3 } })
+    expect(d('via-ember')).toEqual({ gradientVia: { var: '--color-ember', fallback: '#ff9a3cff' } })
+    expect(d('to-panel')).toEqual({ gradientTo: { var: '--color-panel', fallback: '#15232aff' } })
+  })
+  hmlIt('gradient stop positions are not drawn: from-10% is reported', () => {
+    expect(r.dropped.map((x) => x.candidate)).toContain('from-10%')
+  })
+  hmlIt('LaunchBar two-layer gradient with var and color-mix stops', () => {
+    const ink = { var: '--color-ink', fallback: '#0f191dff' }
+    expect(d(LAUNCH_BAR)).toEqual({
+      backgroundImage: [
+        {
+          angle: 90,
+          space: 'srgb',
+          stops: [
+            { color: ink, at: 0 },
+            { color: { ...ink, alpha: 0.65 }, at: 45 },
+            { color: [0, 0, 0, 0], at: 90 }
+          ]
+        },
+        {
+          angle: 0,
+          space: 'srgb',
+          stops: [
+            { color: ink, at: 0 },
+            { color: [0, 0, 0, 0], at: 75 }
+          ]
+        }
+      ]
+    })
   })
 })

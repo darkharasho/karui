@@ -1,8 +1,9 @@
 //! The node tree and atomic batch application (spec §5.3).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use crate::{EventMask, Op, Props, TreeError};
+use crate::{EventMask, Op, Props, TreeError, Vars, parse_css_color};
 
 /// Container ids: the window root and the body layer.
 pub const ROOT: u64 = 0;
@@ -103,6 +104,9 @@ pub struct Tree {
     listeners: EventMask,
     /// The document root's attributes (`rattr` ops), for `[:root[data-x]_&]:` variants.
     root_attrs: BTreeMap<String, String>,
+    /// The document root's CSS variables that hold a colour (`v` ops), for the styles' var and
+    /// mix colours. Shared with each frame's styling.
+    vars: Arc<Vars>,
 }
 
 impl Default for Tree {
@@ -127,7 +131,7 @@ impl Tree {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT, container());
         nodes.insert(BODY, container());
-        Tree { nodes, listeners: EventMask::default(), root_attrs: BTreeMap::new() }
+        Tree { nodes, listeners: EventMask::default(), root_attrs: BTreeMap::new(), vars: Arc::default() }
     }
 
     /// The events the page listens for on `document` and `window`.
@@ -138,6 +142,12 @@ impl Tree {
     /// The document root's attributes, by name.
     pub fn root_attrs(&self) -> &BTreeMap<String, String> {
         &self.root_attrs
+    }
+
+    /// The page's CSS variables that hold a colour, by name. A variable set to something that
+    /// is not a colour (see [`parse_css_color`]) is not in the map: styles use their fallback.
+    pub fn vars(&self) -> &Arc<Vars> {
+        &self.vars
     }
 
     pub fn node(&self, id: u64) -> Option<&Node> {
@@ -172,12 +182,14 @@ impl Tree {
         let mut applied = Applied::default();
         let listeners = self.listeners;
         let mut root_attrs = None;
+        let vars = self.vars.clone();
         for (index, op) in ops.into_iter().enumerate() {
             if matches!(op, Op::RootAttr { .. }) && root_attrs.is_none() {
                 root_attrs = Some(self.root_attrs.clone());
             }
             if let Err(e) = self.apply_op(index, op, &mut journal, &mut applied) {
                 self.listeners = listeners;
+                self.vars = vars;
                 if let Some(attrs) = root_attrs {
                     self.root_attrs = attrs;
                 }
@@ -344,6 +356,20 @@ impl Tree {
                     self.root_attrs.remove(&name);
                 }
             },
+            Op::Var { name, value } => {
+                let colour = value.as_deref().and_then(parse_css_color);
+                if self.vars.get(&name) != colour.as_ref() {
+                    let vars = Arc::make_mut(&mut self.vars);
+                    match colour {
+                        Some(c) => {
+                            vars.insert(name, c);
+                        }
+                        None => {
+                            vars.remove(&name);
+                        }
+                    }
+                }
+            }
             Op::Clear { container } => {
                 self.require_parent(index, container)?;
                 let kids = self.nodes[&container].children.clone();

@@ -290,6 +290,8 @@ fn dom_shims_have_the_documented_shape() {
            typeof MutationObserver, document.visibilityState]))",
         None,
     );
+    // The variable goes to the host first (`v` op; see `set_property_emits_v_op`).
+    assert_eq!(page.next_output(), RendererOutput::Batch(r#"[["v","--a","b"]]"#.into()));
     assert_eq!(
         page.next_output(),
         RendererOutput::Batch(
@@ -518,6 +520,44 @@ fn visibility_and_window_focus_events() {
         RendererOutput::Batch(
             "visible,doc:hidden,win:true,blur,doc:visible,win:false,focus".into()
         )
+    );
+    page.finish();
+}
+
+#[test]
+fn set_property_emits_v_op() {
+    // HML's gameTheme.ts sets and removes the accent tokens on documentElement.style. Setting a
+    // value it already has, or removing one that is not set, sends nothing; the page reads its
+    // own values back from the JS side.
+    let page = Page::start(
+        "const style = document.documentElement.style;\
+         style.setProperty('--color-ember', '#00ff00');\
+         style.setProperty('--color-ember', '#00ff00');\
+         style.setProperty('--color-ember-hover', 'color-mix(in oklab, #00ff00 82%, white)');\
+         const seen = [style.getPropertyValue('--color-ember')];\
+         seen.push(style.removeProperty('--color-ember-hover'), style.removeProperty('--color-ember-hover'));\
+         seen.push(style.getPropertyValue('--color-ember-hover'));\
+         __karui.commit(JSON.stringify(seen));",
+        None,
+    );
+    let mut got = Vec::new();
+    loop {
+        match page.next_output() {
+            RendererOutput::Batch(json) if json.starts_with(r#"[["v","#) => got.push(json),
+            RendererOutput::Batch(json) => {
+                assert_eq!(json, r##"["#00ff00","color-mix(in oklab, #00ff00 82%, white)","",""]"##);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        got,
+        [
+            r##"[["v","--color-ember","#00ff00"]]"##,
+            r##"[["v","--color-ember-hover","color-mix(in oklab, #00ff00 82%, white)"]]"##,
+            r#"[["v","--color-ember-hover",null]]"#,
+        ]
     );
     page.finish();
 }

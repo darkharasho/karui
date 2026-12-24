@@ -1,12 +1,14 @@
 //! The KarUI node tree. `@karui/react-dom` sends one JSON batch of ops per React commit;
 //! this crate decodes and applies them atomically, and resolves Tailwind classes to decls.
 
+mod color;
 mod decl;
 mod ops;
 mod props;
 mod table;
 mod tree;
 
+pub use color::{Color, MixColor, MixSpace, VarColor, Vars, mix, parse_css_color};
 pub use decl::*;
 pub use ops::{Op, decode_batch};
 pub use props::{EventMask, Props};

@@ -5,8 +5,10 @@ import { dirname } from 'node:path'
 import { __unstable__loadDesignSystem } from '@tailwindcss/node'
 import { transform } from 'lightningcss'
 import { parseColor, type Rgba } from './color.ts'
+import { liveColor, themeTokens, type ColorJson } from './liveColor.ts'
 import {
   evalLength,
+  lookupVar,
   parseBlocks,
   parseDeclaration,
   resolveVars,
@@ -133,9 +135,17 @@ function colorField(value: string): Rgba | undefined {
   return c === 'current' ? undefined : c
 }
 
+/** A colour property's value (`undefined` for currentcolor, which is the field left unset). */
+function liveField(raw: string, ctx: Ctx): ColorJson | undefined {
+  const c = liveColor(raw, ctx)
+  return c === 'current' ? undefined : c
+}
+
 /** Per-rule inputs a property mapping may need beyond the property's own value. */
 interface Ctx {
   theme: ThemeLookup
+  /** Whether a variable is an app `@theme` token (its colours stay live; see liveColor.ts). */
+  live: (name: string) => boolean
   /** True when the rule sets `--tw-leading` (a `leading-*` utility). */
   isLeading: boolean
   /** Font size in px set by the same rule, for turning a unitless line-height into px. */
@@ -165,15 +175,76 @@ function parseShadows(value: string): DeclJson[] {
   })
 }
 
-function parseGradient(value: string): DeclJson {
-  const m = value.trim().match(/^linear-gradient\((.*)\)$/is)
-  const parts = m ? splitTop(m[1], ',') : []
-  const angle = parts[0]?.match(/^(-?[\d.]+)deg$/i)
-  if (parts.length !== 3 || !angle) throw new UnsupportedValue(`unsupported gradient ${value}`)
-  const from = colorField(parts[1])
-  const to = colorField(parts[2])
-  if (!from || !to) throw new UnsupportedValue(`gradient stops need colours: ${value}`)
-  return { background: { linear: { angle: parseFloat(angle[1]), from, to } } }
+/** CSS's `to <side>` directions as angles (corners depend on the box and are not supported). */
+const SIDES: Record<string, number> = { 'to top': 0, 'to right': 90, 'to bottom': 180, 'to left': 270 }
+
+/** A gradient's first argument, `<angle> | to <side>` and/or `in <space>`; null when it is a stop. */
+function gradientLine(arg: string): { angle: number; space: 'srgb' | 'oklab' } | null {
+  const t = arg.trim().toLowerCase().replace(/\s+/g, ' ')
+  const m = t.match(/^(.*?)\s*(?:\bin ([a-z-]+))?$/)!
+  const [dir, space] = [m[1].trim(), m[2]]
+  let angle: number | undefined
+  const deg = dir.match(/^(-?[\d.]+)(deg|turn)$/)
+  if (deg) angle = parseFloat(deg[1]) * (deg[2] === 'turn' ? 360 : 1)
+  else if (dir in SIDES) angle = SIDES[dir]
+  else if (dir === '' && space !== undefined) angle = 180
+  else if (dir.startsWith('to ')) throw new UnsupportedValue(`gradient direction ${arg}`)
+  if (angle === undefined) return null
+  if (space !== undefined && space !== 'srgb' && space !== 'oklab') throw new UnsupportedValue(`gradient space ${space}`)
+  return { angle: round4(((angle % 360) + 360) % 360), space: (space ?? 'srgb') as 'srgb' | 'oklab' }
+}
+
+/** One `linear-gradient(...)` layer: its line and its stops, each with a position in % (CSS fills in
+ * missing positions: the ends at 0 and 100, the ones between evenly). */
+function parseLinearGradient(layer: string, ctx: Ctx): DeclJson {
+  const m = layer.trim().match(/^linear-gradient\((.*)\)$/is)
+  if (!m) throw new UnsupportedValue(`unsupported background-image ${layer}`)
+  const args = splitTop(m[1], ',')
+  const line = gradientLine(args[0])
+  const stopArgs = line ? args.slice(1) : args
+  const stops = stopArgs.map((arg) => {
+    const toks = splitTop(arg, ' ')
+    const at: number[] = []
+    while (toks.length > 1) {
+      const q = evalLength(resolveVars(toks[toks.length - 1], ctx.theme))
+      if (q.unit !== '%' && !(q.unit === '' && q.n === 0)) break
+      at.unshift(q.n)
+      toks.pop()
+    }
+    if (at.length > 1) throw new UnsupportedValue(`two positions on one gradient stop: ${arg}`)
+    const color = liveField(toks.join(' '), ctx)
+    if (!color) throw new UnsupportedValue(`gradient stop needs a colour: ${arg}`)
+    return { color, at: at[0] as number | undefined }
+  })
+  if (stops.length < 2) throw new UnsupportedValue(`a gradient needs two stops: ${layer}`)
+  const { angle, space } = line ?? { angle: 180, space: 'srgb' as const }
+  // The host splits a gradient of more stops into consecutive two-stop bands along the box.
+  if (stops.length > 2 && angle % 90 !== 0) throw new UnsupportedValue(`more than two stops at ${angle}deg: ${layer}`)
+  stops[0].at ??= 0
+  stops[stops.length - 1].at ??= 100
+  let max = -Infinity
+  for (const st of stops) if (st.at !== undefined) st.at = max = Math.max(max, st.at)
+  for (let i = 1; i < stops.length - 1; i++) {
+    if (stops[i].at !== undefined) continue
+    let j = i
+    while (stops[j].at === undefined) j++
+    const [from, to] = [stops[i - 1].at!, stops[j].at!]
+    for (let k = i; k < j; k++) stops[k].at = round4(from + ((to - from) * (k - i + 1)) / (j - i + 1))
+  }
+  return { angle, space, stops: stops.map((st) => ({ color: st.color, at: round4(st.at!) })) }
+}
+
+/** `background-image`: linear-gradient layers (first on top), or Tailwind's `bg-gradient-to-*`,
+ * whose stops come from the element's `from-*` / `via-*` / `to-*` classes (`stops: "tw"`). */
+function parseBackgroundImage(raw: string, ctx: Ctx): DeclJson {
+  if (raw.includes('--tw-gradient-stops')) {
+    if (raw.replace(/\s+/g, '') !== 'linear-gradient(var(--tw-gradient-stops))') throw new UnsupportedValue(`background-image ${raw}`)
+    const position = lookupVar('--tw-gradient-position', ctx.theme)
+    const line = position === undefined ? { angle: 180, space: 'oklab' as const } : gradientLine(position)
+    if (!line) throw new UnsupportedValue(`gradient position ${position}`)
+    return { backgroundImage: [{ angle: line.angle, space: line.space, stops: 'tw' }] }
+  }
+  return { backgroundImage: splitTop(raw, ',').map((layer) => parseLinearGradient(layer, ctx)) }
 }
 
 function parseGridCols(value: string): DeclJson {
@@ -356,7 +427,7 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       // GPUI has one style per box: a dashed side makes the whole border dashed.
       return { borderStyle: pick(v(), { solid: 'solid', dashed: 'dashed' }) }
     case 'border-color': {
-      const c = colorField(v())
+      const c = liveField(raw, ctx)
       return c ? { borderColor: c } : {}
     }
     case 'border-radius': {
@@ -366,18 +437,18 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       throw new UnsupportedValue(`border-radius ${raw}`)
     }
     case 'background-color': {
-      const c = colorField(v())
+      const c = liveField(raw, ctx)
       return c ? { background: { color: c } } : {}
     }
     case 'background-image':
-      return v() === 'none' ? 'ignore' : parseGradient(v())
+      return raw.trim() === 'none' ? 'ignore' : parseBackgroundImage(raw, ctx)
     case 'box-shadow':
       if (raw.includes('var(--tw-')) return 'ignore' // composed from the --tw-* parts below
       return { shadow: parseShadows(v()).filter(hasVisibleShadow) }
     case 'opacity':
       return { opacity: toNumber(v()) }
     case 'color': {
-      const c = colorField(v())
+      const c = liveField(raw, ctx)
       return c ? { color: c } : {}
     }
     case 'font-family':
@@ -411,7 +482,7 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       // `none` is Tailwind's preflight default, and approximated (karui never draws a marker for it).
       return { listStyle: pick(v(), { disc: 'disc' }) }
     case 'accent-color': {
-      const c = colorField(v())
+      const c = liveField(raw, ctx)
       return c ? { accentColor: c } : {}
     }
     case 'object-position':
@@ -427,13 +498,13 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
     case 'outline-width':
       return { outlineWidth: toPx(v()) }
     case 'outline-color': {
-      const c = colorField(v())
+      const c = liveField(raw, ctx)
       return c ? { outlineColor: c } : {}
     }
     case 'outline-offset':
       return { outlineOffset: toPx(v()) }
     case 'outline':
-      return parseOutline(v())
+      return parseOutline(raw, ctx)
     case 'text-overflow':
       return { truncate: pick(v(), { ellipsis: true }) }
     case 'text-decoration-line':
@@ -470,8 +541,15 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       return { ringWidth: ring.spread }
     }
     case '--tw-ring-color': {
-      const c = colorField(v())
+      const c = liveField(raw, ctx)
       return c ? { ringColor: c } : {}
+    }
+    case '--tw-gradient-from':
+    case '--tw-gradient-via':
+    case '--tw-gradient-to': {
+      const c = liveField(raw, ctx)
+      if (!c) throw new UnsupportedValue(`gradient stop ${raw}`)
+      return { [camel(prop.slice(5))]: c }
     }
     case '--tw-grayscale': {
       const m = v().match(/^grayscale\((.*)\)$/i)
@@ -506,14 +584,15 @@ function parseObjectPosition(value: string): [number, number] {
 }
 
 /** `outline: [<width>] [<style>] [<colour>]` in any order. */
-function parseOutline(value: string): DeclJson {
+function parseOutline(raw: string, ctx: Ctx): DeclJson {
   const out: DeclJson = {}
-  for (const tok of splitTop(value, ' ')) {
-    if (tok === 'none' || tok === 'solid') out.outlineStyle = tok
-    else if (/^[\d.]/.test(tok)) out.outlineWidth = toPx(tok)
+  for (const tok of splitTop(raw, ' ')) {
+    const t = resolveVars(tok, ctx.theme).trim()
+    if (t === 'none' || t === 'solid') out.outlineStyle = t
+    else if (/^[\d.]/.test(t)) out.outlineWidth = toPx(t)
     else {
-      const c = parseColor(tok)
-      if (c !== 'current') out.outlineColor = c
+      const c = liveField(tok, ctx)
+      if (c) out.outlineColor = c
     }
   }
   return out
@@ -531,13 +610,14 @@ function camel(prop: string): string {
 
 /** Tailwind custom properties that carry styling nothing here maps; all other `--tw-*` are helpers. */
 const DROPPED_TW_VARS =
-  /^--tw-(?:shadow-color|inset-|ring-offset-|ring-inset|inset-ring|blur|brightness|contrast|hue-rotate|invert|saturate|sepia|drop-shadow|translate-x|scale|rotate|skew)/
+  /^--tw-(?:shadow-color|gradient-(?:from|via|to)-position|inset-|ring-offset-|ring-inset|inset-ring|blur|brightness|contrast|hue-rotate|invert|saturate|sepia|drop-shadow|translate-x|scale|rotate|skew)/
 
 /** Turns one rule's declarations into Decl fields; unsupported ones are returned as `dropped`. */
 function declare(
   props: [string, string][],
   theme: ThemeLookup,
-  lineHeightInPx: boolean
+  lineHeightInPx: boolean,
+  live: (name: string) => boolean
 ): { decl: DeclJson; dropped: string[] } {
   const decl: DeclJson = {}
   const dropped: string[] = []
@@ -546,6 +626,8 @@ function declare(
   const lookup: ThemeLookup = locals.size === 0 ? theme : (name) => locals.get(name) ?? theme(name)
   const ctx: Ctx = {
     theme: lookup,
+    // A rule's own custom property shadows the theme token of the same name.
+    live: (name) => !locals.has(name) && live(name),
     isLeading: props.some(([p]) => p === '--tw-leading'),
     fontSizePx: undefined
   }
@@ -581,7 +663,10 @@ const MAPPED_VARS = new Set([
   '--tw-ring-shadow',
   '--tw-ring-color',
   '--tw-grayscale',
-  '--tw-translate-y'
+  '--tw-translate-y',
+  '--tw-gradient-from',
+  '--tw-gradient-via',
+  '--tw-gradient-to'
 ])
 
 /**
@@ -636,6 +721,7 @@ function compileRoot(
   cssText: string,
   ds: Awaited<ReturnType<typeof __unstable__loadDesignSystem>>,
   theme: ThemeLookup,
+  live: (name: string) => boolean,
   dropped: Dropped[]
 ): { root: DeclJson; focusVisible: DeclJson } {
   const rules: Block[] = []
@@ -702,7 +788,7 @@ function compileRoot(
   // height is the document's plain number there (no px conversion).
   const root: DeclJson = {}
   props.forEach((p, i) => {
-    const r = declare([p], theme, false)
+    const r = declare([p], theme, false, live)
     Object.assign(root, r.decl)
     for (const declaration of r.dropped) dropped.push({ candidate: labels[i], declaration })
   })
@@ -714,7 +800,7 @@ function compileRoot(
         dropped.push({ candidate: ':focus-visible', declaration: item.children ? `${item.prelude} { ... } (nested rule)` : item.prelude })
         continue
       }
-      const r = declare([d], theme, false)
+      const r = declare([d], theme, false, live)
       Object.assign(focusVisible, r.decl)
       for (const declaration of r.dropped) dropped.push({ candidate: ':focus-visible', declaration })
     }
@@ -729,6 +815,9 @@ export async function compileClasses(
 ): Promise<{ table: StyleTableJson; dropped: Dropped[]; cssDropped: Dropped[] }> {
   const ds = await __unstable__loadDesignSystem(cssText, { base: dirname(cssEntry) })
   const theme: ThemeLookup = (name) => ds.resolveThemeValue(name)
+  // The app's own `--color-*` tokens stay live: the page may set them on documentElement.
+  const tokens = themeTokens(parseBlocks(cssText))
+  const live = (name: string): boolean => name.startsWith('--color-') && tokens.has(name)
   const dropped: Dropped[] = []
   const classes: Record<string, ClassEntry> = {}
 
@@ -777,7 +866,7 @@ export async function compileClasses(
     }
     if (/ > :not\(:last-child\)\)/.test(css)) {
       // A rule for the element's children (`divide-*`, `space-*`).
-      const divide = divideDecl(utility, declare(declarationsOf(css), theme, true))
+      const divide = divideDecl(utility, declare(declarationsOf(css), theme, true, live))
       if (!divide) {
         dropped.push({ candidate, declaration: '(rule for the children: unsupported)' })
         return
@@ -785,14 +874,14 @@ export async function compileClasses(
       classes[candidate] = { variant, order, decl: divide }
       return
     }
-    const { decl, dropped: drops } = declare(declarationsOf(css), theme, true)
+    const { decl, dropped: drops } = declare(declarationsOf(css), theme, true, live)
     classes[candidate] = { variant, order, decl }
     for (const declaration of new Set(drops)) dropped.push({ candidate, declaration })
   })
 
   // The tail of `dropped` comes from the entry stylesheet's own rules, not from scanned classes.
   const cssStart = dropped.length
-  const { root, focusVisible } = compileRoot(cssText, ds, theme, dropped)
+  const { root, focusVisible } = compileRoot(cssText, ds, theme, live, dropped)
   const table: StyleTableJson = { classes, root }
   if (Object.keys(focusVisible).length > 0) table.focusVisible = focusVisible
   return { table, dropped, cssDropped: dropped.slice(cssStart) }

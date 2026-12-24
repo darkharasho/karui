@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{Color, MixSpace, Vars};
+
 /// sRGB, components 0-1, serialised as `[r,g,b,a]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rgba(pub [f32; 4]);
@@ -214,21 +216,76 @@ pub enum GridCols {
     AutoFill { min_px: f32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// `background-color` (gradients are `background_image`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Background {
-    Color(Rgba),
-    Linear { angle: f32, from: Rgba, to: Rgba },
+    Color(Color),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// One `linear-gradient()` layer of `background-image`. `angle` is CSS's (0 points up, 90
+/// right); stops are at percentages along the gradient line. In JSON `stops` is a list, or
+/// `"tw"` for Tailwind's `bg-gradient-to-*`, whose stops are the element's `gradient_from` /
+/// `gradient_via` / `gradient_to` (see [`Gradient::stops_for`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Gradient {
+    pub angle: f32,
+    #[serde(default)]
+    pub space: MixSpace,
+    pub stops: GradientStops,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GradientStops {
+    List(Vec<GradientStop>),
+    Named(NamedStops),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NamedStops {
+    /// Tailwind's `--tw-gradient-from` / `-via` / `-to`, from the element's classes.
+    #[serde(rename = "tw")]
+    Tailwind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GradientStop {
+    pub color: Color,
+    /// Percent along the gradient line (0-100).
+    pub at: f32,
+}
+
+impl Gradient {
+    /// The layer's stops as (colour, fraction 0-1) for an element whose decl is `decl`, with the
+    /// page's variables. Tailwind's stops are from at 0, via at 0.5 (when set) and to at 1; an
+    /// unset end is transparent, as Tailwind's `@property` initial values are.
+    pub fn stops_for(&self, decl: &Decl, vars: &Vars) -> Vec<(Rgba, f32)> {
+        match &self.stops {
+            GradientStops::List(list) => list.iter().map(|s| (s.color.resolve(vars), s.at / 100.0)).collect(),
+            GradientStops::Named(NamedStops::Tailwind) => {
+                let at = |c: &Option<Color>| c.as_ref().unwrap_or(&Color::TRANSPARENT).resolve(vars);
+                let mut out = vec![(at(&decl.gradient_from), 0.0)];
+                if let Some(via) = &decl.gradient_via {
+                    out.push((via.resolve(vars), 0.5));
+                }
+                out.push((at(&decl.gradient_to), 1.0));
+                out
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Shadow {
     pub x: f32,
     pub y: f32,
     pub blur: f32,
     pub spread: f32,
-    pub color: Rgba,
+    pub color: Color,
 }
 
 macro_rules! decl {
@@ -305,25 +362,31 @@ decl! {
     border_right_width: f32,
     border_bottom_width: f32,
     border_left_width: f32,
-    border_color: Rgba,
+    border_color: Color,
     border_style: BorderStyle,
     radius: f32,
     /// `divide-y`: a top border of this width on every element child but the first.
     divide_y: f32,
-    divide_color: Rgba,
+    divide_color: Color,
     // Paint and effects.
     background: Background,
+    /// `background-image` gradient layers, the first on top (painted over `background`).
+    background_image: Vec<Gradient>,
+    /// Tailwind's gradient stops (`from-*`, `via-*`, `to-*`) for a `stops: "tw"` layer.
+    gradient_from: Color,
+    gradient_via: Color,
+    gradient_to: Color,
     shadow: Vec<Shadow>,
     ring_width: f32,
-    ring_color: Rgba,
+    ring_color: Color,
     /// An outline is drawn as a spread shadow, like `ring`, reaching `offset + width` out.
     outline_width: f32,
-    outline_color: Rgba,
+    outline_color: Color,
     outline_offset: f32,
     outline_style: OutlineStyle,
     opacity: f32,
     // Text.
-    color: Rgba,
+    color: Color,
     font_family: Vec<String>,
     font_size: f32,
     font_weight: u16,
@@ -353,5 +416,5 @@ decl! {
     /// `user-select: all` (a click selects the whole text; read by the text selection).
     select_all: bool,
     /// `accent-color`, for checkboxes, radios and ranges.
-    accent_color: Rgba,
+    accent_color: Color,
 }

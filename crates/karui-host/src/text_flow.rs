@@ -170,7 +170,7 @@ impl Builder<'_, '_> {
 
     /// `divide-y` on `id`'s parent: the top border `id` gets, unless it is the parent's first
     /// shown element child.
-    fn divider_for(&mut self, id: u64) -> Option<(f32, Option<karui_tree::Rgba>)> {
+    fn divider_for(&mut self, id: u64) -> Option<(f32, Option<karui_tree::Color>)> {
         let tree = self.tree;
         let parent = tree.parent(id)?;
         let Some(Node { kind: NodeKind::Element { props, .. }, .. }) = tree.node(parent) else { return None };
@@ -180,7 +180,7 @@ impl Builder<'_, '_> {
         let first = tree.children(parent).iter().copied().find(|&c| {
             matches!(tree.node(c), Some(Node { kind: NodeKind::Element { props, .. }, .. }) if !props.hidden)
         });
-        (first != Some(id)).then_some((width, decl.divide_color))
+        (first != Some(id)).then_some((width, decl.divide_color.clone()))
     }
 }
 

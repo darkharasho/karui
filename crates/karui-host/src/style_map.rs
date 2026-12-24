@@ -2,6 +2,10 @@
 //!
 //! Dropped on purpose in the spike: `backdrop-blur`, `letter-spacing`, transitions and
 //! animations (the style compiler lists them in `karui-styles.report.txt`).
+//!
+//! Colours are resolved here, at styling time, against the page's CSS variables
+//! ([`StyleCtx::vars`]), so a var or mix colour follows `documentElement.style.setProperty` on the
+//! next frame (the style table's cache holds the unresolved forms).
 
 use std::sync::{Arc, LazyLock};
 
@@ -27,11 +31,20 @@ pub struct StyleCtx {
     pub viewport: (f32, f32),
     /// The parent's last laid-out size, for a `calc()` that adds a percentage to px.
     pub parent_size: Option<(f32, f32)>,
+    /// The page's colour variables (`["v", ...]` ops), for var and mix colours.
+    pub vars: Arc<kt::Vars>,
 }
 
 impl Default for StyleCtx {
     fn default() -> Self {
-        StyleCtx { rem_px: 16.0, font_fallback: Vec::new(), autofill_cols: 1, viewport: (0.0, 0.0), parent_size: None }
+        StyleCtx {
+            rem_px: 16.0,
+            font_fallback: Vec::new(),
+            autofill_cols: 1,
+            viewport: (0.0, 0.0),
+            parent_size: None,
+            vars: Arc::default(),
+        }
     }
 }
 
@@ -55,6 +68,33 @@ pub const SYSTEM_FONT: &str = ".SystemUIFont";
 pub fn color(c: kt::Rgba) -> Hsla {
     let [r, g, b, a] = c.0;
     Rgba { r, g, b, a }.into()
+}
+
+/// A table colour now: var and mix forms resolved against the page's variables.
+pub fn paint(c: &kt::Color, ctx: &StyleCtx) -> Hsla {
+    color(c.resolve(&ctx.vars))
+}
+
+pub(crate) fn color_space(space: kt::MixSpace) -> gpui::ColorSpace {
+    match space {
+        kt::MixSpace::Srgb => gpui::ColorSpace::Srgb,
+        kt::MixSpace::Oklab => gpui::ColorSpace::Oklab,
+    }
+}
+
+/// The node's `background-image` as its GPUI background, when GPUI can draw it there: one layer of
+/// two stops and no `background-color` under it. Anything else is painted by the view's gradient
+/// overlay (crate::gradient).
+fn single_gradient(decl: &Decl, ctx: &StyleCtx) -> Option<Fill> {
+    let [layer] = decl.background_image.as_deref()? else { return None };
+    if decl.background.is_some() {
+        return None;
+    }
+    let [(from, a), (to, b)] = layer.stops_for(decl, &ctx.vars)[..] else { return None };
+    Some(Fill::Color(
+        gpui::linear_gradient(layer.angle, gpui::linear_color_stop(color(from), a), gpui::linear_color_stop(color(to), b))
+            .color_space(color_space(layer.space)),
+    ))
 }
 
 /// `fit-content` is an auto size here; the view keeps the box from stretching.
@@ -141,9 +181,9 @@ fn sets_shadows(decl: &Decl) -> bool {
 
 /// The box shadows of `decl`: its own, then the ring and the outline as spread shadows (the
 /// outline reaching `offset + width` out, where the outline's outer edge is).
-fn shadows_of(decl: &Decl) -> Vec<BoxShadow> {
-    let spread = |width: f32, c: kt::Rgba| BoxShadow {
-        color: color(c),
+fn shadows_of(decl: &Decl, ctx: &StyleCtx) -> Vec<BoxShadow> {
+    let spread = |width: f32, c: &kt::Color| BoxShadow {
+        color: paint(c, ctx),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(width),
@@ -154,7 +194,7 @@ fn shadows_of(decl: &Decl) -> Vec<BoxShadow> {
         .iter()
         .flatten()
         .map(|sh| BoxShadow {
-            color: color(sh.color),
+            color: paint(&sh.color, ctx),
             offset: point(px(sh.x), px(sh.y)),
             blur_radius: px(sh.blur),
             spread_radius: px(sh.spread),
@@ -162,11 +202,11 @@ fn shadows_of(decl: &Decl) -> Vec<BoxShadow> {
         })
         .collect();
     // Tailwind's ring colour and the outline colour default to currentColor.
-    if let (Some(ring), Some(c)) = (decl.ring_width, decl.ring_color.or(decl.color)) {
+    if let (Some(ring), Some(c)) = (decl.ring_width, decl.ring_color.as_ref().or(decl.color.as_ref())) {
         shadows.push(spread(ring, c));
     }
     if decl.outline_style == Some(kt::OutlineStyle::Solid)
-        && let Some(c) = decl.outline_color.or(decl.color)
+        && let Some(c) = decl.outline_color.as_ref().or(decl.color.as_ref())
     {
         // `outline-style` alone gets the CSS initial width, `medium`.
         let reach = decl.outline_width.unwrap_or(3.0) + decl.outline_offset.unwrap_or(0.0);
@@ -185,7 +225,7 @@ pub fn state_refinement(base: &Decl, state: &Decl, ctx: &StyleCtx) -> StyleRefin
     if sets_shadows(state) {
         let mut both = base.clone();
         both.merge_from(state);
-        s.box_shadow = Some(shadows_of(&both));
+        s.box_shadow = Some(shadows_of(&both, ctx));
     }
     s
 }
@@ -266,7 +306,7 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     s.border_widths.right = decl.border_right_width.map(width);
     s.border_widths.bottom = decl.border_bottom_width.map(width);
     s.border_widths.left = decl.border_left_width.map(width);
-    s.border_color = decl.border_color.map(color);
+    s.border_color = decl.border_color.as_ref().map(|c| paint(c, ctx));
     s.border_style = decl.border_style.map(|b| match b {
         kt::BorderStyle::Solid => BorderStyle::Solid,
         kt::BorderStyle::Dashed => BorderStyle::Dashed,
@@ -287,16 +327,12 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     }
 
     // Paint and effects.
-    s.background = decl.background.map(|b| match b {
-        kt::Background::Color(c) => Fill::from(color(c)),
-        kt::Background::Linear { angle, from, to } => Fill::Color(gpui::linear_gradient(
-            angle,
-            gpui::linear_color_stop(color(from), 0.0),
-            gpui::linear_color_stop(color(to), 1.0),
-        )),
-    });
+    s.background = match &decl.background {
+        Some(kt::Background::Color(c)) => Some(Fill::from(paint(c, ctx))),
+        None => single_gradient(decl, ctx),
+    };
     if sets_shadows(decl) {
-        s.box_shadow = Some(shadows_of(decl));
+        s.box_shadow = Some(shadows_of(decl, ctx));
     }
     s.opacity = decl.opacity;
     s.visibility = decl.visibility_hidden.map(|hidden| if hidden { Visibility::Hidden } else { Visibility::Visible });
@@ -309,7 +345,7 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
 
     // Text.
     let t = &mut s.text;
-    t.color = decl.color.map(color);
+    t.color = decl.color.as_ref().map(|c| paint(c, ctx));
     if let Some(families) = &decl.font_family {
         t.font_family = Some(pick_family(families, &ctx.font_fallback).into());
     }

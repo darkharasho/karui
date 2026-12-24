@@ -33,8 +33,8 @@ fn order_beats_class_order() {
 fn variants_split() {
     let mut t = table();
     let r = t.resolve("bg-raised hover:bg-line group-hover:opacity-100");
-    assert_eq!(r.base.background, Some(Background::Color(Rgba(RAISED))));
-    assert_eq!(r.hover.as_ref().unwrap().background, Some(Background::Color(Rgba(LINE))));
+    assert_eq!(r.base.background, Some(Background::Color(Rgba(RAISED).into())));
+    assert_eq!(r.hover.as_ref().unwrap().background, Some(Background::Color(Rgba(LINE).into())));
     assert_eq!(r.group_hover.as_ref().unwrap().opacity, Some(1.0));
     assert!(r.focus.is_none() && r.active.is_none());
 }
@@ -80,9 +80,12 @@ fn bad_table_is_an_error() {
 
 #[test]
 fn decl_json_contract() {
-    let j = r#"{"display":"grid","gridCols":{"autoFill":{"minPx":150}},"background":{"linear":{"angle":90,"from":[0,0,0,1],"to":[1,1,1,1]}},
+    let j = r##"{"display":"grid","gridCols":{"autoFill":{"minPx":150}},"background":{"color":[0,0,0,1]},
+      "backgroundImage":[{"angle":90,"space":"srgb","stops":[{"color":[0,0,0,1],"at":0},{"color":{"var":"--color-ink","fallback":"#0f191dff","alpha":0.65},"at":45},{"color":[0,0,0,0],"at":90}]},
+        {"angle":180,"space":"oklab","stops":"tw"}],
+      "gradientFrom":{"mix":[{"var":"--color-ember","fallback":"#ff9a3cff"},[1,1,1,1],82],"space":"oklab"},
       "cursor":"notAllowed","appRegion":"noDrag","alignItems":"between","width":"auto","height":{"pct":50},"shadow":[{"x":0,"y":1,"blur":2,"spread":0,"color":[0,0,0,0.5]}],
-      "translateYPct":-50,"fontFamily":["Inter"],"textAlign":"center","flexDirection":"column","overflowX":"scroll","borderTopWidth":1}"#;
+      "translateYPct":-50,"fontFamily":["Inter"],"textAlign":"center","flexDirection":"column","overflowX":"scroll","borderTopWidth":1}"##;
     let d: Decl = serde_json::from_str(j).unwrap();
     assert_eq!(d.grid_cols, Some(karui_tree::GridCols::AutoFill { min_px: 150.0 }));
     assert_eq!(d.width, Some(Len::Auto));
@@ -229,12 +232,12 @@ fn later_state_variant_beats_earlier_hover() {
     let page = PageState { width: 1200.0, root_attrs: &attrs };
     let class = "hover:bg-raised has-[:checked]:bg-ember/[0.07]";
     let plain = t.computed(class, NodeState::default(), &page);
-    assert_eq!(plain.hover.as_ref().unwrap().background, Some(Background::Color(Rgba([0.1, 0.1, 0.12, 1.0]))));
+    assert_eq!(plain.hover.as_ref().unwrap().background, Some(Background::Color(Rgba([0.1, 0.1, 0.12, 1.0]).into())));
     let checked = t.computed(class, NodeState::HAS_CHECKED, &page);
     let hover = checked.hover.as_ref().expect("the opacity still hovers");
     assert_eq!(hover.background, None, "has-[:checked]: sorts after hover:, so its tint stays on hover");
     assert_eq!(hover.opacity, Some(0.5));
-    assert_eq!(checked.decl.background, Some(Background::Color(Rgba([1.0, 0.6, 0.24, 0.07]))));
+    assert_eq!(checked.decl.background, Some(Background::Color(Rgba([1.0, 0.6, 0.24, 0.07]).into())));
 }
 
 #[test]
@@ -265,8 +268,53 @@ fn task6_decl_fields_round_trip() {
     assert_eq!(d.width, Some(Len::Fit));
     assert_eq!(d.height, Some(Len::Vh(50.0)));
     assert_eq!(d.max_width, Some(Len::Calc(karui_tree::CalcLen { px: -32.0, vw: 100.0, ..Default::default() })));
-    assert_eq!(d.accent_color, Some(Rgba([1.0, 0.6, 0.24, 1.0])));
+    assert_eq!(d.accent_color, Some(Rgba([1.0, 0.6, 0.24, 1.0]).into()));
     assert_eq!(d.select_all, Some(true));
     let back: Decl = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
     assert_eq!(d, back);
+}
+
+#[test]
+fn colour_forms_resolve_against_page_variables() {
+    use karui_tree::{Color, Vars};
+    let ember: Color = serde_json::from_str(r##"{"var":"--color-ember","fallback":"#ff9a3cff"}"##).unwrap();
+    let faded: Color = serde_json::from_str(r##"{"var":"--color-ember","fallback":"#ff9a3cff","alpha":0.3}"##).unwrap();
+    let hover: Color = serde_json::from_str(r##"{"mix":[{"var":"--color-ember","fallback":"#ff9a3cff"},[1,1,1,1],50],"space":"srgb"}"##).unwrap();
+    let plain: Color = serde_json::from_str("[0.1,0.2,0.3,1]").unwrap();
+    let mut vars = Vars::new();
+    let near = |c: Rgba, want: [f32; 4]| {
+        assert!(c.0.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.002), "{c:?} != {want:?}");
+    };
+    near(ember.resolve(&vars), [1.0, 0.6039, 0.2353, 1.0]);
+    near(faded.resolve(&vars), [1.0, 0.6039, 0.2353, 0.3]);
+    near(plain.resolve(&vars), [0.1, 0.2, 0.3, 1.0]);
+    vars.insert("--color-ember".into(), Rgba([0.0, 1.0, 0.0, 1.0]));
+    near(ember.resolve(&vars), [0.0, 1.0, 0.0, 1.0]);
+    near(faded.resolve(&vars), [0.0, 1.0, 0.0, 0.3]);
+    near(hover.resolve(&vars), [0.5, 1.0, 0.5, 1.0]);
+    assert!(serde_json::from_str::<Color>(r#"{"var":"--x"}"#).is_err(), "a var form needs its fallback");
+    assert!(serde_json::from_str::<Color>(r#"{"var":"--x","fallback":"red"}"#).is_err(), "the fallback is #rrggbbaa");
+}
+
+#[test]
+fn css_colour_values_parse() {
+    use karui_tree::parse_css_color;
+    let near = |s: &str, want: [f32; 4]| {
+        let c = parse_css_color(s).unwrap_or_else(|| panic!("{s} did not parse"));
+        assert!(c.0.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.003), "{s}: {c:?} != {want:?}");
+    };
+    near("#ff9a3c", [1.0, 0.6039, 0.2353, 1.0]);
+    near("#f00", [1.0, 0.0, 0.0, 1.0]);
+    near("#ff000080", [1.0, 0.0, 0.0, 0.502]);
+    near("rgb(255 0 0 / 50%)", [1.0, 0.0, 0.0, 0.5]);
+    near("rgba(0, 255, 0, 0.25)", [0.0, 1.0, 0.0, 0.25]);
+    near("transparent", [0.0, 0.0, 0.0, 0.0]);
+    near("color-mix(in srgb, #ff0000 25%, #0000ff)", [0.25, 0.0, 0.75, 1.0]);
+    near("color-mix(in srgb, #ff0000 40%, transparent)", [1.0, 0.0, 0.0, 0.4]);
+    // oklab mixes (HML's accentVars): the same numbers as the vite plugin's mixColors.
+    near("color-mix(in oklab, #ff9a3c 80%, black)", [0.7432, 0.4435, 0.1646, 1.0]);
+    near("color-mix(in oklab, #ff9a3c 82%, white)", [1.0, 0.6798, 0.4072, 1.0]);
+    near("oklch(63.7% 0.237 25.331)", [0.9827, 0.1718, 0.2131, 1.0]);
+    assert!(parse_css_color("nonsense").is_none());
+    assert!(parse_css_color("color-mix(in hsl, red, blue)").is_none());
 }

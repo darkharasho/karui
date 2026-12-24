@@ -315,6 +315,28 @@ fn root_attribute_op_keeps_a_per_page_set() {
 }
 
 #[test]
+fn var_op_keeps_a_per_page_variable_map() {
+    use karui_tree::Rgba;
+    let mut t = Tree::new();
+    assert!(t.vars().is_empty());
+    apply(&mut t, r##"[["v","--color-ember","#00ff00"],["v","--color-ember-hover","color-mix(in oklab, #00ff00 82%, white)"]]"##);
+    assert_eq!(t.vars().get("--color-ember"), Some(&Rgba([0.0, 1.0, 0.0, 1.0])));
+    let hover = t.vars().get("--color-ember-hover").expect("a color-mix value is a colour");
+    assert!(hover.0[1] > 0.9 && hover.0[0] > 0.4 && hover.0[3] == 1.0, "{hover:?}");
+    apply(&mut t, r#"[["v","--color-ember-hover",null]]"#);
+    assert!(!t.vars().contains_key("--color-ember-hover"));
+    // A value that is not a colour is no colour for the styles (their fallback shows).
+    apply(&mut t, r#"[["v","--color-ember","nonsense"]]"#);
+    assert!(!t.vars().contains_key("--color-ember"));
+    apply(&mut t, r##"[["v","--color-ember","#ff0000"]]"##);
+    // A failed batch leaves the map as it was.
+    apply_err(&mut t, r#"[["v","--color-ember",null],["a",0,99]]"#);
+    assert_eq!(t.vars().get("--color-ember"), Some(&Rgba([1.0, 0.0, 0.0, 1.0])));
+    assert!(decode_batch(r#"[["v","--x",1]]"#).is_err());
+    assert!(decode_batch(r#"[["v","--x"]]"#).is_err());
+}
+
+#[test]
 fn checked_and_open_props() {
     let mut t = Tree::new();
     apply(&mut t, r#"[["c",2,"input",{"checked":true}],["c",3,"details",{"open":true}]]"#);

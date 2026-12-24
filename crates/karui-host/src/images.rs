@@ -31,7 +31,7 @@ use karui_tree::{Decl, NodeKind, Props};
 
 use crate::commands::ProtocolPort;
 use crate::events;
-use crate::style_map::{base_refinement, color};
+use crate::style_map::{base_refinement, paint};
 use crate::svg::{svg_fingerprint, svg_markup, svg_markup_sized};
 use crate::view::Builder;
 
@@ -771,8 +771,8 @@ impl Builder<'_, '_> {
 
     /// The `color` a node inherits: its own, its nearest ancestor's, or the page's.
     fn text_color(&mut self, id: u64, own: &Decl) -> Hsla {
-        if let Some(c) = own.color {
-            return color(c);
+        if let Some(c) = &own.color {
+            return paint(c, &self.ctx);
         }
         let tree = self.tree;
         let mut at = tree.parent(id);
@@ -782,12 +782,12 @@ impl Builder<'_, '_> {
                 if let Some(inline) = &props.style {
                     decl.merge_from(inline);
                 }
-                if let Some(c) = decl.color {
-                    return color(c);
+                if let Some(c) = &decl.color {
+                    return paint(c, &self.ctx);
                 }
             }
             at = tree.parent(parent);
         }
-        self.styles.root().color.map(color).unwrap_or_else(gpui::black)
+        self.styles.root().color.as_ref().map(|c| paint(c, &self.ctx)).unwrap_or_else(gpui::black)
     }
 }

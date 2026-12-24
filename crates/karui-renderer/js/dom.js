@@ -149,11 +149,23 @@ function install({ viewport, platform, title, commit, layout, setTitle, report }
       createElement: (tag) => ({ tagName: String(tag).toUpperCase(), nodeType: 1 }),
       body,
       documentElement: {
+        // CSS variables the page sets on the root (HML's gameTheme.ts accent tokens): each change
+        // of a `--*` property is sent as `["v", name, value | null]`, and the host restyles the
+        // colours that reference it. Values are read back from here.
         style: {
-          setProperty: (name, value) => void properties.set(String(name), String(value)),
+          setProperty(name, value) {
+            name = String(name);
+            value = String(value);
+            if (properties.get(name) === value) return;
+            properties.set(name, value);
+            if (name.startsWith('--')) commit(JSON.stringify([['v', name, value]]));
+          },
           removeProperty(name) {
-            const old = properties.get(String(name)) ?? '';
-            properties.delete(String(name));
+            name = String(name);
+            if (!properties.has(name)) return '';
+            const old = properties.get(name);
+            properties.delete(name);
+            if (name.startsWith('--')) commit(JSON.stringify([['v', name, null]]));
             return old;
           },
           getPropertyValue: (name) => properties.get(String(name)) ?? '',

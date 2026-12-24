@@ -23,9 +23,9 @@ fn padding_and_flex() {
 fn ring_becomes_spread_shadow() {
     let ring = Rgba([1.0, 0.0, 0.0, 1.0]);
     let decl = Decl {
-        shadow: Some(vec![Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Rgba([0.0, 0.0, 0.0, 0.5]) }]),
+        shadow: Some(vec![Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Rgba([0.0, 0.0, 0.0, 0.5]).into() }]),
         ring_width: Some(2.0),
-        ring_color: Some(ring),
+        ring_color: Some(ring.into()),
         ..Default::default()
     };
     let shadows = base_refinement(&decl, &ctx()).box_shadow.expect("shadows");
@@ -125,7 +125,7 @@ fn outline_becomes_spread_shadow_and_none_removes_it() {
         outline_style: Some(OutlineStyle::Solid),
         outline_width: Some(2.0),
         outline_offset: Some(2.0),
-        outline_color: Some(ember),
+        outline_color: Some(ember.into()),
         ..Default::default()
     };
     let shadows = base_refinement(&decl, &ctx()).box_shadow.expect("an outline shadow");
@@ -143,10 +143,10 @@ fn state_refinement_keeps_base_shadows_under_an_outline() {
     use karui_host::style_map::state_refinement;
     use karui_tree::OutlineStyle;
     let base = Decl {
-        shadow: Some(vec![Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Rgba([0.0, 0.0, 0.0, 0.5]) }]),
+        shadow: Some(vec![Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Rgba([0.0, 0.0, 0.0, 0.5]).into() }]),
         ..Default::default()
     };
-    let focus = Decl { outline_style: Some(OutlineStyle::Solid), outline_width: Some(2.0), color: Some(Rgba([1.0; 4])), ..Default::default() };
+    let focus = Decl { outline_style: Some(OutlineStyle::Solid), outline_width: Some(2.0), color: Some(Rgba([1.0; 4]).into()), ..Default::default() };
     let s = state_refinement(&base, &focus, &ctx());
     assert_eq!(s.box_shadow.expect("shadows").len(), 2, "the base shadow and the outline");
     let plain = Decl { opacity: Some(0.5), ..Default::default() };
@@ -184,4 +184,46 @@ fn text_flow_shapes_text() {
     assert_eq!(t("Info", None, Some(TextTransform::Uppercase)), "INFO");
     assert_eq!(t("Info", None, Some(TextTransform::Lowercase)), "info");
     assert_eq!(t("Info", None, Some(TextTransform::None)), "Info");
+}
+
+// Task 7: var colours and gradient bands.
+
+#[test]
+fn var_colours_resolve_against_the_context_variables() {
+    use karui_host::style_map::color;
+    use karui_tree::{Background, Color};
+    let ember: Color = serde_json::from_str(r##"{"var":"--color-ember","fallback":"#ff9a3cff"}"##).unwrap();
+    let decl = Decl { background: Some(Background::Color(ember.clone())), border_color: Some(ember), ..Default::default() };
+    let mut c = ctx();
+    let fallback = base_refinement(&decl, &c);
+    assert_eq!(fallback.border_color, Some(color(Rgba([1.0, 154.0 / 255.0, 60.0 / 255.0, 1.0]))));
+    std::sync::Arc::make_mut(&mut c.vars).insert("--color-ember".into(), Rgba([0.0, 1.0, 0.0, 1.0]));
+    let s = base_refinement(&decl, &c);
+    assert_eq!(s.border_color, Some(color(Rgba([0.0, 1.0, 0.0, 1.0]))));
+    assert_eq!(s.background, Some(gpui::Fill::from(color(Rgba([0.0, 1.0, 0.0, 1.0])))));
+}
+
+#[test]
+fn three_stop_bands_split_at_the_stops() {
+    use karui_host::gradient::{bands, sample};
+    use karui_tree::MixSpace;
+    let ink = Rgba([0.06, 0.1, 0.11, 1.0]);
+    let mid = Rgba([0.06, 0.1, 0.11, 0.65]);
+    let clear = Rgba([0.0; 4]);
+    let b = bands(90.0, MixSpace::Srgb, &[(ink, 0.0), (mid, 0.45), (clear, 0.9)]);
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0].rect, [0.0, 0.0, 0.45, 1.0]);
+    assert_eq!(b[1].rect, [0.45, 0.0, 1.0, 1.0]);
+    let near = |got: Rgba, want: Rgba| assert!(got.0.iter().zip(want.0).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?} != {want:?}");
+    near(sample(&b, 0.45, 0.5), mid);
+    near(sample(&b, 0.0, 0.5), ink);
+    near(sample(&b, 0.95, 0.5), clear);
+    // Halfway between the second and third stops (67.5%), the alpha is halfway too.
+    assert!((sample(&b, 0.675, 0.5).0[3] - 0.325).abs() < 1e-3);
+    // Along the vertical axis, `0deg` runs bottom to top.
+    let up = bands(0.0, MixSpace::Srgb, &[(ink, 0.0), (mid, 0.25), (clear, 1.0)]);
+    assert_eq!(up[0].rect, [0.0, 0.75, 1.0, 1.0]);
+    near(sample(&up, 0.5, 0.75), mid);
+    // Two stops, or an angle off the axes: one band over the box.
+    assert_eq!(bands(160.0, MixSpace::Srgb, &[(ink, 0.0), (clear, 1.0)]).len(), 1);
 }

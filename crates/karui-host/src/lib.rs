@@ -3,6 +3,7 @@
 pub mod bench;
 pub mod commands;
 pub mod events;
+pub mod gradient;
 pub mod gpu_pin;
 pub mod headless;
 pub mod idle;

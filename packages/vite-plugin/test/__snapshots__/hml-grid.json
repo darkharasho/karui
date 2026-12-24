@@ -78,12 +78,10 @@
       "variant": "base",
       "order": 130,
       "decl": {
-        "color": [
-          0.5451,
-          0.6431,
-          0.6196,
-          1
-        ]
+        "color": {
+          "var": "--color-muted",
+          "fallback": "#8ba49eff"
+        }
       }
     },
     "grid-cols-[repeat(auto-fill,minmax(148px,1fr))]": {
@@ -145,12 +143,10 @@
       "variant": "base",
       "order": 84,
       "decl": {
-        "borderColor": [
-          0.1608,
-          0.251,
-          0.2902,
-          1
-        ]
+        "borderColor": {
+          "var": "--color-line",
+          "fallback": "#29404aff"
+        }
       }
     },
     "px-6": {
@@ -320,12 +316,10 @@
       "order": 90,
       "decl": {
         "background": {
-          "color": [
-            0.0824,
-            0.1373,
-            0.1647,
-            1
-          ]
+          "color": {
+            "var": "--color-panel",
+            "fallback": "#15232aff"
+          }
         }
       }
     },
@@ -351,36 +345,31 @@
       "variant": "base",
       "order": 128,
       "decl": {
-        "color": [
-          0.8902,
-          0.9255,
-          0.9137,
-          1
-        ]
+        "color": {
+          "var": "--color-fg",
+          "fallback": "#e3ece9ff"
+        }
       }
     },
     "placeholder:text-muted": {
       "variant": "placeholder",
       "order": 151,
       "decl": {
-        "color": [
-          0.5451,
-          0.6431,
-          0.6196,
-          1
-        ]
+        "color": {
+          "var": "--color-muted",
+          "fallback": "#8ba49eff"
+        }
       }
     },
     "focus:border-ember/70": {
       "variant": "focus",
       "order": 161,
       "decl": {
-        "borderColor": [
-          1,
-          0.6039,
-          0.2353,
-          0.7
-        ]
+        "borderColor": {
+          "var": "--color-ember",
+          "fallback": "#ff9a3cff",
+          "alpha": 0.7
+        }
       }
     },
     "focus:outline-none": {
@@ -413,12 +402,10 @@
       "variant": "base",
       "order": 126,
       "decl": {
-        "color": [
-          1,
-          0.3647,
-          0.4235,
-          1
-        ]
+        "color": {
+          "var": "--color-danger",
+          "fallback": "#ff5d6cff"
+        }
       }
     },
     "mb-4": {
@@ -474,12 +461,10 @@
       "order": 89,
       "decl": {
         "background": {
-          "color": [
-            0.1608,
-            0.251,
-            0.2902,
-            1
-          ]
+          "color": {
+            "var": "--color-line",
+            "fallback": "#29404aff"
+          }
         }
       }
     },
@@ -510,12 +495,10 @@
       "order": 91,
       "decl": {
         "background": {
-          "color": [
-            0.1098,
-            0.1804,
-            0.2078,
-            1
-          ]
+          "color": {
+            "var": "--color-raised",
+            "fallback": "#1c2e35ff"
+          }
         }
       }
     },
@@ -530,12 +513,10 @@
       "variant": "base",
       "order": 141,
       "decl": {
-        "ringColor": [
-          0.1608,
-          0.251,
-          0.2902,
-          1
-        ]
+        "ringColor": {
+          "var": "--color-line",
+          "fallback": "#29404aff"
+        }
       }
     },
     "group-hover:ring-2": {
@@ -549,12 +530,11 @@
       "variant": "group-hover",
       "order": 150,
       "decl": {
-        "ringColor": [
-          1,
-          0.6039,
-          0.2353,
-          0.7
-        ]
+        "ringColor": {
+          "var": "--color-ember",
+          "fallback": "#ff9a3cff",
+          "alpha": 0.7
+        }
       }
     },
     "top-2": {
@@ -599,12 +579,11 @@
       "order": 88,
       "decl": {
         "background": {
-          "color": [
-            0.0588,
-            0.098,
-            0.1137,
-            0.85
-          ]
+          "color": {
+            "var": "--color-ink",
+            "fallback": "#0f191dff",
+            "alpha": 0.85
+          }
         }
       }
     },
@@ -612,12 +591,10 @@
       "variant": "base",
       "order": 127,
       "decl": {
-        "color": [
-          1,
-          0.6039,
-          0.2353,
-          1
-        ]
+        "color": {
+          "var": "--color-ember",
+          "fallback": "#ff9a3cff"
+        }
       }
     },
     "shadow": {
@@ -683,12 +660,10 @@
       "order": 86,
       "decl": {
         "background": {
-          "color": [
-            1,
-            0.6039,
-            0.2353,
-            1
-          ]
+          "color": {
+            "var": "--color-ember",
+            "fallback": "#ff9a3cff"
+          }
         }
       }
     },
@@ -727,12 +702,10 @@
       "variant": "base",
       "order": 129,
       "decl": {
-        "color": [
-          0.0588,
-          0.098,
-          0.1137,
-          1
-        ]
+        "color": {
+          "var": "--color-ink",
+          "fallback": "#0f191dff"
+        }
       }
     },
     "tabular-nums": {
@@ -812,24 +785,20 @@
       "variant": "base",
       "order": 132,
       "decl": {
-        "color": [
-          0.9529,
-          0.7725,
-          0.3059,
-          1
-        ]
+        "color": {
+          "var": "--color-warn",
+          "fallback": "#f3c54eff"
+        }
       }
     },
     "text-teal": {
       "variant": "base",
       "order": 131,
       "decl": {
-        "color": [
-          0.3725,
-          0.8314,
-          0.7529,
-          1
-        ]
+        "color": {
+          "var": "--color-teal",
+          "fallback": "#5fd4c0ff"
+        }
       }
     },
     "mt-2": {
@@ -908,12 +877,10 @@
       "variant": "hover",
       "order": 157,
       "decl": {
-        "color": [
-          1,
-          0.6039,
-          0.2353,
-          1
-        ]
+        "color": {
+          "var": "--color-ember",
+          "fallback": "#ff9a3cff"
+        }
       }
     },
     "hover:underline": {
@@ -967,23 +934,32 @@
       "variant": "base",
       "order": 93,
       "decl": {
-        "background": {
-          "linear": {
+        "backgroundImage": [
+          {
             "angle": 160,
-            "from": [
-              0.1216,
-              0.2275,
-              0.2627,
-              1
-            ],
-            "to": [
-              0.0745,
-              0.1373,
-              0.1608,
-              1
+            "space": "srgb",
+            "stops": [
+              {
+                "color": [
+                  0.1216,
+                  0.2275,
+                  0.2627,
+                  1
+                ],
+                "at": 0
+              },
+              {
+                "color": [
+                  0.0745,
+                  0.1373,
+                  0.1608,
+                  1
+                ],
+                "at": 100
+              }
             ]
           }
-        }
+        ]
       }
     },
     "text-3xl": {
@@ -1024,12 +1000,10 @@
       "order": 87,
       "decl": {
         "background": {
-          "color": [
-            0.0588,
-            0.098,
-            0.1137,
-            1
-          ]
+          "color": {
+            "var": "--color-ink",
+            "fallback": "#0f191dff"
+          }
         }
       }
     },
@@ -1133,12 +1107,10 @@
       "order": 156,
       "decl": {
         "background": {
-          "color": [
-            0.1098,
-            0.1804,
-            0.2078,
-            1
-          ]
+          "color": {
+            "var": "--color-raised",
+            "fallback": "#1c2e35ff"
+          }
         }
       }
     },
@@ -1146,12 +1118,10 @@
       "variant": "hover",
       "order": 158,
       "decl": {
-        "color": [
-          0.8902,
-          0.9255,
-          0.9137,
-          1
-        ]
+        "color": {
+          "var": "--color-fg",
+          "fallback": "#e3ece9ff"
+        }
       }
     },
     "hover:bg-danger": {
@@ -1159,12 +1129,10 @@
       "order": 153,
       "decl": {
         "background": {
-          "color": [
-            1,
-            0.3647,
-            0.4235,
-            1
-          ]
+          "color": {
+            "var": "--color-danger",
+            "fallback": "#ff5d6cff"
+          }
         }
       }
     },
@@ -1242,12 +1210,10 @@
       "order": 154,
       "decl": {
         "background": {
-          "color": [
-            1,
-            0.6706,
-            0.3608,
-            1
-          ]
+          "color": {
+            "var": "--color-ember-hover",
+            "fallback": "#ffab5cff"
+          }
         }
       }
     },
@@ -1256,12 +1222,10 @@
       "order": 164,
       "decl": {
         "background": {
-          "color": [
-            0.8863,
-            0.451,
-            0.1059,
-            1
-          ]
+          "color": {
+            "var": "--color-ember-deep",
+            "fallback": "#e2731bff"
+          }
         }
       }
     },
@@ -1270,12 +1234,10 @@
       "order": 85,
       "decl": {
         "background": {
-          "color": [
-            1,
-            0.3647,
-            0.4235,
-            1
-          ]
+          "color": {
+            "var": "--color-danger",
+            "fallback": "#ff5d6cff"
+          }
         }
       }
     },
@@ -1284,12 +1246,10 @@
       "order": 92,
       "decl": {
         "background": {
-          "color": [
-            0.3725,
-            0.8314,
-            0.7529,
-            1
-          ]
+          "color": {
+            "var": "--color-teal",
+            "fallback": "#5fd4c0ff"
+          }
         }
       }
     },
@@ -1456,12 +1416,11 @@
       "order": 155,
       "decl": {
         "background": {
-          "color": [
-            0.1608,
-            0.251,
-            0.2902,
-            0.6
-          ]
+          "color": {
+            "var": "--color-line",
+            "fallback": "#29404aff",
+            "alpha": 0.6
+          }
         }
       }
     },
@@ -1562,12 +1521,10 @@
       "order": 166,
       "decl": {
         "background": {
-          "color": [
-            0.1098,
-            0.1804,
-            0.2078,
-            1
-          ]
+          "color": {
+            "var": "--color-raised",
+            "fallback": "#1c2e35ff"
+          }
         }
       }
     },
@@ -1575,12 +1532,10 @@
       "variant": "disabled",
       "order": 167,
       "decl": {
-        "color": [
-          0.5451,
-          0.6431,
-          0.6196,
-          1
-        ]
+        "color": {
+          "var": "--color-muted",
+          "fallback": "#8ba49eff"
+        }
       }
     },
     "hover:border-[#3a5664]": {
@@ -1683,19 +1638,15 @@
       "pct": 100
     },
     "background": {
-      "color": [
-        0.0588,
-        0.098,
-        0.1137,
-        1
-      ]
+      "color": {
+        "var": "--color-ink",
+        "fallback": "#0f191dff"
+      }
     },
-    "color": [
-      0.8902,
-      0.9255,
-      0.9137,
-      1
-    ],
+    "color": {
+      "var": "--color-fg",
+      "fallback": "#e3ece9ff"
+    },
     "fontFamily": [
       "Inter Variable",
       "Inter",
@@ -1715,12 +1666,10 @@
   "focusVisible": {
     "outlineWidth": 2,
     "outlineStyle": "solid",
-    "outlineColor": [
-      1,
-      0.6039,
-      0.2353,
-      1
-    ],
+    "outlineColor": {
+      "var": "--color-ember",
+      "fallback": "#ff9a3cff"
+    },
     "outlineOffset": 2
   }
 }
