@@ -20,6 +20,7 @@ fn styles() -> StyleTable {
         r#"{"classes":{
             "sel":{"variant":"base","order":1,"decl":{"selectText":true,"width":{"px":300}}},
             "all":{"variant":"base","order":2,"decl":{"selectText":true,"selectAll":true,"width":{"px":300}}},
+            "none":{"variant":"base","order":5,"decl":{"selectText":false}},
             "box":{"variant":"base","order":3,"decl":{"width":{"px":120},"height":{"px":40}}},
             "scroller":{"variant":"base","order":4,"decl":{"height":{"px":300},"overflowY":"scroll"}}
         },"root":{"fontSize":14,"selectText":false}}"#,
@@ -59,6 +60,13 @@ impl Rig {
 
     fn last_selection(&self) -> Option<String> {
         self.selections().pop()
+    }
+
+    /// The page commits a batch, and the window draws it.
+    fn batch(&self, cx: &mut VisualTestContext, json: &str) {
+        let mut backend = NoWindows::default();
+        self.core.borrow_mut().on_renderer_output(1, karui_renderer::RendererOutput::Batch(json.into()), &mut backend);
+        redraw(cx);
     }
 }
 
@@ -161,9 +169,14 @@ fn drag_selects_within_block_only(cx: &mut TestAppContext) {
     // A short drag inside the second block selects part of it, through the nested span's text.
     drag(cx, point(second.left() + px(1.), second.center().y), point(second.right() - px(1.), second.center().y));
     assert_eq!(rig.last_selection().as_deref(), Some("second block"), "nested text is part of the block");
+    // From inside the second block's text up into the first: everything before the press.
     let first_center = first.center();
-    drag(cx, point(second.left() + px(1.), second.center().y), first_center);
-    assert_eq!(rig.last_selection().as_deref(), Some(""), "dragging up and out stops at the block's start");
+    drag(cx, point(second.left() + px(30.), second.center().y), first_center);
+    let before = rig.last_selection().unwrap();
+    assert!(
+        !before.is_empty() && before.len() < "second block".len() && "second block".starts_with(&before),
+        "dragging up and out stops at the block's start: {before:?}"
+    );
     let part = {
         drag(cx, point(first.left() + px(1.), first.center().y), point(first.left() + px(40.), first.center().y));
         rig.last_selection().unwrap()
@@ -255,18 +268,67 @@ fn selection_block_removed_sends_empty_selectionchange(cx: &mut TestAppContext) 
     let (view, cx, rig) = open(cx, PAGE);
     let first = bounds(&view, cx, 3);
     clicks(cx, point(first.left() + px(2.), first.center().y), 2, Modifiers::none());
-    let mut backend = NoWindows::default();
-    rig.core.borrow_mut().on_renderer_output(1, karui_renderer::RendererOutput::Batch(r#"[["r",0,3]]"#.into()), &mut backend);
-    redraw(cx);
+    rig.batch(cx, r#"[["r",0,3]]"#);
+    assert_eq!(rig.last_selection().as_deref(), Some(""));
+}
+
+#[gpui::test]
+fn text_change_under_selection_clears_it(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, PAGE);
+    let first = bounds(&view, cx, 3);
+    let at = point(first.left() + px(2.), first.center().y);
+    clicks(cx, at, 3, Modifiers::none());
+    assert_eq!(rig.last_selection().as_deref(), Some("selectable words here"));
+    // Another block's text changing leaves it alone.
+    let sent = rig.selections().len();
+    rig.batch(cx, r#"[["x",6,"other "]]"#);
+    assert_eq!(rig.selections().len(), sent);
+    assert_eq!(view.read_with(cx, |v, _| v.selection_rows_painted()), 1);
+
+    // Shorter text: the selection goes, the page hears it, and nothing is copied.
+    rig.batch(cx, r#"[["x",4,"short"]]"#);
+    assert_eq!(rig.last_selection().as_deref(), Some(""));
+    assert_eq!(view.read_with(cx, |v, _| v.selection_rows_painted()), 0);
+    set_clipboard(cx, "before");
+    edit(&view, cx, &rig, EditCommand::Copy);
+    cx.simulate_keystrokes(COPY);
+    assert_eq!(clipboard(cx).as_deref(), Some("before"));
+
+    // Different text of the same length: gone too, not moved onto other characters.
+    clicks(cx, at, 3, Modifiers::none());
+    assert_eq!(rig.last_selection().as_deref(), Some("short"));
+    rig.batch(cx, r#"[["x",4,"SHORT"]]"#);
+    assert_eq!(rig.last_selection().as_deref(), Some(""));
+    edit(&view, cx, &rig, EditCommand::Copy);
+    assert_eq!(clipboard(cx).as_deref(), Some("before"));
+}
+
+#[gpui::test]
+fn select_none_content_is_left_out_of_the_block(cx: &mut TestAppContext) {
+    let batch = r#"[
+        ["c",3,"p",{"className":"sel"}],["t",4,"keep "],["a",3,4],
+        ["c",5,"span",{"className":"none"}],["t",6,"SKIP"],["a",5,6],["a",3,5],
+        ["t",7," this"],["a",3,7],["a",0,3]
+    ]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let b = bounds(&view, cx, 3);
+    clicks(cx, point(b.left() + px(2.), b.center().y), 3, Modifiers::none());
+    assert_eq!(rig.last_selection().as_deref(), Some("keep  this"), "the select-none text is not part of it");
+    edit(&view, cx, &rig, EditCommand::Copy);
+    assert_eq!(clipboard(cx).as_deref(), Some("keep  this"));
+    // A press on the select-none text is not the block's: it clears, as a press outside does.
+    let skip = bounds(&view, cx, 5).center();
+    clicks(cx, skip, 2, Modifiers::none());
     assert_eq!(rig.last_selection().as_deref(), Some(""));
 }
 
 /// Resident memory of this process, in bytes.
 #[cfg(target_os = "linux")]
 fn rss() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    pages * 4096
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).expect("a VmRSS line");
+    let kb: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kb * 1024
 }
 
 #[gpui::test]

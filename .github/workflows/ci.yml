@@ -201,6 +201,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test controls
 
+      # The host's unit tests (selection's block text, word and line ranges, and others).
+      - name: Test karui-host lib (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --lib -j 4
+
+      - name: Test karui-host lib (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --lib
+
       # Text selection in select-text blocks, copy and selectionchange on GPUI's test platform.
       - name: Test karui-host selection (Linux)
         if: runner.os == 'Linux'

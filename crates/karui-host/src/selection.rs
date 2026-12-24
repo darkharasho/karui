@@ -50,7 +50,13 @@ struct Piece {
     layout: TextLayout,
     /// Where it was drawn (set when it is laid out).
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Which text it is: the text node, and the address and length of the tree's string (a new
+    /// text is a new string).
+    source: Source,
 }
+
+/// A text node's identity and its tree string's address and length.
+type Source = (u64, usize, usize);
 
 impl Piece {
     fn end(&self) -> usize {
@@ -68,6 +74,11 @@ struct Block {
 }
 
 impl Block {
+    /// Whether this block's text is still the one `sources` were taken from.
+    fn same_text(&self, sources: &[Source]) -> bool {
+        self.pieces.iter().map(|p| p.source).eq(sources.iter().copied())
+    }
+
     /// The text in `range`.
     fn text(&self, range: Range<usize>) -> String {
         let mut out = String::with_capacity(range.len());
@@ -320,6 +331,10 @@ pub(crate) struct Selection {
     dragging: bool,
     /// A block took the press being routed (else the press clears the selection).
     claimed: bool,
+    /// The press being routed is on `select-none` content inside a block: no block takes it.
+    excluded_press: bool,
+    /// The focused block's text when the selection was made (see `Block::same_text`).
+    sources: Vec<Source>,
     /// The selection the page last heard of (`None`: nothing selected).
     sent: Option<(u64, Range<usize>)>,
     /// Highlighted rows painted in the last frame (for tests).
@@ -359,12 +374,15 @@ impl Selection {
     }
 
     fn set(&mut self, block: u64, anchor: usize, head: usize, dragging: bool) {
+        // The text as drawn now (the last frame's): what a later frame's text is checked against.
+        self.sources = self.blocks.get(&block).map(|b| b.pieces.iter().map(|p| p.source).collect()).unwrap_or_default();
         self.block = Some(block);
         (self.anchor, self.head, self.dragging) = (anchor, head, dragging);
     }
 
     fn clear(&mut self) {
         self.block = None;
+        self.sources.clear();
         (self.anchor, self.head, self.dragging) = (0, 0, false);
     }
 
@@ -390,13 +408,38 @@ pub(crate) struct Cursor {
     select_all: bool,
     /// The block's selected range, for the highlight.
     selected: Option<Range<usize>>,
+    /// Inside a `select-none` element of the block: its text is not the block's.
+    excluded: bool,
+}
+
+/// What [`Builder::open_block`] did for an element; [`Builder::close_block`] undoes it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BlockScope {
+    /// Nothing (outside a block, or a plain element inside one).
+    None,
+    /// The element is a selection block.
+    Opened,
+    /// An element inside a block that sets `user-select` itself: `select-none` leaves its text
+    /// out of the block (as browsers do), `select-text` brings it back. `was` is the setting
+    /// around it.
+    Nested { was: bool, excluded: bool },
 }
 
 impl Builder<'_, '_> {
-    /// Starts block `id` when it is a selection block and not inside one. True when it did.
-    pub(crate) fn open_block(&mut self, id: u64, tag: &Tag, decl: &Decl) -> bool {
-        if self.select.is_some() || !is_selection_block(tag, decl) {
-            return false;
+    /// Starts block `id` when it is a selection block and not inside one; inside one, an element
+    /// that sets `user-select` changes whether its text is the block's.
+    pub(crate) fn open_block(&mut self, id: u64, tag: &Tag, decl: &Decl) -> BlockScope {
+        if let Some(cursor) = &mut self.select {
+            return match decl.select_text {
+                Some(selectable) => {
+                    let was = std::mem::replace(&mut cursor.excluded, !selectable);
+                    BlockScope::Nested { was, excluded: !selectable }
+                }
+                None => BlockScope::None,
+            };
+        }
+        if !is_selection_block(tag, decl) {
+            return BlockScope::None;
         }
         // (This frame's blocks are not listed yet: the range is clamped by each text's length.)
         let selected = self.shared.selection.borrow().raw_range().filter(|(b, _)| *b == id).map(|(_, r)| r);
@@ -407,12 +450,23 @@ impl Builder<'_, '_> {
             pieces: Vec::new(),
             select_all: decl.select_all == Some(true),
             selected,
+            excluded: false,
         });
-        true
+        BlockScope::Opened
     }
 
-    /// Ends the block being built: its text is listed for this frame.
-    pub(crate) fn close_block(&mut self) {
+    /// Undoes [`Builder::open_block`]: an opened block's text is listed for this frame.
+    pub(crate) fn close_block(&mut self, scope: BlockScope) {
+        match scope {
+            BlockScope::None => return,
+            BlockScope::Nested { was, .. } => {
+                if let Some(cursor) = &mut self.select {
+                    cursor.excluded = was;
+                }
+                return;
+            }
+            BlockScope::Opened => {}
+        }
         let Some(cursor) = self.select.take() else { return };
         let block = Block { pieces: cursor.pieces, len: cursor.offset, select_all: cursor.select_all };
         self.shared.selection.borrow_mut().blocks.insert(cursor.block, block);
@@ -425,9 +479,10 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// A text node's element: selectable inside a selection block.
-    pub(crate) fn text_element(&mut self, text: SharedString) -> AnyElement {
-        let Some(cursor) = &mut self.select else { return text.into_any_element() };
+    /// The element of text node `id` (`source` is its text in the tree, `text` as drawn):
+    /// selectable inside a selection block.
+    pub(crate) fn text_element(&mut self, id: u64, source: &str, text: SharedString) -> AnyElement {
+        let Some(cursor) = self.select.as_mut().filter(|c| !c.excluded) else { return text.into_any_element() };
         let break_before = std::mem::take(&mut cursor.pending_break) && cursor.offset > 0;
         if break_before {
             cursor.offset += 1;
@@ -441,7 +496,9 @@ impl Builder<'_, '_> {
             .map(|r| r.start.max(start) - start..r.end.min(cursor.offset) - start);
         let styled = StyledText::new(text.clone());
         let bounds = Rc::default();
-        cursor.pieces.push(Piece { start, break_before, text, layout: styled.layout().clone(), bounds: Rc::clone(&bounds) });
+        let source = (id, source.as_ptr() as usize, source.len());
+        let layout = styled.layout().clone();
+        cursor.pieces.push(Piece { start, break_before, text, layout, bounds: Rc::clone(&bounds), source });
         let painted = self.shared.selection.borrow().painted.clone();
         SelectableText { text: styled, bounds, highlight, painted }.into_any_element()
     }
@@ -452,6 +509,13 @@ impl Builder<'_, '_> {
             el = el.cursor_text();
         }
         el.on_mouse_down(MouseButton::Left, self.cx.listener(move |this, ev, window, cx| this.select_press(id, ev, window, cx)))
+    }
+
+    /// The press listener of a `select-none` element inside a block: a press on it is not the
+    /// block's (it clears the selection, as a press outside does).
+    pub(crate) fn excluded_listener(&self, el: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+        let selection = self.shared.selection.clone();
+        el.on_mouse_down(MouseButton::Left, move |_, _, _| selection.borrow_mut().excluded_press = true)
     }
 }
 
@@ -465,6 +529,9 @@ impl WindowView {
         }
         {
             let mut sel = self.shared.selection.borrow_mut();
+            if sel.excluded_press {
+                return;
+            }
             sel.claimed = true;
             let Some(block) = sel.blocks.get(&id) else { return };
             let at = block.hit(ev.position);
@@ -559,14 +626,29 @@ impl WindowView {
         }
     }
 
-    /// After a frame is built: a selection whose block is no longer drawn is cleared.
-    pub(crate) fn selection_after_frame(&mut self, cx: &mut Context<Self>) {
-        let gone = {
-            let sel = self.shared.selection.borrow();
-            sel.block.is_some_and(|b| !sel.blocks.contains_key(&b))
+    /// After a frame is built: a selection whose block is no longer drawn, or whose text changed
+    /// (a text node replaced, added or removed), is cleared, as a browser collapses a selection in
+    /// text that is replaced. A caret in changed text just keeps its block. Costs a look at the
+    /// focused block's pieces.
+    pub(crate) fn selection_after_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let clear = {
+            let mut sel = self.shared.selection.borrow_mut();
+            let Some(block) = sel.block else { return };
+            match sel.blocks.get(&block) {
+                None => true,
+                Some(b) if b.same_text(&sel.sources) => false,
+                Some(b) => {
+                    let sources = b.pieces.iter().map(|p| p.source).collect();
+                    sel.sources = sources;
+                    sel.raw_range().is_some()
+                }
+            }
         };
-        if gone {
-            self.select_clear(cx);
+        if clear {
+            self.shared.selection.borrow_mut().clear();
+            self.send_selection_change();
+            // The frame being built still has the highlight; a notify mid-render draws nothing.
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
     }
 
@@ -589,7 +671,8 @@ pub(crate) fn paint_listeners(selection: &Rc<RefCell<Selection>>, view: WeakEnti
     let (sel, on_press) = (selection.clone(), view.clone());
     window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
         if phase.capture() {
-            sel.borrow_mut().claimed = false;
+            let mut s = sel.borrow_mut();
+            (s.claimed, s.excluded_press) = (false, false);
             return;
         }
         // Registered first, so this bubble listener runs after every node's.
@@ -650,6 +733,7 @@ mod tests {
                 text: SharedString::new_static(text),
                 layout: TextLayout::default(),
                 bounds: Rc::default(),
+                source: (block.pieces.len() as u64, text.as_ptr() as usize, text.len()),
             });
         }
         block

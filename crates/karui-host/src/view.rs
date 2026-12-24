@@ -497,7 +497,7 @@ impl Render for WindowView {
         self.interact.selects.prune(&self.shared);
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
         self.fonts = Some(ctx.font_fallback);
-        self.selection_after_frame(cx);
+        self.selection_after_frame(window, cx);
         // Only while a transition or animation runs: an idle window draws nothing.
         if self.animator.finish() {
             window.request_animation_frame();
@@ -941,13 +941,13 @@ impl Builder<'_, '_> {
         let tree = self.tree;
         let Node { kind, .. } = tree.node(id)?;
         let (tag, props) = match kind {
-            NodeKind::Text(text) => {
-                let shaped = shape_text(text, self.text.white_space, self.text.transform);
+            NodeKind::Text(source) => {
+                let shaped = shape_text(source, self.text.white_space, self.text.transform);
                 let text = match std::mem::take(&mut self.pending_marker) {
                     true => format!("{DISC_MARKER}{shaped}"),
                     false => shaped.into_owned(),
                 };
-                return Some(self.text_element(SharedString::from(text)));
+                return Some(self.text_element(id, source, SharedString::from(text)));
             }
             NodeKind::Element { tag, props } => (tag, props),
         };
@@ -1058,6 +1058,7 @@ impl Builder<'_, '_> {
         };
         let parent_flex = std::mem::replace(&mut self.parent_flex, own_flex);
         let block = self.open_block(id, tag, decl);
+        let excluded = matches!(block, crate::selection::BlockScope::Nested { excluded: true, .. });
         let marker = matches!(tag, Tag::Li) && flow.list == Some(karui_tree::ListStyle::Disc);
         if marker {
             self.pending_marker = true;
@@ -1100,9 +1101,7 @@ impl Builder<'_, '_> {
         if marker {
             self.pending_marker = false;
         }
-        if block {
-            self.close_block();
-        }
+        self.close_block(block);
         self.parent_flex = parent_flex;
         self.inherit(saved);
 
@@ -1278,8 +1277,10 @@ impl Builder<'_, '_> {
         if !pointer_none {
             // Before the pointer listeners, so the page hears the `mousedown` before the selection
             // change it makes (bubble listeners run last-registered first).
-            if block && !blocked {
+            if block == crate::selection::BlockScope::Opened && !blocked {
                 el = self.block_listeners(el, id);
+            } else if excluded {
+                el = self.excluded_listener(el);
             }
             let click = props.events.contains(EventMask::CLICK) || self.page.contains(EventMask::CLICK) || disabled;
             el = self.pointer_listeners(el, id, region, click, disabled);
