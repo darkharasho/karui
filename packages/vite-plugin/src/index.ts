@@ -28,6 +28,26 @@ const isStrict = (opt: boolean | undefined): boolean => {
   return opt ?? true
 }
 
+/** Plain files that a `.karui.` sibling replaces in the KarUI build; their classes are not scanned. */
+function shadowedFiles(files: string[]): Set<string> {
+  const shadowed = new Set<string>()
+  for (const file of files.map(normalize)) {
+    const m = /^(.*)\.karui\.tsx?$/.exec(file)
+    if (!m) continue
+    const name = m[1].split('/').pop()!
+    let text = ''
+    try {
+      text = readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    // A platform file that imports its plain twin (`./Foo`) keeps the twin in the bundle.
+    if (new RegExp(`['"]\\./${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\.tsx?)?['"]`).test(text)) continue
+    for (const ext of ['.tsx', '.ts', '.jsx', '.js']) if (files.map(normalize).includes(m[1] + ext)) shadowed.add(m[1] + ext)
+  }
+  return shadowed
+}
+
 const lineOf = (text: string, index: number): number => text.slice(0, index).split('\n').length
 
 /** Where a dropped item comes from: the CSS rule's line for entry-stylesheet rules, else the first source line using the class. */
@@ -35,6 +55,7 @@ function locate(
   d: { candidate: string; declaration: string },
   fromCss: boolean,
   scanner: Scanner,
+  liveFiles: string[],
   cssPath: string,
   cssText: string,
   root: string
@@ -47,7 +68,7 @@ function locate(
     const m = re.exec(cssText)
     return m ? `${rel(cssPath)}:${lineOf(cssText, m.index)}` : `${rel(cssPath)}`
   }
-  for (const file of scanner.files) {
+  for (const file of liveFiles) {
     let content: string
     try {
       content = readFileSync(file, 'utf8')
@@ -125,7 +146,7 @@ export default function karui(opts: KarUiOptions): Plugin[] {
       if (from.includes('/node_modules/') || source.includes('.karui.')) return null
       const stem = resolve(dirname(from), source).replace(/\.(?:tsx|ts|jsx|js)$/, '')
       for (const ext of ['.karui.tsx', '.karui.ts']) {
-        if (existsSync(stem + ext)) return normalize(stem + ext)
+        if (existsSync(stem + ext) && normalize(stem + ext) !== from) return normalize(stem + ext)
       }
       return null
     }
@@ -142,7 +163,13 @@ export default function karui(opts: KarUiOptions): Plugin[] {
       const scanner = new Scanner({
         sources: [{ base: root, pattern: '**/*.{ts,tsx}', negated: false }]
       })
-      const candidates = scanner.scan()
+      scanner.scan()
+      const shadowed = shadowedFiles(scanner.files)
+      const live = scanner.files.filter((f) => !shadowed.has(normalize(f)))
+      // A fresh scanner: the first one has already seen every file, so it would report nothing new.
+      const candidates = new Scanner({ sources: [] }).scanFiles(
+        live.map((file) => ({ content: readFileSync(file, 'utf8'), extension: file.split('.').pop() ?? '' }))
+      )
       const { table, dropped, cssDropped } = await compileClasses(entry, text, candidates)
       this.emitFile({ type: 'asset', fileName: 'karui-styles.json', source: JSON.stringify(table) })
       // Scanned words that are not utilities at all (identifiers, strings) are not reports.
@@ -162,7 +189,7 @@ export default function karui(opts: KarUiOptions): Plugin[] {
       })
       if (unsupported.length && isStrict(opts.strict)) {
         const items = unsupported.map(
-          (d) => `  ${locate(d, cssDropped.includes(d), scanner, entry, text, root)}  ${d.candidate}  ${d.declaration}`
+          (d) => `  ${locate(d, cssDropped.includes(d), scanner, live, entry, text, root)}  ${d.candidate}  ${d.declaration}`
         )
         this.error(
           `karui: ${unsupported.length} unsupported CSS item(s) (set strict: false or KARUI_CSS_STRICT=0 to only report):\n` +

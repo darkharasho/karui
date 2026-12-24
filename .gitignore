@@ -3,3 +3,4 @@ target/
 node_modules/
 /results/
 tests/node-parallel/.tmp.*
+packages/vite-plugin/test/.tmp-fixtures/

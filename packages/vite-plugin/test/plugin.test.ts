@@ -68,14 +68,12 @@ describe('read-only HML guards', () => {
 
 describe('strict CSS and platform files', () => {
   const base = join(dirname(fileURLToPath(import.meta.url)), '.tmp-fixtures')
-  const made: string[] = []
   afterAll(() => rmSync(base, { recursive: true, force: true }))
 
   /** A tiny app under test/ (so `@import 'tailwindcss'` resolves) built with the karui plugin. */
   async function buildFixture(files: Record<string, string>, strict?: boolean) {
     mkdirSync(base, { recursive: true })
     const dir = mkdtempSync(join(base, 'app-'))
-    made.push(dir)
     files['index.html'] ??= '<!doctype html><script type="module" src="./main.ts"></script>'
     for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text)
     const outDir = join(dir, 'dist')
@@ -143,5 +141,26 @@ describe('strict CSS and platform files', () => {
     const bundle = bundleOf(await buildFixture(files))
     expect(bundle).toContain('KARUI_MARK')
     expect(bundle).not.toContain('PLAIN_MARK')
+  })
+
+  it('a platform file shadows the unsupported classes of the plain file it replaces', { timeout: 120_000 }, async () => {
+    const files = {
+      ...app('flex'),
+      'Foo.tsx': `export const cls = 'skew-x-3'\n`,
+      'Foo.karui.tsx': `export const cls = 'KARUI_MARK flex'\n`
+    }
+    const bundle = bundleOf(await buildFixture(files, true))
+    expect(bundle).toContain('KARUI_MARK')
+  })
+
+  it('a platform file importing ./Foo gets the plain file', { timeout: 120_000 }, async () => {
+    const files = {
+      ...app('flex'),
+      'Foo.tsx': `export const base = 'PLAIN_MARK flex'\n`,
+      'Foo.karui.tsx': `import { base } from './Foo'\nexport const cls = base + ' KARUI_MARK'\n`
+    }
+    const bundle = bundleOf(await buildFixture(files))
+    expect(bundle).toContain('KARUI_MARK')
+    expect(bundle).toContain('PLAIN_MARK')
   })
 })

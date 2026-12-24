@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'vitest'
+import { approximationOf } from '../src/approximations.ts'
+
+const ok = (candidate: string, declaration = '') => approximationOf({ candidate, declaration }) !== undefined
+
+describe('approximationOf (D1 allow-list)', () => {
+  const accepted: [string, string][] = [
+    ['backdrop-blur-sm', 'backdrop-filter: blur(8px)'],
+    ['backdrop-blur-[2px]', ''],
+    ['x', 'backdrop-filter: blur(2px)'],
+    ['scale-125', 'scale: var(--tw-scale-x) var(--tw-scale-y)'],
+    ['hover:scale-105', ''],
+    ['x', 'transform: scale(1.05)'],
+    ['x', 'transform: scale(1.05) scaleX(2)'],
+    ['text-shadow-sm', ''],
+    ['[text-shadow:0_2px_14px_rgb(0_0_0/0.7)]', ''],
+    ['x', 'text-shadow: 0 1px black'],
+    ['tracking-wide', ''],
+    ['placeholder:tracking-normal', ''],
+    ['x', 'letter-spacing: 0.1em'],
+    ['::-webkit-scrollbar', 'width: 8px'],
+    ['::-webkit-scrollbar-thumb', 'background: #fff'],
+    ['body @apply antialiased', '-webkit-font-smoothing: antialiased'],
+    ['x', '-moz-osx-font-smoothing: grayscale'],
+    ['antialiased', ''],
+    ['@media (prefers-reduced-motion: reduce)', '(at-rule block)'],
+    ['translate-x-4', ''],
+    ['-translate-y-1/2', ''],
+    ['ring', ''],
+    ['ring-2', ''],
+    ['ring-ember', ''],
+    ['ring-ember/50', ''],
+    ['focus:ring-2', '']
+  ]
+  for (const [c, d] of accepted) it(`accepts ${c || d}`, () => expect(ok(c, d)).toBe(true))
+
+  const rejected: [string, string][] = [
+    ['translate-z-4', ''],
+    ['skew-x-3', '--tw-skew-x: skewX(3deg)'],
+    ['x', 'transform: skew(3deg) scale(1.1)'],
+    ['x', 'transform: rotate(3deg)'],
+    ['ring-offset-2', ''],
+    ['ring-inset', ''],
+    ['@media (min-width: 400px)', '(at-rule block)'],
+    ['@container (min-width: 400px)', '(at-rule block)'],
+    ['blur-2xl', '--tw-blur: blur(40px)'],
+    ['uppercase', 'text-transform: uppercase'],
+    ['animate-spin', 'animation: var(--animate-spin)']
+  ]
+  for (const [c, d] of rejected) it(`rejects ${c || d}`, () => expect(ok(c, d)).toBe(false))
+})
