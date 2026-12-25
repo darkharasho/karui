@@ -577,3 +577,51 @@ fn the_loader_reads_file_urls() {
     assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn offline_mode_reads_only_a_set_variable() {
+    use karui_host::images::offline_from_env;
+    assert!(!offline_from_env(None), "inert unless the variable is set");
+    assert!(!offline_from_env(Some("")));
+    assert!(!offline_from_env(Some("0")));
+    assert!(offline_from_env(Some("1")));
+}
+
+#[test]
+fn an_offline_loader_fails_http_images_without_connecting() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/cover.png", listener.local_addr().unwrap());
+    let (tx, rx) = async_channel::unbounded();
+    let loader = ImageLoader::new(vec![], tx).offline(true);
+    loader.request(key(&url, 32, 32), None);
+    loader.request(key(&url.replace("http://", "https://"), 32, 32), None);
+    for _ in 0..2 {
+        match wait_done(&rx) {
+            ImageDone::Failed(_, message) => assert!(message.contains("offline"), "{message}"),
+            _ => panic!("an offline http(s) image must fail"),
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(listener.accept().is_err(), "the offline loader opened a connection");
+    // data: and file: images still load offline.
+    let dir = app_dir("offline");
+    loader.request(key(&format!("file://{}", dir.join("art/logo.png").display()), 32, 32), None);
+    assert!(matches!(wait_done(&rx), ImageDone::Ready(..)));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Without offline mode the same URL is fetched: the listener sees the connection.
+    let (tx, rx) = async_channel::unbounded();
+    let online = ImageLoader::new(vec![], tx).offline(false);
+    online.request(key(&url, 32, 32), None);
+    let start = Instant::now();
+    let conn = loop {
+        if let Ok((conn, _)) = listener.accept() {
+            break conn;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the online loader never connected");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(conn);
+    assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
+}

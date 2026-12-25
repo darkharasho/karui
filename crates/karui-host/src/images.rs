@@ -214,6 +214,17 @@ pub struct ImageLoader {
     done: async_channel::Sender<ImageDone>,
     schemes: Vec<String>,
     requested: AtomicUsize,
+    /// http(s) images fail at once, without a connection ([`OFFLINE_ENV`]).
+    offline: bool,
+}
+
+/// Set to `1`, http(s) images fail at once with an `error` event and no socket is opened (tests
+/// that must not touch the network); `data:`, `file:` and the app's own schemes still load.
+pub const OFFLINE_ENV: &str = "KARUI_IMAGE_OFFLINE";
+
+/// Whether [`OFFLINE_ENV`]'s value turns offline mode on: only `1` does.
+pub fn offline_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 fn scheme_of(url: &str) -> &str {
@@ -281,7 +292,14 @@ impl ImageLoader {
                 })
                 .expect("spawning an image worker");
         }
-        ImageLoader { shared, done, schemes, requested: AtomicUsize::new(0) }
+        let offline = offline_from_env(std::env::var(OFFLINE_ENV).ok().as_deref());
+        ImageLoader { shared, done, schemes, requested: AtomicUsize::new(0), offline }
+    }
+
+    /// Turns offline mode on or off, whatever [`OFFLINE_ENV`] says.
+    pub fn offline(mut self, on: bool) -> ImageLoader {
+        self.offline = on;
+        self
     }
 
     /// Whether `url` is one of the app's own schemes, which the main process answers.
@@ -314,6 +332,9 @@ impl ImageLoader {
                 None => return self.fail(key, "a registered scheme needs a protocol request id"),
             }
         } else if key.url.starts_with("https://") || key.url.starts_with("http://") {
+            if self.offline {
+                return self.fail(key, &format!("offline: http(s) images are off ({OFFLINE_ENV}=1)"));
+            }
             Source::Http
         } else if key.url.starts_with("file://") {
             Source::File
