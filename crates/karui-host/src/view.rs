@@ -16,6 +16,8 @@
 //!
 //! Text selection in `select-text` blocks, copy and `selectionchange`: see [`crate::selection`].
 //!
+//! `karui-markdown` (a README drawn natively): see [`crate::markdown`].
+//!
 //! Gaps (not drawn): `backdrop-blur`, `letter-spacing`; an SVG's colour does not follow
 //! `hover:`/`group-hover:` text colours.
 
@@ -391,7 +393,8 @@ impl Render for WindowView {
             self.fonts = Some(fonts);
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
         };
-        self.last_bounds.borrow_mut().retain(|id, _| tree.node(*id).is_some());
+        self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
+        self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();
         self.shared.gradients.borrow_mut().clear();
         self.shared.built_background.borrow_mut().clear();
@@ -489,6 +492,8 @@ impl Render for WindowView {
         }
         let Builder { ctx, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, .. } = builder;
         drop(core);
+        self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id));
+        self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id));
         self.finish_images(frame_images, window, cx);
         self.autofill.borrow_mut().retain(|id, _| seen_autofill.contains(id));
@@ -845,7 +850,7 @@ impl Builder<'_, '_> {
     /// Records the children's bounds, and asks for another frame when an auto-fill grid among
     /// them now fits a different number of columns than it was built with. The bounds are where
     /// the children are drawn: in a scroll container (`scroll`), moved by its offset.
-    fn recorder(&self, ids: Vec<Option<u64>>, scroll: Option<ScrollHandle>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    pub(crate) fn recorder(&self, ids: Vec<Option<u64>>, scroll: Option<ScrollHandle>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let last = self.last_bounds.clone();
         let drawn = self.drawn.clone();
         let autofill = self.autofill.clone();
@@ -1083,6 +1088,10 @@ impl Builder<'_, '_> {
             }
             Tag::Select => {
                 input_child = Some(self.select_child(id, props, disabled));
+                Vec::new()
+            }
+            Tag::Markdown => {
+                input_child = Some(self.markdown_child(id, props, decl));
                 Vec::new()
             }
             Tag::Input if control.is_some() => {

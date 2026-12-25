@@ -33,6 +33,8 @@ impl EventMask {
     pub const DRAG: EventMask = EventMask(1 << 18);
     /// `onInput` (`onChange` is [`EventMask::CHANGE`]).
     pub const INPUT: EventMask = EventMask(1 << 19);
+    /// `onLinkClick` on a `karui-markdown`: a link in it was clicked.
+    pub const LINK_CLICK: EventMask = EventMask(1 << 20);
 
     pub fn contains(self, other: EventMask) -> bool {
         self.0 & other.0 == other.0
@@ -69,6 +71,7 @@ impl EventMask {
             "submit" => Self::SUBMIT,
             "toggle" => Self::TOGGLE,
             "dragenter" | "dragover" | "dragleave" | "drop" => Self::DRAG,
+            "linkclick" => Self::LINK_CLICK,
             _ => return None,
         })
     }
@@ -95,6 +98,7 @@ impl EventMask {
             "onToggle" => Self::TOGGLE,
             "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop" => Self::DRAG,
             "onInput" => Self::INPUT,
+            "onLinkClick" => Self::LINK_CLICK,
             _ => return None,
         })
     }
@@ -138,6 +142,8 @@ pub struct Props {
     /// `inert` (a React 19 boolean): the subtree takes no pointer or keyboard input and has no focus.
     pub inert: bool,
     pub title: Option<String>,
+    /// A `karui-markdown`'s `source`: its Markdown text.
+    pub source: Option<Arc<str>>,
     pub lazy: bool,
     pub events: EventMask,
     pub svg: BTreeMap<String, String>,
@@ -273,6 +279,7 @@ impl Props {
             "rows" => self.rows = None,
             "inert" => self.inert = false,
             "title" => self.title = None,
+            "source" => self.source = None,
             "loading" => self.lazy = false,
             "__hidden" => self.hidden = false,
             _ => {
@@ -319,6 +326,7 @@ impl Props {
             // React 19 renders `inert=""` for true; accept the empty string and "true" too.
             "inert" => self.inert = truthy(v) || matches!(v.as_str(), Some("" | "true")),
             "title" => self.title = text_of(v),
+            "source" => self.source = text_of(v).map(Arc::from),
             "loading" => self.lazy = v.as_str() == Some("lazy"),
             "__hidden" => self.hidden = truthy(v),
             _ => {

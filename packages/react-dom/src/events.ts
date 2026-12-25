@@ -36,13 +36,15 @@ const HANDLERS: Record<string, string[]> = {
   dragover: ['onDragOver'],
   dragleave: ['onDragLeave'],
   drop: ['onDrop'],
+  /** A link in a `karui-markdown` was clicked (`href` is its target). The host never navigates. */
+  linkclick: ['onLinkClick'],
 };
 
 /** React doesn't bubble these (`document` and `window` bubble listeners don't see them either). */
-const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle', 'close']);
+const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle', 'close', 'linkclick']);
 
 /** Events React runs at discrete priority. */
-const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop']);
+const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop', 'linkclick']);
 
 export class SyntheticEvent {
   type: string;
@@ -59,6 +61,8 @@ export class SyntheticEvent {
   deltaY: number;
   key: string;
   code: string;
+  /** `linkclick`: the clicked link's target. */
+  href: string;
   ctrlKey: boolean;
   shiftKey: boolean;
   altKey: boolean;
@@ -77,6 +81,7 @@ export class SyntheticEvent {
     this.deltaY = Number(native.deltaY ?? 0);
     this.key = String(native.key ?? '');
     this.code = String(native.code ?? '');
+    this.href = String(native.href ?? '');
     this.ctrlKey = native.ctrlKey === true;
     this.shiftKey = native.shiftKey === true;
     this.altKey = native.altKey === true;

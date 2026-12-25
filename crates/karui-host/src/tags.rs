@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use karui_tree::{Decl, Node, NodeKind, Tag, Tree, WhiteSpace};
 
 /// Families tried for `monospace`, first installed wins (GPUI has no generic family names).
-const MONOSPACE: [&str; 9] = [
+pub(crate) const MONOSPACE: [&str; 9] = [
     "ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "DejaVu Sans Mono", "Liberation Mono",
     "Noto Sans Mono", "Cascadia Mono", "Courier New",
 ];

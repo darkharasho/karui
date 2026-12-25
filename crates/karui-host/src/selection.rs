@@ -35,9 +35,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::view::{Builder, WindowView};
 
 /// Whether an element is a selection block: its style says `select-text` (or `select-all`).
-/// A kind of node that is selectable by default (Task 16's Markdown) opts in here.
-pub(crate) fn is_selection_block(_tag: &Tag, decl: &Decl) -> bool {
-    decl.select_text == Some(true)
+/// A `karui-markdown` is one unless its style says `select-none`.
+pub(crate) fn is_selection_block(tag: &Tag, decl: &Decl) -> bool {
+    decl.select_text.unwrap_or(*tag == Tag::Markdown)
 }
 
 /// One text node drawn in a block this frame.
@@ -56,7 +56,10 @@ struct Piece {
 }
 
 /// A text node's identity and its tree string's address and length.
-type Source = (u64, usize, usize);
+pub(crate) type Source = (u64, usize, usize);
+
+/// Builds a text's runs from the text style it inherits, when it is laid out.
+pub(crate) type RunsFor = Rc<dyn Fn(&gpui::TextStyle) -> Vec<gpui::TextRun>>;
 
 impl Piece {
     fn end(&self) -> usize {
@@ -257,6 +260,8 @@ fn paint_highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usi
 /// A text node in a selection block: its text, with the selection painted under it.
 pub(crate) struct SelectableText {
     text: StyledText,
+    /// Styled runs, made from the inherited text style at layout.
+    runs: Option<RunsFor>,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The selected part of this text.
     highlight: Option<Range<usize>>,
@@ -283,6 +288,12 @@ impl Element for SelectableText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
+        if let Some(runs) = self.runs.take() {
+            let runs = runs(&window.text_style());
+            // `with_runs` keeps the text's layout handle (which the selection holds).
+            let text = std::mem::replace(&mut self.text, StyledText::new(""));
+            self.text = text.with_runs(runs);
+        }
         self.text.request_layout(id, inspector_id, window, cx)
     }
 
@@ -500,7 +511,39 @@ impl Builder<'_, '_> {
         let layout = styled.layout().clone();
         cursor.pieces.push(Piece { start, break_before, text, layout, bounds: Rc::clone(&bounds), source });
         let painted = self.shared.selection.borrow().painted.clone();
-        SelectableText { text: styled, bounds, highlight, painted }.into_any_element()
+        SelectableText { text: styled, runs: None, highlight, painted, bounds }.into_any_element()
+    }
+
+    /// A text with styled `runs` (a Markdown paragraph), selectable inside a selection block.
+    /// `source` names it for the selection (a new text must be a new source). Returns the element
+    /// with its layout and where it is drawn (known once it is laid out), for hit tests.
+    pub(crate) fn rich_text_element(
+        &mut self,
+        source: Source,
+        text: SharedString,
+        runs: RunsFor,
+    ) -> (AnyElement, TextLayout, Rc<Cell<Option<Bounds<Pixels>>>>) {
+        let styled = StyledText::new(text.clone());
+        let layout = styled.layout().clone();
+        let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+        let mut highlight = None;
+        if let Some(cursor) = self.select.as_mut().filter(|c| !c.excluded) {
+            let break_before = std::mem::take(&mut cursor.pending_break) && cursor.offset > 0;
+            if break_before {
+                cursor.offset += 1;
+            }
+            let start = cursor.offset;
+            cursor.offset += text.len();
+            highlight = cursor
+                .selected
+                .as_ref()
+                .filter(|r| r.start < cursor.offset && r.end > start)
+                .map(|r| r.start.max(start) - start..r.end.min(cursor.offset) - start);
+            cursor.pieces.push(Piece { start, break_before, text, layout: layout.clone(), bounds: Rc::clone(&bounds), source });
+        }
+        let painted = self.shared.selection.borrow().painted.clone();
+        let el = SelectableText { text: styled, runs: Some(runs), highlight, painted, bounds: Rc::clone(&bounds) };
+        (el.into_any_element(), layout, bounds)
     }
 
     /// The press listener of selection block `id`, and the text cursor over it.

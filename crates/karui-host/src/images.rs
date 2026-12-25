@@ -59,6 +59,8 @@ pub struct ImageKey {
     pub cover: bool,
     /// `object-position` in permille of the slack, [x, y]: where a cover crop is taken.
     pub position: [u16; 2],
+    /// Fit within the size but never enlarge (a Markdown image keeps its own size up to the cap).
+    pub shrink_only: bool,
 }
 
 impl ImageKey {
@@ -112,8 +114,28 @@ pub fn decode_to_render_image_at(
     cover: bool,
     position: [u16; 2],
 ) -> anyhow::Result<RenderImage> {
+    decode_sized(bytes, target, cover, position, false)
+}
+
+/// Decodes `bytes` as `key` asks (see [`ImageKey`]).
+pub fn decode_for_key(bytes: &[u8], key: &ImageKey) -> anyhow::Result<RenderImage> {
+    decode_sized(bytes, (key.width_px, key.height_px), key.cover, key.position, key.shrink_only)
+}
+
+/// [`decode_to_render_image_at`]; with `shrink_only`, an image that already fits within `target`
+/// keeps its size.
+fn decode_sized(
+    bytes: &[u8],
+    target: (u32, u32),
+    cover: bool,
+    position: [u16; 2],
+    shrink_only: bool,
+) -> anyhow::Result<RenderImage> {
     let decoded = image::load_from_memory(bytes).context("decoding the image")?;
     let (width, height) = (target.0.max(1), target.1.max(1));
+    if shrink_only && !cover && decoded.width() <= width && decoded.height() <= height {
+        return Ok(render_image(decoded));
+    }
     let resized = if cover && position == ImageKey::CENTER {
         decoded.resize_to_fill(width, height, FilterType::Triangle)
     } else if cover {
@@ -129,11 +151,16 @@ pub fn decode_to_render_image_at(
         decoded.resize(width, height, FilterType::Triangle)
     };
     drop(decoded);
-    let mut buffer = resized.into_rgba8();
+    Ok(render_image(resized))
+}
+
+/// `image` as GPUI draws it (BGRA).
+fn render_image(image: image::DynamicImage) -> RenderImage {
+    let mut buffer = image.into_rgba8();
     for pixel in buffer.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(RenderImage::new(vec![image::Frame::new(buffer)]))
+    RenderImage::new(vec![image::Frame::new(buffer)])
 }
 
 type Answers = Arc<Mutex<HashMap<u32, mpsc::Sender<(u16, Vec<u8>)>>>>;
@@ -344,7 +371,7 @@ fn run(agent: &ureq::Agent, key: &ImageKey, source: Source, shared: &Shared) -> 
     if !shared.is_wanted(key) {
         return Err(Stop::Cancelled);
     }
-    decode_to_render_image_at(&bytes, (key.width_px, key.height_px), key.cover, key.position).map_err(Stop::Failed)
+    decode_for_key(&bytes, key).map_err(Stop::Failed)
 }
 
 fn wait_for_answer(shared: &Shared, rx: mpsc::Receiver<(u16, Vec<u8>)>, id: u32) -> Result<Vec<u8>, Stop> {
@@ -461,12 +488,16 @@ enum Sizing {
     Fixed,
     /// A coloured SVG: the exact laid-out size x scale, at most [`SVG_MAX_PX`].
     Exact,
+    /// A Markdown image: fits within this size (px), whatever its own layout.
+    Capped(u32, u32),
 }
 
 /// The decode size for `bounds`, or `None` while a laid-out size is needed and not known yet.
 fn target_of(bounds: Option<Bounds<Pixels>>, scale: f32, sizing: Sizing) -> Option<(u32, u32)> {
-    if sizing == Sizing::Fixed {
-        return Some((INTRINSIC_PX, INTRINSIC_PX));
+    match sizing {
+        Sizing::Fixed => return Some((INTRINSIC_PX, INTRINSIC_PX)),
+        Sizing::Capped(w, h) => return Some((w, h)),
+        _ => {}
     }
     let size = bounds?.size;
     if f32::from(size.width) <= 0.0 || f32::from(size.height) <= 0.0 {
@@ -645,6 +676,15 @@ impl ImageState {
     }
 }
 
+/// What a frame shows of one image (see `Builder::track_picture`).
+enum Picture {
+    /// It never loaded and its fetch failed.
+    Failed { first: bool },
+    /// Nothing to draw yet.
+    Pending,
+    Ready { image: Arc<RenderImage>, first: bool },
+}
+
 /// What `Builder` collects for the end of the frame.
 #[derive(Default)]
 pub(crate) struct FrameImages {
@@ -657,6 +697,93 @@ pub(crate) struct FrameImages {
 }
 
 impl Builder<'_, '_> {
+    /// Image node `id`'s part in this frame: what it wants decoded (`make_key` at the decode size)
+    /// given where it is (`at`: its zone, decode size and distance from the viewport), the fetch to
+    /// start, and the picture to show. `first` marks the first time it failed or got a picture.
+    fn track_picture(
+        &mut self,
+        id: u64,
+        src: &str,
+        lazy: bool,
+        sizing: Sizing,
+        (zone, target, dist): (Zone, Option<(u32, u32)>, f32),
+        make_key: impl FnOnce(u32, u32) -> ImageKey,
+    ) -> Picture {
+        let state = &mut *self.images;
+        let blocked = state.blocked(src);
+        let node = state.nodes.entry(id).or_default();
+        if node.src != src {
+            *node = NodeImage { src: src.to_owned(), ..Default::default() };
+        }
+        state.watch.borrow_mut().insert(id, Watch { lazy, sizing, zone, target });
+        match (zone, target) {
+            (Zone::Far, _) => {
+                node.key = None;
+                node.shown = None;
+            }
+            (Zone::Near, Some((width_px, height_px))) => {
+                let key = make_key(width_px, height_px);
+                if node.key.as_ref() != Some(&key) {
+                    node.key = Some(key);
+                }
+            }
+            _ => {}
+        }
+        if blocked && !node.loaded_sent {
+            let first = !node.error_sent;
+            node.error_sent = true;
+            return Picture::Failed { first };
+        }
+        if !blocked
+            && let Some(key) = &node.key
+            && !state.cache.contains_key(key)
+            && state.inflight.insert(key.clone())
+        {
+            self.frame_images.wanted.push((key.clone(), dist));
+        }
+        if let Some(key) = node.key.clone().filter(|k| state.cache.contains_key(k)) {
+            node.shown = Some(key);
+        }
+        let Some(image) = node.shown.as_ref().and_then(|k| state.cache.get(k)).cloned() else { return Picture::Pending };
+        let first = !node.loaded_sent;
+        node.loaded_sent = true;
+        Picture::Ready { image, first }
+    }
+
+    /// A picture in a Markdown document (see `markdown`), as image `id` (a made-up id, never a
+    /// node's): always lazy, decoded to fit within `cap` (px; never enlarged; `None` while the
+    /// block's width is not known), and drawn to fit within `max` (CSS px, width and height). It
+    /// sends the page no `load` or `error` event. `None` while there is nothing to draw (not
+    /// loaded, out of range, or failed).
+    pub(crate) fn markdown_image(&mut self, id: u64, src: &str, cap: Option<(u32, u32)>, max: (f32, f32)) -> Option<AnyElement> {
+        self.frame_images.seen_images.insert(id);
+        let viewport = self.window.viewport_size();
+        let bounds = self.last_bounds.borrow().get(&id).copied();
+        let zone = if cap.is_some() { zone_of(bounds, viewport, true) } else { Zone::Far };
+        let sizing = cap.map_or(Sizing::Fixed, |(w, h)| Sizing::Capped(w, h));
+        let make_key = |width_px, height_px| ImageKey {
+            url: src.to_owned(),
+            width_px,
+            height_px,
+            cover: false,
+            position: ImageKey::CENTER,
+            shrink_only: true,
+        };
+        let at = (zone, cap, distance(bounds, viewport));
+        let Picture::Ready { image, .. } = self.track_picture(id, src, true, sizing, at, make_key) else { return None };
+        // One decoded pixel is a CSS px (as a browser draws an image), fitted within `max`: a
+        // shrunk decode (on a scaled display, more pixels than px) is drawn at the cap.
+        let pixels = image.size(0);
+        let (w, h) = (pixels.width.0.max(1) as f32, pixels.height.0.max(1) as f32);
+        let fit = (max.0.max(1.0) / w).min(max.1.max(1.0) / h).min(1.0);
+        Some(gpui::img(ImageSource::Render(image)).object_fit(ObjectFit::Contain).w(px(w * fit)).h(px(h * fit)).into_any_element())
+    }
+
+    /// Whether image `id` failed for good (never loaded).
+    pub(crate) fn image_failed(&self, id: u64) -> bool {
+        self.images.status(id) == ImageStatus::Failed
+    }
+
     /// The picture inside an `<img>` node's box, or `None` while there is nothing to draw (not
     /// loaded yet, out of range, or failed: the box alone, with the node's own style).
     pub(crate) fn image_child(&mut self, id: u64, props: &Props, decl: &Decl) -> Option<AnyElement> {
@@ -680,50 +807,31 @@ impl Builder<'_, '_> {
             None => self.tree.parent(id).map_or(own.clone(), |p| self.parent_radii(p)),
         };
 
-        let state = &mut *self.images;
-        let blocked = state.blocked(src);
-        let node = state.nodes.entry(id).or_default();
-        if node.src != src {
-            *node = NodeImage { src: src.to_owned(), ..Default::default() };
-        }
-        state.watch.borrow_mut().insert(id, Watch { lazy: props.lazy, sizing, zone, target });
-        match (zone, target) {
-            (Zone::Far, _) => {
-                node.key = None;
-                node.shown = None;
-            }
-            (Zone::Near, Some((width_px, height_px))) => {
-                let position = if cover { ImageKey::position_of(decl.object_position) } else { ImageKey::CENTER };
-                let key = ImageKey { url: src.to_owned(), width_px, height_px, cover, position };
-                if node.key.as_ref() != Some(&key) {
-                    node.key = Some(key);
+        let position = if cover { ImageKey::position_of(decl.object_position) } else { ImageKey::CENTER };
+        let make_key = |width_px, height_px| ImageKey {
+            url: src.to_owned(),
+            width_px,
+            height_px,
+            cover,
+            position,
+            shrink_only: false,
+        };
+        let image = match self.track_picture(id, src, props.lazy, sizing, (zone, target, dist), make_key) {
+            Picture::Failed { first } => {
+                // Never loaded and failed: tell the page once, then show the box alone.
+                if first {
+                    self.frame_images.events.push(events::node_json("error", id));
                 }
+                return None;
             }
-            _ => {}
-        }
-        if blocked && !node.loaded_sent {
-            // Never loaded and failed: tell the page once, then show the box alone.
-            if !node.error_sent {
-                node.error_sent = true;
-                self.frame_images.events.push(events::node_json("error", id));
+            Picture::Pending => return None,
+            Picture::Ready { image, first } => {
+                if first {
+                    self.frame_images.events.push(events::node_json("load", id));
+                }
+                image
             }
-            return None;
-        }
-        if !blocked
-            && let Some(key) = &node.key
-            && !state.cache.contains_key(key)
-            && state.inflight.insert(key.clone())
-        {
-            self.frame_images.wanted.push((key.clone(), dist));
-        }
-        if let Some(key) = node.key.clone().filter(|k| state.cache.contains_key(k)) {
-            node.shown = Some(key);
-        }
-        let image = state.cache.get(node.shown.as_ref()?)?.clone();
-        if !node.loaded_sent {
-            node.loaded_sent = true;
-            self.frame_images.events.push(events::node_json("load", id));
-        }
+        };
         let mut picture = gpui::img(ImageSource::Render(image.clone()))
             .object_fit(if cover { ObjectFit::Cover } else { ObjectFit::Contain })
             .grayscale(decl.grayscale.is_some_and(|g| g > 0.5));
@@ -770,7 +878,14 @@ impl Builder<'_, '_> {
             Watch { lazy: false, sizing: Sizing::Exact, zone: Zone::Near, target },
         );
         let Some((width_px, height_px)) = target else { return gpui::div().into_any_element() };
-        let key = ImageKey { url: format!("svg:{fingerprint:x}"), width_px, height_px, cover: false, position: ImageKey::CENTER };
+        let key = ImageKey {
+            url: format!("svg:{fingerprint:x}"),
+            width_px,
+            height_px,
+            cover: false,
+            position: ImageKey::CENTER,
+            shrink_only: false,
+        };
         if !self.images.cache.contains_key(&key) {
             let sized = svg_markup_sized(self.tree, id, (width_px, height_px));
             // GPUI renders an SVG at twice the scale it is given (and marks the raster 2x).

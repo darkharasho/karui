@@ -48,6 +48,8 @@ pub enum Tag {
     Option,
     Details,
     Summary,
+    /// `karui-markdown`: a Markdown document (its `source` prop), drawn by the host.
+    Markdown,
     Unknown(String),
 }
 
@@ -91,6 +93,7 @@ impl Tag {
             "option" => Tag::Option,
             "details" => Tag::Details,
             "summary" => Tag::Summary,
+            "karui-markdown" => Tag::Markdown,
             other => Tag::Unknown(other.to_owned()),
         }
     }

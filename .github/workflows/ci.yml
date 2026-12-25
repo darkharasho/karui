@@ -219,6 +219,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test selection
 
+      # karui-markdown: GFM, the README HTML allow-list, lazy capped images, link clicks, details.
+      - name: Test karui-host markdown (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test markdown -j 4
+
+      - name: Test karui-host markdown (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test markdown
+
       # Transitions and keyframe animations: the Animator's maths and the view drawing them.
       - name: Test karui-host animate (Linux)
         if: runner.os == 'Linux'

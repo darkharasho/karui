@@ -903,6 +903,26 @@ describe('host events', () => {
       click(2);
       expect(opened).toEqual([]);
     });
+
+    it('a karui-markdown link click reaches onLinkClick with e.href and opens nothing', async () => {
+      const opened = openLog();
+      const hrefs: string[] = [];
+      const parentHeard: string[] = [];
+      await mount(
+        <div onClick={() => parentHeard.push('click')}>
+          {React.createElement('karui-markdown', {
+            source: '[docs](https://example.com/docs)',
+            onLinkClick: (e: any) => hrefs.push(e.href),
+          })}
+        </div>,
+      );
+      // ids: karui-markdown 2, div 3
+      expect(batches.flat()).toContainEqual(['c', 2, 'karui-markdown', { source: '[docs](https://example.com/docs)', onLinkClick: true }]);
+      send({ type: 'linkclick', target: 2, href: 'https://example.com/docs' });
+      expect(hrefs).toEqual(['https://example.com/docs']);
+      expect(opened).toEqual([]);
+      expect(parentHeard).toEqual([]);
+    });
   });
 
   it('details.open = false queues open pseudo-prop', async () => {

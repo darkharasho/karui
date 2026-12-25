@@ -81,6 +81,8 @@ const KNOWN_TAGS = new Set([
   'div', 'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'main', 'section', 'aside', 'ul', 'ol', 'li',
   'label', 'button', 'input', 'img', 'svg', 'path', 'rect', 'circle', 'dialog', 'a', 'form', 'fieldset', 'legend',
   'output', 'pre', 'code', 'textarea', 'select', 'option', 'details', 'summary',
+  // A Markdown document (`source`), drawn natively; link clicks come as `onLinkClick`.
+  'karui-markdown',
 ]);
 
 /**

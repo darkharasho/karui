@@ -95,6 +95,7 @@ fn key(url: &str, w: u32, h: u32) -> ImageKey {
         height_px: h,
         cover: true,
         position: ImageKey::CENTER,
+        shrink_only: false,
     }
 }
 

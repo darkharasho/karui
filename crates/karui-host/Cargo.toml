@@ -29,6 +29,8 @@ karui-tree = { path = "../karui-tree" }
 ureq = "2"
 base64 = "0.22"
 tokio = { version = "1.54", features = ["sync"] }
+# The same version as sai-rs's Markdown renderer, which `markdown.rs` ports.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

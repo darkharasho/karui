@@ -16,6 +16,7 @@ mod in_flight;
 mod interact;
 pub mod launch;
 pub mod layout_store;
+pub mod markdown;
 pub mod prestart;
 mod scroll_events;
 mod select;

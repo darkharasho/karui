@@ -113,6 +113,7 @@ fn the_remaining_tags_parse() {
         ("aside", Tag::Aside), ("fieldset", Tag::Fieldset), ("legend", Tag::Legend), ("output", Tag::Output),
         ("pre", Tag::Pre), ("code", Tag::Code), ("textarea", Tag::Textarea), ("select", Tag::Select),
         ("option", Tag::Option), ("details", Tag::Details), ("summary", Tag::Summary),
+        ("karui-markdown", Tag::Markdown),
     ] {
         assert_eq!(Tag::parse(name), tag, "{name}");
     }
@@ -127,6 +128,19 @@ fn link_form_and_inert_props() {
     apply(&mut t, r#"[["p",2,{},["href","inert","name"]]]"#);
     let p = props(&t, 2);
     assert_eq!((p.href.as_deref(), p.inert, p.name.as_deref()), (None, false, None));
+}
+
+#[test]
+fn markdown_source_and_link_click_props() {
+    let mut t = Tree::new();
+    apply(&mut t, r##"[["c",2,"karui-markdown",{"source":"# Hi","onLinkClick":true}],["a",0,2]]"##);
+    let p = props(&t, 2);
+    assert_eq!(p.source.as_deref(), Some("# Hi"));
+    assert!(p.events.contains(karui_tree::EventMask::LINK_CLICK));
+    apply(&mut t, r#"[["p",2,{},["source","onLinkClick"]]]"#);
+    let p = props(&t, 2);
+    assert_eq!(p.source, None);
+    assert!(!p.events.contains(karui_tree::EventMask::LINK_CLICK));
 }
 
 #[test]
