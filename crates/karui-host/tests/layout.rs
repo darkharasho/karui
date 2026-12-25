@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{TestAppContext, VisualTestContext};
 use karui_electron::WindowOp;
 use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
-use karui_host::layout_store::{LayoutStore, NodeLayout};
+use karui_host::layout_store::{FRAME_WAIT, LayoutStore, NodeLayout};
 use karui_host::view::WindowView;
 use karui_renderer::RendererOutput;
 use karui_tree::{StyleTable, Tree, decode_batch};
@@ -205,4 +205,59 @@ fn consecutive_reads_without_frame_wait_once() {
     // Once drawn, a read answers with the frame's layout.
     store.publish(2, [(3, NodeLayout { w: 7.0, visible: true, ..NodeLayout::default() })].into_iter());
     assert_eq!(store.read(3, 2, READ).map(|l| l.w), Some(7.0));
+}
+
+/// A layout 7 px (the old frame) or 9 px (the new one) wide.
+fn wide(w: f32) -> impl Iterator<Item = (u64, NodeLayout)> {
+    [(3, NodeLayout { w, visible: true, ..NodeLayout::default() })].into_iter()
+}
+
+#[test]
+fn read_waits_out_a_slow_frame() {
+    // The window is drawing the page's commit, but the frame takes longer than the read's timeout
+    // (a long list on a busy machine). Answering with the old layout made `el.scrollTop =
+    // el.scrollHeight` stop short of the end.
+    let store = LayoutStore::new();
+    store.publish(1, wide(7.0));
+    store.begin_frame();
+    let reader = std::thread::spawn({
+        let store = store.clone();
+        move || store.read(3, 2, READ)
+    });
+    std::thread::sleep(READ * 3);
+    store.publish(2, wide(9.0));
+    assert_eq!(reader.join().unwrap().map(|l| l.w), Some(9.0));
+}
+
+#[test]
+fn read_waits_for_the_frame_after_a_slow_older_one() {
+    // The commit came while the frame before it was still being drawn: its own frame is next.
+    let store = LayoutStore::new();
+    store.begin_frame();
+    let reader = std::thread::spawn({
+        let store = store.clone();
+        move || store.read(3, 2, READ)
+    });
+    std::thread::sleep(READ * 2);
+    store.publish(1, wide(7.0));
+    store.begin_frame();
+    std::thread::sleep(READ * 2);
+    store.publish(2, wide(9.0));
+    assert_eq!(reader.join().unwrap().map(|l| l.w), Some(9.0));
+}
+
+#[test]
+fn frame_that_never_finishes_costs_one_capped_wait() {
+    let store = LayoutStore::new();
+    store.publish(1, wide(7.0));
+    store.begin_frame();
+    let start = Instant::now();
+    assert_eq!(store.read(3, 2, READ).map(|l| l.w), Some(7.0));
+    assert!(start.elapsed() >= FRAME_WAIT, "{:?}", start.elapsed());
+    // The frame is given up on: this commit is not waited for again, and the next one only for
+    // the plain timeout.
+    let start = Instant::now();
+    assert_eq!(store.read(3, 2, READ).map(|l| l.w), Some(7.0));
+    assert_eq!(store.read(3, 3, READ).map(|l| l.w), Some(7.0));
+    assert!(start.elapsed() < FRAME_WAIT, "{:?}", start.elapsed());
 }

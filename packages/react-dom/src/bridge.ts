@@ -17,7 +17,10 @@ export interface KarBridge {
   setDispatcher(fn: (eventJson: string) => void): void;
   /** Hands a link the user clicked (http, https or mailto) to the desktop. */
   openExternal?(url: string): void;
-  /** The host's layout of node `id` (op `karuiLayout`); blocks up to 100 ms for a pending frame. */
+  /**
+   * The host's layout of node `id` (op `karuiLayout`); blocks up to 100 ms for a pending frame to
+   * start, 1 s in all.
+   */
   layout?(id: number): KarLayout | null;
 }
 

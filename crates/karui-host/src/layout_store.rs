@@ -4,9 +4,12 @@
 //! The view publishes every element node after each frame's prepaint, stamped with the page's
 //! generation (the number of batches `HostCore` had applied when the frame was built). A read on
 //! the renderer thread waits for the generation of the page's last commit, so it sees what that
-//! commit drew, but never longer than its timeout. Only the renderer ever waits here: the UI thread
-//! takes the lock briefly to publish and never blocks on JS. A generation that timed out is not
-//! waited for again, so a page blocks at most once per commit while its window does not draw.
+//! commit drew. The timeout is for a window that is not drawing. While a frame is being built the
+//! read waits for it, however slow (up to [`FRAME_WAIT`] in all): giving up then would answer with
+//! the layout before the commit, and `el.scrollTop = el.scrollHeight` would stop short of the end.
+//! Only the renderer ever waits here: the UI thread takes the lock briefly to publish and never
+//! blocks on JS. A generation that timed out is not waited for again, so a page blocks at most once
+//! per commit while its window does not draw.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,6 +17,9 @@ use std::time::{Duration, Instant};
 
 pub use karui_renderer::NodeLayout;
 use karui_renderer::LayoutSource;
+
+/// The most a read waits in all, however slowly the window draws.
+pub const FRAME_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct State {
@@ -23,6 +29,10 @@ struct State {
     /// The newest generation a read gave up waiting for: later reads up to it do not wait again,
     /// so a window that is not drawing costs a page one timeout per commit, not one per read.
     timed_out: u64,
+    /// A frame is being built: [`LayoutStore::begin_frame`] was called and its publish is to come.
+    drawing: bool,
+    /// When the last frame was published.
+    last_frame: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -41,6 +51,11 @@ impl LayoutStore {
         LayoutStore::default()
     }
 
+    /// The window starts building a frame; its [`LayoutStore::publish`] ends it.
+    pub fn begin_frame(&self) {
+        self.0.state.lock().unwrap().drawing = true;
+    }
+
     /// A frame of generation `generation` was laid out: `nodes` replaces what the store held, and
     /// readers waiting for this generation (or an older one) wake. A frame older than the newest
     /// published one leaves the generation where it is.
@@ -49,6 +64,8 @@ impl LayoutStore {
         state.nodes.clear();
         state.nodes.extend(nodes);
         state.published = state.published.max(generation);
+        state.drawing = false;
+        state.last_frame = Some(Instant::now());
         drop(state);
         self.0.drawn.notify_all();
     }
@@ -62,16 +79,26 @@ impl LayoutStore {
         self.0.drawn.notify_all();
     }
 
-    /// Node `id`'s layout once generation `want_generation` is published. After `timeout` it
-    /// answers with what it has (the last frame's layout, or `None`), and so does every later read
-    /// for that generation or an older one, at once.
+    /// Node `id`'s layout once generation `want_generation` is published. When the window draws
+    /// nothing for `timeout` (or has not drawn that generation within [`FRAME_WAIT`]) it answers
+    /// with what it has (the last frame's layout, or `None`), and so does every later read for that
+    /// generation or an older one, at once.
     pub fn read(&self, id: u64, want_generation: u64, timeout: Duration) -> Option<NodeLayout> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let cap = start + FRAME_WAIT.max(timeout);
         let mut state = self.0.state.lock().unwrap();
         while state.published < want_generation && state.timed_out < want_generation {
+            // A frame under way is waited for; after an older generation's frame, the next one gets
+            // the whole timeout to start.
+            let deadline = match state.drawing {
+                true => cap,
+                false => (state.last_frame.map_or(start, |at| at.max(start)) + timeout).min(cap),
+            };
             let now = Instant::now();
             if now >= deadline {
                 state.timed_out = want_generation;
+                // A frame that outlasted the cap may never finish: later commits do not count on it.
+                state.drawing = false;
                 break;
             }
             state = self.0.drawn.wait_timeout(state, deadline - now).unwrap().0;

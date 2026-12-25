@@ -404,6 +404,10 @@ impl Render for WindowView {
             self.fonts = Some(fonts);
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
         };
+        // From here on the frame is published: a layout read that wants it waits, however slow it is.
+        if let Some(store) = &core_layout_store {
+            store.begin_frame();
+        }
         self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
         self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();

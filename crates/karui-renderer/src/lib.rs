@@ -48,11 +48,13 @@ pub struct NodeLayout {
 /// Where a page reads its layout synchronously (the host's per-page layout store).
 pub trait LayoutSource: Send + Sync {
     /// Node `id`'s layout once the host has drawn the page's batch `want_generation` (batches
-    /// count from 1), waiting at most `timeout`. `None` for a node the host does not know.
+    /// count from 1), giving up when the host draws nothing for `timeout` (a frame under way may
+    /// take longer). `None` for a node the host does not know.
     fn read(&self, id: u64, want_generation: u64, timeout: Duration) -> Option<NodeLayout>;
 }
 
-/// How long `karuiLayout` waits for the host to draw the page's last commit: a hard cap.
+/// How long `karuiLayout` waits for the host to draw the page's last commit when no frame is
+/// under way. The source may wait longer, within its own cap, for a frame that is.
 pub const LAYOUT_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// What a renderer starts with.
@@ -352,7 +354,8 @@ fn storage_save(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpEr
 }
 
 /// `karuiLayout(id)`: node `id`'s layout once the host has drawn every batch this page committed,
-/// or `null`. Blocks this (the renderer's) thread for at most [`LAYOUT_READ_TIMEOUT`].
+/// or `null`. Blocks this (the renderer's) thread for [`LAYOUT_READ_TIMEOUT`] when the host is not
+/// drawing, and up to the source's cap (1 s) while a frame is under way.
 fn layout(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let id = match args.first() {
         Some(OpValue::Number(n)) if *n >= 0.0 && n.fract() == 0.0 => *n as u64,

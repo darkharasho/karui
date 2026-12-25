@@ -79,8 +79,8 @@ export class KarElement {
 
   /**
    * The host's layout of this node, read synchronously: the host answers once it has drawn
-   * everything this page committed so far (or after 100 ms). `null` for a node the host does not
-   * know (not sent yet, freed, or not attached).
+   * everything this page committed so far (or gives up: after 100 ms without a frame, 1 s in
+   * all). `null` for a node the host does not know (not sent yet, freed, or not attached).
    */
   private layout(): KarLayout | null {
     if (!this.sent) return null;
