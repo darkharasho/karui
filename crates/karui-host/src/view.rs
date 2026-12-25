@@ -1066,6 +1066,12 @@ impl Builder<'_, '_> {
         let justify = flow.justify();
         self.text = flow;
         let (mut as_row, mut wrap) = (false, None);
+        // A button without a `display` lines its content up in the middle, as a browser's does:
+        // centred both ways (its own `text-align: center`, unless `text-align` says otherwise).
+        // Inline content goes in a centred row; block children stack in a centred column.
+        let button_box = *tag == Tag::Button && decl.display.is_none();
+        let mut button_blocks = false;
+        let justify = if button_box && decl.text_align.is_none() { Some(AlignContent::Center) } else { justify };
         if decl.display.is_none() {
             let drawn = self.drawn_children(id);
             let flows: Vec<Flow> = drawn.iter().map(|&c| self.flow(c)).collect();
@@ -1078,6 +1084,10 @@ impl Builder<'_, '_> {
             if block > 0 && inline > 0 {
                 wrap = Some(justify);
             }
+            button_blocks = button_box && block > 0;
+            if button_box {
+                as_row = !button_blocks;
+            }
         }
         // The parent of the children, for their `fit-content` sizes.
         let own_flex = match decl.display {
@@ -1086,6 +1096,7 @@ impl Builder<'_, '_> {
                 _ => gpui::FlexDirection::Row,
             }),
             None if as_row => Some(gpui::FlexDirection::Row),
+            None if button_blocks => Some(gpui::FlexDirection::Column),
             _ => None,
         };
         let parent_flex = std::mem::replace(&mut self.parent_flex, own_flex);
@@ -1172,6 +1183,16 @@ impl Builder<'_, '_> {
                 if style.overflow.x.is_none() {
                     style.overflow.x = Some(gpui::Overflow::Hidden);
                 }
+            } else if button_box && button_blocks {
+                style.display = Some(gpui::Display::Flex);
+                style.flex_direction = Some(gpui::FlexDirection::Column);
+                style.justify_content = Some(AlignContent::Center);
+            } else if button_box {
+                style.display = Some(gpui::Display::Flex);
+                style.flex_wrap = Some(gpui::FlexWrap::Wrap);
+                style.align_items = Some(gpui::AlignItems::Center);
+                style.align_content = Some(AlignContent::Center);
+                style.justify_content = justify;
             } else if as_row {
                 style.display = Some(gpui::Display::Flex);
                 style.flex_wrap = Some(gpui::FlexWrap::Wrap);

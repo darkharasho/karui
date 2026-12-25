@@ -114,7 +114,11 @@ fn flow_styles() -> StyleTable {
     StyleTable::from_json(
         r#"{"classes":{
             "block":{"variant":"base","order":1,"decl":{"display":"block"}},
-            "text-center":{"variant":"base","order":2,"decl":{"textAlign":"center"}}
+            "text-center":{"variant":"base","order":2,"decl":{"textAlign":"center"}},
+            "text-left":{"variant":"base","order":3,"decl":{"textAlign":"left"}},
+            "h-40":{"variant":"base","order":4,"decl":{"height":{"px":40}}},
+            "w-200":{"variant":"base","order":5,"decl":{"width":{"px":200}}},
+            "flex":{"variant":"base","order":6,"decl":{"display":"flex"}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -160,6 +164,39 @@ fn text_center_centres_the_row(cx: &mut TestAppContext) {
     let left = b[1].origin.x - b[0].origin.x;
     let right = (b[0].origin.x + b[0].size.width) - (b[2].origin.x + b[2].size.width);
     assert!(left > px(50.) && (left - right).abs() < px(1.), "left gap {left:?}, right gap {right:?}");
+}
+
+fn centre_y(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.origin.y) + f32::from(b.size.height) / 2.0
+}
+
+fn centre_x(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.origin.x) + f32::from(b.size.width) / 2.0
+}
+
+#[gpui::test]
+fn button_centres_its_content(cx: &mut TestAppContext) {
+    // A browser's button lines its content up in the middle, both ways (text-align: center).
+    let batch = r#"[["c",3,"div",{}],["c",4,"button",{"className":"h-40 w-200"}],["c",5,"span",{}],["t",6,"Thunderstore"],["a",5,6],["a",4,5],["a",3,4],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[4, 5]);
+    assert!((centre_y(b[0]) - centre_y(b[1])).abs() < 1.0, "button {:?}, content {:?}", b[0], b[1]);
+    assert!((centre_x(b[0]) - centre_x(b[1])).abs() < 1.0, "button {:?}, content {:?}", b[0], b[1]);
+}
+
+#[gpui::test]
+fn button_text_left_starts_its_content_at_the_left(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{}],["c",4,"button",{"className":"h-40 w-200 text-left"}],["c",5,"span",{}],["t",6,"Mods"],["a",5,6],["a",4,5],["a",3,4],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[4, 5]);
+    assert_eq!(b[0].origin.x, b[1].origin.x);
+    assert!((centre_y(b[0]) - centre_y(b[1])).abs() < 1.0, "button {:?}, content {:?}", b[0], b[1]);
+}
+
+#[gpui::test]
+fn flex_button_keeps_its_own_alignment(cx: &mut TestAppContext) {
+    // `display: flex` without `items-center`: the content stretches and starts at the left.
+    let batch = r#"[["c",3,"div",{}],["c",4,"button",{"className":"flex h-40 w-200"}],["c",5,"span",{}],["t",6,"Mods"],["a",5,6],["a",4,5],["a",3,4],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[4, 5]);
+    assert_eq!((b[0].origin.x, b[0].origin.y), (b[1].origin.x, b[1].origin.y));
 }
 
 // State and width variants (Task 5). Each variant here widens a 10 px box to 50 px, so the box's
