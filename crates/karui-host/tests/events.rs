@@ -28,7 +28,11 @@ fn styles() -> StyleTable {
             "[&[open]]:bg-open":{"variant":"open","order":31,"decl":{"background":{"color":[0,1,0,1]}}},
             "[[open]>&]:bg-open":{"variant":"parent-open","order":32,"decl":{"background":{"color":[1,0,1,1]}}},
             "dis":{"variant":"disabled","order":10,"decl":{"width":{"px":77}}},
-            "focus:border":{"variant":"focus","order":6,"decl":{"borderColor":[1,1,0,1]}}
+            "focus:border":{"variant":"focus","order":6,"decl":{"borderColor":[1,1,0,1]}},
+            "bar":{"variant":"base","order":40,"decl":{"position":"relative","zIndex":60,"height":{"px":40}}},
+            "menu":{"variant":"base","order":41,"decl":{"position":"absolute","zIndex":20,"top":{"px":30},"left":{"px":0},"width":{"px":120},"height":{"px":80}}},
+            "badge":{"variant":"base","order":42,"decl":{"position":"absolute","top":{"px":50},"left":{"px":0},"width":{"px":120},"height":{"px":40}}},
+            "backdrop":{"variant":"base","order":43,"decl":{"position":"fixed","zIndex":55,"top":{"px":0},"left":{"px":0},"right":{"px":0},"bottom":{"px":0}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -1293,4 +1297,59 @@ fn press_outside_a_focused_text_field_blurs_it(cx: &mut TestAppContext) {
     cx.simulate_click(button, Modifiers::none());
     redraw(cx);
     assert_eq!(focused(&view, cx), Some(5), "a press on a focusable node moves focus there, not to nothing");
+}
+
+/// HML's title bar (`relative z-[60]`) holds a menu panel (`absolute z-20`) that opens over the
+/// page below the bar. The page comes later in the tree, but CSS paints the bar's stacking
+/// context above it: a click on a menu row goes to the row, not to the page's button or its
+/// `absolute` badge (z-index auto) under it, and nothing under the panel takes the hover.
+#[gpui::test]
+fn click_on_raised_menu_goes_to_the_menu_not_later_content(cx: &mut TestAppContext) {
+    let batch = r#"[
+        ["c",3,"header",{"className":"bar"}],
+        ["c",4,"div",{"className":"menu bg-panel"}],
+        ["c",5,"button",{"className":"box hover:bg-raised","onClick":true}],
+        ["a",4,5],["a",3,4],["a",0,3],
+        ["c",6,"div",{}],
+        ["c",7,"button",{"className":"box hover:bg-raised","onClick":true}],
+        ["c",8,"div",{"className":"badge bg-panel","onClick":true}],
+        ["a",6,7],["a",6,8],["a",0,6]
+    ]"#;
+    let (view, cx, rig) = open(cx, &one_line(batch));
+    let row = view.read_with(cx, |v, _| v.bounds_of(5)).expect("the menu row is laid out");
+    let under = view.read_with(cx, |v, _| v.bounds_of(7)).expect("the page's button is laid out");
+    assert!(under.intersects(&row), "the test needs the row over the page's button: {row:?} {under:?}");
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    let hovered = view.read_with(cx, |v, _| v.hovered_nodes());
+    assert!(!hovered.contains(&7), "the page's button under the menu took the hover: {hovered:?}");
+    cx.simulate_click(row.center(), Modifiers::none());
+    let targets: Vec<_> = rig.events("click").iter().map(|c| c["target"].clone()).collect();
+    assert_eq!(targets, vec![serde_json::json!(5)], "{:?}", rig.sent.borrow());
+}
+
+/// A raised box keeps its z-index order against `position: fixed` ones: the title bar (z 60) is
+/// over a modal backdrop (z 55), as HML wants, and the backdrop is over the page.
+#[gpui::test]
+fn raised_bar_stays_above_a_lower_fixed_backdrop(cx: &mut TestAppContext) {
+    let batch = r#"[
+        ["c",3,"header",{"className":"bar"}],
+        ["c",5,"button",{"className":"box","onClick":true}],
+        ["a",3,5],["a",0,3],
+        ["c",6,"div",{}],
+        ["c",7,"button",{"className":"box","onClick":true}],
+        ["c",8,"div",{"className":"backdrop","onClick":true}],
+        ["a",6,7],["a",6,8],["a",0,6]
+    ]"#;
+    let (view, cx, rig) = open(cx, &one_line(batch));
+    let bar_button = view.read_with(cx, |v, _| v.bounds_of(5)).expect("the bar's button is laid out");
+    let page_button = view.read_with(cx, |v, _| v.bounds_of(7)).expect("the page's button is laid out");
+    cx.simulate_click(bar_button.center(), Modifiers::none());
+    cx.simulate_click(page_button.center(), Modifiers::none());
+    let targets: Vec<_> = rig.events("click").iter().map(|c| c["target"].clone()).collect();
+    assert_eq!(targets, vec![serde_json::json!(5), serde_json::json!(8)], "{:?}", rig.sent.borrow());
+}
+
+/// A batch written over several lines, as one line.
+fn one_line(batch: &str) -> String {
+    batch.lines().map(str::trim).collect()
 }

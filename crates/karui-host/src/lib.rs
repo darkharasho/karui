@@ -24,6 +24,7 @@ pub mod prestart;
 mod scroll_events;
 mod select;
 mod selection;
+mod stacking;
 mod tags;
 pub mod style_map;
 pub mod svg;

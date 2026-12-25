@@ -156,6 +156,13 @@ impl WindowView {
         self.last_bounds.borrow().get(&id).copied()
     }
 
+    /// The nodes with a `hover:` style that the pointer is over (for tests).
+    pub fn hovered_nodes(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.shared.hovered.borrow().iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Where image node `id` is in loading its picture.
     pub fn image_status(&self, id: u64) -> ImageStatus {
         self.images.status(id)
@@ -493,6 +500,7 @@ impl Render for WindowView {
             pending_marker: false,
             parent_flex: None,
             select: None,
+            stack: Default::default(),
         };
 
         let root_decl = builder.styles.root().clone();
@@ -502,7 +510,8 @@ impl Render for WindowView {
         let page = builder.container(ROOT, &root_decl);
         let body = builder.container(BODY, &root_decl);
         let overlay = builder.overlay();
-        let select_popup = builder.select_popup();
+        // An open select's list is over everything, raised boxes too.
+        let select_popup = builder.select_popup().map(|popup| crate::stacking::raise(popup, usize::MAX));
 
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
@@ -696,6 +705,7 @@ pub(crate) struct Inherited {
     wheel_handler: bool,
     drag_handler: EventMask,
     text: TextFlow,
+    stack: crate::stacking::Stack,
 }
 
 pub(crate) struct Builder<'a, 'c> {
@@ -749,6 +759,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) parent_flex: Option<gpui::FlexDirection>,
     /// The selection block being built (see `selection`).
     pub(crate) select: Option<crate::selection::Cursor>,
+    /// The stacking context being built (see `stacking`).
+    pub(crate) stack: crate::stacking::Stack,
 }
 
 impl Builder<'_, '_> {
@@ -762,6 +774,7 @@ impl Builder<'_, '_> {
             wheel_handler: self.wheel_handler,
             drag_handler: self.drag_handler,
             text: self.text,
+            stack: self.stack,
         }
     }
 
@@ -774,6 +787,7 @@ impl Builder<'_, '_> {
         self.wheel_handler = from.wheel_handler;
         self.drag_handler = from.drag_handler;
         self.text = from.text;
+        self.stack = from.stack;
     }
 
     /// Container 0 (the page) or 1 (the body layer). The page carries the root decl; the body
@@ -1034,6 +1048,17 @@ impl Builder<'_, '_> {
 
         // What the children inherit from this node.
         let saved = self.inherited();
+        // A fixed box, or a positioned one with a z-index, opens a stacking context and is drawn
+        // in z order above the page's flow (see `stacking`).
+        let raised = match (decl.position, decl.z_index) {
+            (Some(Position::Fixed), z) => Some(z.unwrap_or(0)),
+            (Some(_), Some(z)) if z > 0 => Some(z),
+            _ => None,
+        }
+        .map(|z| saved.stack.child(z));
+        if let Some(stack) = raised {
+            self.stack = stack;
+        }
         let nearest_group = saved.groups.last().cloned();
         let own_group = computed.resolved.is_group.then(|| SharedString::from(format!("karui-group-{id}")));
         let inert = props.inert || self.inert;
@@ -1356,15 +1381,18 @@ impl Builder<'_, '_> {
             el = self.wheel_listener(el, id, wheel_relevant);
             el = self.drag_listeners(el, id, drag_relevant);
         }
-        // A fixed node covers what is behind it, as in a browser.
-        if decl.position == Some(Position::Fixed) && !pointer_none {
+        // A fixed or raised node covers what is behind it, as in a browser.
+        if raised.is_some() && !pointer_none {
             el = el.occlude();
         }
         let built = el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).children(tip_probe).into_any_element();
         // A positioned icon sits over the field next to it (CSS paints positioned boxes above
         // in-flow ones; GPUI paints in tree order).
+        if let Some(stack) = raised {
+            return Some(crate::stacking::raise(built, stack.priority()));
+        }
         if matches!(tag, Tag::Svg) && decl.position == Some(Position::Absolute) {
-            return Some(gpui::deferred(built).with_priority(1).into_any_element());
+            return Some(crate::stacking::raise(built, self.stack.above_flow()));
         }
         Some(built)
     }

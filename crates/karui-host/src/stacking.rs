@@ -1,0 +1,130 @@
+//! z-index stacking. GPUI paints in tree order; CSS paints a positioned box with a z-index
+//! (and every `position: fixed` box) in its stacking context's z order, above the in-flow
+//! content after it. Such a box is drawn with GPUI's deferred drawing, at a priority that
+//! encodes its stacking path: the z-index of each stacking context from the page down, 16 bits a
+//! level. A nested context's key extends its parent's, so it sorts just above it, and below a
+//! sibling context with a higher z-index.
+//!
+//! Hit tests follow: a raised box's hitboxes come after the tree's, and it covers (occludes) what
+//! is behind it, so the pointer goes to it and not to the page under it.
+//!
+//! Gaps: negative z-indexes and `z-0` are not raised (they paint in tree order); a raised box
+//! loses its ancestors' opacity; GPUI hit-tests nested deferred boxes after every outer one, so a
+//! raised box inside another may take the pointer over an overlapping outer box with a higher
+//! z-index. Deeper than four levels, the innermost levels share the fourth.
+
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels,
+    Window,
+};
+
+/// Where a node is in the stacking contexts: its context's key and how deep that is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stack {
+    key: u64,
+    depth: u8,
+}
+
+const LEVELS: u8 = 4;
+const LEVEL_BITS: u32 = 16;
+
+impl Stack {
+    /// The stacking context a box with z-index `z` opens inside this one.
+    pub(crate) fn child(self, z: i32) -> Stack {
+        let level = self.depth.min(LEVELS - 1);
+        let shift = LEVEL_BITS * u32::from(LEVELS - 1 - level);
+        // +1: a level that is present sorts above one that is not (z 0 above the parent itself).
+        let z = u64::from(z.clamp(0, (1 << LEVEL_BITS) - 2) as u32 + 1);
+        // The levels above this one (none above the first).
+        let mask = u64::MAX.checked_shl(shift + LEVEL_BITS).unwrap_or(0);
+        let key = (self.key & mask) | (z << shift);
+        Stack { key: key.max(self.key + 1), depth: (self.depth + 1).min(LEVELS) }
+    }
+
+    /// The deferred-draw priority of this context's box.
+    pub(crate) fn priority(self) -> usize {
+        self.key as usize
+    }
+
+    /// Just above this context's own box and below any context it opens: for the positioned
+    /// icons drawn over a field (z-index auto).
+    pub(crate) fn above_flow(self) -> usize {
+        self.key as usize + 1
+    }
+}
+
+/// `child`, drawn after the page at `priority` (see the module docs), clipped as it would be in
+/// place (a raised box inside a scroller stays inside it).
+pub(crate) fn raise(child: AnyElement, priority: usize) -> AnyElement {
+    Raised { child: Some(child), priority }.into_any_element()
+}
+
+struct Raised {
+    child: Option<AnyElement>,
+    priority: usize,
+}
+
+impl Element for Raised {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        (self.child.as_mut().expect("laid out once").request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let child = self.child.take().expect("prepainted once");
+        let (offset, mask) = (window.element_offset(), window.content_mask());
+        window.defer_draw(child, offset, self.priority, Some(mask));
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_context_sorts_between_parent_and_higher_sibling() {
+        let root = Stack::default();
+        let bar = root.child(60);
+        let menu = bar.child(20);
+        let modal = root.child(55);
+        let toast = root.child(0);
+        assert!(menu.priority() > bar.priority());
+        assert!(bar.priority() > modal.priority());
+        assert!(modal.priority() > toast.priority());
+        assert!(toast.priority() > root.above_flow());
+        // A menu inside the modal stays under the bar.
+        assert!(modal.child(9999).priority() < bar.priority());
+        // A field's icon in the bar is above the bar and under its menu.
+        assert!(bar.above_flow() > bar.priority() && bar.above_flow() < menu.priority());
+    }
+
+    #[test]
+    fn deep_nesting_still_sorts_above_the_parent() {
+        let mut s = Stack::default();
+        for _ in 0..8 {
+            let next = s.child(0);
+            assert!(next.priority() > s.priority());
+            s = next;
+        }
+    }
+}

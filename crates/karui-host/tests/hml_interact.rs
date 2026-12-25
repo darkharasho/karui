@@ -35,6 +35,7 @@ const SCENARIOS: &[&str] = &[
     "config_editor_ctrl_s_saves",
     "drop_zip_on_mod_list_starts_install",
     "accent_colour_change_restyles_live",
+    "title_bar_menus_open_over_the_page",
 ];
 
 const CHILD_ENV: &str = "KARUI_INTERACT_CHILD";
@@ -229,6 +230,11 @@ fn accent_colour_change_restyles_live() {
     scenario("accent_colour_change_restyles_live");
 }
 
+#[test]
+fn title_bar_menus_open_over_the_page() {
+    scenario("title_bar_menus_open_over_the_page");
+}
+
 /// Every scenario's JS errors, summed: there must be none. That is the renderer's errors and
 /// rejected batches (`HostCore::error_count`) and the main process's uncaught exceptions and
 /// unhandled rejections (logged by entry.js). It shares the scenarios' runs (a scenario another
@@ -277,6 +283,7 @@ fn scenario_child() {
         "config_editor_ctrl_s_saves" => config_body(&mut rig),
         "drop_zip_on_mod_list_starts_install" => drop_body(&mut rig),
         "accent_colour_change_restyles_live" => accent_body(&mut rig),
+        "title_bar_menus_open_over_the_page" => title_menus_body(&mut rig),
         other => panic!("no scenario {other}"),
     }
     // Let anything the last step started settle, so its errors count too.
@@ -932,4 +939,45 @@ fn accent_body(rig: &mut Rig) {
     if let Some(p) = rig.pixel(at) {
         assert!(p[0] > p[2] + 60, "the switch isn't drawn orange after the change: {p:?}");
     }
+}
+
+/// Opens title bar menu `trigger` (a `<details>` summary, by title) and waits for its row
+/// `row_text` to be drawn. Returns the row and the menu panel. The panel (`absolute z-20` in the
+/// `relative z-[60]` title bar) hangs over the sidebar and page below the bar, which come later
+/// in the tree: it must be drawn over them, opaque, with the page not showing through.
+fn open_title_menu(rig: &mut Rig, trigger: &str, row_text: &str) -> (u64, u64) {
+    let summary = rig.find(trigger, |t| find_title(t, trigger));
+    rig.click(summary);
+    let row = rig.find(row_text, |t| find_exact(t, row_text));
+    rig.wait_until(&format!("the {row_text} row drawn"), |rig| rig.bounds(row).is_some_and(|b| b.size.height > px(0.)));
+    rig.settle(300);
+    let panel = rig.find("the menu panel", |t| ancestor(t, row, |_, p| p.class_name.as_deref().is_some_and(|c| c.contains("z-20"))));
+    let header = rig.find("the title bar", |t| ancestor(t, summary, |tag, _| matches!(tag, Tag::Header)));
+    let (panel_b, header_b) = (rig.bounds(panel).unwrap(), rig.bounds(header).unwrap());
+    assert!(panel_b.bottom() > header_b.bottom() + px(20.), "the menu does not hang below the bar: {panel_b:?} {header_b:?}");
+    let want = rig.view(|v, _, _| v.background_of(panel)).as_ref().and_then(rgb).expect("the panel's background");
+    // A point in the panel's bottom padding, below the bar: the panel's colour, not the page's.
+    let at = point(panel_b.center().x, panel_b.bottom() - px(2.5));
+    if let Some(p) = rig.pixel(at) {
+        let got = [want.r, want.g, want.b].map(|c| (c * 255.0).round() as i32);
+        let close = got.iter().zip(&p[..3]).all(|(w, g)| (w - i32::from(*g)).abs() <= 6);
+        assert!(close, "the page shows through the {trigger} menu at {at:?}: drawn {p:?}, panel is {got:?}");
+    }
+    (row, panel)
+}
+
+fn title_menus_body(rig: &mut Rig) {
+    rig.open_game();
+    open_title_menu(rig, "Switch game (Lethal Company)", "All games…");
+    rig.shot("1-game-menu");
+    // Close it again from its trigger.
+    let summary = rig.find("the game switcher", |t| find_title(t, "Switch game (Lethal Company)"));
+    rig.click(summary);
+    rig.settle(300);
+    let (row, _) = open_title_menu(rig, "Switch profile", "New profile…");
+    rig.shot("2-profile-menu");
+    // The row is over the page: the click must reach the row, not what is under it.
+    rig.click(row);
+    rig.wait_for("the new profile field", |t| find_placeholder(t, "Profile name").is_some());
+    rig.shot("3-new-profile");
 }
