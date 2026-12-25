@@ -1,105 +1,492 @@
-//! Drives HML's real grid screen with simulated input (no real pointer or window: GPUI renders
-//! offscreen) and saves screenshots of what it did.
+//! Whole-app interaction scenarios: HML's real main process and renderer on the real `Host`, on
+//! GPUI's `HeadlessAppContext` (no window on any desktop), driven with `PlatformInput` and checked
+//! on the page's tree, focus, drawn colours and (where a headless renderer exists) screenshots.
 //!
-//! `KARUI_INTERACT_DIR=<dir> XDG_CONFIG_HOME=<prepared profile> cargo test --release -p
-//! karui-host --test hml_interact -- --nocapture`. Without the variable it prints SKIPPED.
-#![cfg(target_os = "linux")]
+//! They need the staged HML (`node scripts/stage-hml.mjs`); without it they print `SKIPPED` (and
+//! fail under `KARUI_REQUIRE_STAGE=1`). Each scenario runs in a child process of this test binary
+//! with its own profile, `XDG_CONFIG_HOME`/`APPDATA`, and an app folder whose `fetch` is answered
+//! from fixtures (tests/fixtures/hml-interact), so nothing touches the network or the user's data.
+//! At most `KARUI_INTERACT_JOBS` (default 2) children run at once. Screenshots go to
+//! `KARUI_INTERACT_DIR` (default target/hml-interact/<scenario>).
 
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, Point,
+    AnyWindowHandle, ExternalPaths, FileDropEvent, HeadlessAppContext, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta,
+    ScrollEvent, point, px,
 };
 use karui_host::launch::{AppOptions, Host};
 use karui_host::view::WindowView;
 use karui_tree::{NodeKind, Tag, Tree};
 
-const TIMEOUT: Duration = Duration::from_secs(120);
+const SCENARIOS: &[&str] = &[
+    "open_settings_modal_and_escape_closes",
+    "escape_closes_context_menu_then_dialog",
+    "ctrl_f_focuses_game_search_and_filters_grid",
+    "toggle_mod_checkbox_round_trips_ipc",
+    "open_package_readme_renders_markdown_table",
+    "log_viewer_follows_tail_until_scrolled_up",
+    "config_editor_ctrl_s_saves",
+    "drop_zip_on_mod_list_starts_install",
+    "accent_colour_change_restyles_live",
+];
 
+const CHILD_ENV: &str = "KARUI_INTERACT_CHILD";
+const DATA_ENV: &str = "KARUI_INTERACT_DATA";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(300);
+const WAIT: Duration = Duration::from_secs(30);
+const GAME: &str = "lethal-company";
+const PROFILE: &str = "default";
+const MOD: &str = "KaruiTest-TableMod";
+const PLUGIN: &str = "BepInEx/plugins/KaruiTest-TableMod/TableMod.dll";
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn stage_dir() -> PathBuf {
+    repo().join("target/stage/karui")
+}
+
+/// The staged KarUI build of HML, or `None` after printing why not.
 fn stage() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stage/karui");
-    dir.join("package.json").exists().then_some(dir)
+    let dir = stage_dir();
+    if dir.join("package.json").exists() {
+        return Some(dir);
+    }
+    if std::env::var("KARUI_REQUIRE_STAGE").as_deref() == Ok("1") {
+        panic!("no stage at {} (KARUI_REQUIRE_STAGE=1)", dir.display());
+    }
+    println!("SKIPPED: no stage");
+    None
 }
 
-/// The element holding the first text node that contains `needle`.
+// ---------------------------------------------------------------------------------------------
+// Parent side: one child process per scenario, run once and shared by its test and the error sum.
+// ---------------------------------------------------------------------------------------------
+
+struct Outcome {
+    passed: bool,
+    /// The child's `js-errors=N` line (printed even when the scenario fails).
+    js_errors: Option<usize>,
+    output: String,
+}
+
+static OUTCOMES: LazyLock<HashMap<&'static str, OnceLock<Outcome>>> =
+    LazyLock::new(|| SCENARIOS.iter().map(|s| (*s, OnceLock::new())).collect());
+static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn jobs() -> usize {
+    std::env::var("KARUI_INTERACT_JOBS").ok().and_then(|j| j.parse().ok()).filter(|&j| j > 0).unwrap_or(2)
+}
+
+fn outcome(name: &'static str) -> &'static Outcome {
+    OUTCOMES[name].get_or_init(|| {
+        let (lock, cvar) = &SLOTS;
+        let mut running = cvar.wait_while(lock.lock().unwrap(), |n| *n >= jobs()).unwrap();
+        *running += 1;
+        drop(running);
+        let result = run_child(name);
+        *lock.lock().unwrap() -= 1;
+        cvar.notify_one();
+        result
+    })
+}
+
+fn run_child(name: &str) -> Outcome {
+    let data = std::env::temp_dir().join(format!("karui-interact-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["scenario_child", "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, name)
+        .env(DATA_ENV, &data)
+        // userData is <appData>/hml on every OS, so HML's single-instance lock is per scenario.
+        .env("XDG_CONFIG_HOME", &data)
+        .env("APPDATA", &data)
+        .env("LOCALAPPDATA", &data)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting the scenario's child process");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let readers: Vec<_> = [
+        Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+        Box::new(child.stderr.take().unwrap()),
+    ]
+    .into_iter()
+    .map(|pipe| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        })
+    })
+    .collect();
+    drop(tx);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() > CHILD_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let lines: Vec<String> = rx.try_iter().collect();
+    let js_errors = lines.iter().rev().find_map(|l| l.strip_prefix("js-errors=")?.trim().parse().ok());
+    let passed = status.is_some_and(|s| s.success()) && lines.iter().any(|l| l == &format!("scenario-passed {name}"));
+    let mut output = lines.join("\n");
+    if status.is_none() {
+        output.push_str(&format!("\n(killed after {CHILD_TIMEOUT:?})"));
+    }
+    println!("----- {name} ({:.1}s) -----", start.elapsed().as_secs_f32());
+    if passed {
+        println!("{output}");
+    }
+    if passed {
+        let _ = std::fs::remove_dir_all(&data);
+    }
+    Outcome { passed, js_errors, output }
+}
+
+fn scenario(name: &'static str) {
+    if std::env::var_os(CHILD_ENV).is_some() || stage().is_none() {
+        return;
+    }
+    let o = outcome(name);
+    assert!(o.passed, "scenario {name} failed:\n{}", tail(&o.output, 60));
+}
+
+fn tail(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+#[test]
+fn open_settings_modal_and_escape_closes() {
+    scenario("open_settings_modal_and_escape_closes");
+}
+
+#[test]
+fn escape_closes_context_menu_then_dialog() {
+    scenario("escape_closes_context_menu_then_dialog");
+}
+
+#[test]
+fn ctrl_f_focuses_game_search_and_filters_grid() {
+    scenario("ctrl_f_focuses_game_search_and_filters_grid");
+}
+
+#[test]
+fn toggle_mod_checkbox_round_trips_ipc() {
+    scenario("toggle_mod_checkbox_round_trips_ipc");
+}
+
+#[test]
+fn open_package_readme_renders_markdown_table() {
+    scenario("open_package_readme_renders_markdown_table");
+}
+
+#[test]
+fn log_viewer_follows_tail_until_scrolled_up() {
+    scenario("log_viewer_follows_tail_until_scrolled_up");
+}
+
+#[test]
+fn config_editor_ctrl_s_saves() {
+    scenario("config_editor_ctrl_s_saves");
+}
+
+#[test]
+fn drop_zip_on_mod_list_starts_install() {
+    scenario("drop_zip_on_mod_list_starts_install");
+}
+
+#[test]
+fn accent_colour_change_restyles_live() {
+    scenario("accent_colour_change_restyles_live");
+}
+
+/// Every scenario's renderer errors and rejected batches, summed: there must be none. It shares
+/// the scenarios' runs (a scenario another test already ran is not run again).
+#[test]
+fn zero_js_errors_across_all_scenarios() {
+    if std::env::var_os(CHILD_ENV).is_some() || stage().is_none() {
+        return;
+    }
+    let mut report = Vec::new();
+    for name in SCENARIOS {
+        let o = outcome(name);
+        report.push(format!("{name}: {:?}", o.js_errors));
+    }
+    let missing: Vec<_> = SCENARIOS.iter().filter(|n| outcome(n).js_errors.is_none()).collect();
+    assert!(missing.is_empty(), "no error count from {missing:?}:\n{}", report.join("\n"));
+    let total: usize = SCENARIOS.iter().map(|n| outcome(n).js_errors.unwrap()).sum();
+    assert_eq!(total, 0, "JS errors per scenario:\n{}", report.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Child side.
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the scenario named by `KARUI_INTERACT_CHILD`; does nothing in a normal test run.
+#[test]
+fn scenario_child() {
+    let Ok(name) = std::env::var(CHILD_ENV) else { return };
+    let data = PathBuf::from(std::env::var_os(DATA_ENV).expect("the scenario's data dir"));
+    let stage = stage_dir();
+    let status = Command::new("node")
+        .arg(repo().join("crates/karui-host/tests/fixtures/hml-interact/prepare.mjs"))
+        .arg(&data)
+        .arg(&stage)
+        .status()
+        .expect("running node");
+    assert!(status.success(), "prepare.mjs failed");
+    let mut rig = Rig::start(&data, &name);
+    match name.as_str() {
+        "open_settings_modal_and_escape_closes" => open_settings_modal_and_escape_closes_body(&mut rig),
+        "escape_closes_context_menu_then_dialog" => escape_closes_context_menu_then_dialog_body(&mut rig),
+        "ctrl_f_focuses_game_search_and_filters_grid" => ctrl_f_body(&mut rig),
+        "toggle_mod_checkbox_round_trips_ipc" => toggle_body(&mut rig),
+        "open_package_readme_renders_markdown_table" => readme_body(&mut rig),
+        "log_viewer_follows_tail_until_scrolled_up" => log_body(&mut rig),
+        "config_editor_ctrl_s_saves" => config_body(&mut rig),
+        "drop_zip_on_mod_list_starts_install" => drop_body(&mut rig),
+        "accent_colour_change_restyles_live" => accent_body(&mut rig),
+        other => panic!("no scenario {other}"),
+    }
+    // Let anything the last step started settle, so its errors count too.
+    rig.settle(500);
+    println!("scenario-passed {name}");
+    rig.finish();
+}
+
+// --- tree queries ---
+
+fn element_of(tree: &Tree, id: u64) -> Option<(&Tag, &karui_tree::Props)> {
+    match &tree.node(id)?.kind {
+        NodeKind::Element { tag, props } => Some((tag, props)),
+        _ => None,
+    }
+}
+
+/// Every element under the root, depth first, in document order.
+fn elements(tree: &Tree) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut stack: Vec<u64> = vec![1, 0];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if element_of(tree, id).is_some() {
+            out.push(id);
+            stack.extend(tree.children(id).iter().rev().copied());
+        }
+    }
+    out
+}
+
+/// An element's own text (its text children, joined).
+fn own_text(tree: &Tree, id: u64) -> String {
+    tree.children(id)
+        .iter()
+        .filter_map(|&c| match &tree.node(c)?.kind {
+            NodeKind::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// All the text under an element.
+fn deep_text(tree: &Tree, id: u64) -> String {
+    let mut out = String::new();
+    for &c in tree.children(id) {
+        match tree.node(c).map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) => out.push_str(t),
+            Some(NodeKind::Element { .. }) => out.push_str(&deep_text(tree, c)),
+            None => {}
+        }
+    }
+    out
+}
+
+/// The first element whose own text contains `needle`.
 fn find_text(tree: &Tree, needle: &str) -> Option<u64> {
-    fn walk(tree: &Tree, id: u64, needle: &str) -> Option<u64> {
-        for &child in tree.children(id) {
-            match &tree.node(child)?.kind {
-                NodeKind::Text(text) if text.contains(needle) => return Some(id),
-                NodeKind::Element { .. } => {
-                    if let Some(found) = walk(tree, child, needle) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-    walk(tree, 0, needle).or_else(|| walk(tree, 1, needle))
+    elements(tree).into_iter().find(|&id| own_text(tree, id).contains(needle))
 }
 
-/// The first element with this `title` prop.
+/// The first element whose own text is exactly `needle` (trimmed).
+fn find_exact(tree: &Tree, needle: &str) -> Option<u64> {
+    elements(tree).into_iter().find(|&id| own_text(tree, id).trim() == needle)
+}
+
+fn find_where(tree: &Tree, pred: impl Fn(&Tag, &karui_tree::Props) -> bool) -> Option<u64> {
+    elements(tree).into_iter().find(|&id| element_of(tree, id).is_some_and(|(t, p)| pred(t, p)))
+}
+
 fn find_title(tree: &Tree, title: &str) -> Option<u64> {
-    fn walk(tree: &Tree, id: u64, title: &str) -> Option<u64> {
-        for &child in tree.children(id) {
-            if let Some(NodeKind::Element { props, .. }) = tree.node(child).map(|n| &n.kind) {
-                if props.title.as_deref() == Some(title) {
-                    return Some(child);
-                }
-                if let Some(found) = walk(tree, child, title) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    walk(tree, 0, title).or_else(|| walk(tree, 1, title))
+    find_where(tree, |_, p| p.title.as_deref() == Some(title))
 }
 
-fn first_input(tree: &Tree) -> Option<u64> {
-    fn walk(tree: &Tree, id: u64) -> Option<u64> {
-        for &child in tree.children(id) {
-            if let Some(NodeKind::Element { tag, .. }) = tree.node(child).map(|n| &n.kind) {
-                if matches!(tag, Tag::Input) {
-                    return Some(child);
-                }
-                if let Some(found) = walk(tree, child) {
-                    return Some(found);
-                }
-            }
-        }
-        None
-    }
-    walk(tree, 0).or_else(|| walk(tree, 1))
+fn find_placeholder(tree: &Tree, placeholder: &str) -> Option<u64> {
+    find_where(tree, |_, p| p.placeholder.as_deref() == Some(placeholder))
 }
+
+/// The nearest ancestor (or `id` itself) matching `pred`.
+fn ancestor(tree: &Tree, mut id: u64, pred: impl Fn(&Tag, &karui_tree::Props) -> bool) -> Option<u64> {
+    loop {
+        if element_of(tree, id).is_some_and(|(t, p)| pred(t, p)) {
+            return Some(id);
+        }
+        id = tree.parent(id)?;
+    }
+}
+
+/// The first descendant of `id` matching `pred`.
+fn descendant(tree: &Tree, id: u64, pred: &impl Fn(&Tag, &karui_tree::Props) -> bool) -> Option<u64> {
+    for &c in tree.children(id) {
+        if element_of(tree, c).is_some_and(|(t, p)| pred(t, p)) {
+            return Some(c);
+        }
+        if let Some(found) = descendant(tree, c, pred) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The switch button (HML's `Toggle`) in the row around the text `label`: the nearest ancestor
+/// holding a button, then that button.
+fn toggle_near(tree: &Tree, label: &str) -> Option<u64> {
+    let mut id = find_exact(tree, label)?;
+    let is_button = |t: &Tag, _: &karui_tree::Props| matches!(t, Tag::Button);
+    loop {
+        id = tree.parent(id)?;
+        if let Some(button) = descendant(tree, id, &is_button) {
+            return Some(button);
+        }
+    }
+}
+
+/// The "N games" line's number.
+fn games_count(tree: &Tree) -> Option<usize> {
+    elements(tree).into_iter().find_map(|id| {
+        let text = deep_text(tree, id);
+        let n = text.strip_suffix(" games").or_else(|| text.strip_suffix(" game"))?;
+        n.trim().parse().ok()
+    })
+}
+
+fn profile_manifest(data: &Path) -> serde_json::Value {
+    let file = data.join("hml/games").join(GAME).join("profiles").join(PROFILE).join("hml-profile.json");
+    serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+}
+
+fn profile_dir(data: &Path) -> PathBuf {
+    data.join("hml/games").join(GAME).join("profiles").join(PROFILE)
+}
+
+fn mod_enabled(data: &Path, id: &str) -> Option<bool> {
+    profile_manifest(data)["mods"].as_array()?.iter().find(|m| m["id"] == id)?["enabled"].as_bool()
+}
+
+fn rgb(fill: &gpui::Fill) -> Option<gpui::Rgba> {
+    let gpui::Fill::Color(background) = fill;
+    background.as_solid().map(gpui::Rgba::from)
+}
+
+// --- the rig ---
 
 struct Rig {
     cx: HeadlessAppContext,
-    host: Host,
+    host: Option<Host>,
     window: AnyWindowHandle,
+    wc: u32,
+    data: PathBuf,
     out: PathBuf,
+    shots: bool,
+    /// Real time the dispatcher's clock was last brought up to.
+    clock: Instant,
+}
+
+fn headless_cx() -> HeadlessAppContext {
+    #[cfg(target_os = "linux")]
+    {
+        HeadlessAppContext::with_platform(
+            Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans")),
+            Arc::new(()),
+            gpui_platform::current_headless_renderer,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // No headless renderer here: no screenshots, the rest is the same.
+        use gpui::Platform as _;
+        HeadlessAppContext::with_platform(gpui_platform::current_platform(true).text_system(), Arc::new(()), || Ok(None))
+    }
 }
 
 impl Rig {
-    fn wc(&self) -> u32 {
-        (0..8).find(|wc| self.host.core().borrow().tree(*wc).is_some_and(|t| t.count_reachable(Tag::Img) > 0)).unwrap_or(0)
+    fn start(data: &Path, name: &str) -> Rig {
+        let host = Host::start(AppOptions { app_dir: data.join("app"), ..Default::default() }).expect("starting the host");
+        let mut cx = headless_cx();
+        cx.update(|app| host.attach(app));
+        let start = Instant::now();
+        let first = |host: &Host| (0..8).find(|wc| host.core().borrow().tree(*wc).is_some_and(|t| t.count_reachable(Tag::Img) >= 10));
+        let wc = loop {
+            if let Some(wc) = first(&host) {
+                break wc;
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "no first screen within 120 s");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let window = *host.windows().first().expect("a window is open");
+        let out = std::env::var_os("KARUI_INTERACT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo().join("target/hml-interact"))
+            .join(name);
+        let _ = std::fs::remove_dir_all(&out);
+        let mut rig = Rig { cx, host: Some(host), window, wc, data: data.to_owned(), out, shots: cfg!(target_os = "linux"), clock: Instant::now() };
+        rig.wait_for("the game grid", |t| games_count(t).is_some());
+        rig.settle(500);
+        rig
     }
 
-    fn with_tree<R>(&self, f: impl FnOnce(&Tree) -> R) -> R {
-        let core = self.host.core();
+    fn host(&self) -> &Host {
+        self.host.as_ref().unwrap()
+    }
+
+    fn tree<R>(&self, f: impl FnOnce(&Tree) -> R) -> R {
+        let core = self.host().core();
         let core = core.borrow();
-        f(core.tree(self.wc()).expect("a page"))
+        f(core.tree(self.wc).expect("the page's tree"))
     }
 
     /// Lets the host, the page and the window run for `ms`, drawing as it goes.
     fn settle(&mut self, ms: u64) {
         let until = Instant::now() + Duration::from_millis(ms);
         loop {
+            // The test dispatcher's clock (GPUI timers, animation time) only moves when told:
+            // keep it with real time, as a real platform's is.
+            let now = Instant::now();
+            self.cx.advance_clock(now.saturating_duration_since(self.clock));
+            self.clock = now;
             self.cx.run_until_parked();
             let window = self.window;
             self.cx.update_window(window, |_, window, app| window.simulate_next_frame(app)).ok();
@@ -111,14 +498,50 @@ impl Rig {
         }
     }
 
-    fn centre(&mut self, id: u64) -> Point<gpui::Pixels> {
+    /// Settles until `cond` holds on the tree, or fails (with a screenshot) after [`WAIT`].
+    fn wait_for(&mut self, what: &str, cond: impl Fn(&Tree) -> bool) {
+        self.wait_until(what, |rig| rig.tree(&cond));
+    }
+
+    fn wait_until(&mut self, what: &str, cond: impl Fn(&mut Rig) -> bool) {
+        let start = Instant::now();
+        loop {
+            if cond(self) {
+                println!("ok: {what} ({} ms)", start.elapsed().as_millis());
+                return;
+            }
+            if start.elapsed() > WAIT {
+                self.shot("timeout");
+                panic!("timed out waiting for {what}");
+            }
+            self.settle(50);
+        }
+    }
+
+    fn find(&self, what: &str, f: impl FnOnce(&Tree) -> Option<u64>) -> u64 {
+        self.tree(f).unwrap_or_else(|| panic!("no {what} on the page"))
+    }
+
+    fn view<R>(&mut self, f: impl FnOnce(&WindowView, &gpui::Window, &gpui::App) -> R) -> R {
         let window = self.window;
         self.cx
-            .update_window(window, |root, _, app| {
+            .update_window(window, |root, window, app| {
                 let view = root.downcast::<WindowView>().ok().expect("the window view");
-                view.read(app).bounds_of(id).expect("node laid out").center()
+                f(view.read(app), window, app)
             })
             .unwrap()
+    }
+
+    fn bounds(&mut self, id: u64) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.view(|v, _, _| v.bounds_of(id))
+    }
+
+    fn centre(&mut self, id: u64) -> Point<gpui::Pixels> {
+        self.bounds(id).unwrap_or_else(|| panic!("node {id} was not laid out")).center()
+    }
+
+    fn focused(&mut self) -> Option<u64> {
+        self.view(|v, window, app| v.focused(window, app))
     }
 
     fn event(&mut self, event: PlatformInput) {
@@ -143,112 +566,357 @@ impl Rig {
         self.event(PlatformInput::MouseUp(MouseUpEvent { button, position: at, modifiers: Modifiers::none(), click_count: 1 }));
     }
 
-    fn key(&mut self, key: &str, key_char: Option<&str>) {
+    fn click(&mut self, id: u64) {
+        let at = self.centre(id);
+        self.press(at, MouseButton::Left);
+    }
+
+    fn keystroke(&mut self, keystroke: Keystroke) {
         // `dispatch_keystroke` is what a platform does for a key: bindings, then the text field.
-        let keystroke = Keystroke { modifiers: Modifiers::none(), key: key.into(), key_char: key_char.map(Into::into) };
         let window = self.window;
         self.cx.update_window(window, |_, window, app| window.dispatch_keystroke(keystroke, app)).unwrap();
         self.settle(60);
     }
 
+    fn key(&mut self, key: &str) {
+        self.keystroke(Keystroke { modifiers: Modifiers::none(), key: key.into(), key_char: None });
+    }
+
+    fn ctrl(&mut self, key: &str) {
+        let modifiers = if cfg!(target_os = "macos") { Modifiers::command() } else { Modifiers::control() };
+        self.keystroke(Keystroke { modifiers, key: key.into(), key_char: None });
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let s = c.to_string();
+            self.keystroke(Keystroke { modifiers: Modifiers::none(), key: s.clone(), key_char: Some(s) });
+        }
+    }
+
+    fn scroll(&mut self, at: Point<gpui::Pixels>, dy: f32) {
+        self.event(PlatformInput::Scroll(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        }));
+    }
+
+    /// Wheels the scrolling ancestor of `id` until `id` is fully inside it.
+    fn scroll_into_view(&mut self, id: u64) {
+        let list = self.find("a scrolling ancestor", |t| {
+            ancestor(t, id, |_, p| p.class_name.as_deref().is_some_and(|c| c.contains("overflow-y-auto")))
+        });
+        for _ in 0..40 {
+            let (Some(b), Some(l)) = (self.bounds(id), self.bounds(list)) else { break };
+            if b.top() >= l.top() && b.bottom() <= l.bottom() {
+                return;
+            }
+            let dy = if b.bottom() > l.bottom() { -120.0 } else { 120.0 };
+            let at = l.center();
+            self.scroll(at, dy);
+        }
+        panic!("could not scroll node {id} into view");
+    }
+
     fn shot(&mut self, name: &str) {
+        if !self.shots {
+            return;
+        }
         self.settle(100);
         let window = self.window;
-        let image = self.cx.capture_screenshot(window).expect("rendering the window");
-        std::fs::create_dir_all(&self.out).unwrap();
-        image.save(self.out.join(format!("{name}.png"))).unwrap();
-        println!("shot {name}: {}x{}", image.width(), image.height());
-    }
-}
-
-#[test]
-fn hml_interaction() {
-    let Some(out) = std::env::var_os("KARUI_INTERACT_DIR").map(PathBuf::from) else {
-        println!("SKIPPED: KARUI_INTERACT_DIR is not set");
-        return;
-    };
-    let Some(stage) = stage() else { panic!("no stage; run node scripts/stage-hml.mjs") };
-    let host = Host::start(AppOptions { app_dir: stage, ..Default::default() }).expect("starting the host");
-    let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans")),
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
-    cx.update(|app| host.attach(app));
-    let start = Instant::now();
-    let ready = |host: &Host| (0..8).any(|wc| host.core().borrow().tree(wc).is_some_and(|t| t.count_reachable(Tag::Img) >= 10));
-    while !ready(&host) {
-        assert!(start.elapsed() < TIMEOUT, "no first screen within {TIMEOUT:?}");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let window = *host.windows().first().expect("a window is open");
-    let mut rig = Rig { cx, host, window, out };
-    rig.settle(1000);
-    rig.shot("1-start");
-
-    // Hover a card: its ring shows, and "Set folder…" appears.
-    let card = rig.with_tree(|t| find_text(t, "Lethal Company")).expect("a Lethal Company card");
-    let at = rig.centre(card);
-    rig.move_to(at);
-    rig.shot("2-hover-card");
-
-    // Right click: HML's context menu.
-    rig.press(at, MouseButton::Right);
-    rig.settle(300);
-    let menu = rig.with_tree(|t| find_text(t, "Add to favorites").or_else(|| find_text(t, "Remove from favorites")));
-    println!("context menu item present: {}", menu.is_some());
-    rig.shot("3-context-menu");
-    rig.key("escape", None);
-    let closed = rig.with_tree(|t| find_text(t, "Add to favorites").or_else(|| find_text(t, "Remove from favorites")).is_none());
-    println!("escape closes the menu: {closed}");
-
-    // Type in the search box.
-    let before = rig.with_tree(count_line);
-    let input = rig.with_tree(first_input).expect("a search input");
-    let at = rig.centre(input);
-    rig.press(at, MouseButton::Left);
-    for c in "lethal".chars() {
-        let s = c.to_string();
-        rig.key(&s, Some(&s));
-    }
-    rig.settle(600);
-    let after = rig.with_tree(count_line);
-    println!("games count before {before:?}, after typing lethal {after:?}");
-    rig.shot("4-search-lethal");
-
-    // Window buttons: the test platform's window cannot minimize or zoom (it panics), so only
-    // Close is pressed here; minimize and maximize are checked on a real window.
-    for title in ["Minimize", "Maximize", "Close"] {
-        println!("{title} button present: {}", rig.with_tree(|t| find_title(t, title)).is_some());
-    }
-    let close = rig.with_tree(|t| find_title(t, "Close")).expect("a close button");
-    let at = rig.centre(close);
-    rig.press(at, MouseButton::Left);
-    let start = Instant::now();
-    while rig.host.exited().is_none() && start.elapsed() < Duration::from_secs(20) {
-        rig.settle(40);
-    }
-    println!("quit requested by the close button: {:?}", rig.host.exited());
-    let Rig { host, .. } = rig;
-    println!("exit {}", host.finish());
-}
-
-/// The "N games" line: the element whose own text starts with a number and ends in "games".
-fn count_line(tree: &Tree) -> Option<String> {
-    fn walk(tree: &Tree, id: u64) -> Option<String> {
-        let mut own = String::new();
-        for &child in tree.children(id) {
-            match &tree.node(child)?.kind {
-                NodeKind::Text(t) => own.push_str(t),
-                NodeKind::Element { .. } => {
-                    if let Some(found) = walk(tree, child) {
-                        return Some(found);
-                    }
-                }
+        match self.cx.capture_screenshot(window) {
+            Ok(image) => {
+                std::fs::create_dir_all(&self.out).unwrap();
+                let path = self.out.join(format!("{name}.png"));
+                image.save(&path).unwrap();
+                println!("shot {}", path.display());
             }
+            Err(err) => println!("no screenshot ({err:#})"),
         }
-        (own.ends_with("games") && own.chars().next().is_some_and(|c| c.is_ascii_digit())).then_some(own)
     }
-    walk(tree, 0).or_else(|| walk(tree, 1))
+
+    /// The pixel at `at` in a fresh screenshot, when this platform can take one.
+    fn pixel(&mut self, at: Point<gpui::Pixels>) -> Option<[u8; 4]> {
+        if !self.shots {
+            return None;
+        }
+        self.settle(100);
+        let window = self.window;
+        let image = self.cx.capture_screenshot(window).ok()?;
+        let scale = image.width() as f32 / self.view(|_, w, _| f32::from(w.viewport_size().width));
+        Some(image.get_pixel((f32::from(at.x) * scale) as u32, (f32::from(at.y) * scale) as u32).0)
+    }
+
+    /// Opens the Lethal Company card from the grid and waits for its mod list.
+    fn open_game(&mut self) {
+        // The card is the cover button above the name.
+        let card = self.find("Lethal Company card", |t| {
+            let name = find_exact(t, "Lethal Company")?;
+            let li = ancestor(t, name, |tag, _| matches!(tag, Tag::Li))?;
+            descendant(t, li, &|tag, _| matches!(tag, Tag::Button))
+        });
+        self.click(card);
+        self.wait_for("TableMod in the mod list", |t| find_exact(t, "TableMod").is_some());
+        self.wait_for("the enabled count", |t| find_text(t, "1 of 1 enabled").is_some());
+        self.settle(300);
+    }
+
+    fn finish(mut self) {
+        let host = self.host.take().unwrap();
+        host.request_close();
+        let start = Instant::now();
+        while host.exited().is_none() && start.elapsed() < Duration::from_secs(10) {
+            self.settle(40);
+        }
+        let errors = host.core().borrow().error_count();
+        println!("js-errors={errors}");
+        if host.exited().is_some() {
+            let code = host.finish();
+            println!("exit {code}");
+        }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // A failed scenario still reports its errors.
+        if let Some(host) = &self.host {
+            println!("js-errors={}", host.core().borrow().error_count());
+        }
+    }
+}
+
+// --- scenarios ---
+
+fn open_settings_modal_and_escape_closes_body(rig: &mut Rig) {
+    rig.shot("1-grid");
+    let gear = rig.find("Settings button", |t| find_title(t, "Settings"));
+    rig.click(gear);
+    rig.wait_for("the Settings dialog", |t| find_exact(t, "Settings").is_some() && find_exact(t, "Game colors").is_some());
+    rig.settle(600);
+    // Drawn, not just in the tree: the dialog's entry animation has finished at full opacity.
+    let dialog = rig.find("the dialog element", |t| {
+        let h2 = find_exact(t, "Settings")?;
+        ancestor(t, h2, |tag, _| matches!(tag, Tag::Dialog))
+    });
+    rig.wait_until("the dialog drawn opaque", |rig| rig.view(|v, _, _| v.opacity_of(dialog)).is_none_or(|o| o > 0.99));
+    rig.shot("2-settings");
+    rig.key("escape");
+    rig.wait_for("the Settings dialog to close", |t| find_exact(t, "Game colors").is_none() && find_exact(t, "Settings").is_none());
+    rig.shot("3-closed");
+}
+
+fn escape_closes_context_menu_then_dialog_body(rig: &mut Rig) {
+    let gear = rig.find("Settings button", |t| find_title(t, "Settings"));
+    rig.click(gear);
+    rig.wait_for("the Settings dialog", |t| find_exact(t, "Game colors").is_some());
+    let field = rig.find("Steam folder field", |t| find_placeholder(t, "Detected automatically"));
+    let at = rig.centre(field);
+    rig.press(at, MouseButton::Right);
+    rig.wait_for("the edit menu", |t| find_exact(t, "Paste").is_some() && find_exact(t, "Select all").is_some());
+    rig.shot("1-menu-over-dialog");
+    rig.key("escape");
+    rig.wait_for("the menu to close", |t| find_exact(t, "Paste").is_none());
+    rig.settle(300);
+    assert!(rig.tree(|t| find_exact(t, "Game colors").is_some()), "the first Escape closed the dialog too");
+    rig.shot("2-dialog-still-open");
+    rig.key("escape");
+    rig.wait_for("the dialog to close", |t| find_exact(t, "Game colors").is_none());
+}
+
+fn ctrl_f_body(rig: &mut Rig) {
+    let search = rig.find("game search", |t| find_placeholder(t, "Search games"));
+    // Focus somewhere else first, so Ctrl+F has to move it.
+    let heading = rig.find("Favorites heading", |t| find_exact(t, "Favorites"));
+    rig.click(heading);
+    assert_ne!(rig.focused(), Some(search), "the search box already had focus");
+    let before = rig.tree(games_count).unwrap();
+    rig.ctrl("f");
+    rig.wait_until("Ctrl+F to focus the game search", |rig| rig.focused() == Some(search));
+    rig.type_text("lethal");
+    rig.wait_for("the grid to filter", |t| games_count(t).is_some_and(|n| n < before) && find_exact(t, "R.E.P.O.").is_none());
+    let after = rig.tree(games_count).unwrap();
+    assert!(rig.tree(|t| find_exact(t, "Lethal Company").is_some()), "Lethal Company was filtered out");
+    println!("games before {before}, after typing lethal {after}");
+    rig.shot("1-filtered");
+}
+
+fn mod_toggle(rig: &Rig) -> u64 {
+    rig.find("TableMod's switch", |t| toggle_near(t, "TableMod"))
+}
+
+fn toggle_body(rig: &mut Rig) {
+    rig.open_game();
+    rig.shot("1-enabled");
+    let data = rig.data.clone();
+    let plugin = profile_dir(&data).join(PLUGIN);
+    let toggle = mod_toggle(rig);
+    rig.click(toggle);
+    rig.wait_for("0 of 1 enabled", |t| find_text(t, "0 of 1 enabled").is_some());
+    rig.wait_until("main to save the mod disabled", |_| mod_enabled(&data, MOD) == Some(false));
+    assert!(!plugin.exists() && plugin.with_extension("dll.old").exists(), "the plugin was not switched off on disk");
+    rig.shot("2-disabled");
+    let toggle = mod_toggle(rig);
+    rig.click(toggle);
+    rig.wait_for("1 of 1 enabled again", |t| find_text(t, "1 of 1 enabled").is_some());
+    rig.wait_until("main to save the mod enabled", |_| mod_enabled(&data, MOD) == Some(true));
+    assert!(plugin.exists(), "the plugin was not switched back on on disk");
+}
+
+fn readme_body(rig: &mut Rig) {
+    rig.open_game();
+    let details = rig.find("TableMod's details button", |t| find_title(t, "Details for TableMod"));
+    rig.click(details);
+    let md_of = |t: &Tree| find_where(t, |tag, p| matches!(tag, Tag::Markdown) && p.source.as_deref().is_some_and(|s| s.contains("| Setting")));
+    rig.wait_for("the README", |t| md_of(t).is_some());
+    let md = rig.find("README markdown", md_of);
+    let cell = |rig: &mut Rig, text: &str| -> Option<gpui::Bounds<gpui::Pixels>> {
+        rig.view(|v, _, _| v.markdown_texts(md)).into_iter().find(|(t, _)| t == text).and_then(|(_, b)| b)
+    };
+    rig.wait_until("the README's table cells drawn", |rig| ["Setting", "Default", "Glow", "Speed", "1.5"].iter().all(|c| cell(rig, c).is_some()));
+    let [setting, default, glow, speed, one] = ["Setting", "Default", "Glow", "Speed", "1.5"].map(|c| cell(rig, c).unwrap());
+    // Header cells side by side, rows stacked below it, the first column lined up.
+    assert_eq!(setting.top(), default.top(), "header cells not on one row");
+    assert!(default.left() > setting.right(), "header cells overlap");
+    assert!(glow.top() > setting.top() && speed.top() > glow.top(), "rows not stacked");
+    assert_eq!(glow.left(), setting.left(), "first column not lined up");
+    assert_eq!(speed.top(), one.top(), "a body row's cells not on one row");
+    let frame = rig.bounds(md).expect("the README laid out");
+    assert!(one.right() <= frame.right() + px(0.5), "the table overflows the README");
+    rig.shot("1-readme");
+}
+
+/// The scrolling list around a log line, and whether the line is inside it.
+fn log_line_visible(rig: &mut Rig, n: usize) -> Option<bool> {
+    let (line, list) = rig.tree(|t| {
+        let line = find_exact(t, &format!("log line {n}"))?;
+        let list = ancestor(t, line, |_, p| p.class_name.as_deref().is_some_and(|c| c.contains("overflow-y-auto")))?;
+        Some((line, list))
+    })?;
+    let (Some(line), Some(list)) = (rig.bounds(line), rig.bounds(list)) else { return Some(false) };
+    Some(line.top() >= list.top() - px(1.) && line.bottom() <= list.bottom() + px(1.))
+}
+
+fn follow_checked(t: &Tree) -> Option<bool> {
+    let label = find_exact(t, "Follow")?;
+    let input = descendant(t, label, &|tag, p| matches!(tag, Tag::Input) && p.input_type.as_deref() == Some("checkbox"))?;
+    element_of(t, input).map(|(_, p)| p.checked)
+}
+
+fn append_log(data: &Path, from: usize, to: usize) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(profile_dir(data).join("BepInEx/LogOutput.log")).unwrap();
+    for i in from..=to {
+        writeln!(file, "[Info   :TableMod] log line {i}").unwrap();
+    }
+}
+
+fn log_body(rig: &mut Rig) {
+    rig.open_game();
+    let tab = rig.find("Log tab", |t| find_exact(t, "Log"));
+    rig.click(tab);
+    rig.wait_until("the log's last line in view", |rig| log_line_visible(rig, 150) == Some(true));
+    assert_eq!(rig.tree(follow_checked), Some(true), "Follow is off at first");
+    rig.shot("1-log-tail");
+    let data = rig.data.clone();
+    append_log(&data, 151, 160);
+    rig.wait_until("the appended line followed into view", |rig| log_line_visible(rig, 160) == Some(true));
+
+    // Scrolling up stops following.
+    let list = rig.find("log list", |t| {
+        let line = find_exact(t, "log line 150")?;
+        ancestor(t, line, |_, p| p.class_name.as_deref().is_some_and(|c| c.contains("overflow-y-auto")))
+    });
+    let at = rig.centre(list);
+    for _ in 0..5 {
+        rig.scroll(at, 400.0);
+    }
+    rig.wait_for("Follow to switch off", |t| follow_checked(t) == Some(false));
+    assert_eq!(log_line_visible(rig, 160), Some(false), "still at the end after scrolling up");
+    append_log(&data, 161, 170);
+    rig.wait_for("the next lines to arrive", |t| find_exact(t, "log line 170").is_some());
+    rig.settle(1500);
+    assert_eq!(log_line_visible(rig, 170), Some(false), "the view jumped to the new line after scrolling up");
+    assert_eq!(rig.tree(follow_checked), Some(false));
+    rig.shot("2-scrolled-up");
+}
+
+fn config_body(rig: &mut Rig) {
+    rig.open_game();
+    let tab = rig.find("Config tab", |t| find_exact(t, "Config"));
+    rig.click(tab);
+    rig.wait_for("the config file list", |t| find_text(t, "KaruiTest.TableMod").is_some());
+    let file = rig.find("the config file", |t| find_text(t, "KaruiTest.TableMod"));
+    rig.click(file);
+    rig.wait_for("the config form", |t| find_exact(t, "Glow").is_some());
+    let toggle = rig.find("Glow's switch", |t| toggle_near(t, "Glow"));
+    rig.click(toggle);
+    rig.wait_for("the edit (a Reset link)", |t| find_exact(t, "Reset").is_some());
+    let cfg = profile_dir(&rig.data).join("BepInEx/config/KaruiTest.TableMod.cfg");
+    assert!(std::fs::read_to_string(&cfg).unwrap().contains("Glow = true"), "saved before Ctrl+S");
+    rig.ctrl("s");
+    rig.wait_until("Ctrl+S to save the file", |_| std::fs::read_to_string(&cfg).unwrap().contains("Glow = false"));
+    rig.wait_for("the saved toast", |t| find_text(t, "Saved KaruiTest.TableMod.cfg").is_some());
+    rig.shot("1-saved");
+}
+
+fn drop_body(rig: &mut Rig) {
+    rig.open_game();
+    let zip = rig.data.join("drop").join("DropMod.zip");
+    let row = rig.find("TableMod row", |t| find_exact(t, "TableMod"));
+    let at = rig.centre(row);
+    let step = |dy: f32| point(at.x, at.y + px(dy));
+    rig.event(PlatformInput::FileDrop(FileDropEvent::Entered { position: at, paths: ExternalPaths([zip].into_iter().collect()) }));
+    rig.event(PlatformInput::FileDrop(FileDropEvent::Pending { position: step(4.) }));
+    rig.event(PlatformInput::FileDrop(FileDropEvent::Pending { position: step(8.) }));
+    rig.event(PlatformInput::FileDrop(FileDropEvent::Submit { position: step(8.) }));
+    rig.wait_for("DropMod in the list", |t| find_exact(t, "DropMod").is_some() && find_text(t, "2 of 2 enabled").is_some());
+    let data = rig.data.clone();
+    rig.wait_until("main to record DropMod", |_| profile_manifest(&data)["mods"].as_array().is_some_and(|m| m.len() == 2));
+    assert!(rig.tree(|t| find_exact(t, "Local file").is_some()), "no Local file badge");
+    rig.shot("1-dropped");
+}
+
+fn accent_body(rig: &mut Rig) {
+    rig.open_game();
+    let stock = gpui::rgb(0xff9a3c);
+    let near = |a: gpui::Rgba, b: gpui::Rgba| (a.r - b.r).abs() < 0.02 && (a.g - b.g).abs() < 0.02 && (a.b - b.b).abs() < 0.02;
+    let track = |rig: &mut Rig| {
+        let id = mod_toggle(rig);
+        rig.view(|v, _, _| v.background_of(id)).as_ref().and_then(rgb)
+    };
+    rig.wait_for("the game's accent applied", |t| t.root_attrs().contains_key("data-game-colors"));
+    // The cover fixture is blue: the accent is a blue, far from the stock orange.
+    rig.wait_until("the switch drawn in the game's accent", |rig| track(rig).is_some_and(|c| c.b > c.r + 0.2));
+    let accent = track(rig).unwrap();
+    // A point on the switch's track (left of its knob), from where it is laid out now.
+    let sample = |rig: &mut Rig| {
+        let b = rig.bounds(mod_toggle(rig)).unwrap();
+        point(b.left() + px(4.), b.center().y)
+    };
+    let at = sample(rig);
+    if let Some(p) = rig.pixel(at) {
+        assert!(p[2] > p[0] + 60, "the switch isn't drawn blue: {p:?}");
+    }
+    rig.shot("1-game-accent");
+
+    let settings = rig.find("Settings button", |t| find_exact(t, "Settings"));
+    rig.click(settings);
+    rig.wait_for("the Settings dialog", |t| find_exact(t, "Game colors").is_some());
+    let colours = rig.find("Game colors switch", |t| toggle_near(t, "Game colors"));
+    // It is below the fold of the dialog's body: wheel down to it, as a user would.
+    rig.scroll_into_view(colours);
+    rig.click(colours);
+    rig.wait_for("game colours off", |t| !t.root_attrs().contains_key("data-game-colors"));
+    rig.key("escape");
+    rig.wait_for("the Settings dialog to close", |t| find_exact(t, "Game colors").is_none());
+    rig.wait_until("the switch restyled to the stock accent", |rig| track(rig).is_some_and(|c| near(c, stock)));
+    assert!(!near(accent, stock));
+    rig.shot("2-stock-accent");
+    // Without game colours the banner goes too, so the switch has moved up.
+    let at = sample(rig);
+    if let Some(p) = rig.pixel(at) {
+        assert!(p[0] > p[2] + 60, "the switch isn't drawn orange after the change: {p:?}");
+    }
 }
