@@ -3672,6 +3672,7 @@ dependencies = [
  "base64 0.22.1",
  "gpui",
  "gpui_platform",
+ "gpui_renderer_d3d11",
  "gpui_renderer_wgpu",
  "image",
  "karui-electron",

@@ -1418,3 +1418,158 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              KarUI: blur (`backdrop-filter: blur()` and `filter: blur()`)
+**
+** The same passes as gpui_renderer_wgpu's shaders_blur.wgsl: every pass draws the rectangle
+** `blur_dst` (render-target pixels) and reads `t_blur_source` at
+** `position * blur_src_scale + blur_src_offset` (source texels), within
+** [blur_src_min, blur_src_max): beyond it the edge repeats, or with
+** `blur_transparent_edges` it is transparent.
+**   blur_down:     box-averages `blur_taps` x `blur_taps` source texels into one.
+**   blur_line:     a 1D Gaussian of standard deviation `blur_sigma` source texels.
+**   blur_backdrop: the vertical Gaussian mixed over the original pixels (`t_blur_original`
+**                  at `position + blur_orig_offset`) inside the rounded rectangle, within the
+**                  clip, by `blur_opacity`.
+**   blur_layer:    the vertical Gaussian of a premultiplied layer, within the clip.
+*/
+
+cbuffer BlurParams: register(b2) {
+    float4 blur_dst;
+    float2 blur_target_size;
+    float blur_src_scale;
+    float blur_sigma;
+    float2 blur_src_offset;
+    float2 blur_direction;
+    float2 blur_src_min;
+    float2 blur_src_max;
+    float4 blur_shape;
+    float4 blur_radii;
+    float4 blur_clip;
+    float2 blur_orig_offset;
+    float blur_opacity;
+    float blur_taps;
+    float blur_transparent_edges;
+    float3 blur_pad;
+};
+
+Texture2D<float4> t_blur_source: register(t0);
+Texture2D<float4> t_blur_original: register(t4);
+
+struct BlurFragmentInput {
+    float4 position: SV_Position;
+};
+
+BlurFragmentInput blur_vertex_impl(uint vertex_id) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 position = blur_dst.xy + unit_vertex * blur_dst.zw;
+    float2 device = position / blur_target_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    BlurFragmentInput output;
+    output.position = float4(device, 0.0, 1.0);
+    return output;
+}
+
+BlurFragmentInput blur_down_vertex(uint vertex_id: SV_VertexID) { return blur_vertex_impl(vertex_id); }
+BlurFragmentInput blur_line_vertex(uint vertex_id: SV_VertexID) { return blur_vertex_impl(vertex_id); }
+BlurFragmentInput blur_backdrop_vertex(uint vertex_id: SV_VertexID) { return blur_vertex_impl(vertex_id); }
+BlurFragmentInput blur_layer_vertex(uint vertex_id: SV_VertexID) { return blur_vertex_impl(vertex_id); }
+
+float4 blur_sample_source(float2 texel) {
+    if (blur_transparent_edges != 0.0
+        && (any(texel < blur_src_min) || any(texel >= blur_src_max))) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float2 clamped = clamp(texel, blur_src_min + 0.5, blur_src_max - 0.5);
+    float width;
+    float height;
+    t_blur_source.GetDimensions(width, height);
+    return t_blur_source.SampleLevel(s_sprite, clamped / float2(width, height), 0.0);
+}
+
+float4 blur_gaussian(float2 center) {
+    int reach = int(blur_taps);
+    float k = -0.5 / (blur_sigma * blur_sigma);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float weights = 0.0;
+    [loop]
+    for (int i = -reach; i <= reach; i++) {
+        float offset = float(i);
+        float weight = exp(offset * offset * k);
+        sum += blur_sample_source(center + blur_direction * offset) * weight;
+        weights += weight;
+    }
+    return sum / weights;
+}
+
+float2 blur_source_texel(float2 position) {
+    return position * blur_src_scale + blur_src_offset;
+}
+
+bool blur_inside_clip(float2 position) {
+    float2 low = blur_clip.xy;
+    float2 high = blur_clip.xy + blur_clip.zw;
+    return all(position >= low) && all(position < high);
+}
+
+float4 blur_down_fragment(BlurFragmentInput input): SV_Target {
+    int factor = int(blur_taps);
+    int2 base = int2(floor(input.position.xy)) * factor + int2(blur_src_offset);
+    int2 low = int2(blur_src_min);
+    int2 high = int2(blur_src_max) - int2(1, 1);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    [loop]
+    for (int y = 0; y < factor; y++) {
+        [loop]
+        for (int x = 0; x < factor; x++) {
+            int2 wanted = base + int2(x, y);
+            int2 texel = clamp(wanted, low, high);
+            bool outside = any(wanted != texel) && blur_transparent_edges != 0.0;
+            float4 value = t_blur_source.Load(int3(texel, 0));
+            sum += outside ? float4(0.0, 0.0, 0.0, 0.0) : value;
+        }
+    }
+    return sum / float(factor * factor);
+}
+
+float4 blur_line_fragment(BlurFragmentInput input): SV_Target {
+    return blur_gaussian(blur_source_texel(input.position.xy));
+}
+
+// Signed distance to the rounded rectangle (negative inside), as the quad shader computes it.
+float blur_rounded_rect_sdf(float2 position) {
+    float2 half_size = blur_shape.zw / 2.0;
+    float2 center_to_point = position - (blur_shape.xy + half_size);
+    float radius;
+    if (center_to_point.x < 0.0) {
+        radius = center_to_point.y < 0.0 ? blur_radii.x : blur_radii.w;
+    } else {
+        radius = center_to_point.y < 0.0 ? blur_radii.y : blur_radii.z;
+    }
+    float2 corner_center_to_point = abs(center_to_point) - half_size + radius;
+    if (radius == 0.0) {
+        return max(corner_center_to_point.x, corner_center_to_point.y);
+    }
+    float outside = length(max(float2(0.0, 0.0), corner_center_to_point));
+    float inside = min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
+    return outside + inside - radius;
+}
+
+float4 blur_backdrop_fragment(BlurFragmentInput input): SV_Target {
+    float2 position = input.position.xy;
+    float4 original = t_blur_original.Load(int3(int2(floor(position + blur_orig_offset)), 0));
+    if (!blur_inside_clip(position)) {
+        return original;
+    }
+    float coverage = saturate(0.5 - blur_rounded_rect_sdf(position)) * blur_opacity;
+    float4 blurred = blur_gaussian(blur_source_texel(position));
+    return lerp(original, blurred, coverage);
+}
+
+float4 blur_layer_fragment(BlurFragmentInput input): SV_Target {
+    if (!blur_inside_clip(input.position.xy)) {
+        discard;
+    }
+    return blur_gaussian(blur_source_texel(input.position.xy));
+}

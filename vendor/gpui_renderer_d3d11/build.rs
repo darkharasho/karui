@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHADER_MODULES: [&str; 8] = [
+const SHADER_MODULES: [&str; 12] = [
     "quad",
     "opaque_quad",
     "shadow",
@@ -14,6 +14,11 @@ const SHADER_MODULES: [&str; 8] = [
     "monochrome_sprite",
     "subpixel_sprite",
     "polychrome_sprite",
+    // KarUI: blur.
+    "blur_down",
+    "blur_line",
+    "blur_backdrop",
+    "blur_layer",
 ];
 
 /// Pairs of (entry point suffix, compiled file suffix).

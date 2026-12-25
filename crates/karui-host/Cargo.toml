@@ -46,6 +46,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 karui-host = { path = ".", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+gpui_renderer_d3d11 = { version = "=0.3.0", features = ["test-support"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "test-support"] }
 gpui_renderer_wgpu = "=0.3.0"

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
+    BackdropBlur, BlurLayer,
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
@@ -65,6 +66,7 @@ use windows::{
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
+use crate::directx_blur::{BlurTarget, DirectXBlur};
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
@@ -85,6 +87,9 @@ pub struct D3D11Renderer {
 
     width: u32,
     height: u32,
+
+    /// KarUI: blur shaders and textures, created by the first frame with a blur.
+    blur: Option<DirectXBlur>,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -107,7 +112,8 @@ pub(crate) struct DirectXRendererDevices {
 
 struct DirectXResources {
     // Direct3D rendering objects
-    swap_chain: IDXGISwapChain1,
+    /// KarUI: `None` for an offscreen renderer ([`D3D11HeadlessRenderer`]).
+    swap_chain: Option<IDXGISwapChain1>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -217,7 +223,7 @@ impl D3D11Renderer {
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
             composition
-                .set_swap_chain(&resources.swap_chain)
+                .set_swap_chain(resources.swap_chain.as_ref().context("swap chain missing")?)
                 .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
@@ -234,6 +240,38 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
+            blur: None,
+            skip_draws: false,
+        })
+    }
+
+    /// KarUI: a renderer that draws into an offscreen texture instead of a window.
+    #[cfg(feature = "test-support")]
+    fn new_offscreen(
+        directx_devices: &DirectXDevices,
+        font_rendering_params: FontRenderingParams,
+    ) -> Result<Self> {
+        let devices = DirectXRendererDevices::new(directx_devices, true)
+            .context("Creating DirectX devices")?;
+        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let resources = DirectXResources::new_offscreen(&devices, 1, 1)?;
+        let globals = DirectXGlobalElements::new(&devices.device)
+            .context("Creating DirectX global elements")?;
+        let pipelines = DirectXRenderPipelines::new(&devices.device)
+            .context("Creating DirectX render pipelines")?;
+        Ok(Self {
+            hwnd: HWND::default(),
+            atlas,
+            devices: Some(devices),
+            resources: Some(resources),
+            globals,
+            pipelines,
+            direct_composition: None,
+            font_rendering_params,
+            invalidate_devices: Arc::new(AtomicBool::new(false)),
+            width: 1,
+            height: 1,
+            blur: None,
             skip_draws: false,
         })
     }
@@ -243,7 +281,12 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        target: &ID3D11RenderTargetView,
+        clear_color: Option<&[f32; 4]>,
+        depth_scale: f32,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -270,13 +313,9 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+            if let Some(clear_color) = clear_color {
+                device_context.ClearRenderTargetView(target, clear_color);
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -287,7 +326,7 @@ impl D3D11Renderer {
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
+                Some(&[Some(target.clone())]),
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
@@ -310,13 +349,16 @@ impl D3D11Renderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
+        let Some(swap_chain) = self
+            .resources
+            .as_ref()
+            .expect("resources missing")
+            .swap_chain
+            .as_ref()
+        else {
+            return Ok(());
         };
+        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -373,7 +415,7 @@ impl D3D11Renderer {
         } else {
             let composition =
                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
+            composition.set_swap_chain(resources.swap_chain.as_ref().context("swap chain missing")?)?;
             Some(composition)
         };
 
@@ -420,95 +462,252 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(
-            &match background_appearance {
-                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-                _ => [0.0f32; 4],
-            },
-            depth_scale,
-        )?;
-        self.upload_scene_buffers(scene)?;
-
-        let annotation = self
-            .devices
-            .as_ref()
-            .and_then(|devices| devices.annotation.clone())
-            .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
-
-        if !scene.quads.is_empty() {
-            let _annotation = annotation.as_ref().map(|annotation| {
-                Annotation::new(
-                    annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
-                )
-            });
-            self.draw_opaque_quads(scene.quads.len())?;
+        let clear_color = match background_appearance {
+            WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+            _ => [0.0f32; 4],
+        };
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let target = BlurTarget {
+            texture: resources
+                .render_target
+                .clone()
+                .context("render target missing")?,
+            rtv: resources
+                .render_target_view
+                .clone()
+                .context("render target view missing")?,
+            width: resources.viewport.Width as u32,
+            height: resources.viewport.Height as u32,
+        };
+        // KarUI: blur shaders and textures exist only while frames have blurs.
+        if scene.has_blur() {
+            if self.blur.is_none() {
+                let devices = self.devices.as_ref().context("devices missing")?;
+                self.blur = Some(DirectXBlur::new(&devices.device)?);
+            }
+            if let Some(blur) = &mut self.blur {
+                blur.begin_frame();
+            }
         }
-
-        let mut quad_cursor: u32 = 0;
-        let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            let _annotation = annotation
-                .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
-
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+        self.encode_scene(scene, &target, Some(&clear_color))?;
+        if let Some(blur) = &mut self.blur {
+            if !scene.has_blur() {
+                blur.begin_frame();
             }
-
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
-                // KarUI: blurs are drawn by a later change; until then nothing.
-                PrimitiveBatch::BackdropBlurs(_) | PrimitiveBatch::BlurLayers(_) => Ok(()),
-            }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
+            blur.end_frame();
         }
         self.discard_depth_buffer();
         Ok(())
+    }
+
+    /// KarUI: draws `scene` into `target`, in segments split at its blurs: a blur reads what
+    /// the segments before it drew. Each segment draws its own opaque quads first, on a cleared
+    /// depth buffer, which is right because everything after a blur is above everything before.
+    fn encode_scene(
+        &mut self,
+        scene: &Scene,
+        target: &BlurTarget,
+        clear_color: Option<&[f32; 4]>,
+    ) -> Result<()> {
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        self.pre_draw(&target.rtv, clear_color, depth_scale)?;
+        self.upload_scene_buffers(scene)?;
+        let devices = self.devices.clone().context("devices missing")?;
+        let sampler = self.globals.sampler.clone();
+
+        let annotation = devices
+            .annotation
+            .clone()
+            .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+
+        let batches: Vec<PrimitiveBatch> = scene.batches().collect();
+        let is_blur = |batch: &PrimitiveBatch| {
+            matches!(
+                batch,
+                PrimitiveBatch::BackdropBlurs(_) | PrimitiveBatch::BlurLayers(_)
+            )
+        };
+        let mut quad_cursor: u32 = 0;
+        let mut path_tile_cursor = 0;
+        let mut start = 0;
+        loop {
+            let end = batches[start..]
+                .iter()
+                .position(is_blur)
+                .map_or(batches.len(), |index| start + index);
+            let segment = &batches[start..end];
+            if start > 0 {
+                self.clear_depth()?;
+            }
+            let segment_quads: u32 = segment
+                .iter()
+                .map(|batch| match batch {
+                    PrimitiveBatch::Quads(range) => range.len() as u32,
+                    _ => 0,
+                })
+                .sum();
+            if segment_quads > 0 {
+                let _annotation = annotation.as_ref().map(|annotation| {
+                    Annotation::new(
+                        annotation,
+                        HSTRING::from(format!("opaque quads ({segment_quads})")),
+                    )
+                });
+                self.draw_opaque_quads(quad_cursor, segment_quads)?;
+            }
+
+            for batch in segment {
+                let _annotation = annotation
+                    .as_ref()
+                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                if matches!(batch, PrimitiveBatch::Quads(_)) {
+                    self.set_viewport_depth_range(0.0, 1.0)?;
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.set_viewport_depth_range(depth, depth)?;
+                }
+
+                match batch {
+                    PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range.start, range.len())
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range.clone()]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_paths(tiles_start..path_tile_cursor)
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range.start, range.len())
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        self.draw_monochrome_sprites(*texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        self.draw_subpixel_sprites(*texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        self.draw_polychrome_sprites(*texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_surfaces(&scene.surfaces[range.clone()])
+                    }
+                    // Native views are only composited on macOS.
+                    PrimitiveBatch::NativeViews(_) => Ok(()),
+                    // Drawn between segments, below.
+                    PrimitiveBatch::BackdropBlurs(_) | PrimitiveBatch::BlurLayers(_) => Ok(()),
+                }
+                .with_context(|| {
+                    format!(
+                        "scene too large:\
+                        {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                        scene.paths.len(),
+                        scene.shadows.len(),
+                        scene.quads.len(),
+                        scene.underlines.len(),
+                        scene.monochrome_sprites.len(),
+                        scene.subpixel_sprites.len(),
+                        scene.polychrome_sprites.len(),
+                        scene.surfaces.len(),
+                    )
+                })?;
+            }
+
+            if end == batches.len() {
+                break;
+            }
+            let _annotation = annotation
+                .as_ref()
+                .map(|annotation| Annotation::new(annotation, HSTRING::from(batches[end].label())));
+            match &batches[end] {
+                PrimitiveBatch::BackdropBlurs(range) => {
+                    for blur in &scene.backdrop_blurs[range.clone()] {
+                        self.draw_backdrop_blur(&devices, &sampler, target, blur)?;
+                    }
+                    self.pre_draw(&target.rtv, None, depth_scale)?;
+                }
+                PrimitiveBatch::BlurLayers(range) => {
+                    for layer in &scene.blur_layers[range.clone()] {
+                        self.draw_blur_layer(&devices, &sampler, scene, target, layer)?;
+                    }
+                    // The layers' scenes replaced this scene's instance data.
+                    self.pre_draw(&target.rtv, None, depth_scale)?;
+                    self.upload_scene_buffers(scene)?;
+                }
+                _ => {}
+            }
+            start = end + 1;
+        }
+        Ok(())
+    }
+
+    fn clear_depth(&self) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        unsafe {
+            devices.device_context.ClearDepthStencilView(
+                resources
+                    .depth_stencil_view
+                    .as_ref()
+                    .context("missing depth stencil view")?,
+                D3D11_CLEAR_DEPTH.0,
+                0.0,
+                0,
+            );
+        }
+        Ok(())
+    }
+
+    fn draw_backdrop_blur(
+        &mut self,
+        devices: &DirectXRendererDevices,
+        sampler: &Option<ID3D11SamplerState>,
+        target: &BlurTarget,
+        blur: &BackdropBlur,
+    ) -> Result<()> {
+        let Some(blurs) = self.blur.as_mut() else {
+            return Ok(());
+        };
+        blurs.backdrop(&devices.device, &devices.device_context, sampler, target, blur)
+    }
+
+    fn draw_blur_layer(
+        &mut self,
+        devices: &DirectXRendererDevices,
+        sampler: &Option<ID3D11SamplerState>,
+        scene: &Scene,
+        target: &BlurTarget,
+        layer: &BlurLayer,
+    ) -> Result<()> {
+        let Some(layer_scene) = scene.layer_scenes.get(layer.scene as usize) else {
+            return Ok(());
+        };
+        let Some(blurs) = self.blur.as_mut() else {
+            return Ok(());
+        };
+        // Target-sized, so the layer's scene draws at the same pixels.
+        let lent = blurs.lend(&devices.device, target.width, target.height, true)?;
+        self.encode_scene(layer_scene, &lent.target, Some(&[0.0; 4]))?;
+        let Some(blurs) = self.blur.as_mut() else {
+            return Ok(());
+        };
+        let result = blurs.composite_layer(
+            &devices.device,
+            &devices.device_context,
+            sampler,
+            &lent.srv,
+            target,
+            layer,
+        );
+        blurs.release(lent);
+        result
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -530,7 +729,12 @@ impl D3D11Renderer {
             "render_to_image unavailable while recovering from a lost device"
         );
         self.render(scene, background_appearance)?;
+        self.read_render_target()
+    }
 
+    /// Copies the render target back to the CPU as RGBA.
+    #[cfg(feature = "test-support")]
+    fn read_render_target(&self) -> Result<image::RgbaImage> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
         let context = &devices.device_context;
@@ -606,7 +810,8 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    /// Draws the opaque rectangles among `quad_count` quads from `first_quad`.
+    fn draw_opaque_quads(&self, first_quad: u32, quad_count: u32) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -615,7 +820,8 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            first_quad,
+            quad_count,
         )
     }
 
@@ -648,9 +854,9 @@ impl D3D11Renderer {
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        unsafe {
-            resources
-                .swap_chain
+        if let Some(swap_chain) = &resources.swap_chain {
+            unsafe {
+                swap_chain
                 .ResizeBuffers(
                     BUFFER_COUNT as u32,
                     width,
@@ -659,6 +865,7 @@ impl D3D11Renderer {
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )
                 .context("Failed to resize swap chain")?;
+            }
         }
 
         resources.recreate_resources(devices, width, height)?;
@@ -979,7 +1186,7 @@ impl DirectXResources {
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
-            swap_chain,
+            swap_chain: Some(swap_chain),
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -1001,7 +1208,10 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        ) = match &self.swap_chain {
+            Some(swap_chain) => create_resources(devices, swap_chain, width, height)?,
+            None => create_offscreen_resources(devices, width, height)?,
+        };
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
@@ -1009,6 +1219,78 @@ impl DirectXResources {
         self.viewport = viewport;
         Ok(())
     }
+}
+
+impl DirectXResources {
+    /// KarUI: resources whose render target is a plain texture (no window, no swap chain).
+    #[cfg(feature = "test-support")]
+    fn new_offscreen(devices: &DirectXRendererDevices, width: u32, height: u32) -> Result<Self> {
+        let (
+            render_target,
+            render_target_view,
+            depth_stencil_texture,
+            depth_stencil_view,
+            viewport,
+        ) = create_offscreen_resources(devices, width, height)?;
+        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        Ok(Self {
+            swap_chain: None,
+            render_target: Some(render_target),
+            render_target_view,
+            depth_stencil_texture,
+            depth_stencil_view,
+            viewport,
+        })
+    }
+}
+
+/// KarUI: an offscreen render target and depth buffer of `width` x `height`.
+fn create_offscreen_resources(
+    devices: &DirectXRendererDevices,
+    width: u32,
+    height: u32,
+) -> Result<(
+    ID3D11Texture2D,
+    Option<ID3D11RenderTargetView>,
+    ID3D11Texture2D,
+    Option<ID3D11DepthStencilView>,
+    D3D11_VIEWPORT,
+)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0
+            | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut render_target = None;
+    unsafe { devices.device.CreateTexture2D(&desc, None, Some(&mut render_target))? };
+    let render_target = render_target.context("creating the offscreen render target")?;
+    let mut render_target_view = None;
+    unsafe {
+        devices
+            .device
+            .CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))?
+    };
+    let (depth_stencil_texture, depth_stencil_view) =
+        create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+    Ok((
+        render_target,
+        render_target_view,
+        depth_stencil_texture,
+        depth_stencil_view,
+        viewport,
+    ))
 }
 
 impl DirectXRenderPipelines {
@@ -1352,15 +1634,20 @@ impl OpaqueQuadPipeline {
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
+        first_quad: u32,
         quad_count: u32,
     ) -> Result<()> {
         if quad_count == 0 {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        quad_pipeline.ensure_range(first_quad, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(
+            device_context,
+            batch_params_buffer,
+            first_quad + quad_count - 1,
+        )?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1372,6 +1659,55 @@ impl OpaqueQuadPipeline {
         );
         unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
         Ok(())
+    }
+}
+
+/// KarUI: renders scenes into an offscreen texture with Direct3D 11 (no window), for
+/// GPUI's `HeadlessAppContext` (pixel tests).
+#[cfg(feature = "test-support")]
+pub struct D3D11HeadlessRenderer {
+    renderer: D3D11Renderer,
+}
+
+#[cfg(feature = "test-support")]
+impl D3D11HeadlessRenderer {
+    pub fn new() -> Result<Self> {
+        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let font_params = FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        };
+        Ok(Self {
+            renderer: D3D11Renderer::new_offscreen(&devices, font_params)?,
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<image::RgbaImage> {
+        self.render_scene(scene, size)?;
+        self.renderer.read_render_target()
+    }
+
+    fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "invalid headless render target size: {size:?}"
+        );
+        self.renderer.try_resize(size)?;
+        self.renderer
+            .render(scene, WindowBackgroundAppearance::Transparent)
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.renderer.atlas.clone()
     }
 }
 
@@ -1657,7 +1993,7 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
 }
 
 #[inline]
-fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
+pub(crate) fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
     const { assert!(std::mem::size_of::<T>() != 0 && std::mem::size_of::<T>().is_multiple_of(16)) };
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: std::mem::size_of::<T>() as u32,
@@ -1707,7 +2043,7 @@ fn create_buffer_view(
 }
 
 #[inline]
-fn update_buffer<T>(
+pub(crate) fn update_buffer<T>(
     device_context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     data: &[T],
@@ -1782,6 +2118,11 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        // KarUI: blur.
+        BlurDown,
+        BlurLine,
+        BlurBackdrop,
+        BlurLayer,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1826,6 +2167,18 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::BlurDown, ShaderStage::Vertex) => compiled_shader!("blur_down_vs"),
+            (ShaderModule::BlurDown, ShaderStage::Fragment) => compiled_shader!("blur_down_ps"),
+            (ShaderModule::BlurLine, ShaderStage::Vertex) => compiled_shader!("blur_line_vs"),
+            (ShaderModule::BlurLine, ShaderStage::Fragment) => compiled_shader!("blur_line_ps"),
+            (ShaderModule::BlurBackdrop, ShaderStage::Vertex) => {
+                compiled_shader!("blur_backdrop_vs")
+            }
+            (ShaderModule::BlurBackdrop, ShaderStage::Fragment) => {
+                compiled_shader!("blur_backdrop_ps")
+            }
+            (ShaderModule::BlurLayer, ShaderStage::Vertex) => compiled_shader!("blur_layer_vs"),
+            (ShaderModule::BlurLayer, ShaderStage::Fragment) => compiled_shader!("blur_layer_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

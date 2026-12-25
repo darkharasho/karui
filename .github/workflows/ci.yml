@@ -213,6 +213,16 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test style_map --test view --test layout
 
+      # Blur drawn by the real renderer and read back offscreen (Task 24): wgpu on Linux,
+      # Direct3D 11 (WARP on the hosted runner) on Windows.
+      - name: Test karui-host blur (Linux)
+        if: runner.os == 'Linux'
+        run: nice -n 19 cargo test --release -p karui-host --test blur -j 4
+
+      - name: Test karui-host blur (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release -p karui-host --test blur
+
       # Pointer, key and focus events, hover styles and the text field on GPUI's test platform.
       - name: Test karui-host events (Linux)
         if: runner.os == 'Linux'
