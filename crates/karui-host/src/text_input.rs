@@ -1221,6 +1221,22 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            // As in a browser, a press outside the focused field blurs it, unless the press
+            // focused something else (checked once its dispatch is done) or the page prevents
+            // the mousedown (it then puts focus back, events.ts `__refocus`).
+            .on_mouse_down_out({
+                let handle = self.focus_handle.clone();
+                move |_, window, cx| {
+                    if handle.is_focused(window) {
+                        let handle = handle.clone();
+                        window.defer(cx, move |window, cx| {
+                            if handle.is_focused(window) {
+                                window.blur(cx);
+                            }
+                        });
+                    }
+                }
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

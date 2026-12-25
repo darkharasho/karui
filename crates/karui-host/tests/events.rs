@@ -1269,3 +1269,28 @@ fn exiting_after_the_node_under_the_drag_was_removed_is_harmless(cx: &mut TestAp
     let batch = rig.batch(r#"[["c",5,"div",{"className":"box","onDragEnter":true}],["a",0,5]]"#);
     assert!(batch.is_empty());
 }
+
+#[gpui::test]
+fn press_outside_a_focused_text_field_blurs_it(cx: &mut TestAppContext) {
+    // As in a browser: a press on content that takes no focus (a `select-none` heading, empty
+    // space) moves focus out of the text field; a press in the field keeps it; a press on
+    // another focusable node moves focus there.
+    let batch = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true}],["a",0,3],["c",4,"div",{"className":"box bg-panel"}],["a",0,4],["c",5,"button",{"className":"box","onFocus":true}],["a",0,5]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let focused = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| cx.update(|window, app| view.read(app).focused(window, app));
+    assert_eq!(focused(&view, cx), Some(3), "autoFocus");
+    let field = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_click(field, Modifiers::none());
+    assert_eq!(focused(&view, cx), Some(3), "a press in the field keeps its focus");
+    let plain = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_click(plain, Modifiers::none());
+    redraw(cx);
+    assert_eq!(focused(&view, cx), None, "a press on plain content blurs the field");
+    assert_eq!(rig.events("blur").last().map(|b| b["target"].clone()), Some(Value::from(3)), "{:?}", rig.sent.borrow());
+    cx.simulate_click(field, Modifiers::none());
+    assert_eq!(focused(&view, cx), Some(3));
+    let button = view.read_with(cx, |v, _| v.bounds_of(5)).unwrap().center();
+    cx.simulate_click(button, Modifiers::none());
+    redraw(cx);
+    assert_eq!(focused(&view, cx), Some(5), "a press on a focusable node moves focus there, not to nothing");
+}
