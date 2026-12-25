@@ -1711,7 +1711,12 @@ impl WgpuRendererCore {
                 PrimitiveBatch::BackdropBlurs(range) => {
                     for blur in &scene.backdrop_blurs[range.clone()] {
                         if !target.can_copy {
-                            log::warn!("backdrop blur skipped: the surface can't be copied from");
+                            static WARNED: std::sync::Once = std::sync::Once::new();
+                            WARNED.call_once(|| {
+                                log::warn!(
+                                    "backdrop blur skipped: the surface can't be copied from"
+                                )
+                            });
                             continue;
                         }
                         let (Some(resources), Some(blur_resources)) =
