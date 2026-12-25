@@ -2,9 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde_json::Value;
+
+/// Every window of the process saves through this lock: read, merge, write and rename are one step.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// Makes each temporary file's name its own.
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// How many times each store file has been written (a test diagnostic).
 static WRITES: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
@@ -61,7 +67,15 @@ pub fn load(path: &Path) -> (Vec<(String, String)>, Option<String>) {
 pub fn save(path: &Path, patch: &str) -> Result<(), String> {
     let patch: Value = serde_json::from_str(patch).map_err(|e| e.to_string())?;
     // An unreadable file is replaced: the page's own copy is the best there is.
-    let mut map = read(path).unwrap_or_default();
+    let _lock = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // A file that went bad mid-session is set aside, as at load, not silently overwritten.
+    let mut map = match read(path) {
+        Ok(map) => map,
+        Err(_) => {
+            let _ = std::fs::rename(path, bad_path(path));
+            BTreeMap::new()
+        }
+    };
     if patch["clear"].as_bool() == Some(true) {
         map.clear();
     }
@@ -80,7 +94,7 @@ pub fn save(path: &Path, patch: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
     let tmp = path.with_file_name(tmp_name);
     let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
     let written = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));

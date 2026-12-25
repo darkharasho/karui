@@ -814,3 +814,83 @@ fn writes_are_debounced_and_atomic() {
         .collect();
     assert_eq!(leftovers, ["karui.json"], "a temp file was left behind");
 }
+
+#[test]
+fn concurrent_saves_keep_every_windows_keys_and_leave_no_temp_files() {
+    let path = store_path("concurrent");
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for i in 0..20 {
+                    let patch = serde_json::json!({"set": {format!("w{t}-{i}"): "v"}}).to_string();
+                    karui_renderer::save_storage_patch(&path, &patch).expect("a save");
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored.as_object().unwrap().len(), 160);
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "a temp file was left");
+}
+
+#[test]
+fn two_pages_closing_together_keep_both_windows_keys() {
+    let path = store_path("two-pages");
+    let a = Page::start_with_storage("localStorage.setItem('from-a', '1')", &path);
+    let b = Page::start_with_storage("localStorage.setItem('from-b', '2')", &path);
+    // Let both scripts run, then close both at once.
+    std::thread::sleep(Duration::from_millis(300));
+    let (ta, tb) = (std::thread::spawn(move || a.finish()), std::thread::spawn(move || b.finish()));
+    ta.join().unwrap();
+    tb.join().unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, serde_json::json!({"from-a": "1", "from-b": "2"}));
+}
+
+#[test]
+fn a_failed_save_keeps_the_changes_for_a_later_one() {
+    let path = store_path("failing");
+    // A plain file where the `Local Storage` folder should be: every save fails.
+    let blocker = path.parent().unwrap().to_owned();
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, "in the way").unwrap();
+    let page = Page::start_with_storage(
+        "localStorage.setItem('kept', 'yes'); setTimeout(() => __karui.commit('[[0]]'), 1500)",
+        &path,
+    );
+    let mut warned = false;
+    let mut cleared = false;
+    loop {
+        match page.outputs.recv_timeout(TIMEOUT).expect("no output in 10 s") {
+            RendererOutput::Console { level, message } if level == "warning" && message.contains("could not save") => {
+                warned = true;
+                if !cleared {
+                    cleared = true;
+                    std::fs::remove_file(&blocker).unwrap();
+                }
+            }
+            RendererOutput::Batch(json) if json == "[[0]]" => break,
+            _ => {}
+        }
+    }
+    assert!(warned, "the failed save should warn");
+    page.finish();
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, serde_json::json!({"kept": "yes"}));
+}
+
+#[test]
+fn a_store_that_goes_bad_mid_session_is_set_aside() {
+    let path = store_path("midbad");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    karui_renderer::save_storage_patch(&path, r#"{"set":{"a":"1"}}"#).unwrap();
+    std::fs::write(&path, "garbage").unwrap();
+    karui_renderer::save_storage_patch(&path, r#"{"set":{"b":"2"}}"#).unwrap();
+    assert_eq!(std::fs::read_to_string(path.with_file_name("karui.json.bad")).unwrap(), "garbage");
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, serde_json::json!({"b": "2"}));
+}

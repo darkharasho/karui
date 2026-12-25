@@ -25,6 +25,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 pub use html::page_scripts_from_html;
 pub use storage::file_writes as storage_file_writes;
+/// Merges a `localStorage` patch into a store file (what a page's flush does); for tests.
+#[doc(hidden)]
+pub use storage::save as save_storage_patch;
 
 include!(concat!(env!("OUT_DIR"), "/js_sources.rs"));
 

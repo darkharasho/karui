@@ -227,7 +227,17 @@ function install({
     dirty = new Map();
     cleared = false;
     const failure = storage.save(JSON.stringify(patch));
-    if (failure !== null) warn(`localStorage: could not save: ${failure}`);
+    if (failure !== null) {
+      // Keep the changes for the next flush: newer changes to a key win over the failed patch.
+      // (A `clear()` since then already wipes what the failed patch held.)
+      if (!cleared) {
+        cleared = patch.clear;
+        for (const k of patch.remove) if (!dirty.has(k)) dirty.set(k, null);
+        for (const [k, v] of Object.entries(patch.set)) if (!dirty.has(k)) dirty.set(k, v);
+      }
+      warn(`localStorage: could not save: ${failure}`);
+      changed();
+    }
   };
   const changed = () => {
     if (loaded === null) return;
