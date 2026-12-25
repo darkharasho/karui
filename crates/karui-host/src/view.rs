@@ -1097,7 +1097,9 @@ impl Builder<'_, '_> {
         let button_box = *tag == Tag::Button && decl.display.is_none();
         let mut button_blocks = false;
         let justify = if button_box && decl.text_align.is_none() { Some(AlignContent::Center) } else { justify };
-        if decl.display.is_none() {
+        // An explicit `display: block` flows its children as a default block does.
+        let block_flow = matches!(decl.display, None | Some(Display::Block));
+        if block_flow {
             let drawn = self.drawn_children(id);
             let flows: Vec<Flow> = drawn.iter().map(|&c| self.flow(c)).collect();
             let inline = flows.iter().filter(|f| **f == Flow::Inline).count();
@@ -1120,7 +1122,7 @@ impl Builder<'_, '_> {
                 Some(karui_tree::FlexDirection::Column) => gpui::FlexDirection::Column,
                 _ => gpui::FlexDirection::Row,
             }),
-            None if as_row => Some(gpui::FlexDirection::Row),
+            None | Some(Display::Block) if as_row => Some(gpui::FlexDirection::Row),
             None if button_blocks => Some(gpui::FlexDirection::Column),
             _ => None,
         };
@@ -1187,6 +1189,10 @@ impl Builder<'_, '_> {
         fit_content(&mut style, decl, parent_flex);
         if let Some(kind) = control {
             crate::controls::default_size(kind, &mut style);
+        }
+        if as_row && decl.display == Some(Display::Block) {
+            // Drawn as the baseline row below (it still fills its parent's width, as a block).
+            style.display = None;
         }
         if style.display.is_none() {
             if text_input {

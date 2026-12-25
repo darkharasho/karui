@@ -162,6 +162,18 @@ fn lone_button_is_shrink_wrapped(cx: &mut TestAppContext) {
     assert!(b[1].size.width < b[0].size.width / 2.0, "button is {:?} in a {:?} parent", b[1].size, b[0].size);
 }
 
+/// HML's settings hint: `<span class="block"><button>Find it…</button></span>`. An explicit
+/// `display: block` lines its inline children up as a default block does: the button
+/// shrink-wraps at the left instead of filling the line (and centring its text in it).
+#[gpui::test]
+fn explicit_block_shrink_wraps_its_inline_button(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"w-300"}],["c",4,"span",{"className":"block"}],["c",5,"button",{}],["t",6,"Find it"],["a",5,6],["a",4,5],["a",3,4],["a",0,3]]"#;
+    let b = laid_out(cx, batch, &[4, 5]);
+    assert_eq!(b[0].size.width, px(300.), "the block span fills its parent");
+    assert!(b[1].size.width < px(150.), "the button is {:?} in a {:?} block", b[1].size, b[0].size);
+    assert_eq!(b[1].origin.x, b[0].origin.x);
+}
+
 #[gpui::test]
 fn text_center_centres_the_row(cx: &mut TestAppContext) {
     let batch = r#"[["c",3,"div",{"className":"text-center"}],["t",4,"a"],["c",5,"span",{}],["t",6,"b"],["a",5,6],["a",3,4],["a",3,5],["a",0,3]]"#;
