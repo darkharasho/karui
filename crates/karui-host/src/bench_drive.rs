@@ -11,6 +11,7 @@
 //!   new `value` (the page has answered, through React on the renderer thread, and that frame was
 //!   presented).
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,8 @@ pub struct DriveResult {
     pub type_ms: Vec<f64>,
     /// When the drive started, ms since the Unix epoch.
     pub started_unix_ms: u128,
-    /// Whether the window was active as the drive started (an inactive one is held to 30 fps).
+    /// Whether the window was active from the start of the drive to its end, frame by frame (an
+    /// inactive one is held to 30 fps).
     pub window_active: Option<bool>,
     /// What went wrong (the samples taken before it are kept).
     pub fail: Option<String>,
@@ -118,17 +120,29 @@ pub fn start(
         let mut result = DriveResult::default();
         cx.background_executor().timer(Duration::from_millis(spec.start_after_ms)).await;
         result.started_unix_ms = crate::bench::unix_ms();
-        // GPUI caps an inactive window at 30 fps (`WindowOptions::inactive_frame_interval`). A user
-        // scrolling or typing has the window active; ask for it, and report what it was.
-        let _ = window.update(cx, |_, window, _| window.activate_window());
-        result.window_active = window.update(cx, |_, window, _| window.is_window_active()).ok();
+        // A user scrolling or typing has the window focused (and GPUI holds an inactive window to
+        // 30 fps): activate it the way the platform does, wait until GPUI says it is active, and
+        // report whether it stayed so through the drive.
         let mut fails = Vec::new();
-        if let Err(e) = scroll(window, &view, &spec, cx, &mut result.frame_ms).await {
+        let stayed = Cell::new(true);
+        match activate(window, cx).await {
+            Ok(true) => {}
+            Ok(false) => {
+                stayed.set(false);
+                fails.push(format!("the window did not become active within {ACTIVATION_TIMEOUT:?}"));
+            }
+            Err(e) => {
+                stayed.set(false);
+                fails.push(e);
+            }
+        }
+        if let Err(e) = scroll(window, &view, &spec, cx, &stayed, &mut result.frame_ms).await {
             fails.push(format!("scroll: {e}"));
         }
-        if let Err(e) = typing(window, &view, &spec, cx, &mut result.type_ms).await {
+        if let Err(e) = typing(window, &view, &spec, cx, &stayed, &mut result.type_ms).await {
             fails.push(format!("typing: {e}"));
         }
+        result.window_active = Some(stayed.get());
         result.fail = (!fails.is_empty()).then(|| fails.join("; "));
         done(result);
     })
@@ -151,17 +165,53 @@ fn with_view<R>(
     window.update(cx, |_, _, app| f(view.read(app), app)).map_err(|_| CLOSED.to_string())
 }
 
-/// Waits for the start of the window's next frame and returns when it was.
-async fn next_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Instant, String> {
+/// Waits for the start of the window's next frame and returns when it was and whether the window
+/// was active then.
+async fn next_frame_active(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(Instant, bool), String> {
     let (tx, rx) = async_channel::bounded(1);
     window
         .update(cx, |_, window, _| {
-            window.on_next_frame(move |_, cx| {
-                let _ = tx.try_send(cx.background_executor().now());
+            window.on_next_frame(move |window, cx| {
+                let _ = tx.try_send((cx.background_executor().now(), window.is_window_active()));
             })
         })
         .map_err(|_| CLOSED.to_string())?;
     rx.recv().await.map_err(|_| CLOSED.to_string())
+}
+
+/// The start of the next frame; clears `stayed` if the window was not active then.
+async fn next_frame(window: AnyWindowHandle, cx: &mut AsyncApp, stayed: &Cell<bool>) -> Result<Instant, String> {
+    let (at, active) = next_frame_active(window, cx).await?;
+    if !active {
+        stayed.set(false);
+    }
+    Ok(at)
+}
+
+/// How long the drive waits for its window to become active.
+pub const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often (in frames) the activation request is repeated while waiting.
+const ACTIVATION_RETRY_FRAMES: u32 = 30;
+
+/// Activates the window through GPUI (`Window::activate_window`: the platform's own activation,
+/// which reports back through the same callback a user's focus does) and waits until GPUI counts
+/// it as active. False after [`ACTIVATION_TIMEOUT`].
+async fn activate(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<bool, String> {
+    let start = cx.background_executor().now();
+    let mut frame = 0u32;
+    loop {
+        if frame % ACTIVATION_RETRY_FRAMES == 0 {
+            window.update(cx, |_, window, _| window.activate_window()).map_err(|_| CLOSED.to_string())?;
+        }
+        let (at, active) = next_frame_active(window, cx).await?;
+        if active {
+            return Ok(true);
+        }
+        if at.saturating_duration_since(start) > ACTIVATION_TIMEOUT {
+            return Ok(false);
+        }
+        frame += 1;
+    }
 }
 
 async fn scroll(
@@ -169,6 +219,7 @@ async fn scroll(
     view: &Entity<WindowView>,
     spec: &DriveSpec,
     cx: &mut AsyncApp,
+    stayed: &Cell<bool>,
     frames: &mut Vec<f64>,
 ) -> Result<(), String> {
     let name = &spec.scroll_target;
@@ -182,7 +233,7 @@ async fn scroll(
         _ => return Err(format!("[data-bench={name}] does not scroll")),
     }
     let mut down = true;
-    let mut last = next_frame(window, cx).await?;
+    let mut last = next_frame(window, cx, stayed).await?;
     for _ in 0..spec.scroll_steps {
         let (top, max) = with_view(window, view, cx, metrics)?.ok_or_else(|| format!("[data-bench={name}] is gone"))?;
         if down && top >= max - 0.5 {
@@ -200,7 +251,7 @@ async fn scroll(
             source: Default::default(),
         });
         window.update(cx, |_, window, app| window.dispatch_event(event, app)).map_err(|_| CLOSED.to_string())?;
-        let now = next_frame(window, cx).await?;
+        let now = next_frame(window, cx, stayed).await?;
         frames.push(ms(now.saturating_duration_since(last)));
         last = now;
     }
@@ -212,6 +263,7 @@ async fn typing(
     view: &Entity<WindowView>,
     spec: &DriveSpec,
     cx: &mut AsyncApp,
+    stayed: &Cell<bool>,
     samples: &mut Vec<f64>,
 ) -> Result<(), String> {
     let name = &spec.type_target;
@@ -237,9 +289,9 @@ async fn typing(
             .update(cx, |_, window, app| window.dispatch_keystroke(keystroke, app))
             .map_err(|_| CLOSED.to_string())?;
         loop {
-            let frame = next_frame(window, cx).await?;
+            let frame = next_frame(window, cx, stayed).await?;
             if with_view(window, view, cx, |v, app| v.bench_shows(id, &expected, app))? {
-                let presented = next_frame(window, cx).await?;
+                let presented = next_frame(window, cx, stayed).await?;
                 samples.push(ms(presented.saturating_duration_since(pressed)));
                 break;
             }

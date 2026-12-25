@@ -122,6 +122,12 @@ mod drive {
     /// test) answers each `input` with the new `value` a frame late, as React on the renderer
     /// thread would; without, the page never takes the typed text.
     fn drive(cx: &mut TestAppContext, answer: bool, spec: DriveSpec) -> Drove {
+        drive_with(cx, answer, spec, false)
+    }
+
+    /// As [`drive`]; with `inactive`, the window is deactivated (another window has focus) before
+    /// the drive starts.
+    fn drive_with(cx: &mut TestAppContext, answer: bool, spec: DriveSpec, inactive: bool) -> Drove {
         let (events, _rx) = unbounded_channel();
         let mut core = HostCore::new(events, std::sync::Arc::new(|_, _| {}));
         let mut tree = Tree::new();
@@ -152,6 +158,10 @@ mod drive {
             cx.run_until_parked();
         }
 
+        if inactive {
+            cx.deactivate_window();
+            assert!(!cx.update(|window, _| window.is_window_active()), "the window starts inactive");
+        }
         let result: Rc<RefCell<Option<DriveResult>>> = Rc::default();
         {
             let (result, view) = (result.clone(), view.clone());
@@ -227,6 +237,17 @@ mod drive {
         assert!(result.type_ms.is_empty(), "{result:?}");
         let fail = result.fail.expect("typing failed");
         assert!(fail.starts_with("typing: keystroke 0 ('v') not drawn"), "{fail}");
+    }
+
+    /// An inactive window is activated through GPUI's own activation (the platform reports it
+    /// active, as a user's focus would) before the first step, and stays active.
+    #[gpui::test]
+    fn bench_drive_activates_an_inactive_window_first(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 3, type_text: "v".into(), ..DriveSpec::default() };
+        let Drove { result, .. } = drive_with(cx, true, spec, true);
+        assert_eq!(result.fail, None);
+        assert_eq!(result.window_active, Some(true), "{result:?}");
+        assert_eq!((result.frame_ms.len(), result.type_ms.len()), (3, 1));
     }
 
     #[test]
