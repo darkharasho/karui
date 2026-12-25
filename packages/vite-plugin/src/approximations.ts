@@ -9,7 +9,6 @@
 type Item = { candidate: string; declaration: string }
 
 export const APPROXIMATED: ({ match: (decl: string) => boolean; note: string } | { item: (i: Item) => boolean; note: string })[] = [
-  { match: (d) => /^(?:-webkit-)?backdrop-filter\s*:/.test(d) || /^(?:[\w-]+:)*backdrop-blur(?:-|$)/.test(d), note: 'none' },
   {
     match: (d) =>
       /^scale\s*:/.test(d) ||
@@ -27,7 +26,6 @@ export const APPROXIMATED: ({ match: (decl: string) => boolean; note: string } |
   { match: (d) => /^(?:[\w-]+:)*-?translate-[xy]-[\w.[\]%/-]+$/.test(d), note: 'relative offset' },
   { match: (d) => /^(?:[\w-]+:)*ring(?:-(?!offset|inset)[\w.[\]%#-]+(?:\/[\w.[\]%]+)?)?$/.test(d), note: 'spread shadow' },
   // Task 6 controller rulings: features with nothing to draw in a GPUI window.
-  { match: (d) => /^--tw-blur\s*:/.test(d) || /^(?:[\w-]+:)*blur(?:-[\w.[\]%-]+)?$/.test(d), note: 'none (filter blur)' },
   { match: (d) => /^isolation\s*:\s*isolate$/.test(d) || /^(?:[\w-]+:)*isolate$/.test(d), note: 'none (GPUI paints in tree order)' },
   {
     match: (d) => /^overscroll-behavior(?:-[xy])?\s*:\s*contain$/.test(d) || /^(?:[\w-]+:)*overscroll-(?:[xy]-)?contain$/.test(d),

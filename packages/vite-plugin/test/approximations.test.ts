@@ -5,9 +5,6 @@ const ok = (candidate: string, declaration = '') => approximationOf({ candidate,
 
 describe('approximationOf (D1 allow-list)', () => {
   const accepted: [string, string][] = [
-    ['backdrop-blur-sm', 'backdrop-filter: blur(8px)'],
-    ['backdrop-blur-[2px]', ''],
-    ['x', 'backdrop-filter: blur(2px)'],
     ['scale-125', 'scale: var(--tw-scale-x) var(--tw-scale-y)'],
     ['hover:scale-105', ''],
     ['x', 'transform: scale(1.05)'],
@@ -32,8 +29,6 @@ describe('approximationOf (D1 allow-list)', () => {
     ['ring-ember/50', ''],
     ['focus:ring-2', ''],
     // Task 6 controller rulings: no-op approximations.
-    ['blur', '--tw-blur: blur(8px)'],
-    ['blur-2xl', '--tw-blur: blur(40px)'],
     ['isolate', 'isolation: isolate'],
     ['overscroll-contain', 'overscroll-behavior: contain'],
     ['resize', 'resize: both'],
@@ -59,7 +54,6 @@ describe('approximationOf (D1 allow-list)', () => {
     ['uppercase', 'text-transform: uppercase'],
     ['animate-spin', 'animation: var(--animate-spin)'],
     // Near misses of the Task 6 rulings.
-    ['[filter:blur(4px)]', 'filter: blur(4px)'],
     ['isolation-auto', 'isolation: auto'],
     ['overscroll-none', 'overscroll-behavior: none'],
     ['resize-y', 'resize: vertical'],
@@ -73,7 +67,14 @@ describe('approximationOf (D1 allow-list)', () => {
     ['body', 'height: 100%'],
     ['input, textarea', 'user-select: none'],
     ['input', 'user-select: text'],
-    ['x', 'user-select: text']
+    ['x', 'user-select: text'],
+    // Task 24: blur is drawn now, so nothing about it is approximated any more.
+    ['backdrop-blur-sm', 'backdrop-filter: blur(8px)'],
+    ['backdrop-blur-[2px]', ''],
+    ['x', 'backdrop-filter: blur(2px)'],
+    ['blur', '--tw-blur: blur(8px)'],
+    ['blur-2xl', '--tw-blur: blur(40px)'],
+    ['[filter:blur(4px)]', 'filter: blur(4px)']
   ]
   for (const [c, d] of rejected) it(`rejects ${c || d}`, () => expect(ok(c, d)).toBe(false))
 })

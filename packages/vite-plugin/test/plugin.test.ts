@@ -135,10 +135,12 @@ describe('strict CSS and platform files', () => {
   })
 
   it('approximated rules pass and are reported', { timeout: 120_000 }, async () => {
-    const out = await buildFixture(app('backdrop-blur-sm'))
+    const out = await buildFixture(app('scale-125 backdrop-blur-sm'))
     const report = readFileSync(join(out, 'karui-styles.report.txt'), 'utf8')
     expect(report).toContain('approximated:')
-    expect(report).toContain('approximated: backdrop-blur-sm (none)')
+    expect(report).toContain('approximated: scale-125 (none)')
+    // Blur is drawn (Task 24), so it is not in the report.
+    expect(report).not.toContain('backdrop-blur-sm')
   })
 
   it('allowUnsupported candidates are reported but do not fail', { timeout: 120_000 }, async () => {

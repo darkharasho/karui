@@ -632,7 +632,9 @@
     "backdrop-blur-sm": {
       "variant": "base",
       "order": 143,
-      "decl": {}
+      "decl": {
+        "backdropBlur": 8
+      }
     },
     "size-3.5": {
       "variant": "base",

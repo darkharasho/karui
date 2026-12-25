@@ -543,7 +543,17 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
     case 'visibility':
       return { visibilityHidden: pick(v(), { hidden: true, visible: false }) }
     case 'filter':
-      return raw.includes('var(--tw-') || raw.trim() === 'none' ? 'ignore' : unsupported(raw)
+      // Tailwind's `filter: var(--tw-blur,) var(--tw-grayscale,) ...` is composed from the parts.
+      if (raw.includes('var(--tw-') || raw.trim() === 'none') return 'ignore'
+      return { blur: blurSigma(raw, ctx) }
+    case 'backdrop-filter':
+    case '-webkit-backdrop-filter':
+      if (raw.includes('var(--tw-') || raw.trim() === 'none') return 'ignore'
+      return { backdropBlur: blurSigma(raw, ctx) }
+    case '--tw-blur':
+      return { blur: blurSigma(raw, ctx) }
+    case '--tw-backdrop-blur':
+      return { backdropBlur: blurSigma(raw, ctx) }
     case 'object-fit':
       return { objectFitCover: pick(v(), { cover: true, contain: false, fill: false, none: false, 'scale-down': false }) }
     case 'z-index':
@@ -640,6 +650,18 @@ const hasVisibleShadow = (s: DeclJson): boolean => {
   return !('var' in c) || c.alpha !== 0
 }
 
+/** `blur(<length>)` as its standard deviation in px (CSS's radius is the sigma); an empty
+ * Tailwind part (`blur-none`) is 0. Any other filter function is unsupported. */
+function blurSigma(raw: string, ctx: Ctx): number {
+  const t = resolveVars(raw, ctx.theme).trim()
+  if (t === '' || t === 'none') return 0
+  const m = t.match(/^blur\(([^()]*)\)$/i)
+  if (!m) throw new UnsupportedValue(`unsupported filter ${raw}`)
+  const sigma = m[1].trim() === '' ? 0 : toPx(m[1].trim())
+  if (sigma < 0) throw new UnsupportedValue(`negative blur ${raw}`)
+  return round4(sigma)
+}
+
 function unsupported(raw: string): never {
   throw new UnsupportedValue(`unsupported ${raw}`)
 }
@@ -650,7 +672,7 @@ function camel(prop: string): string {
 
 /** Tailwind custom properties that carry styling nothing here maps; all other `--tw-*` are helpers. */
 const DROPPED_TW_VARS =
-  /^--tw-(?:shadow-color|gradient-(?:from|via|to)-position|inset-|ring-offset-|ring-inset|inset-ring|blur|brightness|contrast|hue-rotate|invert|saturate|sepia|drop-shadow|scale|rotate|skew)/
+  /^--tw-(?:shadow-color|gradient-(?:from|via|to)-position|inset-|ring-offset-|ring-inset|inset-ring|brightness|contrast|hue-rotate|invert|saturate|sepia|drop-shadow|scale|rotate|skew|backdrop-(?:brightness|contrast|grayscale|hue-rotate|invert|opacity|saturate|sepia))/
 
 /** Turns one rule's declarations into Decl fields; unsupported ones are returned as `dropped`. */
 function declare(
@@ -708,6 +730,8 @@ const MAPPED_VARS = new Set([
   '--tw-ring-shadow',
   '--tw-ring-color',
   '--tw-grayscale',
+  '--tw-blur',
+  '--tw-backdrop-blur',
   '--tw-translate-x',
   '--tw-translate-y',
   '--tw-gradient-from',

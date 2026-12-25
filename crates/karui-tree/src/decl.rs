@@ -494,6 +494,12 @@ decl! {
     outline_offset: f32,
     outline_style: OutlineStyle,
     opacity: f32,
+    /// `backdrop-filter: blur(Npx)`: the standard deviation, in px, of the Gaussian blur of what
+    /// is drawn behind the node's rounded box (0 draws no blur).
+    backdrop_blur: f32,
+    /// `filter: blur(Npx)`: the standard deviation, in px, of the Gaussian blur of the node and
+    /// its subtree, drawn as one layer (0 draws no blur).
+    blur: f32,
     // Text.
     color: Color,
     font_family: Vec<String>,

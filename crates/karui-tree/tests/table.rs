@@ -85,11 +85,13 @@ fn decl_json_contract() {
         {"angle":180,"space":"oklab","stops":"tw"}],
       "gradientFrom":{"mix":[{"var":"--color-ember","fallback":"#ff9a3cff"},[1,1,1,1],82],"space":"oklab"},
       "cursor":"notAllowed","appRegion":"noDrag","alignItems":"between","width":"auto","height":{"pct":50},"shadow":[{"x":0,"y":1,"blur":2,"spread":0,"color":[0,0,0,0.5]}],
-      "translateYPct":-50,"fontFamily":["Inter"],"textAlign":"center","flexDirection":"column","overflowX":"scroll","borderTopWidth":1}"##;
+      "translateYPct":-50,"fontFamily":["Inter"],"textAlign":"center","flexDirection":"column","overflowX":"scroll","borderTopWidth":1,
+      "backdropBlur":8,"blur":40}"##;
     let d: Decl = serde_json::from_str(j).unwrap();
     assert_eq!(d.grid_cols, Some(karui_tree::GridCols::AutoFill { min_px: 150.0 }));
     assert_eq!(d.width, Some(Len::Auto));
     assert_eq!(d.cursor, Some(karui_tree::Cursor::NotAllowed));
+    assert_eq!((d.backdrop_blur, d.blur), (Some(8.0), Some(40.0)));
     let back: Decl = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
     assert_eq!(d, back);
     assert!(serde_json::from_str::<Decl>(r#"{"nope":1}"#).is_err());

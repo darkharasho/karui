@@ -299,9 +299,7 @@ describe('compileClasses missing properties and length forms (Task 6)', () => {
       'list-disc',
       'accent-ember',
       'select-all',
-      'appearance-none',
-      'blur',
-      'blur-2xl'
+      'appearance-none'
     ])
   })
   hmlIt('basis-0', () => expect(d('basis-0')).toEqual({ flexBasis: { px: 0 } }))
@@ -364,9 +362,50 @@ describe('compileClasses missing properties and length forms (Task 6)', () => {
   hmlIt('accent-ember', () => near(d('accent-ember').accentColor, EMBER))
   hmlIt('select-all', () => expect(d('select-all')).toEqual({ selectText: true, selectAll: true }))
   hmlIt('appearance-none', () => expect(d('appearance-none')).toEqual({ appearanceNone: true }))
-  hmlIt('blur is dropped (approximated as none)', () => {
-    expect(r.dropped.map((x) => x.candidate)).toContain('blur')
-    expect(r.dropped.map((x) => x.candidate)).toContain('blur-2xl')
+})
+
+describe('compileClasses blur (Task 24)', () => {
+  let r: Table
+  const d = (name: string) => {
+    const e = r.table.classes[name]
+    expect(e, `no table entry for ${name}`).toBeDefined()
+    expect(r.dropped.filter((x) => x.candidate === name)).toEqual([])
+    return e.decl as Record<string, any>
+  }
+  beforeAll(async () => {
+    if (!HML_DIR) return
+    r = await compileClasses(entry, readFileSync(entry, 'utf8'), [
+      'blur',
+      'blur-sm',
+      'blur-2xl',
+      'blur-[3px]',
+      'blur-none',
+      'backdrop-blur-sm',
+      'backdrop-blur-[2px]',
+      'backdrop-blur-none',
+      'hover:backdrop-blur-[8px]',
+      '[filter:blur(4px)]',
+      '[backdrop-filter:blur(6px)]',
+      '[filter:blur(4px)_grayscale(1)]'
+    ])
+  })
+  hmlIt('filter blur is sigma in px', () => {
+    expect(d('blur')).toEqual({ blur: 8 })
+    expect(d('blur-sm')).toEqual({ blur: 8 })
+    expect(d('blur-2xl')).toEqual({ blur: 40 })
+    expect(d('blur-[3px]')).toEqual({ blur: 3 })
+    expect(d('blur-none')).toEqual({ blur: 0 })
+    expect(d('[filter:blur(4px)]')).toEqual({ blur: 4 })
+  })
+  hmlIt('backdrop blur is sigma in px', () => {
+    expect(d('backdrop-blur-sm')).toEqual({ backdropBlur: 8 })
+    expect(d('backdrop-blur-[2px]')).toEqual({ backdropBlur: 2 })
+    expect(d('backdrop-blur-none')).toEqual({ backdropBlur: 0 })
+    expect(d('[backdrop-filter:blur(6px)]')).toEqual({ backdropBlur: 6 })
+    expect(r.table.classes['hover:backdrop-blur-[8px]']).toEqual(expect.objectContaining({ variant: 'hover', decl: { backdropBlur: 8 } }))
+  })
+  hmlIt('a filter list beyond blur stays unsupported', () => {
+    expect(r.dropped.map((x) => x.candidate)).toContain('[filter:blur(4px)_grayscale(1)]')
   })
 })
 
