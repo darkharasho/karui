@@ -668,3 +668,40 @@
   - Carried to M3: preload isolation, the page-generation race if still open, the Windows stale single-instance lock, the rename list in `docs/notes/rename-later.md`, and the other M1 robustness items.
 - [ ] **Step 4: Run every CI step locally on Linux and dispatch `CI` and `bench-gpu.yml`; confirm both are green** and `report.md` shows GO.
 - [ ] **Step 5: Commit.** `git commit -m "docs: M2 results; spec §5.6 updated for O1/D2-D4"`
+
+## Owner additions (2026-12-25, after reading the M2 results)
+
+The owner asked for blur to be drawn properly (not a D1 no-op) and for relative README images to show. Both are added to M2 before the hand checks.
+
+### Task 24: Real blur — `backdrop-filter: blur()` and `filter: blur()`
+
+**Files:**
+- Modify: the GPUI scene/renderers — vendor/gpui (scene primitive + element API) and the Linux renderer vendor/gpui_renderer_wgpu (wgsl), plus the Windows Direct3D 11 renderer (find where GPUI's Windows platform lives; vendor it into `vendor/` if it is a git/registry dependency, following docs/notes/vendor-gpui*.md)
+- Modify: `crates/karui-tree/src/decl.rs` (`backdropBlur`, `blur` lengths), `packages/vite-plugin/src/compileClasses.ts` + `approximations.ts` (remove `backdrop-blur-*` and `blur`/`blur-*` from APPROXIMATED; compile them), `crates/karui-host/src/style_map.rs` / view wiring
+- Test: renderer unit tests where the backend allows, `crates/karui-host/tests/view.rs` (decl → element), a screenshot/pixel test on Linux (headless) proving blur spreads a hard edge
+
+**Interfaces:**
+- Produces: `backdrop-blur-*` / `backdrop-filter: blur(Npx)` — the content already drawn behind the node's rounded box is blurred (Gaussian, radius = N px, CSS semantics: σ = N) before the node's own background paints. HML: modal backdrop `backdrop-blur-[2px]`, grid badges `backdrop-blur-sm`.
+- Produces: `blur-*` / `filter: blur(Npx)` — the node and its subtree are rendered to an offscreen layer and blurred (σ = N). HML: ProfileSidebar's blurred game cover `blur-2xl` (with `scale-125` still approximated per D1 and `opacity-45`).
+- Both work on Linux (wgpu) and Windows (D3D11). An idle window still requests no frames (blur is part of a frame, not an animation).
+
+- [ ] **Step 1: Write failing tests** — compile mapping (TS), decl→element (view), a Linux headless pixel test: a black/white hard edge under a `backdrop-blur-[8px]` box has intermediate grey values across ~16 px; same for `blur-[8px]` on a subtree.
+- [ ] **Step 2: Confirm they fail.**
+- [ ] **Step 3: Implement** both blur kinds in both renderers (separable two-pass Gaussian over a copied/offscreen region; clip to the node's rounded bounds).
+- [ ] **Step 4: Confirm they pass; build and run the Windows renderer path on CI (windows-latest WARP) and, if feasible, Titan.** Re-run the HML strict build (blur no longer approximated) and the whole-app memory/launch bench on Linux to confirm no regression.
+- [ ] **Step 5: Commit.** `git commit -m "renderer: real backdrop-filter and filter blur on wgpu and D3D11"`
+
+### Task 25: Relative README images
+
+**Files:**
+- Modify: `crates/karui-host/src/markdown.rs` (a `base` prop), `crates/karui-tree/src/props.rs`
+- In hml (`karui` branch worktree ~/Documents/GitHub/hml-karui): `src/renderer/src/components/Markdown.karui.tsx` and `Markdown.tsx` (both renderers get the same behaviour), the call sites that render READMEs (Thunderstore PackageDetail, GitHub GithubCatalogDetail, Nexus NexusDetail) pass the README's base URL
+- Test: `crates/karui-host/tests/markdown.rs`, HML vitest
+
+**Interfaces:**
+- Produces: `<karui-markdown base="https://…/">` — a relative image `src` (and a relative link href, for `onLinkClick`) is resolved against `base` with standard URL resolution; the result must still be http(s) (otherwise dropped, as today). Without `base`, behaviour is unchanged.
+- Produces (HML): a shared helper giving each README its base — GitHub: `https://raw.githubusercontent.com/<owner>/<repo>/<default-branch-or-ref>/<readme dir>/` for images (and the github.com blob URL for links); Thunderstore/Nexus: whatever base their README source implies, or none if their READMEs only use absolute URLs (say which). Electron's Markdown.tsx resolves the same way (DOMPurify hook or marked option), so both engines show the same images.
+
+- [ ] **Step 1: Write failing tests** — host: `![x](docs/a.png)` with base `https://raw.githubusercontent.com/o/r/main/` requests `…/main/docs/a.png`; `../a.png` resolves; a base of `file:`/`app:` is ignored; no base → alt text as today. HML: the helper returns the right base for a GitHub catalog entry.
+- [ ] **Step 2–4: Implement, run, pass** (karui markdown suite, HML npm test/typecheck/lint, adaptation-size).
+- [ ] **Step 5: Commit both repos, push the HML branch, bump HML_SHA.**
