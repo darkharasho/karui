@@ -337,7 +337,7 @@ fn restore_checked_pseudo_prop_is_reported_not_stored() {
     let mut t = Tree::new();
     apply(&mut t, r#"[["c",2,"input",{"type":"checkbox","checked":true}]]"#);
     let before = props(&t, 2).clone();
-    assert_eq!(apply(&mut t, r#"[["p",2,{"__restoreChecked":false},[]]]"#).restore_checked, Some((2, false)));
+    assert_eq!(apply(&mut t, r#"[["p",2,{"__restoreChecked":false},[]]]"#).restore_checked, [(2, false)]);
     assert_eq!(props(&t, 2), &before);
 }
 
@@ -444,4 +444,16 @@ fn data_bench_is_kept_and_findable() {
     // A node off the tree is not found.
     apply(&mut t, r#"[["r",0,3]]"#);
     assert_eq!(t.find_bench("game-search"), None);
+}
+
+#[test]
+fn two_restores_in_one_batch_are_both_reported() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",2,"input",{}],["c",3,"input",{"type":"checkbox"}],["c",4,"input",{}],["c",5,"input",{"type":"checkbox"}]]"#);
+    let applied = apply(
+        &mut t,
+        r#"[["p",2,{"__restoreValue":"a"},[]],["p",4,{"__restoreValue":"b"},[]],["p",3,{"__restoreChecked":true},[]],["p",5,{"__restoreChecked":false},[]]]"#,
+    );
+    assert_eq!(applied.restore, [(2, "a".to_owned()), (4, "b".to_owned())]);
+    assert_eq!(applied.restore_checked, [(3, true), (5, false)]);
 }

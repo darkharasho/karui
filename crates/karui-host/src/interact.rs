@@ -406,3 +406,8 @@ fn focus_listeners(id: u64, handle: &FocusHandle, window: &mut Window, cx: &mut 
         }),
     ]
 }
+
+/// Whether the view records test-only diagnostics (built backgrounds, opacities, hover
+/// refinements, gradient bands, rotations). Off in release builds of the host; on for unit tests
+/// and for integration tests, which enable the `test-support` feature.
+pub(crate) const RECORD_DIAGNOSTICS: bool = cfg!(any(test, feature = "test-support"));

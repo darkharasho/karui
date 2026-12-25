@@ -15,9 +15,9 @@ export interface KarLayout {
 export interface KarBridge {
   commit(batch: string): void;
   setDispatcher(fn: (eventJson: string) => void): void;
-  /** The host's layout of node `id` (op `karuiLayout`); blocks up to 100 ms for a pending frame. */
   /** Hands a link the user clicked (http, https or mailto) to the desktop. */
   openExternal?(url: string): void;
+  /** The host's layout of node `id` (op `karuiLayout`); blocks up to 100 ms for a pending frame. */
   layout?(id: number): KarLayout | null;
 }
 

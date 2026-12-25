@@ -170,7 +170,9 @@ pub(crate) fn overlay(id: u64, decl: &Decl, ctx: &StyleCtx, painted: &Painted) -
                 window.paint_quad(gpui::fill(rect, background).corner_radii(corners));
                 record.push(PaintedBand { bounds: rect, from, to });
             }
-            painted.borrow_mut().insert(id, record);
+            if crate::interact::RECORD_DIAGNOSTICS {
+                painted.borrow_mut().insert(id, record);
+            }
         },
     )
     .absolute()

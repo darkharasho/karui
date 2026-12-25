@@ -835,10 +835,10 @@ impl HostCore {
                         for (id, seq, value) in applied.answers {
                             ui.node_focus(wc, NodeFocus::Answer(id, seq, value));
                         }
-                        if let Some((id, value)) = applied.restore {
+                        for (id, value) in applied.restore {
                             ui.node_focus(wc, NodeFocus::Restore(id, value));
                         }
-                        if let Some((id, checked)) = applied.restore_checked {
+                        for (id, checked) in applied.restore_checked {
                             ui.node_focus(wc, NodeFocus::RestoreChecked(id, checked));
                         }
                         if let Some(id) = applied.refocus {

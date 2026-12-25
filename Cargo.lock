@@ -3677,6 +3677,7 @@ dependencies = [
  "gpui_renderer_wgpu",
  "image",
  "karui-electron",
+ "karui-host",
  "karui-js",
  "karui-renderer",
  "karui-tree",

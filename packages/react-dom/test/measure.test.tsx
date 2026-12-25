@@ -132,8 +132,12 @@ describe('element measurement', () => {
     root.render(<div />);
     await tick();
     expect(el.isConnected).toBe(false);
-    // A freed node is not measured: the host has forgotten it.
+    // A freed node is not measured: the host has forgotten it, so its layout is never asked for
+    // (a stale box would be returned if it were).
+    layouts.set(el.id, box());
+    asked.length = 0;
     expect(el.getBoundingClientRect().width).toBe(0);
+    expect(asked).not.toContain(el.id);
   });
 
   it('scrollTop setter queues __scrollTop', async () => {

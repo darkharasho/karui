@@ -936,3 +936,41 @@ fn long_list_scrolls_in_a_capped_popup(cx: &mut TestAppContext) {
     redraw(cx);
     assert_eq!(rig.events("change").last().unwrap()["value"], "v39");
 }
+
+#[gpui::test]
+fn password_field_never_hands_plaintext_to_text_services_or_composes(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"password","value":"","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    cx.simulate_input("hunter2");
+    let field = view.read_with(cx, |v, _| v.input_field(3)).expect("a text field");
+    let (asked, shown) = {
+        let field = field.clone();
+        cx.update(|window, app| {
+            field.update(app, |input, cx| {
+                let mut actual = None;
+                let asked = input.text_for_range(0..7, &mut actual, window, cx);
+                (asked, input.display_text().to_string())
+            })
+        })
+    };
+    let asked = asked.expect("a range");
+    assert!(!asked.contains("hunter2") && !asked.contains('h'), "plaintext leaked: {asked}");
+    assert_eq!(asked, shown, "text services see what the field displays");
+    // A composition shows and marks nothing; the committed text still goes in.
+    {
+        let field = field.clone();
+        cx.update(|window, app| field.update(app, |input, cx| input.replace_and_mark_text_in_range(None, "\u{3042}", None, window, cx)));
+    }
+    let marked = {
+        let field = field.clone();
+        cx.update(|window, app| field.update(app, |input, cx| input.marked_text_range(window, cx)))
+    };
+    assert_eq!(marked, None);
+    {
+        let field = field.clone();
+        cx.update(|window, app| field.update(app, |input, cx| input.replace_text_in_range(None, "!", window, cx)));
+    }
+    cx.run_until_parked();
+    let content = field.read_with(cx, |input, _| input.text().to_owned());
+    assert_eq!(content, "hunter2!");
+}

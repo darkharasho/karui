@@ -37,6 +37,7 @@ use karui_tree::{
     Tag, Tree,
 };
 
+use crate::interact::RECORD_DIAGNOSTICS;
 use crate::commands::{HostCore, NodeFocus};
 use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
@@ -1199,10 +1200,10 @@ impl Builder<'_, '_> {
             }
             kids.insert(0, (None, crate::gradient::overlay(id, decl, &self.ctx, &self.shared.gradients)));
         }
-        if let Some(fill) = &style.background {
+        if RECORD_DIAGNOSTICS && let Some(fill) = &style.background {
             self.shared.built_background.borrow_mut().insert(id, fill.clone());
         }
-        if let Some(opacity) = style.opacity {
+        if RECORD_DIAGNOSTICS && let Some(opacity) = style.opacity {
             self.shared.built_opacity.borrow_mut().insert(id, opacity);
         }
         let mut tip_probe = None;
@@ -1231,12 +1232,16 @@ impl Builder<'_, '_> {
         match hover.filter(|_| !pointer_none) {
             Some(hover) => {
                 let refinement = state_refinement(decl, hover, &self.ctx);
-                self.shared.hover_built.borrow_mut().insert(id, refinement.clone());
+                if RECORD_DIAGNOSTICS {
+                    self.shared.hover_built.borrow_mut().insert(id, refinement.clone());
+                }
                 el = el.hover(move |_| refinement);
                 styled_hover = true;
             }
             None => {
-                self.shared.hover_built.borrow_mut().remove(&id);
+                if RECORD_DIAGNOSTICS {
+                    self.shared.hover_built.borrow_mut().remove(&id);
+                }
             }
         }
         if !pointer_none {

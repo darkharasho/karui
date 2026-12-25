@@ -122,6 +122,21 @@ pub fn decode_for_key(bytes: &[u8], key: &ImageKey) -> anyhow::Result<RenderImag
     decode_sized(bytes, (key.width_px, key.height_px), key.cover, key.position, key.shrink_only)
 }
 
+/// Largest image the host decodes: a small file declaring huge dimensions (a hostile README
+/// image) fails at its header as an image error instead of allocating the `image` default 512 MB.
+const MAX_DECODE_DIMENSION: u32 = 8192;
+const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
+
+fn decode_limited(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().context("decoding the image")?;
+    reader.limits(limits);
+    reader.decode().context("decoding the image")
+}
+
 /// [`decode_to_render_image_at`]; with `shrink_only`, an image that already fits within `target`
 /// keeps its size.
 fn decode_sized(
@@ -131,7 +146,7 @@ fn decode_sized(
     position: [u16; 2],
     shrink_only: bool,
 ) -> anyhow::Result<RenderImage> {
-    let decoded = image::load_from_memory(bytes).context("decoding the image")?;
+    let decoded = decode_limited(bytes)?;
     let (width, height) = (target.0.max(1), target.1.max(1));
     if shrink_only && !cover && decoded.width() <= width && decoded.height() <= height {
         return Ok(render_image(decoded));
@@ -885,7 +900,9 @@ impl Builder<'_, '_> {
             let tint = self.text_color(id, decl);
             let mut svg = gpui::svg().data(&markup).text_color(tint).size_full();
             if let Some(degrees) = rotate {
-                self.shared.rotations.borrow_mut().insert(id, degrees);
+                if crate::interact::RECORD_DIAGNOSTICS {
+                    self.shared.rotations.borrow_mut().insert(id, degrees);
+                }
                 svg = svg.with_transformation(gpui::Transformation::rotate(gpui::radians(degrees.to_radians())));
             }
             return svg.into_any_element();
@@ -954,5 +971,46 @@ impl Builder<'_, '_> {
             at = tree.parent(parent);
         }
         self.styles.root().color.as_ref().map(|c| paint(c, &self.ctx)).unwrap_or_else(gpui::black)
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// A PNG that is a signature and an IHDR declaring `w` x `h` (8-bit RGBA), with no pixel data.
+    fn png_declaring(w: u32, h: u32) -> Vec<u8> {
+        let mut chunk = b"IHDR".to_vec();
+        chunk.extend_from_slice(&w.to_be_bytes());
+        chunk.extend_from_slice(&h.to_be_bytes());
+        chunk.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut crc = 0xffff_ffffu32;
+        for b in &chunk {
+            crc ^= *b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&chunk);
+        png.extend_from_slice(&(!crc).to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn an_image_declaring_huge_dimensions_fails_fast_as_an_image_error() {
+        let png = png_declaring(60_000, 60_000);
+        let started = std::time::Instant::now();
+        let err = decode_to_render_image(&png, (100, 100), false).err().expect("refused");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(format!("{err:#}").to_lowercase().contains("limit"), "{err:#}");
+    }
+
+    #[test]
+    fn an_ordinary_image_still_decodes() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(64, 48).write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        assert!(decode_to_render_image(buf.get_ref(), (32, 32), false).is_ok());
     }
 }

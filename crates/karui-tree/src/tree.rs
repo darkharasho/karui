@@ -121,13 +121,13 @@ pub struct Applied {
     pub select: Option<u64>,
     /// From `__restoreValue`: the page wants input `id` to show this value again (a controlled
     /// input whose handler kept the old value).
-    pub restore: Option<(u64, String)>,
+    pub restore: Vec<(u64, String)>,
     /// From `__answer` (the number of an `input` event), in batch order, as (id, number, value):
     /// what the page made of the text the event carried. The value is the op's `__restoreValue`
     /// (the page kept the old one), else its `value`.
     pub answers: Vec<(u64, u64, String)>,
     /// From `__restoreChecked`: the page wants checkbox or radio `id` to show this state again.
-    pub restore_checked: Option<(u64, bool)>,
+    pub restore_checked: Vec<(u64, bool)>,
     /// From `__scrollTop` (CSS px), in batch order.
     pub scroll_top: Vec<(u64, f32)>,
     /// From `__scrollIntoView`, in batch order.
@@ -471,15 +471,17 @@ impl Tree {
                 applied.answers.push((id, seq, value));
             }
         } else if let Some(value) = set.get("__restoreValue").and_then(serde_json::Value::as_str) {
-            applied.restore = Some((id, value.to_owned()));
+            applied.restore.push((id, value.to_owned()));
         }
         if let Some(checked) = set.get("__restoreChecked").and_then(serde_json::Value::as_bool) {
-            applied.restore_checked = Some((id, checked));
+            applied.restore_checked.push((id, checked));
         }
         if let Some(top) = set.get("__scrollTop").and_then(serde_json::Value::as_f64) {
             applied.scroll_top.push((id, top as f32));
         }
         if let Some(id) = set.get("__refocus").and_then(serde_json::Value::as_u64) {
+            // One focus target survives a commit, so the last request wins (it is where the page
+            // finally wants focus); restores above are per node, so each is kept.
             applied.refocus = Some(id);
         }
         if on("__scrollIntoView") {

@@ -847,6 +847,10 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
+        if self.mode == Mode::Password {
+            // OS text services (IME, accessibility) get what the field displays, never the secret.
+            return Some(MASK.repeat(self.content[range].graphemes(true).count()));
+        }
         Some(self.content[range].to_string())
     }
 
@@ -921,6 +925,11 @@ impl EntityInputHandler for TextInput {
         }
         let new_text = self.clean(new_text);
         let new_text = new_text.as_ref();
+        if self.mode == Mode::Password {
+            // A password field takes only committed text: a composition would show (and offer to
+            // the IME) the plaintext. Committing arrives through `replace_text_in_range`.
+            return;
+        }
         if self.mode == Mode::Number {
             // A number field shows no composition: what would the page do with a half-composed
             // `あ`? Only the committed text arrives (`replace_text_in_range`), and is filtered.
