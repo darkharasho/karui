@@ -23,9 +23,9 @@ until you press Refresh in Browse.
 cd ~/Documents/GitHub/karui-m2
 source ~/.cache/rustron-libs/env.sh
 nice -n 19 taskset -c 0-3 cargo build --release -j 4 -p karui-host   # no-op if already built
-cat target/stage/karui/stage.json   # expect "hmlCommit": "3b42573..."
+cat target/stage/karui/stage.json   # expect "hmlCommit": "c6b247d..."
 # Only if the stage is missing or stale:
-#   node scripts/stage-hml.mjs --hml ~/Documents/GitHub/hml-karui --ref 3b42573
+#   node scripts/stage-hml.mjs --hml ~/Documents/GitHub/hml-karui --ref c6b247d
 
 HC=$(mktemp -d /tmp/karui-handcheck.XXXX)
 node crates/karui-host/tests/fixtures/hml-interact/prepare.mjs "$HC" target/stage/karui
@@ -59,8 +59,8 @@ Titan has no KarUI dev build. Use the bench workflow's build:
    green (about 13 min).
    - Each run leaves a release `karui.exe` built from the branch head, plus the staged HML, in
      Titan's runner workspace, `C:\actions-runner\_work\karui\karui`.
-   - The workspace holds `68194a3`'s build right now. That build works, but it lacks the
-     final-review fixes (password masking, image decode limits).
+   - Don't skip this: any build already in the workspace is older and lacks blur and relative
+     README images.
    - The next workflow job on Titan wipes the workspace, so do the checks before dispatching
      anything else to Titan.
 2. **On Titan, in PowerShell (RDP):**
@@ -99,6 +99,10 @@ correctness there, not smoothness. The bench numbers come from the real GPU.
 | Browsing | Thunderstore browse and detail, including READMEs | | |
 | Browsing | Nexus browse and detail | | |
 | Browsing | GitHub browse and detail, including READMEs | | |
+| Browsing | README images: a GitHub catalog README with relative image paths shows them, and its relative links open on GitHub | | |
+| Blur | Modal backdrop blurs what is behind it | | |
+| Blur | Game grid badges blur the cover behind them | | |
+| Blur | Open a game: the sidebar header's cover is blurred | | |
 | Tools | Config editor: structured and raw, Ctrl+S (TableMod's config) | | |
 | Tools | Log viewer: follow, select and copy. HML's log text isn't selectable on Electron either, so "same as Electron" counts as a pass. Selection itself can be checked in READMEs, toasts and the share codes | | |
 | Dialogs | Share and import | | |
@@ -112,7 +116,8 @@ Things already known, so you don't need to report them:
 
 - No Tab focus navigation.
 - Log text isn't selectable on Electron either.
-- Relative README images show as alt text.
-- Blur, letter spacing and text shadow aren't drawn.
+- Relative images in Thunderstore READMEs show as alt text.
+- Letter spacing and text shadow aren't drawn.
+- The blurred sidebar cover isn't scaled up, so it fades at the header's edges.
 - Scrolling on Windows is slower than Electron.
 - A pulsing badge or spinner keeps a CPU core busy.
