@@ -1148,12 +1148,16 @@ fn external_drop_sends_paths_to_target(cx: &mut TestAppContext) {
     assert_eq!(drops.len(), 1, "{:?}", rig.sent.borrow());
     assert_eq!(drops[0]["target"], 3);
     assert_eq!(drops[0]["paths"], serde_json::json!(["/tmp/a.zip", "/tmp/b.zip"]));
+    // A `dragover` for the drop's node comes right before it.
+    assert_eq!(rig.events("dragover").len(), 3);
+    let kinds: Vec<String> = rig.sent.borrow().iter().map(|e| e["type"].as_str().unwrap().to_string()).collect();
+    assert_eq!(&kinds[kinds.len() - 2..], ["dragover", "drop"]);
     assert!(rig.events("dragleave").is_empty(), "a drop is not a leave");
     // The drag is not a mouse interaction.
     assert!(rig.events("mousemove").is_empty() && rig.events("mouseup").is_empty(), "{:?}", rig.sent.borrow());
     // Nothing trails the drop.
     next_frame(cx);
-    assert_eq!(rig.events("dragover").len(), 2);
+    assert_eq!(rig.events("dragover").len(), 3);
 }
 
 #[gpui::test]
@@ -1212,5 +1216,56 @@ fn a_window_drop_listener_gets_a_drop_on_any_node(cx: &mut TestAppContext) {
     let drops = rig.events("drop");
     assert_eq!(drops.len(), 1, "{:?}", rig.sent.borrow());
     assert_eq!(drops[0]["target"], 3);
-    assert!(rig.events("dragover").is_empty(), "no listener for it");
+    // Only the one `dragover` that always precedes a drop; nothing during the drag.
+    assert_eq!(rig.events("dragover").len(), 1);
+}
+
+#[gpui::test]
+fn a_drop_right_after_crossing_into_a_node_still_gets_a_dragover_first(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onDragEnter":true,"onDragOver":true,"onDrop":true}],["c",4,"div",{"className":"box","onDragEnter":true,"onDragOver":true,"onDrop":true}],["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let (a, b) = view.read_with(cx, |v, _| (v.bounds_of(3).unwrap().center(), v.bounds_of(4).unwrap().center()));
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: a, paths: files(&["/x.zip"]) });
+    // Within the same frame: the pointer crosses into node 4 (its dragover is held back) and drops.
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: b });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: b });
+    let tail: Vec<(String, u64)> = rig
+        .sent
+        .borrow()
+        .iter()
+        .map(|e| (e["type"].as_str().unwrap().to_string(), e["target"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(&tail[tail.len() - 2..], [("dragover".to_string(), 4), ("drop".to_string(), 4)], "{tail:?}");
+}
+
+#[gpui::test]
+fn a_drop_on_a_child_reaches_handlers_on_its_ancestor(cx: &mut TestAppContext) {
+    let batch = r#"[["c",4,"div",{"className":"box"}],["c",3,"section",{"onDragEnter":true,"onDragOver":true,"onDragLeave":true,"onDrop":true}],["a",3,4],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/x.zip"]) });
+    // The event names the node under the pointer; the page bubbles it to the section.
+    assert_eq!(rig.events("dragenter")[0]["target"], 4, "{:?}", rig.sent.borrow());
+    assert_eq!(rig.events("dragover")[0]["target"], 4);
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: at });
+    assert_eq!(rig.events("drop").len(), 1);
+    assert_eq!(rig.events("drop")[0]["target"], 4);
+}
+
+#[gpui::test]
+fn exiting_after_the_node_under_the_drag_was_removed_is_harmless(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onDragEnter":true,"onDragLeave":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/x.zip"]) });
+    rig.batch(r#"[["r",0,3]]"#);
+    redraw(cx);
+    cx.simulate_event(gpui::FileDropEvent::Exited);
+    cx.simulate_event(gpui::FileDropEvent::Ended);
+    // The leave names the node that had the drag (the page ignores ids it freed), once.
+    let leaves = rig.events("dragleave");
+    assert!(leaves.len() <= 1 && leaves.iter().all(|e| e["target"] == 3), "{:?}", rig.sent.borrow());
+    // A later drag starts clean.
+    let batch = rig.batch(r#"[["c",5,"div",{"className":"box","onDragEnter":true}],["a",0,5]]"#);
+    assert!(batch.is_empty());
 }

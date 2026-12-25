@@ -150,8 +150,11 @@ function runGlobal(event: SyntheticEvent, phase: 'capture' | 'bubble'): void {
   }
 }
 
-/** Whether the last `dragenter` or `dragover` was prevented: only then does a drop reach its node. */
-let dropAllowed = false;
+/**
+ * The node the last `dragover` was for, and whether the page prevented it: only a drop on that
+ * node then reaches its handlers. Cleared by the drop and by the drag leaving that node.
+ */
+let dragTarget: { id: unknown; prevented: boolean } | null = null;
 
 /** A drop on something that never prevented `dragover`: `window` listeners alone hear it. */
 function runWindowOnly(event: SyntheticEvent): void {
@@ -257,10 +260,11 @@ export function dispatchHostEvent(json: string): void {
   const event = new SyntheticEvent(native, target ?? (container ? doc?.body : doc) ?? null);
   const go = () => {
     trackFocus(type, target);
-    if (type === 'drop' && !dropAllowed) runWindowOnly(event);
+    const allowed = type === 'drop' && dragTarget?.prevented === true && dragTarget.id === id;
+    if (type === 'drop' && !allowed) runWindowOnly(event);
     else run(event, target);
-    if (type === 'dragenter' || type === 'dragover') dropAllowed = event.defaultPrevented;
-    else if (type === 'drop') dropAllowed = false;
+    if (type === 'dragover') dragTarget = { id, prevented: event.defaultPrevented };
+    else if (type === 'drop' || (type === 'dragleave' && dragTarget?.id === id)) dragTarget = null;
     defaultAction(event, target);
   };
   try {

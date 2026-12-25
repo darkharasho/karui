@@ -75,7 +75,12 @@ impl DragState {
         self.current.set(None);
         self.paths.borrow_mut().clear();
         if rel.contains(EventMask::DROP) {
-            sink(drag_json("drop", Some(id), &path_strings(paths), at));
+            // The page always hears a `dragover` for the node it is dropped on (a browser keeps
+            // sending them): the throttled one may have been held back, and it is what tells the
+            // page the node takes the drop.
+            let paths = path_strings(paths);
+            sink(drag_json("dragover", Some(id), &paths, at));
+            sink(drag_json("drop", Some(id), &paths, at));
         }
     }
 

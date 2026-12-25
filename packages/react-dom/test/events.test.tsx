@@ -1039,4 +1039,35 @@ describe('host events', () => {
     send({ type: 'drop', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
     expect(seen).toEqual(['node']);
   });
+  it('a dragenter between the prevented dragover and the drop does not cancel the drop', async () => {
+    const seen: string[] = [];
+    await mount(<div onDragOver={(e) => e.preventDefault()} onDragEnter={() => seen.push('enter')} onDrop={() => seen.push('node')} />);
+    send({ type: 'dragover', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    send({ type: 'dragenter', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    send({ type: 'drop', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    expect(seen).toEqual(['enter', 'node']);
+  });
+
+  it('a drop only counts for the node whose dragover was prevented, and leaving it clears that', async () => {
+    const seen: string[] = [];
+    await mount(
+      <div>
+        <p onDragOver={(e) => e.preventDefault()} onDrop={() => seen.push('p')} />
+        <span onDrop={() => seen.push('span')} />
+      </div>,
+    );
+    // ids: p 2, span 3
+    send({ type: 'dragover', target: 2, paths: ['/a'], x: 1, y: 1 });
+    send({ type: 'drop', target: 3, paths: ['/a'], x: 1, y: 1 });
+    expect(seen).toEqual([]);
+    send({ type: 'dragover', target: 2, paths: ['/a'], x: 1, y: 1 });
+    send({ type: 'dragleave', target: 2, paths: ['/a'], x: 1, y: 1 });
+    send({ type: 'drop', target: 2, paths: ['/a'], x: 1, y: 1 });
+    expect(seen).toEqual([]);
+  });
+
+  it('a dragleave for a node that is gone is dropped', async () => {
+    await mount(<div />);
+    expect(() => send({ type: 'dragleave', target: 999, paths: [], x: 0, y: 0 })).not.toThrow();
+  });
 });
