@@ -36,6 +36,7 @@ const SCENARIOS: &[&str] = &[
     "drop_zip_on_mod_list_starts_install",
     "accent_colour_change_restyles_live",
     "title_bar_menus_open_over_the_page",
+    "thunderstore_toolbar_fits_one_row",
 ];
 
 const CHILD_ENV: &str = "KARUI_INTERACT_CHILD";
@@ -235,6 +236,11 @@ fn title_bar_menus_open_over_the_page() {
     scenario("title_bar_menus_open_over_the_page");
 }
 
+#[test]
+fn thunderstore_toolbar_fits_one_row() {
+    scenario("thunderstore_toolbar_fits_one_row");
+}
+
 /// Every scenario's JS errors, summed: there must be none. That is the renderer's errors and
 /// rejected batches (`HostCore::error_count`) and the main process's uncaught exceptions and
 /// unhandled rejections (logged by entry.js). It shares the scenarios' runs (a scenario another
@@ -284,6 +290,7 @@ fn scenario_child() {
         "drop_zip_on_mod_list_starts_install" => drop_body(&mut rig),
         "accent_colour_change_restyles_live" => accent_body(&mut rig),
         "title_bar_menus_open_over_the_page" => title_menus_body(&mut rig),
+        "thunderstore_toolbar_fits_one_row" => toolbar_body(&mut rig),
         other => panic!("no scenario {other}"),
     }
     // Let anything the last step started settle, so its errors count too.
@@ -980,4 +987,30 @@ fn title_menus_body(rig: &mut Rig) {
     rig.click(row);
     rig.wait_for("the new profile field", |t| find_placeholder(t, "Profile name").is_some());
     rig.shot("3-new-profile");
+}
+
+/// The Thunderstore browser's toolbar (`flex flex-wrap items-center gap-2`): with two source
+/// tabs, the tabs, search (`min-w-44 flex-1`), sort, two checks and the refresh button fit on one
+/// row in HML's 1200 px window, as in Chromium (Electron 44 on this fixture: 182.8, 176 min, 150,
+/// 147.8, 117.5 and 40 px wide). With three tabs (a game with Nexus Mods) the row is 954 px
+/// against 912 px of room, and both Chromium and KarUI put the refresh button on a second row.
+fn toolbar_body(rig: &mut Rig) {
+    rig.open_game();
+    let online = rig.find("the Online tab", |t| find_exact(t, "Online"));
+    rig.click(online);
+    let search = rig.find("the mod search", |t| find_placeholder(t, "Search mods"));
+    rig.wait_until("the mod search drawn", |rig| rig.bounds(search).is_some());
+    rig.settle(500);
+    let bar = rig.find("the toolbar", |t| ancestor(t, search, |_, p| p.class_name.as_deref().is_some_and(|c| c.contains("flex-wrap items-center gap-2"))));
+    let items: Vec<u64> = rig.tree(|t| t.children(bar).iter().copied().filter(|&c| element_of(t, c).is_some_and(|(_, p)| !p.class_name.as_deref().unwrap_or("").contains("sr-only"))).collect());
+    let mut rows = Vec::new();
+    for &id in &items {
+        let b = rig.bounds(id).unwrap_or_else(|| panic!("toolbar item {id} not laid out"));
+        let class = rig.tree(|t| element_of(t, id).and_then(|(_, p)| p.class_name.clone()).unwrap_or_default());
+        println!("toolbar item {id} x={} y={} w={} h={} class={class}", f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height));
+        rows.push(b.top());
+    }
+    rig.shot("1-toolbar");
+    let first = rows[0];
+    assert!(rows.iter().all(|y| (*y - first).abs() < px(8.)), "the toolbar wrapped: rows at {rows:?}");
 }
