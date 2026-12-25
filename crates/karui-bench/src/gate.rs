@@ -19,10 +19,7 @@ pub struct Summary {
 }
 
 pub fn summarize(runs: &[RunResult]) -> Summary {
-    let done: Vec<&RunResult> = runs
-        .iter()
-        .filter(|r| !r.timed_out && r.fixture_used && r.report.as_ref().is_some_and(|p| p.fail.is_none()))
-        .collect();
+    let done: Vec<&RunResult> = runs.iter().filter(|r| r.completed()).collect();
     let reports: Vec<_> = done.iter().filter_map(|r| r.report.as_ref()).collect();
     let med = |f: &dyn Fn(&crate::ProbeReport) -> f64| {
         median(&reports.iter().map(|p| f(p)).collect::<Vec<_>>())
@@ -35,7 +32,8 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
     let long_frames = frames.iter().filter(|&&f| f > LONG_FRAME_MS).count();
     let mems: Vec<f64> = done.iter().filter_map(|r| r.mem_mb).collect();
     Summary {
-        runs: runs.len(),
+        // Re-takes are recorded beside the runs; they are not runs of the gate.
+        runs: runs.iter().filter(|r| r.counts).count(),
         completed: done.len(),
         launch_ms: med(&|p| p.grid_since_launch),
         json_ms: med_opt(&|p| p.json_ms),
@@ -299,4 +297,11 @@ The scroll and typing rows are reported, not gating, in M2; spec section 6's shi
 - Long frames: scroll samples over 25 ms (1.5 x 16.7 ms, so 60 Hz vsync jitter does not count), summed over the runs.
 - Window active (Runs table): whether the window had focus at every frame of the drive. Both engines are driven as a focused, foreground window, as a user scrolls and types: KarUI activates its window through GPUI (`Window::activate_window`, the platform's own activation) and waits until GPUI reports it active; Electron's probe asks the main process to `show()` and `focus()` its `BrowserWindow` and waits for `document.hasFocus()`. The headless cage seat has a virtual keyboard so that keyboard focus (which GPUI on Wayland counts as active) exists there as on a desktop. GPUI holds an inactive window to 30 fps.
 - Typing: `valheim` into `[data-bench=game-search]`, one key every 120 ms. Each sample runs from the keystroke to the start of the frame after the first frame that draws the page's new value (two frames in all: the frame with the change, and the next frame proving it was presented). KarUI dispatches a real keystroke and waits for the page to answer with the new `value` (a full round trip through React on the renderer thread); Electron sets the input's value and dispatches an `input` event (React renders it before the next frame), then waits two `requestAnimationFrame` callbacks.
+
+Known asymmetries, and which way each leans:
+
+- Typing input path (favours Electron): Electron's sample starts at a synthetic `input` event set from the page, so it skips the keystroke, `keydown`, `beforeinput` and the text field's own handling; KarUI's starts at a real keystroke and includes all of that plus the cross-thread round trip to the page's React and back.
+- Scroll input path (favours Electron, slightly): Electron sets `scrollTop` directly; KarUI's wheel event is hit-tested to the scroll container and routed like a user's wheel.
+- Frame-start intervals (neutral): both engines time frame starts (GPUI next-frame callbacks, rAF), not presentation, so a frame that is slow to present after it starts shows up in the next interval.
+- Frame source rate (favours KarUI on Linux, by about 0.7 ms a frame): in the headless cage session KarUI's frames come from cage's headless output at about 62.5 Hz (16.0 ms) while Chromium under Xwayland paces at 60 Hz (16.7 ms); on Windows both follow the display's 60 Hz.
 ";

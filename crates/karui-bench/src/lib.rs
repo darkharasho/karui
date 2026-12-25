@@ -54,6 +54,15 @@ impl ProbeReport {
     pub fn merge_interactive(&mut self, second: ProbeReport, memory_read_at: u128) {
         self.errors = self.errors.max(second.errors);
         match second.drive_start {
+            // The probe failed outside its drive (its catch-all report has no drive start).
+            None => {
+                self.frame_ms.clear();
+                self.type_ms.clear();
+                self.interactive_fail = Some(format!(
+                    "the interactive report failed: {}",
+                    second.interactive_fail.or(second.fail).unwrap_or_else(|| "no drive start and no reason given".into())
+                ));
+            }
             Some(start) if start >= memory_read_at as f64 => {
                 self.frame_ms = second.frame_ms;
                 self.type_ms = second.type_ms;
@@ -121,39 +130,133 @@ pub struct RunResult {
     pub fixture_used: bool,
     #[serde(default)]
     pub condition: Condition,
+    /// How the engine's process ended on its own before the bench killed it, if it did.
+    #[serde(default)]
+    pub exited: Option<ExitInfo>,
+    /// Why the run could not be done at all (spawn failure, an isolation guard, ...).
+    #[serde(default)]
+    pub error: Option<String>,
+    /// False for an interactive re-take: recorded, never a gating run.
+    #[serde(default = "yes")]
+    pub counts: bool,
+    /// What happened to this attempt (re-takes), shown in the Runs table.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// An engine process's own exit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitInfo {
+    pub code: Option<i32>,
+    /// The signal that ended it (Unix).
+    pub signal: Option<i32>,
+}
+
+impl std::fmt::Display for ExitInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.code, self.signal) {
+            (Some(c), _) => write!(f, "exited with code {c}"),
+            (None, Some(s)) => write!(f, "killed by signal {s}"),
+            (None, None) => f.write_str("exited"),
+        }
+    }
+}
+
+impl RunResult {
+    /// A gating run with nothing measured yet.
+    pub fn new(engine: Engine, condition: Condition) -> RunResult {
+        RunResult {
+            engine,
+            report: None,
+            mem_mb: None,
+            timed_out: false,
+            fixture_used: true,
+            condition,
+            exited: None,
+            error: None,
+            counts: true,
+            note: None,
+        }
+    }
+
+    /// A run that could not be done: `error` says why. It counts, as a failed run.
+    pub fn failed(engine: Engine, condition: Condition, error: String) -> RunResult {
+        RunResult { timed_out: true, error: Some(error), ..RunResult::new(engine, condition) }
+    }
+
+    /// The process ended on its own with a non-zero code or a signal before the bench was done.
+    pub fn crashed(&self) -> bool {
+        self.exited.as_ref().is_some_and(|e| e.code != Some(0))
+    }
+
+    /// A gating run whose launch and memory count.
+    pub fn completed(&self) -> bool {
+        self.counts
+            && !self.timed_out
+            && self.fixture_used
+            && self.error.is_none()
+            && !self.crashed()
+            && self.report.as_ref().is_some_and(|p| p.fail.is_none())
+    }
+
+    fn interactive_missing(&self) -> bool {
+        self.report.as_ref().is_some_and(|p| p.interactive_fail.as_deref().is_some_and(|f| f.starts_with(NO_INTERACTIVE_REPORT)))
+    }
 }
 
 /// How `interactive_fail` starts when the second (interactive) report never came or could not be
-/// read: such a run is re-run.
+/// read.
 pub const NO_INTERACTIVE_REPORT: &str = "no interactive report";
-/// A run with no probe report is re-run at most this many times.
+/// A run's interactive samples are re-taken at most this many times.
 pub const MAX_RETRIES: usize = 2;
 
-/// Whether `r` produced no probe report: the first-screen report never came, or the interactive
-/// one did not (a report that came with a failure inside it is kept as it is).
+/// Whether `r` is re-taken: the engine ran normally (first-screen report, memory read, no crash,
+/// no error) but the interactive report never came. Crashes, errors (isolation guards included)
+/// and first-screen timeouts are failed runs and are never retried.
 pub fn needs_retry(r: &RunResult) -> bool {
-    match &r.report {
-        None => true,
-        Some(p) => r.timed_out || p.interactive_fail.as_deref().is_some_and(|f| f.starts_with(NO_INTERACTIVE_REPORT)),
-    }
+    r.completed() && r.interactive_missing()
 }
 
-/// Runs `attempt` until it produces its probe reports, at most `1 + MAX_RETRIES` times. Returns
-/// the last attempt and how many retries it took.
-pub fn run_with_retries(mut attempt: impl FnMut() -> RunResult) -> (RunResult, usize) {
-    let mut result = attempt();
-    let mut retries = 0;
-    while needs_retry(&result) && retries < MAX_RETRIES {
-        retries += 1;
-        result = attempt();
+/// Runs `attempt`; if [`needs_retry`], launches again (at most [`MAX_RETRIES`] times) only to
+/// re-take the interactive samples. The first attempt stays the gating run, with its own launch
+/// and memory; a re-take's samples move into it. Every attempt is returned, re-takes marked
+/// `counts: false`, so all of them are recorded.
+pub fn run_with_retries(mut attempt: impl FnMut() -> RunResult) -> Vec<RunResult> {
+    let mut first = attempt();
+    let mut all = Vec::new();
+    if needs_retry(&first) {
+        for k in 1..=MAX_RETRIES {
+            let mut retake = attempt();
+            retake.counts = false;
+            let usable = !retake.crashed() && retake.error.is_none() && retake.report.is_some() && !retake.interactive_missing();
+            retake.note = Some(format!("interactive re-take {k} for the run above; its launch and memory are not used"));
+            if usable {
+                let (from, to) = (retake.report.as_ref().unwrap(), first.report.as_mut().unwrap());
+                to.frame_ms = from.frame_ms.clone();
+                to.type_ms = from.type_ms.clone();
+                to.window_active = from.window_active;
+                to.interactive_fail = from.interactive_fail.clone();
+                first.note = Some(format!("interactive samples from re-take {k} (no interactive report the first time)"));
+            }
+            all.push(retake);
+            if usable {
+                break;
+            }
+        }
     }
-    (result, retries)
+    all.insert(0, first);
+    all
+}
+
+/// How many of `attempts` were re-takes.
+pub fn retry_count(attempts: &[RunResult]) -> usize {
+    attempts.iter().filter(|r| !r.counts).count()
 }
 
 /// The report's line on retries.
 pub fn retries_line(karui: usize, electron: usize) -> String {
     format!(
-        "\n- Retries (runs re-run because a probe report never came, at most {MAX_RETRIES} per run, warm-ups included): KarUI {karui}, Electron {electron}\n"
+        "\n- Interactive re-takes (a normal run whose interactive report never came is launched again, at most {MAX_RETRIES} times, only for its scroll and typing samples; its launch and memory stay the first run's; crashes, errors and first-screen timeouts are failed runs, never retried; warm-ups included): KarUI {karui}, Electron {electron}\n"
     )
 }
 

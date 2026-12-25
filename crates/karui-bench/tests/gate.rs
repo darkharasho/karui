@@ -17,7 +17,7 @@ fn rep(frames: Vec<f64>, types: Vec<f64>) -> ProbeReport {
 }
 
 fn run(report: Option<ProbeReport>, timed_out: bool) -> RunResult {
-    RunResult { engine: Engine::Karui, report, mem_mb: Some(100.0), timed_out, fixture_used: true, condition: Condition::Cold }
+    RunResult { report, mem_mb: Some(100.0), timed_out, ..RunResult::new(Engine::Karui, Condition::Cold) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -370,34 +370,124 @@ fn long_frames_are_over_25_ms_not_vsync_jitter() {
     assert!(gate::LONG_FRAME_DEFINITION.contains("25 ms"), "{}", gate::LONG_FRAME_DEFINITION);
 }
 
-// Runs with no probe report are re-run, a bounded number of times.
+// Retries (controller ruling): only a run whose engine ran normally but sent no interactive report
+// is re-taken, and only for its interactive samples; the original launch and memory stay the gate's.
+
+fn with_interactive(mut r: RunResult, frames: Vec<f64>, fail: Option<&str>) -> RunResult {
+    let p = r.report.as_mut().unwrap();
+    p.frame_ms = frames;
+    p.type_ms = vec![20.0];
+    p.interactive_fail = fail.map(str::to_owned);
+    r
+}
+
+fn no_interactive() -> RunResult {
+    let mut r = run(Some(rep(vec![], vec![])), false);
+    r.report.as_mut().unwrap().interactive_fail = Some(format!("{NO_INTERACTIVE_REPORT} within 30s"));
+    r
+}
 
 #[test]
-fn a_run_without_a_probe_report_is_retried_at_most_twice() {
+fn only_a_normal_run_without_an_interactive_report_is_retried() {
     let ok = run(Some(rep(vec![16.0], vec![20.0])), false);
-    let no_first = run(None, true);
-    let mut no_second = ok.clone();
-    no_second.report.as_mut().unwrap().interactive_fail = Some(format!("{NO_INTERACTIVE_REPORT} within 30s"));
-    let mut partial = ok.clone();
-    partial.report.as_mut().unwrap().interactive_fail = Some("typing: keystroke 3 not drawn".into());
     assert!(!needs_retry(&ok));
-    assert!(needs_retry(&no_first));
-    assert!(needs_retry(&no_second));
-    assert!(!needs_retry(&partial), "a report that came, even with a failure in it, is not re-run");
+    assert!(needs_retry(&no_interactive()));
+    // A report that came with a failure inside it is kept as it is.
+    assert!(!needs_retry(&with_interactive(ok.clone(), vec![], Some("typing: keystroke 3 not drawn"))));
+    // No first-screen report: a failed run, as before, never retried.
+    assert!(!needs_retry(&run(None, true)));
+}
 
-    // Fails twice, then reports: 2 retries, the good run is kept.
-    let mut attempts = vec![ok.clone(), no_second.clone(), no_first.clone()];
-    let (r, retries) = run_with_retries(|| attempts.pop().unwrap());
-    assert_eq!(retries, 2);
-    assert!(!needs_retry(&r));
-    // Never reports: the first try plus MAX_RETRIES, then the last attempt is kept as it is.
+#[test]
+fn crash_or_nonzero_exit_is_not_retried_and_counts_failed() {
+    for exit in [ExitInfo { code: Some(3), signal: None }, ExitInfo { code: None, signal: Some(11) }] {
+        let mut crashed = no_interactive();
+        crashed.exited = Some(exit.clone());
+        assert!(crashed.crashed(), "{exit:?}");
+        assert!(!crashed.completed());
+        assert!(!needs_retry(&crashed), "{exit:?}");
+        let mut tries = 0;
+        let attempts = run_with_retries(|| {
+            tries += 1;
+            crashed.clone()
+        });
+        assert_eq!((tries, attempts.len()), (1, 1));
+        let s = summarize(&attempts);
+        assert_eq!((s.runs, s.completed), (1, 0), "a crash is a failed run");
+    }
+    // A clean exit (code 0) before the bench was done is a normal end, not a crash.
+    let mut clean = run(Some(rep(vec![16.0], vec![20.0])), false);
+    clean.exited = Some(ExitInfo { code: Some(0), signal: None });
+    assert!(!clean.crashed() && clean.completed());
+}
+
+#[test]
+fn guard_err_is_not_retried() {
+    let guard = RunResult::failed(Engine::Karui, Condition::Warm, "isolation: XDG_CACHE_HOME is not set for the launch".into());
+    assert!(!needs_retry(&guard));
     let mut tries = 0;
-    let (r, retries) = run_with_retries(|| {
+    let attempts = run_with_retries(|| {
         tries += 1;
-        no_first.clone()
+        guard.clone()
     });
-    assert_eq!((tries, retries, MAX_RETRIES), (3, 2, 2));
-    assert!(r.timed_out);
+    assert_eq!(tries, 1);
+    assert_eq!(attempts[0].error.as_deref(), Some("isolation: XDG_CACHE_HOME is not set for the launch"));
+    assert!(!attempts[0].completed());
+}
+
+#[test]
+fn interactive_only_retry_keeps_the_original_gating_sample() {
+    let mut original = no_interactive();
+    original.mem_mb = Some(150.0);
+    original.report.as_mut().unwrap().grid_since_launch = 480.0;
+    let mut retake = with_interactive(run(Some(rep(vec![], vec![])), false), vec![16.0, 16.5], None);
+    retake.mem_mb = Some(999.0);
+    retake.report.as_mut().unwrap().grid_since_launch = 9999.0;
+    let mut queue = vec![retake, original];
+    let attempts = run_with_retries(|| queue.pop().unwrap());
+    assert_eq!(attempts.len(), 2);
+    let kept = &attempts[0];
+    assert!(kept.counts && kept.completed());
+    assert_eq!(kept.mem_mb, Some(150.0), "the original memory sample stays");
+    assert_eq!(kept.report.as_ref().unwrap().grid_since_launch, 480.0, "the original launch sample stays");
+    assert_eq!(kept.report.as_ref().unwrap().frame_ms, vec![16.0, 16.5], "only the interactive samples are re-taken");
+    assert!(kept.report.as_ref().unwrap().interactive_fail.is_none());
+    assert!(kept.note.as_deref().is_some_and(|n| n.contains("re-take")), "{:?}", kept.note);
+    let s = summarize(&attempts);
+    assert_eq!((s.runs, s.completed), (1, 1), "the re-take is not a gating run");
+    assert_eq!(s.launch_ms, Some(480.0));
+    assert_eq!(s.mem_mb, Some(150.0));
+}
+
+#[test]
+fn discarded_attempts_are_recorded() {
+    let mut tries = 0;
+    let attempts = run_with_retries(|| {
+        tries += 1;
+        no_interactive()
+    });
+    assert_eq!((tries, attempts.len(), MAX_RETRIES), (3, 3, 2), "every attempt is returned, to be written out");
+    assert!(attempts[0].counts);
+    for a in &attempts[1..] {
+        assert!(!a.counts);
+        assert!(a.note.as_deref().is_some_and(|n| n.contains("not used")), "{:?}", a.note);
+    }
+    // Recorded in runs.jsonl form, and the reason survives the round trip.
+    let line = serde_json::to_string(&attempts[1]).unwrap();
+    let back: RunResult = serde_json::from_str(&line).unwrap();
+    assert!(!back.counts && back.note == attempts[1].note);
+    assert_eq!(retry_count(&attempts), 2);
+    assert_eq!(summarize(&attempts).runs, 1);
+}
+
+#[test]
+fn a_probe_error_in_the_drive_is_reported_as_itself() {
+    let mut first: ProbeReport = serde_json::from_str(r#"{"engine":"electron","gridSinceLaunch":500,"errors":0}"#).unwrap();
+    // What the probe's catch-all posts when interactive() throws: no driveStart, a `fail`.
+    let thrown: ProbeReport = serde_json::from_str(r#"{"engine":"electron","fail":"TypeError: x is null","frameMs":[],"typeMs":[]}"#).unwrap();
+    first.merge_interactive(thrown, 1500);
+    let why = first.interactive_fail.unwrap();
+    assert!(why.contains("TypeError: x is null") && !why.contains("before memory"), "{why}");
 }
 
 #[test]

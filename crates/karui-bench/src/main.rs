@@ -4,7 +4,7 @@ use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_pr
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
 use karui_bench::report_server::ReportServer;
 use karui_bench::warm::{env_with_dirs, run_env, WarmStore};
-use karui_bench::{render_report, retries_line, run_with_retries, summarize, NO_INTERACTIVE_REPORT, Condition, ConditionSummary, DriveSpec, Engine, ProbeReport, RunResult};
+use karui_bench::{render_report, retries_line, retry_count, run_with_retries, summarize, ExitInfo, NO_INTERACTIVE_REPORT, Condition, ConditionSummary, DriveSpec, Engine, ProbeReport, RunResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -241,8 +241,7 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
     cmd.stdin(Stdio::null()).stdout(Stdio::null());
     let mut proc = spawn(cmd).with_context(|| format!("spawning {name}"))?;
     let body = server.wait_report(REPORT_TIMEOUT);
-    let mut result =
-        RunResult { engine, report: None, mem_mb: None, timed_out: body.is_none(), fixture_used: true, condition };
+    let mut result = RunResult { timed_out: body.is_none(), ..RunResult::new(engine, condition) };
     if let Some(body) = &body {
         std::thread::sleep(SETTLE);
         result.mem_mb = Some(proc.tree_memory_mb().mb);
@@ -267,6 +266,12 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
         }
     } else {
         eprintln!("{name}: no report within {REPORT_TIMEOUT:?}");
+    }
+    // Did the engine end on its own before the bench was done with it? A non-zero code or a
+    // signal is a crash: the run fails (and is never retried).
+    result.exited = proc.try_exit().map(|status| exit_info(&status));
+    if let Some(exit) = &result.exited {
+        eprintln!("{name}: the engine {exit} before the bench was done");
     }
     proc.kill_tree();
     std::thread::sleep(Duration::from_secs(2));
@@ -319,24 +324,41 @@ fn header(args: &Args) -> String {
     )
 }
 
-/// A per-run table of the raw numbers, so the spread behind each median is visible.
+/// A per-attempt table of the raw numbers, so the spread behind each median is visible. Every
+/// attempt is listed, re-takes included, with what happened to it.
 fn raw_table(all: &[RunResult]) -> String {
-    let mut s = String::from("\n## Runs\n\n| Engine | Condition | Completed | Launch (ms) | Memory (MB) | JS errors | Scroll frames / keystrokes | Window active |\n|---|---|---|---|---|---|---|---|\n");
+    let mut s = String::from("\n## Runs\n\n| Engine | Condition | Completed | Launch (ms) | Memory (MB) | JS errors | Scroll frames / keystrokes | Window active | Notes |\n|---|---|---|---|---|---|---|---|---|\n");
     for r in all {
-        let done = !r.timed_out && r.fixture_used && r.report.as_ref().is_some_and(|p| p.fail.is_none());
+        let done = if !r.counts { "re-take (not gating)" } else if r.completed() { "yes" } else { "no" };
         let launch = r.report.as_ref().map_or("-".into(), |p| format!("{:.0}", p.grid_since_launch));
         let mem = r.mem_mb.map_or("-".into(), |m| format!("{m:.1}"));
         let errors = r.report.as_ref().map_or("-".into(), |p| p.errors.to_string());
-        let samples = r.report.as_ref().map_or("-".into(), |p| match &p.interactive_fail {
-            Some(why) => format!("{} / {} ({why})", p.frame_ms.len(), p.type_ms.len()),
-            None => format!("{} / {}", p.frame_ms.len(), p.type_ms.len()),
-        });
+        let samples = r.report.as_ref().map_or("-".into(), |p| format!("{} / {}", p.frame_ms.len(), p.type_ms.len()));
         let active = r.report.as_ref().and_then(|p| p.window_active).map_or("-", |a| if a { "yes" } else { "no" });
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(e) = &r.error {
+            notes.push(format!("error: {e}"));
+        }
+        if r.timed_out && r.error.is_none() {
+            notes.push(format!("no first-screen report within {REPORT_TIMEOUT:?}"));
+        }
+        if let Some(exit) = &r.exited {
+            notes.push(format!("{}engine {exit} before the bench was done", if r.crashed() { "crash: " } else { "" }));
+        }
+        if !r.fixture_used {
+            notes.push("did not use the fixture profile".into());
+        }
+        if let Some(why) = r.report.as_ref().and_then(|p| p.interactive_fail.as_deref()) {
+            notes.push(format!("interactive: {why}"));
+        }
+        if let Some(note) = &r.note {
+            notes.push(note.clone());
+        }
+        let notes = notes.join("; ").replace('|', "/");
         s.push_str(&format!(
-            "| {:?} | {} | {} | {launch} | {mem} | {errors} | {samples} | {active} |\n",
+            "| {:?} | {} | {done} | {launch} | {mem} | {errors} | {samples} | {active} | {notes} |\n",
             r.engine,
             r.condition.name(),
-            if done { "yes" } else { "no" }
         ));
     }
     s
@@ -485,8 +507,12 @@ fn measure_only(argv: &[String]) -> Result<()> {
     result
 }
 
-fn failed(engine: Engine, condition: Condition) -> RunResult {
-    RunResult { engine, report: None, mem_mb: None, timed_out: true, fixture_used: true, condition }
+fn exit_info(status: &std::process::ExitStatus) -> ExitInfo {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(status);
+    #[cfg(not(unix))]
+    let signal = None;
+    ExitInfo { code: status.code(), signal }
 }
 
 fn summarize_condition(all: &[RunResult], condition: Condition, only: Option<Engine>) -> ConditionSummary {
@@ -532,27 +558,29 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
     };
     let mut all: Vec<RunResult> = Vec::new();
     let mut warmups: Vec<RunResult> = Vec::new();
-    // Retries per engine (KarUI, Electron) for runs that produced no probe report.
+    // Interactive re-takes per engine (KarUI, Electron).
     let retries = std::cell::Cell::new((0usize, 0usize));
+    // One run, with its interactive re-takes if any: every attempt is returned (and recorded).
     let attempt = |engine: Engine, condition: Condition, run: &mut dyn FnMut() -> Result<RunResult>| {
-        let (r, n) = run_with_retries(|| {
+        let attempts = run_with_retries(|| {
             run().unwrap_or_else(|e| {
                 eprintln!("run failed: {e:#}");
-                failed(engine, condition)
+                RunResult::failed(engine, condition, format!("{e:#}"))
             })
         });
+        let n = retry_count(&attempts);
         if n > 0 {
-            eprintln!("{engine:?}: re-ran {n} time(s) for a missing probe report");
+            eprintln!("{engine:?}: launched {n} more time(s) to re-take the interactive samples");
             let (k, e) = retries.get();
             retries.set(if engine == Engine::Karui { (k + n, e) } else { (k, e + n) });
         }
-        r
+        attempts
     };
     if args.cold {
         for i in 0..args.runs {
             for engine in ordered(i) {
                 eprintln!("cold run {}/{} {:?}", i + 1, args.runs, engine);
-                all.push(attempt(engine, Condition::Cold, &mut || run_once(args, engine, None, session)));
+                all.extend(attempt(engine, Condition::Cold, &mut || run_once(args, engine, None, session)));
             }
         }
     }
@@ -565,14 +593,15 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
         let store = WarmStore::new(&store_dir)?;
         for &engine in &engines {
             eprintln!("warm-up (discarded) {engine:?}");
-            let r = attempt(engine, Condition::Warm, &mut || run_once(args, engine, Some(&store), session));
-            eprintln!("warm-up {engine:?}: {}", serde_json::to_string(&r)?);
-            warmups.push(r);
+            for r in attempt(engine, Condition::Warm, &mut || run_once(args, engine, Some(&store), session)) {
+                eprintln!("warm-up {engine:?}: {}", serde_json::to_string(&r)?);
+                warmups.push(r);
+            }
         }
         for i in 0..args.runs {
             for engine in ordered(i) {
                 eprintln!("warm run {}/{} {:?}", i + 1, args.runs, engine);
-                all.push(attempt(engine, Condition::Warm, &mut || run_once(args, engine, Some(&store), session)));
+                all.extend(attempt(engine, Condition::Warm, &mut || run_once(args, engine, Some(&store), session)));
             }
         }
     }

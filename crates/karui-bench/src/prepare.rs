@@ -121,7 +121,11 @@ pub fn prepare_electron_stage(stage: &Path, dest: &Path, probe_js: &str, config:
     let index = renderer.join("index.html");
     let html = std::fs::read_to_string(&index).with_context(|| format!("reading {}", index.display()))?;
     std::fs::write(&index, inject_after_last_script(&relax_csp(&html), "./__karui_probe.js"))?;
-    install_focus_hook(dest)
+    // The focus hook only serves the drive; a first-screen-only run keeps the app's own main.
+    if config.drive.is_some() {
+        install_focus_hook(dest)?;
+    }
+    Ok(())
 }
 
 /// What the probe logs (`console.log`) to ask the main process to focus its window.

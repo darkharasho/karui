@@ -181,6 +181,11 @@ impl Spawned {
         self.child.id()
     }
 
+    /// The launched process's own exit, if it has already ended (without waiting).
+    pub fn try_exit(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
     /// Every process the memory reading covers, with its name.
     #[cfg(not(windows))]
     pub fn tree_processes(&self) -> Vec<(u32, String)> {

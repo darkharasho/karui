@@ -75,6 +75,16 @@
   async function interactive() {
     await sleep(drive.startAfterMs)
     const I = { engine, phase: 'interactive', driveStart: Date.now(), frameMs: [], typeMs: [] }
+    try { await driveAndReport(I) } catch (e) {
+      // Report what went wrong as itself (with the drive's start, so it is not mistaken for an
+      // early drive).
+      I.interactiveFail = 'drive: ' + String(e && e.stack || e)
+      I.errors = errors()
+      await send(I)
+    }
+  }
+
+  async function driveAndReport(I) {
     const fails = []
     // Whether the page had focus from the start of the drive to its end.
     let focused = await focusWindow()

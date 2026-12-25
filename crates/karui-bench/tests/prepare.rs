@@ -116,7 +116,8 @@ fn electron_main_focuses_the_window_when_the_probe_asks() {
     std::fs::write(st.path().join("package.json"), r#"{"name":"hml","main":"./out/main/index.js"}"#).unwrap();
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("stage");
-    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r", drive: None }).unwrap();
+    let spec = karui_bench::DriveSpec::default();
+    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r", drive: Some(&spec) }).unwrap();
     let pkg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dest.join("package.json")).unwrap()).unwrap();
     assert_eq!(pkg["name"], "hml");
     let main = pkg["main"].as_str().unwrap();
@@ -129,4 +130,17 @@ fn electron_main_focuses_the_window_when_the_probe_asks() {
     assert!(probe.contains(FOCUS_TOKEN), "the probe asks with the same token");
     // The stage it was copied from keeps its own main.
     assert!(std::fs::read_to_string(st.path().join("package.json")).unwrap().contains("./out/main/index.js"));
+}
+
+/// Without a drive there is nothing to focus: the stage keeps the app's own main.
+#[test]
+fn no_focus_hook_without_a_drive() {
+    let st = fake_stage();
+    std::fs::write(st.path().join("package.json"), r#"{"name":"hml","main":"./out/main/index.js"}"#).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("stage");
+    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r", drive: None }).unwrap();
+    let pkg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dest.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["main"], "./out/main/index.js");
+    assert!(!dest.join("__karui_bench_main.js").exists());
 }
