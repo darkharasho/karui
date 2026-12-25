@@ -145,6 +145,11 @@ impl WindowView {
         self
     }
 
+    /// The node that has keyboard focus (an element or a text field), if any.
+    pub fn focused(&self, window: &Window, cx: &App) -> Option<u64> {
+        crate::variants::focused_node(&self.interact, window, cx)
+    }
+
     /// Where node `id` was laid out in the last frame, in window coordinates.
     pub fn bounds_of(&self, id: u64) -> Option<Bounds<Pixels>> {
         self.last_bounds.borrow().get(&id).copied()
