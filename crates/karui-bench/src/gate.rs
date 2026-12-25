@@ -50,8 +50,11 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
     }
 }
 
-/// A scroll frame longer than this (one 60 Hz frame) is a long frame.
-pub const LONG_FRAME_MS: f64 = 16.7;
+/// A scroll frame longer than this (1.5 x a 60 Hz frame, so vsync jitter around 16.7 ms does not
+/// count) is a long frame.
+pub const LONG_FRAME_MS: f64 = 25.0;
+/// The report header's line for it.
+pub const LONG_FRAME_DEFINITION: &str = "Long frames: scroll frame intervals over 25 ms (1.5 x 16.7 ms), summed over the runs";
 
 /// Which gate to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +296,7 @@ pub const INTERACTIVE_NOTE: &str = "
 The scroll and typing rows are reported, not gating, in M2; spec section 6's ship gate makes them gating in M5. Memory is read on the untouched first screen; the scripted scroll and typing start 5 s after the first screen, after that reading (a drive that started earlier has its samples dropped). Both engines run the same script on the same nodes (HML's `data-bench` attributes):
 
 - Scroll: 60 steps of 120 px on `[data-bench=grid-scroll]`, one step per frame, turning back at either end. Each sample is one step's frame interval. KarUI dispatches a real wheel event (`ScrollEvent`) at the container's centre and times the interval between successive GPUI frames (next-frame callbacks, which run at the start of each frame, so an interval spans one presented frame). Electron sets `scrollTop` from the page and times the interval between successive `requestAnimationFrame` callbacks.
-- Long frames: scroll samples over 16.7 ms, summed over the runs.
+- Long frames: scroll samples over 25 ms (1.5 x 16.7 ms, so 60 Hz vsync jitter does not count), summed over the runs.
 - Window active (Runs table): whether the window had focus as the drive started (KarUI asks for it first). GPUI holds an inactive window to 30 fps; Chromium does not throttle an unfocused window. A headless cage session has no keyboard, so a KarUI window there is never active.
 - Typing: `valheim` into `[data-bench=game-search]`, one key every 120 ms. Each sample runs from the keystroke to the start of the frame after the first frame that draws the page's new value (two frames in all: the frame with the change, and the next frame proving it was presented). KarUI dispatches a real keystroke and waits for the page to answer with the new `value` (a full round trip through React on the renderer thread); Electron sets the input's value and dispatches an `input` event (React renders it before the next frame), then waits two `requestAnimationFrame` callbacks.
 ";

@@ -302,7 +302,7 @@ fn header(args: &Args) -> String {
     let karui_size = std::fs::metadata(&args.karui).map_or(0, |m| m.len());
     let electron_size = args.electron.parent().map_or(0, dir_size);
     format!(
-        "# KarUI vs Electron spike gate (whole app, HML grid screen)\n\n- OS: {} {}\n- CPU: {} ({} threads)\n- RAM: {:.1} GB\n- Runs per engine: {}\n- Conditions: {}\n- Warm definition: the installed app's second launch (whole cache dir and whole userData persist after one discarded warm-up; HML's data files re-seeded)\n- Display: {}\n- Tolerance: {}\n- Memory kind: {}\n- KarUI binary size: {:.1} MB\n- Electron install size: {:.1} MB",
+        "# KarUI vs Electron spike gate (whole app, HML grid screen)\n\n- OS: {} {}\n- CPU: {} ({} threads)\n- RAM: {:.1} GB\n- Runs per engine: {}\n- Conditions: {}\n- Warm definition: the installed app's second launch (whole cache dir and whole userData persist after one discarded warm-up; HML's data files re-seeded)\n- Display: {}\n- Tolerance: {}\n- Memory kind: {}\n- {}\n- KarUI binary size: {:.1} MB\n- Electron install size: {:.1} MB",
         sysinfo::System::name().unwrap_or_default(),
         sysinfo::System::os_version().unwrap_or_default(),
         cpu,
@@ -313,6 +313,7 @@ fn header(args: &Args) -> String {
         if args.visible { "visible desktop" } else { "headless cage session" },
         args.tolerance,
         MEM_KIND,
+        karui_bench::gate::LONG_FRAME_DEFINITION,
         mb(karui_size),
         mb(electron_size),
     )

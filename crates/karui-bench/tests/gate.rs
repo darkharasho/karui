@@ -284,7 +284,7 @@ fn run_result_without_condition_reads_as_cold() {
 
 #[test]
 fn interactive_rows_present_when_probe_has_samples() {
-    // One long frame (> 16.7 ms) per run, six runs.
+    // One long frame (> 25 ms) per run, six runs.
     let runs = vec![run(Some(rep(vec![16.0, 16.5, 16.6, 40.0], vec![20.0, 30.0, 25.0])), false); 6];
     let mut k = summarize(&runs);
     assert_eq!(k.frame_median_ms, Some(16.55));
@@ -359,4 +359,13 @@ fn drive_spec_has_the_brief_values() {
     for key in ["startAfterMs", "scrollTarget", "scrollSteps", "scrollPx", "typeTarget", "typeText", "keyIntervalMs", "frameTimeoutMs"] {
         assert!(json.get(key).is_some(), "{key} in {json}");
     }
+}
+
+#[test]
+fn long_frames_are_over_25_ms_not_vsync_jitter() {
+    assert_eq!(gate::LONG_FRAME_MS, 25.0);
+    // 16.7-16.99 ms is a 60 Hz frame with jitter; only a missed frame counts.
+    let runs = vec![run(Some(rep(vec![16.71, 16.99, 24.9, 25.0, 25.1, 40.0], vec![])), false)];
+    assert_eq!(summarize(&runs).long_frames, 2);
+    assert!(gate::LONG_FRAME_DEFINITION.contains("25 ms"), "{}", gate::LONG_FRAME_DEFINITION);
 }
