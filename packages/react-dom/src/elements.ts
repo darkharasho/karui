@@ -45,8 +45,21 @@ export class KarElement {
     this.props = props;
   }
 
+  /** `inert` as the page last set it (HML's modal layers do); `null` follows React's prop. */
+  private inertSet: boolean | null = null;
+  get inert(): boolean {
+    return this.inertSet ?? !!this.props.inert;
+  }
+  set inert(value: boolean) {
+    this.inertSet = !!value;
+    if (this.sent) queuePseudo(value ? ['p', this.id, { inert: true }, []] : ['p', this.id, {}, ['inert']]);
+  }
+
   /** React changed this element's props (`old` are the previous ones; `this.props` the new). */
-  propsChanged(_old: Record<string, unknown>): void {}
+  propsChanged(old: Record<string, unknown>): void {
+    // A change of React's `inert` prop wins over what the page set.
+    if (!!old.inert !== !!this.props.inert) this.inertSet = null;
+  }
 
   private pseudo(key: '__focus' | '__blur' | '__select' | '__scrollIntoView'): void {
     if (this.sent) queuePseudo(['p', this.id, { [key]: true }, []]);
@@ -250,6 +263,7 @@ export class KarOpenElement extends KarElement {
     if (this.sent) queuePseudo(['p', this.id, { __open: this.shown }, []]);
   }
   propsChanged(old: Record<string, unknown>): void {
+    super.propsChanged(old);
     if (!!old.open !== !!this.props.open) this.shown = null;
   }
 }
@@ -294,6 +308,9 @@ export function createElementFor(id: number, type: string, props: Record<string,
 // HML's focusSearch uses `instanceof HTMLInputElement` etc.; install only when absent.
 const g = globalThis as Record<string, unknown>;
 g.HTMLElement ??= KarElement;
+g.Element ??= KarElement;
+// A text node is a `Node` but not an `Element`, as in the DOM.
+g.Node ??= { [Symbol.hasInstance]: (v: unknown) => v instanceof KarElement || v instanceof KarText };
 g.HTMLInputElement ??= KarInputElement;
 g.HTMLTextAreaElement ??= KarTextAreaElement;
 g.HTMLSelectElement ??= KarSelectElement;

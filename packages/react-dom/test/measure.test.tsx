@@ -155,4 +155,29 @@ describe('element measurement', () => {
       ],
     ]);
   });
+
+  it('the inert property sets and unsets the host prop (modal layers make covered nodes inert)', async () => {
+    const ref = createRef();
+    const root = await mount(<div ref={ref} />);
+    const el: KarElement = ref.current;
+    batches.length = 0;
+    expect(el.inert).toBe(false);
+    el.inert = true;
+    expect(el.inert).toBe(true);
+    await tick();
+    el.inert = false;
+    await tick();
+    expect(el.inert).toBe(false);
+    expect(batches).toEqual([[['p', el.id, { inert: true }, []]], [['p', el.id, {}, ['inert']]]]);
+    // React's prop wins once it changes.
+    el.inert = true;
+    root.render(<div ref={ref} inert={false} />);
+    await tick();
+    expect(el.inert).toBe(true);
+    root.render(<div ref={ref} inert />);
+    await tick();
+    root.render(<div ref={ref} inert={false} />);
+    await tick();
+    expect(el.inert).toBe(false);
+  });
 });

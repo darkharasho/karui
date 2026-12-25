@@ -129,6 +129,21 @@ export class SyntheticEvent {
   persist(): void {}
 }
 
+// `e instanceof KeyboardEvent` / `MouseEvent` (HML's Menu tells Escape from a press with one
+// listener): every event is a SyntheticEvent, so these globals match by type. Wheel and drag
+// events are mouse events, as in the DOM. Installed only when absent.
+const KEY_TYPES = new Set(['keydown', 'keyup', 'keypress']);
+const MOUSE_TYPES = new Set(
+  ('click dblclick auxclick contextmenu mousedown mouseup mousemove mouseenter mouseleave mouseover mouseout ' +
+    'wheel drag dragstart dragend dragenter dragover dragleave drop').split(' '),
+);
+const eventGlobal = (types: Set<string>) => ({
+  [Symbol.hasInstance]: (v: unknown) => v instanceof SyntheticEvent && types.has(v.type),
+});
+const eventGlobals = globalThis as Record<string, unknown>;
+eventGlobals.KeyboardEvent ??= eventGlobal(KEY_TYPES);
+eventGlobals.MouseEvent ??= eventGlobal(MOUSE_TYPES);
+
 type Listening = { dispatchEvent?: (e: unknown, phase?: 'capture' | 'bubble') => unknown };
 
 /** Sets `document.activeElement` on focus/blur (`document.body` when nothing has focus). */

@@ -629,6 +629,34 @@ describe('host events', () => {
       expect([number.selectionStart, box.selectionStart]).toEqual([null, null]);
     });
 
+    it("the DOM globals HML's instanceof checks use: HTMLElement, Element, Node, HTMLSelectElement, KeyboardEvent, MouseEvent", async () => {
+      let div: any;
+      let select: any;
+      await mount(
+        <div ref={(el) => void (div = el)}>
+          <select ref={(el) => void (select = el)} />
+          text
+        </div>,
+      );
+      const g = globalThis as any;
+      expect([div instanceof g.HTMLElement, div instanceof g.Element, div instanceof g.Node]).toEqual([true, true, true]);
+      expect(select instanceof g.HTMLSelectElement).toBe(true);
+      expect(div instanceof g.HTMLSelectElement).toBe(false);
+      expect(div.children[1] instanceof g.Node).toBe(true);
+      expect(div.children[1] instanceof g.Element).toBe(false);
+      // ui.tsx's Modal: the page body is not an element there, so focus has nowhere to return to.
+      const active = g.document.activeElement;
+      expect(active instanceof g.HTMLElement ? active : null).toBe(null);
+      // ui.tsx's Menu closes on Escape or on a press outside it, from one document listener.
+      const seen: string[] = [];
+      g.document.addEventListener('keydown', (e: any) => seen.push(`key ${e instanceof g.KeyboardEvent} ${e instanceof g.MouseEvent}`));
+      g.document.addEventListener('mousedown', (e: any) => seen.push(`mouse ${e instanceof g.KeyboardEvent} ${e instanceof g.MouseEvent}`));
+      send({ type: 'keydown', target: div.id, key: 'Escape' });
+      send({ type: 'mousedown', target: div.id, button: 0 });
+      expect(seen).toEqual(['key true false', 'mouse false true']);
+      expect({} instanceof g.KeyboardEvent).toBe(false);
+    });
+
     it('select() inside onChange selects the text just typed', async () => {
       let field: any;
       const seen: unknown[] = [];
