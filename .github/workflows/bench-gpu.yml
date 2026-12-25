@@ -17,7 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  HML_SHA: dff49c03b53144d7ce18dc89a4b12a40410f120e  # the head of darkharasho/hml karui (O3)
+  HML_SHA: dff49c03b53144d7ce18dc89a4b12a40410f120e  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase
 
 jobs:
   build:
@@ -101,8 +101,12 @@ jobs:
       - name: Pin HML to HML_SHA (a commit on its karui branch)
         shell: pwsh
         run: |
+          # After a rebase of karui the pinned commit is no longer on the branch actions/checkout
+          # fetched, so fetch it by SHA first.
+          git -C hml fetch --quiet origin $env:HML_SHA
+          if ($LASTEXITCODE) { "::error::Cannot fetch HML_SHA $env:HML_SHA from darkharasho/hml: re-pin HML_SHA to the head of its karui branch"; exit 1 }
           git -C hml checkout --quiet --detach $env:HML_SHA
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE) { "::error::Cannot check out HML_SHA $env:HML_SHA: re-pin HML_SHA to the head of darkharasho/hml's karui branch"; exit 1 }
           git -C hml merge-base --is-ancestor $env:HML_SHA origin/karui
           if ($LASTEXITCODE) { "::warning::HML_SHA $env:HML_SHA is not on darkharasho/hml's karui branch (rebased?): pin its new head" }
           exit 0
