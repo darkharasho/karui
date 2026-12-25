@@ -1,12 +1,12 @@
 # KarUI CI: build and test on Linux and Windows.
 #
-# Linux runs on a self-hosted runner (the maintainer's dev machine). The owner must register it
-# with the labels self-hosted, Linux, X64 and karui. It already has SpiderMonkey's build
-# prerequisites and keeps its target dir between runs, so no prerequisite or cache steps run there.
+# Linux runs on GitHub-hosted ubuntu-latest (the repo is public, so it is free). SpiderMonkey's
+# build prerequisites and GPUI's Linux libraries come from apt. There is no GPU: wgpu gets
+# lavapipe (software Vulkan, mesa-vulkan-drivers), and tests that assume a real GPU detect the
+# software adapter and skip or relax with a message.
 #
-# The repo is public, so this workflow triggers on push and workflow_dispatch only, never on
-# pull_request: a pull request from a fork must not be able to run code on the self-hosted
-# machine. workflow_dispatch needs write access to the repo, so it is safe too.
+# There are no self-hosted runners. This workflow triggers on push and workflow_dispatch only;
+# pull_request could be added, but fork PRs would get no secrets and nothing here needs them.
 #
 # Windows prerequisites (for mozjs's SpiderMonkey build):
 #   - LLVM/clang 20.1 via KyleMayes/install-llvm-action and LIBCLANG_PATH (bin dir).
@@ -41,26 +41,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runs-on: [self-hosted, Linux, X64, karui]
+          - runs-on: ubuntu-latest
             name: linux
           - runs-on: windows-latest
             name: windows
     steps:
-      # No `git clean -ffdx` on the self-hosted runner: it would delete the kept target/ dir.
       - uses: actions/checkout@v4
-        with:
-          clean: ${{ runner.os != 'Linux' }}
 
-      # Leave cores free on the self-hosted dev machine.
-      # The self-hosted service runs with a neutral HOME and a minimal PATH, so put the Rust
-      # toolchain's bin dir (CARGO_HOME is set on the service) on PATH.
-      - name: Put cargo on PATH (Linux)
+      # SpiderMonkey (mozjs_sys) needs clang/libclang, make, python3, pkg-config and a C++
+      # toolchain; GPUI needs the xkbcommon, wayland, xcb, vulkan, fontconfig and freetype dev
+      # libraries; mesa-vulkan-drivers gives wgpu lavapipe (no GPU on the runner); cage and
+      # dbus-x11 give headless Wayland and D-Bus sessions for the host tests.
+      - name: Install system packages (Linux)
         if: runner.os == 'Linux'
-        run: '[ -z "$CARGO_HOME" ] || echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"'
-
-      - name: Limit build jobs (Linux)
-        if: runner.os == 'Linux'
-        run: echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev llvm-dev make python3 pkg-config cmake \
+            libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb-randr0-dev libxcb-xkb-dev libxcb1-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev \
+            mesa-vulkan-drivers vulkan-tools libgl1-mesa-dri libegl1 \
+            cage dbus-x11 xvfb
 
       - name: Install LLVM and Clang (Windows)
         if: runner.os == 'Windows'
@@ -102,15 +104,12 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustc --version
 
-      # The self-hosted runner keeps target/ in its workspace, so only Windows needs the cache.
-      - name: Cache cargo and target (Windows)
-        if: runner.os == 'Windows'
+      - name: Cache cargo and target
         uses: Swatinem/rust-cache@v2
         with:
           cache-directories: ~/.cargo
 
-      # Node 24.22.3 is the reference the JS tests compare against. On the self-hosted runner
-      # this installs into the runner's tool cache.
+      # Node 24.22.3 is the reference the JS tests compare against.
       - name: Install Node (reference for the JS tests)
         uses: actions/setup-node@v4
         with:
@@ -118,7 +117,7 @@ jobs:
 
       - name: Test @karui/react-dom (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 npm ci && nice -n 19 npx vitest run --maxWorkers=2 packages/react-dom
+        run: npm ci && npx vitest run --maxWorkers=2 packages/react-dom
 
       - name: Test @karui/react-dom (Windows)
         if: runner.os == 'Windows'
@@ -126,7 +125,7 @@ jobs:
 
       - name: Test karui-tree (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-tree -j 4
+        run: cargo test --release -p karui-tree
 
       - name: Test karui-tree (Windows)
         if: runner.os == 'Windows'
@@ -138,7 +137,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           KARUI_REQUIRE_NODE: "1"
-        run: nice -n 19 cargo test -p karui-js --release -j 4
+        run: cargo test -p karui-js --release
 
       - name: Test karui-js (Windows)
         if: runner.os == 'Windows'
@@ -150,7 +149,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           KARUI_REQUIRE_NODE: "1"
-        run: nice -n 19 cargo test -p karui-electron --release -j 4
+        run: cargo test -p karui-electron --release
 
       - name: Test karui-electron (Windows)
         if: runner.os == 'Windows'
@@ -160,7 +159,7 @@ jobs:
 
       - name: Test karui-renderer (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-renderer -j 4
+        run: cargo test --release -p karui-renderer
 
       - name: Test karui-renderer (Windows)
         if: runner.os == 'Windows'
@@ -189,8 +188,8 @@ jobs:
       - name: Stage HML (Linux)
         if: runner.os == 'Linux'
         run: |
-          (cd hml && nice -n 19 npm ci)
-          nice -n 19 node scripts/stage-hml.mjs --hml hml --ref "$HML_SHA"
+          (cd hml && npm ci)
+          node scripts/stage-hml.mjs --hml hml --ref "$HML_SHA"
 
       # HML's real main and renderer on the headless host. Windows has no stage in this job, so
       # the tests print SKIPPED there; bench-windows runs them with HML.
@@ -198,7 +197,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           KARUI_REQUIRE_STAGE: "1"
-        run: nice -n 19 cargo test --release -p karui-host --test headless_hml -j 4
+        run: cargo test --release -p karui-host --test headless_hml
 
       - name: Test karui-host headless HML (Windows)
         if: runner.os == 'Windows'
@@ -207,7 +206,7 @@ jobs:
       # The GPUI view on GPUI's test platform (no GPU needed), and the layout store it publishes.
       - name: Test karui-host view (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test style_map --test view --test layout -j 4
+        run: cargo test --release -p karui-host --test style_map --test view --test layout
 
       - name: Test karui-host view (Windows)
         if: runner.os == 'Windows'
@@ -217,7 +216,7 @@ jobs:
       # Direct3D 11 (WARP on the hosted runner) on Windows.
       - name: Test karui-host blur (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test blur -j 4
+        run: cargo test --release -p karui-host --test blur
 
       - name: Test karui-host blur (Windows)
         if: runner.os == 'Windows'
@@ -226,7 +225,7 @@ jobs:
       # Pointer, key and focus events, hover styles and the text field on GPUI's test platform.
       - name: Test karui-host events (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test events -j 4
+        run: cargo test --release -p karui-host --test events
 
       - name: Test karui-host events (Windows)
         if: runner.os == 'Windows'
@@ -235,7 +234,7 @@ jobs:
       # Checkbox, radio, password, number and range inputs on GPUI's test platform.
       - name: Test karui-host controls (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test controls -j 4
+        run: cargo test --release -p karui-host --test controls
 
       - name: Test karui-host controls (Windows)
         if: runner.os == 'Windows'
@@ -244,7 +243,7 @@ jobs:
       # The host's unit tests (selection's block text, word and line ranges, and others).
       - name: Test karui-host lib (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --lib -j 4
+        run: cargo test --release -p karui-host --lib
 
       - name: Test karui-host lib (Windows)
         if: runner.os == 'Windows'
@@ -253,7 +252,7 @@ jobs:
       # Text selection in select-text blocks, copy and selectionchange on GPUI's test platform.
       - name: Test karui-host selection (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test selection -j 4
+        run: cargo test --release -p karui-host --test selection
 
       - name: Test karui-host selection (Windows)
         if: runner.os == 'Windows'
@@ -262,7 +261,7 @@ jobs:
       # karui-markdown: GFM, the README HTML allow-list, lazy capped images, link clicks, details.
       - name: Test karui-host markdown (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test markdown -j 4
+        run: cargo test --release -p karui-host --test markdown
 
       - name: Test karui-host markdown (Windows)
         if: runner.os == 'Windows'
@@ -271,7 +270,7 @@ jobs:
       # Transitions and keyframe animations: the Animator's maths and the view drawing them.
       - name: Test karui-host animate (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test animate -j 4
+        run: cargo test --release -p karui-host --test animate
 
       - name: Test karui-host animate (Windows)
         if: runner.os == 'Windows'
@@ -280,7 +279,7 @@ jobs:
       # Image decode and downscale, lazy loading, load/error events, inline SVG markup.
       - name: Test karui-host images (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test images --test svg -j 4
+        run: cargo test --release -p karui-host --test images --test svg
 
       - name: Test karui-host images (Windows)
         if: runner.os == 'Windows'
@@ -290,7 +289,7 @@ jobs:
       # the bench report. no_gpu and smoke need cage or a display and run elsewhere.
       - name: Test karui-host startup and idle (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench -j 4
+        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench
 
       - name: Test karui-host startup and idle (Windows)
         if: runner.os == 'Windows'
@@ -298,7 +297,7 @@ jobs:
 
       - name: Test karui-bench (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo test --release -p karui-bench -j 4
+        run: cargo test --release -p karui-bench
 
       - name: Test karui-bench (Windows)
         if: runner.os == 'Windows'
@@ -311,7 +310,7 @@ jobs:
           KARUI_REQUIRE_STAGE: "1"
           KARUI_REQUIRE_HML: "1"
           HML_DIR: ${{ github.workspace }}/hml
-        run: nice -n 19 npx vitest run --maxWorkers=2 packages/vite-plugin
+        run: npx vitest run --maxWorkers=2 packages/vite-plugin
 
       # Modals, Escape, Ctrl+F, mod toggles, a README, the log viewer, the config editor, a file
       # drop and the accent colour, on HML's real main and renderer (offline: fetch is answered
@@ -320,11 +319,11 @@ jobs:
         if: runner.os == 'Linux'
         env:
           KARUI_REQUIRE_STAGE: "1"
-        run: nice -n 19 cargo test --release -p karui-host --test hml_interact -j 4
+        run: cargo test --release -p karui-host --test hml_interact
 
       - name: Build release (Linux)
         if: runner.os == 'Linux'
-        run: nice -n 19 cargo build --release -p karui-host -p karui-bench -j 4
+        run: cargo build --release -p karui-host -p karui-bench
 
       - name: Build release (Windows)
         if: runner.os == 'Windows'
