@@ -9,3 +9,4 @@ edition = "2021"
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
