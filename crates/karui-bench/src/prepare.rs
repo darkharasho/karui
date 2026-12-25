@@ -121,6 +121,43 @@ pub fn prepare_electron_stage(stage: &Path, dest: &Path, probe_js: &str, config:
     let index = renderer.join("index.html");
     let html = std::fs::read_to_string(&index).with_context(|| format!("reading {}", index.display()))?;
     std::fs::write(&index, inject_after_last_script(&relax_csp(&html), "./__karui_probe.js"))?;
+    install_focus_hook(dest)
+}
+
+/// What the probe logs (`console.log`) to ask the main process to focus its window.
+pub const FOCUS_TOKEN: &str = "__karui_bench_focus__";
+
+/// The stage's new main: on the probe's request it shows and focuses the window that asked (in the
+/// main process, where `BrowserWindow` lives), then it loads the app's own main.
+fn focus_hook(app_main: &str) -> String {
+    format!(
+        r#"// Added by karui-bench: focuses a window when its page logs {token} (the probe does, just
+// before its scripted scroll and typing), then loads the app's own main.
+const {{ app }} = require("electron");
+app.on("browser-window-created", (_created, win) => {{
+  win.webContents.on("console-message", (event, _level, legacyMessage) => {{
+    const message = event && typeof event.message === "string" ? event.message : legacyMessage;
+    if (String(message).includes({token:?}) && !win.isDestroyed()) {{
+      win.show();
+      win.focus();
+    }}
+  }});
+}});
+require({app_main:?});
+"#,
+        token = FOCUS_TOKEN,
+    )
+}
+
+/// Points the stage copy's `package.json` main at [`focus_hook`] (written next to it).
+fn install_focus_hook(dest: &Path) -> Result<()> {
+    let pkg_path = dest.join("package.json");
+    let mut pkg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&pkg_path)?).context("reading the stage's package.json")?;
+    let main = pkg.get("main").and_then(|m| m.as_str()).unwrap_or("index.js").to_string();
+    let main = if main.starts_with("./") || main.starts_with("../") { main } else { format!("./{main}") };
+    std::fs::write(dest.join("__karui_bench_main.js"), focus_hook(&main))?;
+    pkg["main"] = serde_json::Value::String("./__karui_bench_main.js".into());
+    std::fs::write(&pkg_path, serde_json::to_string_pretty(&pkg)?)?;
     Ok(())
 }
 

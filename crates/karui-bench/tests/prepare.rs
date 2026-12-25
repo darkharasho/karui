@@ -1,5 +1,6 @@
 use karui_bench::prepare::*;
 
+
 #[test]
 fn inject_before_first_script() {
     let out = inject_script("<head><script src=a.js></script></head>", "p.js");
@@ -105,4 +106,27 @@ fn csp_existing_connect_src_is_extended() {
 fn no_csp_leaves_html_unchanged() {
     let html = "<html><head><script src=a.js></script></head></html>";
     assert_eq!(relax_csp(html), html);
+}
+
+/// Electron's window is focused (show() + focus(), in the main process) when the probe asks, just
+/// before it drives: the stage's main becomes a small hook that then loads the app's own main.
+#[test]
+fn electron_main_focuses_the_window_when_the_probe_asks() {
+    let st = fake_stage();
+    std::fs::write(st.path().join("package.json"), r#"{"name":"hml","main":"./out/main/index.js"}"#).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("stage");
+    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r", drive: None }).unwrap();
+    let pkg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dest.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["name"], "hml");
+    let main = pkg["main"].as_str().unwrap();
+    let hook = std::fs::read_to_string(dest.join(main)).unwrap();
+    assert!(hook.contains("require(\"./out/main/index.js\")"), "{hook}");
+    assert!(hook.contains(".show()") && hook.contains(".focus()"), "{hook}");
+    assert!(!hook.contains("backgroundThrottling"), "{hook}");
+    assert!(hook.contains(FOCUS_TOKEN), "{hook}");
+    let probe = include_str!("../../../bench/probe.js");
+    assert!(probe.contains(FOCUS_TOKEN), "the probe asks with the same token");
+    // The stage it was copied from keeps its own main.
+    assert!(std::fs::read_to_string(st.path().join("package.json")).unwrap().contains("./out/main/index.js"));
 }

@@ -63,12 +63,28 @@
     }
   }
 
+  // Asks the main process (karui-bench's hook in the stage's main) to show() and focus() this
+  // window, as a user's click would, and waits up to 3 s for the page to have focus.
+  async function focusWindow() {
+    console.log('__karui_bench_focus__')
+    const until = performance.now() + 3000
+    while (!document.hasFocus() && performance.now() < until) await raf()
+    return document.hasFocus()
+  }
+
   async function interactive() {
     await sleep(drive.startAfterMs)
-    const I = { engine, phase: 'interactive', driveStart: Date.now(), windowActive: document.hasFocus(), frameMs: [], typeMs: [] }
+    const I = { engine, phase: 'interactive', driveStart: Date.now(), frameMs: [], typeMs: [] }
     const fails = []
+    // Whether the page had focus from the start of the drive to its end.
+    let focused = await focusWindow()
+    if (!focused) fails.push('the window did not get focus within 3 s')
+    const lost = () => { focused = false }
+    window.addEventListener('blur', lost)
     try { await scroll(I) } catch (e) { fails.push('scroll: ' + (e && e.message || e)) }
     try { await type(I) } catch (e) { fails.push('typing: ' + (e && e.message || e)) }
+    window.removeEventListener('blur', lost)
+    I.windowActive = focused && document.hasFocus()
     if (fails.length) I.interactiveFail = fails.join('; ')
     I.errors = errors()
     await send(I)
