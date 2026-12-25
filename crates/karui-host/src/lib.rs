@@ -5,6 +5,7 @@ pub mod bench;
 pub mod bench_drive;
 pub mod commands;
 mod controls;
+pub mod dialog;
 mod disclosure;
 mod drag;
 mod edit;

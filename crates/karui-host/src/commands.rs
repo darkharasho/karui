@@ -83,6 +83,13 @@ pub trait WindowBackend {
     fn clipboard(&mut self, _wc: u32, _local_id: u32, _request: ClipboardRequest) -> ClipboardAnswer {
         ClipboardAnswer::Now(None)
     }
+    /// Show a file dialog (`dialog.showOpenDialog` / `showSaveDialog`). Returns the answer when
+    /// it is known at once; a backend that shows a picker returns `None` and sends
+    /// `UiEvent::DialogResult` itself when the user is done. The default has no pickers: every
+    /// dialog is canceled.
+    fn dialog(&mut self, request: crate::dialog::DialogRequest) -> Option<UiEvent> {
+        Some(crate::dialog::canceled(request.request_id()))
+    }
     /// A link the user clicked (`http:`, `https:` or `mailto:` only; the core checks): hand it to
     /// the desktop, as `shell.openExternal` does.
     fn open_external(&mut self, url: &str) {
@@ -653,12 +660,11 @@ impl HostCore {
                 }
                 Vec::new()
             }
-            UiCommand::ShowDialog { request_id, .. } => vec![UiEvent::DialogResult {
-                request_id,
-                canceled: true,
-                file_paths: Vec::new(),
-                file_path: None,
-            }],
+            UiCommand::ShowDialog { request_id, kind, options, .. } => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                let request = crate::dialog::DialogRequest::from_electron(request_id, kind, &options, &home);
+                ui.dialog(request).into_iter().collect()
+            }
             UiCommand::Quit { code } => {
                 ui.quit(code);
                 Vec::new()
@@ -1025,7 +1031,61 @@ pub fn ipc_channel(payload: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ipc_channel;
+    use super::{HostCore, WindowBackend, ipc_channel};
+    use crate::dialog::DialogRequest;
+    use karui_electron::{DialogKind, UiCommand, UiEvent, WindowOp};
+    use serde_json::{Value, json};
+
+    /// A backend without dialogs (the trait's default).
+    struct Plain;
+
+    impl WindowBackend for Plain {
+        fn create(&mut self, _: u32, _: u32, _: &Value) {}
+        fn op(&mut self, _: u32, _: WindowOp) {}
+        fn batch_applied(&mut self, _: u32) {}
+        fn quit(&mut self, _: i32) {}
+    }
+
+    /// A backend that shows dialogs and answers later.
+    #[derive(Default)]
+    struct Shows(Vec<DialogRequest>);
+
+    impl WindowBackend for Shows {
+        fn create(&mut self, _: u32, _: u32, _: &Value) {}
+        fn op(&mut self, _: u32, _: WindowOp) {}
+        fn batch_applied(&mut self, _: u32) {}
+        fn quit(&mut self, _: i32) {}
+        fn dialog(&mut self, request: DialogRequest) -> Option<UiEvent> {
+            self.0.push(request);
+            None
+        }
+    }
+
+    fn core() -> HostCore {
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        HostCore::new(events, std::sync::Arc::new(|_, _| {}))
+    }
+
+    fn show(kind: DialogKind, options: Value) -> UiCommand {
+        UiCommand::ShowDialog { request_id: 5, window_id: Some(1), kind, options }
+    }
+
+    #[test]
+    fn dialog_without_a_backend_picker_is_canceled_at_once() {
+        let events = core().handle(show(DialogKind::Open, json!({"properties": ["openFile"]})), &mut Plain);
+        assert_eq!(events, vec![crate::dialog::canceled(5)]);
+    }
+
+    #[test]
+    fn dialog_goes_to_the_backend_which_answers_later() {
+        let mut backend = Shows::default();
+        let events = core().handle(show(DialogKind::Open, json!({"properties": ["openFile", "multiSelections"]})), &mut backend);
+        assert!(events.is_empty(), "{events:?}");
+        match backend.0.as_slice() {
+            [DialogRequest::Open { request_id: 5, options }] => assert!(options.files && options.multiple, "{options:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn ipc_channel_reads_v1() {

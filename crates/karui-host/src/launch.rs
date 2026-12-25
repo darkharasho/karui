@@ -20,6 +20,7 @@ use serde_json::Value;
 use crate::bench::{self, BenchOptions};
 use crate::idle::QuietTimer;
 use crate::commands::{ClipboardAnswer, ClipboardRequest, HostCore, NodeFocus, WindowBackend, join_retired};
+use crate::dialog::{self, DialogRequest};
 use crate::prestart::Prestarter;
 use crate::view::WindowView;
 
@@ -228,6 +229,7 @@ struct Effects {
     focus: Vec<(u32, NodeFocus)>,
     edits: Vec<(u32, EditCommand)>,
     clipboard: Vec<(u32, u32, ClipboardRequest)>,
+    dialogs: Vec<DialogRequest>,
     quit: Option<i32>,
 }
 
@@ -254,6 +256,11 @@ impl WindowBackend for Effects {
         // GPUI's clipboard needs the app context, which this backend does not have: `drain` runs it.
         self.clipboard.push((wc, local_id, request));
         ClipboardAnswer::Later
+    }
+    fn dialog(&mut self, request: DialogRequest) -> Option<UiEvent> {
+        // GPUI's pickers need the app context too: `drain` shows them and answers when they close.
+        self.dialogs.push(request);
+        None
     }
 }
 
@@ -325,6 +332,29 @@ fn window_options(options: &Value, cx: &App) -> WindowOptions {
 }
 
 impl Ui {
+    /// Shows a native file picker; its answer goes to the main process when the user is done.
+    fn show_dialog(&self, request: DialogRequest, cx: &mut App) {
+        let events = self.events.clone();
+        match request {
+            DialogRequest::Open { request_id, options } => {
+                let chosen = cx.prompt_for_paths(options);
+                cx.spawn(async move |_| {
+                    let chosen = chosen.await.unwrap_or(Ok(None));
+                    let _ = events.send(dialog::open_result(request_id, chosen));
+                })
+                .detach();
+            }
+            DialogRequest::Save { request_id, directory, suggested_name } => {
+                let chosen = cx.prompt_for_new_path(&directory, suggested_name.as_deref());
+                cx.spawn(async move |_| {
+                    let chosen = chosen.await.unwrap_or(Ok(None));
+                    let _ = events.send(dialog::save_result(request_id, chosen));
+                })
+                .detach();
+            }
+        }
+    }
+
     /// Runs everything that is waiting, then updates the windows once.
     fn drain(&self, inbox: Vec<Msg>, cx: &mut App) {
         let mut effects = Effects::default();
@@ -382,6 +412,9 @@ impl Ui {
                 ClipboardRequest::Read => cx.read_from_clipboard().and_then(|item| item.text()),
             };
             self.core.borrow().clipboard_answer(wc, local_id, answer);
+        }
+        for request in effects.dialogs {
+            self.show_dialog(request, cx);
         }
         for (wc, command) in effects.edits {
             let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
