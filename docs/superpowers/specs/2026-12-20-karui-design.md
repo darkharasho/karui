@@ -171,9 +171,27 @@ Sized to HML's actual use: refs to host elements with `focus()`, `blur()`, `scro
 `document.activeElement`; `document`/`window` `addEventListener` for key and visibility events;
 `window.innerWidth/innerHeight` and `resize`; `document.visibilityState`; `navigator.clipboard`
 (native clipboard); `localStorage` (per-app file store, synchronous); `requestAnimationFrame`;
-`setTimeout`/`setInterval`; `fetch`. **Not provided** (adapt instead): `querySelector*`,
-`getElementById`, `MutationObserver`, `innerHTML`, `getSelection`, `<canvas>`. HML touches these in
-a handful of places (2 `MutationObserver`, 4 query calls, 1 `innerHTML`, 1 `getSelection`).
+`setTimeout`/`setInterval`; `fetch`; `window.getSelection()`, which returns the selection in the
+focused text block, as §5.4 says (owner decision O1, M2).
+
+Small read-only conveniences added in M2 (deviation D4 and the Task 11 ruling), because they come
+straight from the layout store or the JS instance tree and save HML adaptation lines:
+`offsetWidth`, `offsetHeight`, `offsetParent`, `scrollHeight`, `clientHeight`, `isConnected`,
+`contains()`, `dataset`, `getAttribute(name)` (read from the props), `type` and `disabled`; and the
+globals `HTMLElement`, `Element`, `Node`, `HTMLInputElement`, `HTMLTextAreaElement`,
+`HTMLSelectElement`, `HTMLDetailsElement`, `HTMLDialogElement`, `KeyboardEvent` and `MouseEvent`, so
+`instanceof` checks work. `document.documentElement` takes `data-*` attributes (through `dataset`
+or `setAttribute`), which variants such as `[:root[data-x]_&]:` read.
+
+`requestAnimationFrame` is a 16 ms timer, not synced to frames (deviation D3, M2): HML doesn't use
+it; frame-synced rAF waits for an app that needs it. Element-to-element `draggable` drags with
+`dataTransfer` (§5.4) are deferred to the second-customer milestone (deviation D2, M2); M2 provides
+OS file drops only, which is all HML uses.
+
+**Not provided** (adapt instead): `querySelector*`, `getElementById`, `MutationObserver`,
+`innerHTML`, `<canvas>`. HML touches these in a handful of places (2 `MutationObserver`, 4 query
+calls, 1 `innerHTML`); M2 adapted each in HML, with a `.karui.tsx` twin or code that runs on
+both engines (spec §6a).
 
 ### 5.7 Windows, main process and preload
 - `BrowserWindow` creates a GPUI window via the existing `UiCommand` protocol; frameless windows,

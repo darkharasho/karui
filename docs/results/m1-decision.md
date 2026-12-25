@@ -2,6 +2,8 @@
 
 KarUI is Electron's programming model with React drawn natively on GPUI. Milestone 1 was a spike: draw HML's game grid from HML's real components, with HML's real main process on KarUI, and measure the whole app against Electron. Spec §6: **GO only if memory is ≤ 50% of Electron's and launch is no slower, on both Linux and Windows.** Otherwise stop and report.
 
+**M2 (the renderer complete for HML) followed: see the [M2 results](m2.md).**
+
 Details: [Linux results](2026-12-m1-linux.md), [Windows real-GPU results](2026-12-m1-windows-gpu.md), [Linux optimisation pass](2026-12-m1-linux-opt.md), [Windows results](2026-12-m1-windows.md), [optimisation log](../notes/m1-optimisation-log.md).
 
 ## Verdict

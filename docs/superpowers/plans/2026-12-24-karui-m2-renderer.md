@@ -37,7 +37,7 @@
 - One JS engine (SpiderMonkey). No second engine, no browser DOM, no webview for app UI.
 - The UI thread never blocks on JS. JS may block on the UI for a bounded time, only in the layout-store read (Task 1), at most 100 ms.
 - Every HML adaptation also works under `react-dom` on Electron (spec §6a). HML's own `npm test`, `npm run typecheck` and `npm run lint` pass on the `karui` branch.
-- HML's adaptation diff (`src/renderer`, `main..karui`) stays under 10% of renderer lines: under 1,190 lines changed against 11,914.
+- HML's adaptation diff (`src/renderer`, `main..karui`) stays under 10% of renderer lines: under 1,175 lines changed against 11,749 (corrected in Task 23: the plan first said 1,190 against 11,914; the real renderer line count at HML 634a969 is 11,749).
 - Unsupported CSS fails the build, naming the rule (spec §5.5), apart from the D1 allow-list.
 - The owner's real name never appears in code, docs, commits, CI logs or artifacts. Commits use `darkharasho`.
 - Local builds and tests run as `nice -n 19 taskset -c 0-3`, cargo `-j 4`, vitest `--maxWorkers=2`.
