@@ -17,7 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  HML_SHA: dff49c03b53144d7ce18dc89a4b12a40410f120e  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase
+  HML_SHA: 3b4257374e5c5eaac6ee55fd9f7cd3dbdab611b3  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase
 
 jobs:
   build:

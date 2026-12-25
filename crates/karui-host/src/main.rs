@@ -7,7 +7,7 @@ use karui_host::launch::{self, AppOptions};
 /// The most the SpiderMonkey nursery grows to, in MiB.
 const NURSERY_MIB: u32 = 1;
 
-const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms>]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
+const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms> [--bench-drive <spec.json>]]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
     // Before any thread starts, so none of them gets an arena of its own beyond the cap.
@@ -45,12 +45,24 @@ fn main() {
     } else if let Some(dir) = value("--app-dir") {
         let bench = match (value("--bench-report"), value("--bench-t0")) {
             (Some(report_url), Some(t0)) => match t0.parse() {
-                Ok(t0_ms) => Some(BenchOptions { report_url, t0_ms }),
+                Ok(t0_ms) => {
+                    let drive = value("--bench-drive").map(|file| {
+                        karui_host::bench_drive::DriveSpec::load(std::path::Path::new(&file)).unwrap_or_else(|e| {
+                            eprintln!("karui: --bench-drive: {e:#}");
+                            leave(2);
+                        })
+                    });
+                    Some(BenchOptions { report_url, t0_ms, drive })
+                }
                 Err(_) => {
                     eprintln!("karui: --bench-t0 wants a number of milliseconds since the Unix epoch, got {t0:?}");
                     leave(2);
                 }
             },
+            (None, None) if value("--bench-drive").is_some() => {
+                eprintln!("karui: --bench-drive needs --bench-report and --bench-t0");
+                leave(2);
+            }
             (None, None) => None,
             _ => {
                 eprintln!("karui: --bench-report and --bench-t0 go together");

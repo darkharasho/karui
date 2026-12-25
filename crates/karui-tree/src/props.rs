@@ -178,6 +178,9 @@ pub struct Props {
     pub svg: BTreeMap<String, String>,
     /// The `__hidden` pseudo-prop (React Suspense hiding): the view skips hidden nodes.
     pub hidden: bool,
+    /// `data-bench`: a no-op attribute the bench's scripted scroll and typing find nodes by (the
+    /// only `data-*` attribute kept).
+    pub bench: Option<String>,
 }
 
 /// The `Decl` keys that hold a length.
@@ -308,6 +311,7 @@ impl Props {
             "source" => self.source = None,
             "loading" => self.lazy = false,
             "__hidden" => self.hidden = false,
+            "data-bench" => self.bench = None,
             _ => {
                 if let Some(ev) = EventMask::for_prop(k) {
                     self.clear_event(ev);
@@ -355,6 +359,7 @@ impl Props {
             "source" => self.source = text_of(v).map(Arc::from),
             "loading" => self.lazy = v.as_str() == Some("lazy"),
             "__hidden" => self.hidden = truthy(v),
+            "data-bench" => self.bench = text_of(v),
             _ => {
                 if let Some(ev) = EventMask::for_prop(k) {
                     if truthy(v) { self.events.insert(ev) } else { self.clear_event(ev) }

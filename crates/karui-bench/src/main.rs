@@ -4,7 +4,7 @@ use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_pr
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
 use karui_bench::report_server::ReportServer;
 use karui_bench::warm::{env_with_dirs, run_env, WarmStore};
-use karui_bench::{render_report, summarize, Condition, ConditionSummary, Engine, ProbeReport, RunResult};
+use karui_bench::{render_report, summarize, Condition, ConditionSummary, DriveSpec, Engine, ProbeReport, RunResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,9 @@ const PROBE_JS: &str = include_str!("../../../bench/probe.js");
 const SETTLE: Duration = Duration::from_secs(3);
 /// A run that has not reported by now did not complete.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(45);
+/// The interactive report (scroll and typing) is waited for this long after memory was read. The
+/// drive starts `DriveSpec::start_after_ms` after the first screen and takes about 3 s.
+const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "usage: karui-bench --karui <bin> --karui-app <dir> --electron <bin> --electron-app <dir> --profile <dir> [--runs 6] [--tolerance 0.05] [--gate spike] [--condition cold|warm|both] [--only karui|electron] [--visible] [--out <dir>]\n       karui-bench --measure-only [--visible] [--warm-root <dir>] -- <cmd> [args...]";
 
@@ -196,13 +199,16 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
         w.restore_into(engine, &app_data.join("hml"))?;
     }
     let server = ReportServer::start()?;
+    let drive = DriveSpec::default();
+    let drive_file = root.path().join("bench-drive.json");
+    std::fs::write(&drive_file, serde_json::to_string(&drive)?)?;
     let (name, mut cmd) = match engine {
         Engine::Karui => {
             prepare_karui_stage(&args.karui_app, &stage)?;
             ("karui", Command::new(&args.karui))
         }
         Engine::Electron => {
-            let config = ProbeConfig { t0_ms: 0, report_url: &server.url() };
+            let config = ProbeConfig { t0_ms: 0, report_url: &server.url(), drive: Some(&drive) };
             // t0 is not known yet: the probe file is rewritten with it just before launch, so the
             // clock starts after all the setup, as it does for KarUI.
             prepare_electron_stage(&args.electron_app, &stage, PROBE_JS, &config)?;
@@ -213,9 +219,10 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
     match engine {
         Engine::Karui => {
             cmd.arg("--app-dir").arg(&stage).arg("--bench-report").arg(server.url()).arg("--bench-t0").arg(t0.to_string());
+            cmd.arg("--bench-drive").arg(&drive_file);
         }
         Engine::Electron => {
-            write_probe(&stage, PROBE_JS, &ProbeConfig { t0_ms: t0, report_url: &server.url() })?;
+            write_probe(&stage, PROBE_JS, &ProbeConfig { t0_ms: t0, report_url: &server.url(), drive: Some(&drive) })?;
             // Electron 44 hangs before 'ready' on native Wayland on the dev machine; XWayland works.
             // The ozone platform has to be chosen on the command line, before main.js runs.
             #[cfg(target_os = "linux")]
@@ -239,10 +246,24 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
     if let Some(body) = &body {
         std::thread::sleep(SETTLE);
         result.mem_mb = Some(proc.tree_memory_mb().mb);
+        let memory_read_at = now_ms();
         session.check_tree(&proc)?;
         match serde_json::from_str::<ProbeReport>(body) {
             Ok(r) => result.report = Some(r),
             Err(e) => eprintln!("{name}: unparseable report ({e}): {body}"),
+        }
+        // Then the scripted scroll and typing (reported, not gating): a missing or unparseable
+        // second report leaves the run complete for launch and memory, with no samples.
+        if let Some(report) = result.report.as_mut() {
+            let second = server.wait_report(INTERACTIVE_TIMEOUT);
+            match second.as_deref().map(serde_json::from_str::<ProbeReport>) {
+                Some(Ok(second)) => report.merge_interactive(second, memory_read_at),
+                Some(Err(e)) => report.interactive_fail = Some(format!("unparseable interactive report ({e})")),
+                None => report.interactive_fail = Some(format!("no interactive report within {INTERACTIVE_TIMEOUT:?}")),
+            }
+            if let Some(why) = &report.interactive_fail {
+                eprintln!("{name}: interactive: {why}");
+            }
         }
     } else {
         eprintln!("{name}: no report within {REPORT_TIMEOUT:?}");
@@ -299,13 +320,23 @@ fn header(args: &Args) -> String {
 
 /// A per-run table of the raw numbers, so the spread behind each median is visible.
 fn raw_table(all: &[RunResult]) -> String {
-    let mut s = String::from("\n## Runs\n\n| Engine | Condition | Completed | Launch (ms) | Memory (MB) | JS errors |\n|---|---|---|---|---|---|\n");
+    let mut s = String::from("\n## Runs\n\n| Engine | Condition | Completed | Launch (ms) | Memory (MB) | JS errors | Scroll frames / keystrokes | Window active |\n|---|---|---|---|---|---|---|---|\n");
     for r in all {
         let done = !r.timed_out && r.fixture_used && r.report.as_ref().is_some_and(|p| p.fail.is_none());
         let launch = r.report.as_ref().map_or("-".into(), |p| format!("{:.0}", p.grid_since_launch));
         let mem = r.mem_mb.map_or("-".into(), |m| format!("{m:.1}"));
         let errors = r.report.as_ref().map_or("-".into(), |p| p.errors.to_string());
-        s.push_str(&format!("| {:?} | {} | {} | {launch} | {mem} | {errors} |\n", r.engine, r.condition.name(), if done { "yes" } else { "no" }));
+        let samples = r.report.as_ref().map_or("-".into(), |p| match &p.interactive_fail {
+            Some(why) => format!("{} / {} ({why})", p.frame_ms.len(), p.type_ms.len()),
+            None => format!("{} / {}", p.frame_ms.len(), p.type_ms.len()),
+        });
+        let active = r.report.as_ref().and_then(|p| p.window_active).map_or("-", |a| if a { "yes" } else { "no" });
+        s.push_str(&format!(
+            "| {:?} | {} | {} | {launch} | {mem} | {errors} | {samples} | {active} |\n",
+            r.engine,
+            r.condition.name(),
+            if done { "yes" } else { "no" }
+        ));
     }
     s
 }

@@ -36,6 +36,9 @@ pub struct BenchOptions {
     pub report_url: String,
     /// When the bench launched the app, in ms since the Unix epoch.
     pub t0_ms: u128,
+    /// `--bench-drive`: after the first-screen report, scroll and type (see `bench_drive`) and post
+    /// a second report.
+    pub drive: Option<crate::bench_drive::DriveSpec>,
 }
 
 pub fn unix_ms() -> u128 {
@@ -45,6 +48,21 @@ pub fn unix_ms() -> u128 {
 /// The JSON the bench expects, the same shape the Electron probe posts.
 pub fn report_body(since_launch_ms: u128, errors: usize) -> String {
     format!(r#"{{"engine":"karui","gridSinceLaunch":{since_launch_ms},"errors":{errors}}}"#)
+}
+
+/// The second report, after the drive: the probe's interactive shape.
+pub fn interactive_body(result: &crate::bench_drive::DriveResult, errors: usize) -> String {
+    serde_json::json!({
+        "engine": "karui",
+        "phase": "interactive",
+        "driveStart": result.started_unix_ms as f64,
+        "frameMs": result.frame_ms,
+        "typeMs": result.type_ms,
+        "errors": errors,
+        "interactiveFail": result.fail,
+        "windowActive": result.window_active,
+    })
+    .to_string()
 }
 
 /// Splits `http://host:port/path` into (`host:port`, `/path`).

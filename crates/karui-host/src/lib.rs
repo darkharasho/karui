@@ -2,6 +2,7 @@
 
 pub mod animate;
 pub mod bench;
+pub mod bench_drive;
 pub mod commands;
 mod controls;
 mod disclosure;

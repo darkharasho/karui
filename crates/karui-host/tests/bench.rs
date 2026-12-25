@@ -60,3 +60,180 @@ fn first_screen_ready_when_shown() {
 fn first_screen_not_yet_below_ten() {
     assert_eq!(first_screen(&[(2, 9, true)]), FirstScreen::NotYet);
 }
+
+// --- `--bench-drive`: scroll and typing after the first screen, on GPUI's test platform ---
+
+mod drive {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui::TestAppContext;
+    use karui_electron::{EditCommand, WindowOp};
+    use karui_host::bench::interactive_body;
+    use karui_host::bench_drive::{self, DriveResult, DriveSpec};
+    use karui_host::commands::{HostCore, NodeFocus, WindowBackend};
+    use karui_host::text_input;
+    use karui_host::view::{EventSink, WindowView};
+    use karui_renderer::RendererOutput;
+    use karui_tree::{NodeKind, StyleTable, Tree, decode_batch};
+    use serde_json::Value;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    #[derive(Default)]
+    struct NoWindows;
+
+    impl WindowBackend for NoWindows {
+        fn node_focus(&mut self, _: u32, _: NodeFocus) {}
+        fn edit(&mut self, _: u32, _: EditCommand) {}
+        fn create(&mut self, _: u32, _: u32, _: &Value) {}
+        fn op(&mut self, _: u32, _: WindowOp) {}
+        fn batch_applied(&mut self, _: u32) {}
+        fn quit(&mut self, _: i32) {}
+    }
+
+    fn styles() -> StyleTable {
+        StyleTable::from_json(
+            r#"{"classes":{
+                "scroller":{"variant":"base","order":1,"decl":{"width":{"px":200},"height":{"px":200},"overflowY":"scroll"}},
+                "tall":{"variant":"base","order":2,"decl":{"width":{"px":180},"height":{"px":3000}}},
+                "box":{"variant":"base","order":3,"decl":{"width":{"px":160},"height":{"px":30}}}
+            },"root":{"fontSize":14}}"#,
+        )
+        .unwrap()
+    }
+
+    /// A page with HML's two bench nodes: a scrolling grid (3000 px tall, so 60 steps of 120 px
+    /// reach the end and come back) and a controlled search input.
+    const PAGE: &str = r#"[
+        ["c",4,"div",{"className":"tall"}],
+        ["c",3,"main",{"className":"scroller","data-bench":"grid-scroll"}],["a",3,4],["a",0,3],
+        ["c",5,"input",{"className":"box","type":"search","value":"","onChange":true,"data-bench":"game-search"}],["a",0,5]
+    ]"#;
+
+    struct Drove {
+        result: DriveResult,
+        /// The grid's largest scroll offset seen.
+        scrolled: f32,
+        core: Rc<RefCell<HostCore>>,
+    }
+
+    /// Runs the drive on a headless window (GPUI's test platform). With `answer`, the page (this
+    /// test) answers each `input` with the new `value` a frame late, as React on the renderer
+    /// thread would; without, the page never takes the typed text.
+    fn drive(cx: &mut TestAppContext, answer: bool, spec: DriveSpec) -> Drove {
+        let (events, _rx) = unbounded_channel();
+        let mut core = HostCore::new(events, std::sync::Arc::new(|_, _| {}));
+        let mut tree = Tree::new();
+        tree.apply(decode_batch(PAGE).unwrap()).unwrap();
+        core.attach_static_page(1, 1, tree, styles());
+        let core = Rc::new(RefCell::new(core));
+        let inputs: Rc<RefCell<Vec<String>>> = Rc::default();
+        let scrolled: Rc<RefCell<f32>> = Rc::default();
+        let sink: EventSink = {
+            let inputs = inputs.clone();
+            Rc::new(move |json| {
+                let event: Value = serde_json::from_str(&json).unwrap();
+                if event["type"] == "input" && event["target"] == 5 {
+                    inputs.borrow_mut().push(event["value"].as_str().unwrap().to_owned());
+                }
+            })
+        };
+        cx.update(text_input::bind_keys);
+        let page = core.clone();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            let mut view = WindowView::new(page, 1).with_sink(sink);
+            view.attach(window, cx);
+            view
+        });
+        cx.update(|window, _| window.activate_window());
+        for _ in 0..2 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+
+        let result: Rc<RefCell<Option<DriveResult>>> = Rc::default();
+        {
+            let (result, view) = (result.clone(), view.clone());
+            cx.update(|window, app| {
+                bench_drive::start(window.window_handle(), view, spec, app, move |r| *result.borrow_mut() = Some(r));
+            });
+        }
+        // The test platform has no frame loop: each turn is one 16 ms frame.
+        for _ in 0..3000 {
+            if result.borrow().is_some() {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            // The page answers what it heard since the last frame.
+            for value in inputs.borrow_mut().drain(..).filter(|_| answer) {
+                let batch = format!(r#"[["p",5,{{"value":{}}},[]]]"#, serde_json::to_string(&value).unwrap());
+                core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(batch.into()), &mut NoWindows);
+            }
+            cx.update(|window, app| {
+                window.simulate_next_frame(app);
+                window.refresh();
+            });
+            cx.run_until_parked();
+            let top = view.read_with(cx, |v, _| v.bench_scroll_metrics(3)).map_or(0.0, |(top, _)| top);
+            let mut most = scrolled.borrow_mut();
+            *most = most.max(top);
+        }
+        let result = result.borrow_mut().take().expect("the drive finished");
+        println!("{result:?} (most scrolled {})", scrolled.borrow());
+        let scrolled = *scrolled.borrow();
+        Drove { result, scrolled, core }
+    }
+
+    /// The driver scrolls 60 times and types `valheim`; every step and keystroke is timed.
+    #[gpui::test]
+    fn bench_drive_records_60_scroll_frames_and_7_keystrokes(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, ..DriveSpec::default() };
+        assert_eq!((spec.scroll_steps, spec.scroll_px, spec.type_text.as_str()), (60, 120.0, "valheim"));
+        let Drove { result, scrolled, core } = drive(cx, true, spec);
+        assert_eq!(result.fail, None);
+        assert_eq!(result.frame_ms.len(), 60, "{result:?}");
+        assert!(result.frame_ms.iter().all(|&f| f > 0.0), "{result:?}");
+        assert_eq!(result.type_ms.len(), 7, "{result:?}");
+        assert!(result.type_ms.iter().all(|&t| t > 0.0), "{result:?}");
+        assert!(scrolled >= 2000.0, "the grid scrolled to its end: {scrolled}");
+        let value = {
+            let core = core.borrow();
+            match &core.tree(1).unwrap().node(5).unwrap().kind {
+                NodeKind::Element { props, .. } => props.value.clone(),
+                _ => None,
+            }
+        };
+        assert_eq!(value.as_deref(), Some("valheim"));
+
+        // What the host posts: the probe's shape, marked as the interactive report.
+        let v: Value = serde_json::from_str(&interactive_body(&result, 0)).unwrap();
+        assert_eq!(v["engine"], "karui");
+        assert_eq!(v["phase"], "interactive");
+        assert_eq!(v["frameMs"].as_array().unwrap().len(), 60);
+        assert_eq!(v["typeMs"].as_array().unwrap().len(), 7);
+        assert!(v["driveStart"].as_f64().is_some());
+        assert_eq!(v["windowActive"], true, "the drive asks for the window to be active");
+    }
+
+    /// The field's own echo of a keystroke is not the page drawing it: with no answer from the
+    /// page, the keystroke times out instead of being timed.
+    #[gpui::test]
+    fn bench_drive_typing_waits_for_the_page_not_the_fields_echo(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 2, frame_timeout_ms: 500, ..DriveSpec::default() };
+        let Drove { result, .. } = drive(cx, false, spec);
+        assert_eq!(result.frame_ms.len(), 2);
+        assert!(result.type_ms.is_empty(), "{result:?}");
+        let fail = result.fail.expect("typing failed");
+        assert!(fail.starts_with("typing: keystroke 0 ('v') not drawn"), "{fail}");
+    }
+
+    #[test]
+    fn drive_spec_reads_the_bench_file_and_defaults_the_rest() {
+        let spec: DriveSpec = serde_json::from_str(r#"{"scrollSteps":3,"typeText":"ab"}"#).unwrap();
+        assert_eq!((spec.scroll_steps, spec.type_text.as_str()), (3, "ab"));
+        assert_eq!((spec.scroll_px, spec.key_interval_ms), (120.0, 120));
+        assert_eq!((spec.scroll_target.as_str(), spec.type_target.as_str()), ("grid-scroll", "game-search"));
+    }
+}

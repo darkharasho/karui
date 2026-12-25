@@ -1,50 +1,85 @@
-// Bench probe. With firstScreenOnly (the KarUI spike gate) it only posts the time to the first
-// screen and the error count; otherwise it also runs JS speed, scroll smoothness and typing latency.
-// Config: window.__KARUI_PROBE = { t0, report, firstScreenOnly, engine } (written into this file by
-// the bench, because HML's main uses loadFile and so has no query string), else the query string.
+// Bench probe (Electron). It posts the time to the first screen and the error count. With a drive
+// spec (firstScreenOnly false) it then waits, scrolls the game grid and types into the game search
+// box the same way KarUI's `--bench-drive` does, on the same `data-bench` nodes, and posts a second
+// report (phase "interactive") with the frame intervals and keystroke latencies.
+// Config: window.__KARUI_PROBE = { t0, report, firstScreenOnly, drive, engine } (written into this
+// file by the bench, because HML's main uses loadFile and so has no query string), else the query
+// string.
 (() => {
   const q = new URLSearchParams(location.search)
   const cfg = window.__KARUI_PROBE || {}
   const t0 = +(cfg.t0 ?? q.get('t0')), report = cfg.report ?? q.get('report')
-  const firstScreenOnly = cfg.firstScreenOnly === true
-  const R = { engine: cfg.engine || q.get('engine') || 'unknown' }
+  const firstScreenOnly = cfg.firstScreenOnly !== false || !cfg.drive
+  const drive = cfg.drive || {}
+  const engine = cfg.engine || q.get('engine') || 'unknown'
+  const R = { engine }
   // Counted from the first script on: this classic script runs before the module bundle does.
   let errorCount = 0
   window.addEventListener('error', () => { errorCount++ })
   window.addEventListener('unhandledrejection', () => { errorCount++ })
+  const errors = () => errorCount + (window.__ERR || []).length
   const raf = () => new Promise(r => requestAnimationFrame(r)), sleep = ms => new Promise(r => setTimeout(r, ms))
   const send = body => fetch(report, { method: 'POST', mode: 'no-cors', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(body) })
+  const bench = name => document.querySelector(`[data-bench="${name}"]`)
+  const round = x => +x.toFixed(2)
+
+  // One step per frame, turning back at either end; each sample is that step's frame interval.
+  async function scroll(I) {
+    const sc = bench(drive.scrollTarget)
+    if (!sc) throw new Error(`no [data-bench=${drive.scrollTarget}]`)
+    if (sc.scrollHeight - sc.clientHeight <= 0) throw new Error(`[data-bench=${drive.scrollTarget}] does not scroll`)
+    let down = true, last = await raf()
+    for (let i = 0; i < drive.scrollSteps; i++) {
+      const top = sc.scrollTop, max = sc.scrollHeight - sc.clientHeight
+      if (down && top >= max - 0.5) down = false
+      else if (!down && top <= 0.5) down = true
+      sc.scrollTop = top + (down ? drive.scrollPx : -drive.scrollPx)
+      const t = await raf()
+      I.frameMs.push(round(t - last))
+      last = t
+    }
+  }
+
+  // One key every keyIntervalMs: keystroke -> the frame after the first frame drawing the new value.
+  async function type(I) {
+    const inp = bench(drive.typeTarget)
+    if (!inp) throw new Error(`no [data-bench=${drive.typeTarget}]`)
+    inp.focus()
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    const start = performance.now()
+    let v = inp.value
+    for (let k = 0; k < drive.typeText.length; k++) {
+      const wait = start + k * drive.keyIntervalMs - performance.now()
+      if (wait > 0) await sleep(wait)
+      v += drive.typeText[k]
+      const s = performance.now()
+      set.call(inp, v)
+      inp.dispatchEvent(new Event('input', { bubbles: true }))
+      // React renders the input event before the next frame: the first callback is that frame's
+      // start, the second is the next frame's, after the change was presented.
+      await raf(); await raf()
+      if (inp.value !== v) throw new Error(`keystroke ${k} not shown (value ${JSON.stringify(inp.value)})`)
+      I.typeMs.push(round(performance.now() - s))
+    }
+  }
+
+  async function interactive() {
+    await sleep(drive.startAfterMs)
+    const I = { engine, phase: 'interactive', driveStart: Date.now(), windowActive: document.hasFocus(), frameMs: [], typeMs: [] }
+    const fails = []
+    try { await scroll(I) } catch (e) { fails.push('scroll: ' + (e && e.message || e)) }
+    try { await type(I) } catch (e) { fails.push('typing: ' + (e && e.message || e)) }
+    if (fails.length) I.interactiveFail = fails.join('; ')
+    I.errors = errors()
+    await send(I)
+  }
+
   async function run() {
     for (;;) { await raf(); if (document.querySelectorAll('img').length >= 10) break }
     R.gridSinceLaunch = Date.now() - t0; R.gridSinceNav = Math.round(performance.now())
-    if (firstScreenOnly) { R.errors = errorCount + (window.__ERR || []).length; await send(R); return }
-    await sleep(2000)
-    // JS speed
-    let a = performance.now(); for (let i = 0; i < 10; i++) JSON.parse(JSON.stringify(window.__FIX)); R.jsonMs = +(performance.now() - a).toFixed(1)
-    const fix = window.__FIX || {}
-    const games = Object.values(fix).find(v => Array.isArray(v) && v.length > 100) || Object.values(fix).map(v => v && (v.games || v.items)).find(Array.isArray) || []
-    a = performance.now(); for (let i = 0; i < 300; i++) [...games].sort((x, y) => String(x.name || x.title).localeCompare(String(y.name || y.title))); R.sortMs = +(performance.now() - a).toFixed(1)
-    a = performance.now(); let h = 0; for (let i = 0; i < 2e7; i++) h = (h * 31 + i) | 0; R.loopMs = +(performance.now() - a).toFixed(1)
-    // scroll
-    const sc = [...document.querySelectorAll('*')].filter(e => e.scrollHeight > e.clientHeight + 50 && /(auto|scroll)/.test(getComputedStyle(e).overflowY)).sort((x, y) => y.scrollHeight - x.scrollHeight)[0]
-    const iv = []
-    if (sc) {
-      const range = sc.scrollHeight - sc.clientHeight
-      let last = await raf()
-      for (let f = 0; f < 240; f++) { sc.scrollTop = (sc.scrollTop + 12) % Math.max(1, range); const t = await raf(); iv.push(+(t - last).toFixed(2)); last = t }
-      sc.scrollTop = 0; await sleep(500)
-    }
-    R.frameMs = iv
-    // typing: input event -> next painted frame
-    const inp = document.querySelector('input[type=search],input[placeholder*="earch"],input')
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set, lat = []
-    if (inp) {
-      inp.focus(); let v = ''
-      for (const ch of 'lethal company') { v += ch; await raf(); const s = performance.now(); set.call(inp, v); inp.dispatchEvent(new Event('input', { bubbles: true })); await raf(); await raf(); lat.push(+(performance.now() - s).toFixed(2)); await sleep(60) }
-    }
-    R.typeMs = lat
-    R.errors = errorCount + (window.__ERR || []).length
+    R.errors = errors()
     await send(R)
+    if (!firstScreenOnly) await interactive()
   }
-  run().catch(e => send({ gridSinceLaunch: 0, gridSinceNav: 0, jsonMs: 0, sortMs: 0, loopMs: 0, frameMs: [], typeMs: [], errors: 0, ...R, fail: String(e && e.stack || e) }))
+  run().catch(e => send({ gridSinceLaunch: 0, gridSinceNav: 0, frameMs: [], typeMs: [], errors: 0, ...R, fail: String(e && e.stack || e) }))
 })()

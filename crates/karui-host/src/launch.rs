@@ -448,7 +448,7 @@ impl Ui {
                 })
                 .collect();
             match bench::first_screen(&candidates) {
-                bench::FirstScreen::Ready(wc) => shown.get(&wc).map(|s| s.handle),
+                bench::FirstScreen::Ready(wc) => shown.get(&wc).map(|s| (s.handle, s.view.clone())),
                 bench::FirstScreen::WaitingForWindow(wc) => {
                     self.waiting.set(Some(wc));
                     None
@@ -456,15 +456,25 @@ impl Ui {
                 bench::FirstScreen::NotYet => None,
             }
         };
-        let Some(handle) = ready else { return };
+        let Some((handle, view)) = ready else { return };
         let Some(options) = self.bench.borrow_mut().take() else { return };
         let errors = self.core.borrow().error_count();
+        let BenchOptions { report_url, t0_ms, drive } = options;
+        let url = report_url.clone();
         let _ = handle.update(cx, |_, window, _| {
             window.on_next_frame(move |_, _| {
-                let since = bench::unix_ms().saturating_sub(options.t0_ms);
-                bench::post_report_in_background(options.report_url, bench::report_body(since, errors));
+                let since = bench::unix_ms().saturating_sub(t0_ms);
+                bench::post_report_in_background(url, bench::report_body(since, errors));
             });
         });
+        // Then the scripted scroll and typing, and their report.
+        if let Some(spec) = drive {
+            let core = self.core.clone();
+            crate::bench_drive::start(handle, view, spec, cx, move |result| {
+                let errors = core.try_borrow().map_or(errors, |c| c.error_count());
+                bench::post_report_in_background(report_url, bench::interactive_body(&result, errors));
+            });
+        }
     }
 
     fn open(&self, id: u32, wc: u32, options: &Value, cx: &mut App) {

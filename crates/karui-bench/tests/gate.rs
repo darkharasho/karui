@@ -12,7 +12,7 @@ fn rep(frames: Vec<f64>, types: Vec<f64>) -> ProbeReport {
         frame_ms: frames,
         type_ms: types,
         errors: 0,
-        fail: None,
+        ..Default::default()
     }
 }
 
@@ -207,11 +207,11 @@ fn spike_missing_numbers_do_not_go() {
 }
 
 #[test]
-fn spike_shows_na_for_scroll() {
+fn spike_shows_na_for_js_speed() {
     let (k, e) = (spike(500.0, 170.0, 3, 6), spike(500.0, 350.0, 0, 6));
     let rows = evaluate(GateKind::Spike, &k, &e, 0.05);
     let md = render_markdown(&rows, "hdr", Verdict::Go);
-    assert!(md.contains("| scroll frame median (ms) | n/a | n/a | \u{2014} |\n"), "{md}");
+    assert!(md.contains("| plain loop (ms) | n/a | n/a | \u{2014} |\n"), "{md}");
     assert!(md.contains("| JS errors | 3.0 | 0.0 | \u{2014} |\n"), "{md}");
     assert!(md.contains("**Verdict: GO**"), "{md}");
 }
@@ -278,4 +278,85 @@ fn run_result_without_condition_reads_as_cold() {
     assert_eq!(r.condition, Condition::Cold);
     let out = serde_json::to_value(Condition::Warm).unwrap();
     assert_eq!(out, "warm");
+}
+
+// The interactive rows (Task 22): reported beside the spike gate, never deciding it.
+
+#[test]
+fn interactive_rows_present_when_probe_has_samples() {
+    // One long frame (> 16.7 ms) per run, six runs.
+    let runs = vec![run(Some(rep(vec![16.0, 16.5, 16.6, 40.0], vec![20.0, 30.0, 25.0])), false); 6];
+    let mut k = summarize(&runs);
+    assert_eq!(k.frame_median_ms, Some(16.55));
+    assert_eq!(k.long_frames, 6);
+    assert_eq!(k.type_median_ms, Some(25.0));
+    assert_eq!(k.type_p95_ms, Some(30.0));
+    k.mem_mb = Some(170.0);
+    // Electron is faster on every interactive row: the spike verdict still only looks at launch
+    // and memory.
+    let e = Summary {
+        frame_median_ms: Some(8.0),
+        long_frames: 0,
+        type_median_ms: Some(10.0),
+        type_p95_ms: Some(12.0),
+        ..spike(200.0, 350.0, 0, 6)
+    };
+    let rows = evaluate(GateKind::Spike, &k, &e, 0.05);
+    for name in ["scroll frame median (ms)", "long frames", "typing median (ms)", "typing p95 (ms)"] {
+        let r = row(&rows, name);
+        assert!(!r.na, "{name} is measured now");
+        assert_eq!(r.outcome, Outcome::Reported, "{name}");
+    }
+    assert_eq!(row(&rows, "long frames").karui, Some(6.0));
+    assert_eq!(row(&rows, "long frames").electron, Some(0.0));
+    let md = render_markdown(&rows, "hdr", verdict(GateKind::Spike, &k, &e, 0.05));
+    assert!(md.contains("| scroll frame median (ms) | 16.6 | 8.0 | reported, not gating |"), "{md}");
+    assert!(md.contains("| long frames | 6.0 | 0.0 | reported, not gating |"), "{md}");
+    assert!(md.contains("| typing median (ms) | 25.0 | 10.0 | reported, not gating |"), "{md}");
+    assert!(md.contains("| typing p95 (ms) | 30.0 | 12.0 | reported, not gating |"), "{md}");
+    // The JS speed rows stay unmeasured in the whole-app bench.
+    assert!(md.contains("| JSON round trip (ms) | n/a | n/a | \u{2014} |"), "{md}");
+    assert_eq!(verdict(GateKind::Spike, &k, &e, 0.05), Verdict::Go);
+}
+
+#[test]
+fn interactive_rows_without_samples_are_missing_not_zero() {
+    let (k, e) = (spike(500.0, 170.0, 0, 6), spike(500.0, 350.0, 0, 6));
+    let md = render_markdown(&evaluate(GateKind::Spike, &k, &e, 0.05), "hdr", Verdict::Go);
+    assert!(md.contains("| long frames | missing | missing | reported, not gating |"), "{md}");
+    assert!(md.contains("| typing p95 (ms) | missing | missing | reported, not gating |"), "{md}");
+}
+
+#[test]
+fn interactive_report_merges_into_the_first_screen_report() {
+    let mut first: ProbeReport = serde_json::from_str(r#"{"engine":"karui","gridSinceLaunch":500,"errors":0}"#).unwrap();
+    let second: ProbeReport = serde_json::from_str(
+        r#"{"engine":"karui","phase":"interactive","driveStart":2000,"windowActive":false,"frameMs":[16.6,16.7],"typeMs":[30.0],"errors":1}"#,
+    )
+    .unwrap();
+    first.merge_interactive(second.clone(), 1500);
+    assert_eq!(first.grid_since_launch, 500.0, "the launch stays the first screen's");
+    assert_eq!((first.frame_ms.len(), first.type_ms.len(), first.errors), (2, 1, 1));
+    assert!(first.fail.is_none() && first.interactive_fail.is_none());
+    assert_eq!(first.window_active, Some(false));
+
+    // A drive that started before memory was read would have disturbed the reading: its samples
+    // are dropped and the run says why (the run itself still counts for launch and memory).
+    let mut early: ProbeReport = serde_json::from_str(r#"{"engine":"karui","gridSinceLaunch":500,"errors":0}"#).unwrap();
+    early.merge_interactive(second, 2500);
+    assert!(early.frame_ms.is_empty() && early.type_ms.is_empty());
+    assert!(early.interactive_fail.as_deref().is_some_and(|f| f.contains("before memory")), "{early:?}");
+    assert!(early.fail.is_none());
+}
+
+#[test]
+fn drive_spec_has_the_brief_values() {
+    let spec = DriveSpec::default();
+    assert_eq!((spec.scroll_steps, spec.scroll_px), (60, 120.0));
+    assert_eq!((spec.type_text.as_str(), spec.key_interval_ms), ("valheim", 120));
+    assert_eq!((spec.scroll_target.as_str(), spec.type_target.as_str()), ("grid-scroll", "game-search"));
+    let json = serde_json::to_value(&spec).unwrap();
+    for key in ["startAfterMs", "scrollTarget", "scrollSteps", "scrollPx", "typeTarget", "typeText", "keyIntervalMs", "frameTimeoutMs"] {
+        assert!(json.get(key).is_some(), "{key} in {json}");
+    }
 }

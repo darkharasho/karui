@@ -32,11 +32,21 @@ fn fake_stage() -> tempfile::TempDir {
 }
 
 #[test]
+fn probe_config_carries_the_drive_spec() {
+    let spec = karui_bench::DriveSpec::default();
+    let config = ProbeConfig { t0_ms: 5, report_url: "http://127.0.0.1:1/r", drive: Some(&spec) };
+    let probe = probe_with_config("// probe body", &config);
+    assert!(probe.contains("firstScreenOnly: false"), "{probe}");
+    assert!(probe.contains("\"scrollSteps\":60") && probe.contains("\"typeText\":\"valheim\""), "{probe}");
+    assert!(probe.ends_with("// probe body"), "{probe}");
+}
+
+#[test]
 fn probe_config_injected() {
     let st = fake_stage();
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("stage");
-    let config = ProbeConfig { t0_ms: 1766275200123, report_url: "http://127.0.0.1:4242/report" };
+    let config = ProbeConfig { t0_ms: 1766275200123, report_url: "http://127.0.0.1:4242/report", drive: None };
     prepare_electron_stage(st.path(), &dest, "// probe body", &config).unwrap();
     let html = std::fs::read_to_string(dest.join("out/renderer/index.html")).unwrap();
     assert!(html.find("__karui_probe.js").unwrap() > html.find("a.js").unwrap(), "{html}");
@@ -56,7 +66,7 @@ fn csp_relaxed() {
     let st = fake_stage();
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("stage");
-    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r" }).unwrap();
+    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r", drive: None }).unwrap();
     let html = std::fs::read_to_string(dest.join("out/renderer/index.html")).unwrap();
     assert!(html.contains("http://127.0.0.1:*"), "{html}");
     assert!(html.contains("img-src 'self' data: hml-art: https:"), "the rest of the CSP is unchanged: {html}");

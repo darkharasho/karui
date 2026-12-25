@@ -1,0 +1,252 @@
+//! `karui --bench-drive <spec.json>`: after the first screen, scrolls the page's game grid and
+//! types into its search box, as the Electron probe (`bench/probe.js`) does on the same
+//! `data-bench` nodes, and times the frames.
+//!
+//! - Scroll: `scroll_steps` wheel events of `scroll_px` at the centre of the `scroll_target` node,
+//!   one per frame, turning back at either end. Each sample is the interval between the frame
+//!   before the step and the frame after it, read in GPUI's next-frame callbacks (they run at the
+//!   start of each frame, as `requestAnimationFrame` callbacks do in Chromium).
+//! - Typing: `type_text` into the `type_target` input, one key every `key_interval_ms`. Each sample
+//!   runs from the keystroke to the start of the frame after the first frame that draws the page's
+//!   new `value` (the page has answered, through React on the renderer thread, and that frame was
+//!   presented).
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyWindowHandle, App, AsyncApp, Entity, Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase,
+    point, px,
+};
+use karui_tree::NodeKind;
+use serde::{Deserialize, Serialize};
+
+use crate::commands::NodeFocus;
+use crate::view::WindowView;
+
+/// What the drive does. The bench writes every field; the defaults are the same values.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DriveSpec {
+    /// How long after the first screen the drive starts (the bench reads memory before that).
+    pub start_after_ms: u64,
+    /// `data-bench` of the scroll container.
+    pub scroll_target: String,
+    pub scroll_steps: u32,
+    /// One wheel step, in CSS px.
+    pub scroll_px: f32,
+    /// `data-bench` of the text input.
+    pub type_target: String,
+    pub type_text: String,
+    pub key_interval_ms: u64,
+    /// A keystroke not drawn within this fails the typing samples.
+    pub frame_timeout_ms: u64,
+}
+
+impl Default for DriveSpec {
+    fn default() -> DriveSpec {
+        DriveSpec {
+            start_after_ms: 5000,
+            scroll_target: "grid-scroll".into(),
+            scroll_steps: 60,
+            scroll_px: 120.0,
+            type_target: "game-search".into(),
+            type_text: "valheim".into(),
+            key_interval_ms: 120,
+            frame_timeout_ms: 2000,
+        }
+    }
+}
+
+impl DriveSpec {
+    pub fn load(path: &Path) -> anyhow::Result<DriveSpec> {
+        let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+}
+
+/// What the drive measured.
+#[derive(Clone, Debug, Default)]
+pub struct DriveResult {
+    /// One frame interval per scroll step, ms.
+    pub frame_ms: Vec<f64>,
+    /// Keystroke to the frame after the new text was drawn, ms.
+    pub type_ms: Vec<f64>,
+    /// When the drive started, ms since the Unix epoch.
+    pub started_unix_ms: u128,
+    /// Whether the window was active as the drive started (an inactive one is held to 30 fps).
+    pub window_active: Option<bool>,
+    /// What went wrong (the samples taken before it are kept).
+    pub fail: Option<String>,
+}
+
+impl WindowView {
+    /// Scroll container `id`'s offset from its top and its largest offset (CSS px), as of the last
+    /// frame.
+    pub fn bench_scroll_metrics(&self, id: u64) -> Option<(f32, f32)> {
+        let handle = self.scroll.borrow().get(&id).cloned()?;
+        Some((-f32::from(handle.offset().y), f32::from(handle.max_offset().y)))
+    }
+
+    /// Whether text field `id` shows `text` as the page's own `value` (or, for an uncontrolled
+    /// field, in the field).
+    fn bench_shows(&self, id: u64, text: &str, cx: &App) -> bool {
+        let prop = self.core.try_borrow().ok().and_then(|core| match &core.tree(self.wc)?.node(id)?.kind {
+            NodeKind::Element { props, .. } => Some(props.value.clone()),
+            NodeKind::Text(_) => None,
+        });
+        match prop {
+            Some(Some(value)) => value == text,
+            _ => self.input_text(id, cx).as_deref() == Some(text),
+        }
+    }
+
+    fn bench_node(&self, name: &str) -> Option<u64> {
+        self.core.try_borrow().ok()?.tree(self.wc)?.find_bench(name)
+    }
+}
+
+/// Starts the drive on `window`; `done` gets the result (also when the window closed midway).
+pub fn start(
+    window: AnyWindowHandle,
+    view: Entity<WindowView>,
+    spec: DriveSpec,
+    cx: &mut App,
+    done: impl FnOnce(DriveResult) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        let mut result = DriveResult::default();
+        cx.background_executor().timer(Duration::from_millis(spec.start_after_ms)).await;
+        result.started_unix_ms = crate::bench::unix_ms();
+        // GPUI caps an inactive window at 30 fps (`WindowOptions::inactive_frame_interval`). A user
+        // scrolling or typing has the window active; ask for it, and report what it was.
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+        result.window_active = window.update(cx, |_, window, _| window.is_window_active()).ok();
+        let mut fails = Vec::new();
+        if let Err(e) = scroll(window, &view, &spec, cx, &mut result.frame_ms).await {
+            fails.push(format!("scroll: {e}"));
+        }
+        if let Err(e) = typing(window, &view, &spec, cx, &mut result.type_ms).await {
+            fails.push(format!("typing: {e}"));
+        }
+        result.fail = (!fails.is_empty()).then(|| fails.join("; "));
+        done(result);
+    })
+    .detach();
+}
+
+fn ms(d: Duration) -> f64 {
+    (d.as_secs_f64() * 1e5).round() / 100.0
+}
+
+const CLOSED: &str = "the window closed";
+
+/// Reads the view (and the window) once.
+fn with_view<R>(
+    window: AnyWindowHandle,
+    view: &Entity<WindowView>,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(&WindowView, &App) -> R,
+) -> Result<R, String> {
+    window.update(cx, |_, _, app| f(view.read(app), app)).map_err(|_| CLOSED.to_string())
+}
+
+/// Waits for the start of the window's next frame and returns when it was.
+async fn next_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Instant, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    window
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |_, cx| {
+                let _ = tx.try_send(cx.background_executor().now());
+            })
+        })
+        .map_err(|_| CLOSED.to_string())?;
+    rx.recv().await.map_err(|_| CLOSED.to_string())
+}
+
+async fn scroll(
+    window: AnyWindowHandle,
+    view: &Entity<WindowView>,
+    spec: &DriveSpec,
+    cx: &mut AsyncApp,
+    frames: &mut Vec<f64>,
+) -> Result<(), String> {
+    let name = &spec.scroll_target;
+    let id = with_view(window, view, cx, |v, _| v.bench_node(name))?.ok_or_else(|| format!("no [data-bench={name}]"))?;
+    let at = with_view(window, view, cx, |v, _| v.bounds_of(id))?
+        .ok_or_else(|| format!("[data-bench={name}] was not laid out"))?
+        .center();
+    let metrics = |v: &WindowView, _: &App| v.bench_scroll_metrics(id);
+    match with_view(window, view, cx, metrics)? {
+        Some((_, max)) if max > 0.0 => {}
+        _ => return Err(format!("[data-bench={name}] does not scroll")),
+    }
+    let mut down = true;
+    let mut last = next_frame(window, cx).await?;
+    for _ in 0..spec.scroll_steps {
+        let (top, max) = with_view(window, view, cx, metrics)?.ok_or_else(|| format!("[data-bench={name}] is gone"))?;
+        if down && top >= max - 0.5 {
+            down = false;
+        } else if !down && top <= 0.5 {
+            down = true;
+        }
+        // A negative y delta scrolls the content down (towards larger `scrollTop`).
+        let dy = if down { -spec.scroll_px } else { spec.scroll_px };
+        let event = PlatformInput::Scroll(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        window.update(cx, |_, window, app| window.dispatch_event(event, app)).map_err(|_| CLOSED.to_string())?;
+        let now = next_frame(window, cx).await?;
+        frames.push(ms(now.saturating_duration_since(last)));
+        last = now;
+    }
+    Ok(())
+}
+
+async fn typing(
+    window: AnyWindowHandle,
+    view: &Entity<WindowView>,
+    spec: &DriveSpec,
+    cx: &mut AsyncApp,
+    samples: &mut Vec<f64>,
+) -> Result<(), String> {
+    let name = &spec.type_target;
+    let id = with_view(window, view, cx, |v, _| v.bench_node(name))?.ok_or_else(|| format!("no [data-bench={name}]"))?;
+    window
+        .update(cx, |_, window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(id), window, cx)))
+        .map_err(|_| CLOSED.to_string())?;
+    // What is in the field already (normally nothing) stays in front of what is typed.
+    let mut expected = with_view(window, view, cx, |v, app| v.input_text(id, app))?.unwrap_or_default();
+    let timeout = Duration::from_millis(spec.frame_timeout_ms);
+    let start = cx.background_executor().now();
+    for (k, ch) in spec.type_text.chars().enumerate() {
+        let due = start + Duration::from_millis(spec.key_interval_ms * k as u64);
+        let now = cx.background_executor().now();
+        if due > now {
+            cx.background_executor().timer(due - now).await;
+        }
+        expected.push(ch);
+        let key = if ch == ' ' { "space".to_string() } else { ch.to_string() };
+        let keystroke = Keystroke { modifiers: Modifiers::none(), key, key_char: Some(ch.to_string()) };
+        let pressed = cx.background_executor().now();
+        window
+            .update(cx, |_, window, app| window.dispatch_keystroke(keystroke, app))
+            .map_err(|_| CLOSED.to_string())?;
+        loop {
+            let frame = next_frame(window, cx).await?;
+            if with_view(window, view, cx, |v, app| v.bench_shows(id, &expected, app))? {
+                let presented = next_frame(window, cx).await?;
+                samples.push(ms(presented.saturating_duration_since(pressed)));
+                break;
+            }
+            if frame.saturating_duration_since(pressed) > timeout {
+                return Err(format!("keystroke {k} ({ch:?}) not drawn within {timeout:?}"));
+            }
+        }
+    }
+    Ok(())
+}

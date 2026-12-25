@@ -18,9 +18,10 @@ pub enum Engine {
     Electron,
 }
 
-/// What an engine posts at the first screen. The spike gate only needs the launch time and the
-/// error count; the scroll, typing and JS-speed fields come from the full parity probe, so they
-/// are optional.
+/// What an engine posts. The first report comes at the first screen: the spike gate only needs
+/// its launch time and error count. With a [`DriveSpec`] a second report (`phase: "interactive"`)
+/// follows after memory was read, with the scroll and typing samples; [`ProbeReport::merge_interactive`]
+/// folds it into the first. The JS-speed fields come from the old parity probe only.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProbeReport {
@@ -34,6 +35,78 @@ pub struct ProbeReport {
     pub type_ms: Vec<f64>,
     pub errors: u32,
     pub fail: Option<String>,
+    /// `"interactive"` on the second report.
+    pub phase: Option<String>,
+    /// When the scripted scroll started, in ms since the Unix epoch (the second report).
+    pub drive_start: Option<f64>,
+    /// Why the scroll or typing samples are missing or partial. Unlike `fail`, this does not make
+    /// the run incomplete: launch and memory were measured before the drive began.
+    pub interactive_fail: Option<String>,
+    /// Whether the window had focus as the drive started (KarUI: GPUI's active window, which an
+    /// inactive one is held to 30 fps without; Electron: `document.hasFocus()`).
+    pub window_active: Option<bool>,
+}
+
+impl ProbeReport {
+    /// Folds the second (interactive) report into this first-screen one. `memory_read_at` is when
+    /// the bench finished reading memory (ms since the Unix epoch): a drive that started before it
+    /// would have disturbed that reading, so its samples are dropped.
+    pub fn merge_interactive(&mut self, second: ProbeReport, memory_read_at: u128) {
+        self.errors = self.errors.max(second.errors);
+        match second.drive_start {
+            Some(start) if start >= memory_read_at as f64 => {
+                self.frame_ms = second.frame_ms;
+                self.type_ms = second.type_ms;
+                self.interactive_fail = second.interactive_fail.or(second.fail);
+                self.window_active = second.window_active;
+            }
+            _ => {
+                self.frame_ms.clear();
+                self.type_ms.clear();
+                self.interactive_fail = Some(format!(
+                    "the drive started before memory was read (drive {:?}, memory read at {memory_read_at}); samples dropped",
+                    second.drive_start
+                ));
+            }
+        }
+    }
+}
+
+/// What the scripted scroll and typing do, the same for both engines: KarUI reads it from the
+/// `--bench-drive` file, the Electron probe from its config line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DriveSpec {
+    /// How long after the first screen the drive starts. Longer than the bench's memory settle
+    /// (3 s) plus the reading, so memory is read on the untouched first screen.
+    pub start_after_ms: u64,
+    /// `data-bench` of the scroll container.
+    pub scroll_target: String,
+    pub scroll_steps: u32,
+    /// One wheel step, in CSS px.
+    pub scroll_px: f64,
+    /// `data-bench` of the text input.
+    pub type_target: String,
+    pub type_text: String,
+    /// One key every this many ms.
+    pub key_interval_ms: u64,
+    /// A keystroke whose text has not been drawn by then fails the typing samples.
+    pub frame_timeout_ms: u64,
+}
+
+impl Default for DriveSpec {
+    fn default() -> DriveSpec {
+        DriveSpec {
+            start_after_ms: 5000,
+            scroll_target: "grid-scroll".into(),
+            scroll_steps: 60,
+            scroll_px: 120.0,
+            type_target: "game-search".into(),
+            type_text: "valheim".into(),
+            key_interval_ms: 120,
+            frame_timeout_ms: 2000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

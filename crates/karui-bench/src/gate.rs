@@ -32,13 +32,7 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
     };
     let frames: Vec<f64> = reports.iter().flat_map(|p| p.frame_ms.iter().copied()).collect();
     let types: Vec<f64> = reports.iter().flat_map(|p| p.type_ms.iter().copied()).collect();
-    let long_frames = reports
-        .iter()
-        .map(|p| match median(&p.frame_ms) {
-            Some(m) => p.frame_ms.iter().filter(|&&f| f > 2.5 * m).count(),
-            None => 0,
-        })
-        .sum();
+    let long_frames = frames.iter().filter(|&&f| f > LONG_FRAME_MS).count();
     let mems: Vec<f64> = done.iter().filter_map(|r| r.mem_mb).collect();
     Summary {
         runs: runs.len(),
@@ -55,6 +49,9 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
         errors: reports.iter().map(|p| p.errors).sum(),
     }
 }
+
+/// A scroll frame longer than this (one 60 Hz frame) is a long frame.
+pub const LONG_FRAME_MS: f64 = 16.7;
 
 /// Which gate to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +73,9 @@ pub enum Outcome {
     Fail,
     /// Reported, does not gate.
     Info,
+    /// Measured beside the gate, labelled "reported, not gating" (the interactive rows in M2;
+    /// spec section 6's ship gate makes them gating in M5).
+    Reported,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +182,9 @@ pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> 
         ],
         GateKind::Spike => {
             let na = |name| Row { name, karui: None, electron: None, outcome: Outcome::Info, na: true, ratio: None };
+            let reported = |name, karui, electron| Row { name, karui, electron, outcome: Outcome::Reported, na: false, ratio: None };
+            // No frames at all is missing, not zero long frames.
+            let long = |s: &Summary| s.frame_median_ms.map(|_| s.long_frames as f64);
             vec![
                 completed(spike_complete(k, e)),
                 Row {
@@ -196,10 +199,10 @@ pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> 
                     outcome: Outcome::Info,
                     ..row("JS errors", Some(k.errors as f64), Some(e.errors as f64), true)
                 },
-                na("scroll frame median (ms)"),
-                na("long frames"),
-                na("typing median (ms)"),
-                na("typing p95 (ms)"),
+                reported("scroll frame median (ms)", k.frame_median_ms, e.frame_median_ms),
+                reported("long frames", long(k), long(e)),
+                reported("typing median (ms)", k.type_median_ms, e.type_median_ms),
+                reported("typing p95 (ms)", k.type_p95_ms, e.type_p95_ms),
                 na("JSON round trip (ms)"),
                 na("sort with localeCompare (ms)"),
                 na("plain loop (ms)"),
@@ -219,6 +222,7 @@ fn render_table(rows: &[Row]) -> String {
         let (k, e) = if row.na { ("n/a".to_string(), "n/a".to_string()) } else { (fmt(row.karui), fmt(row.electron)) };
         let result = match (row.outcome, row.ratio) {
             (Outcome::Info, _) => "\u{2014}".to_string(),
+            (Outcome::Reported, _) => "reported, not gating".to_string(),
             (o, r) => {
                 let word = if o == Outcome::Pass { "PASS" } else { "FAIL" };
                 match r {
@@ -278,5 +282,18 @@ pub fn render_report(header: &str, warm: Option<&ConditionSummary>, cold: Option
             section_body(c, tol, |v| format!("Cold verdict (reported, not gating): {v}"))
         ));
     }
+    s.push_str(INTERACTIVE_NOTE);
     s
 }
+
+/// How the interactive rows are measured, printed under the tables.
+pub const INTERACTIVE_NOTE: &str = "
+## Interactive rows (reported, not gating)
+
+The scroll and typing rows are reported, not gating, in M2; spec section 6's ship gate makes them gating in M5. Memory is read on the untouched first screen; the scripted scroll and typing start 5 s after the first screen, after that reading (a drive that started earlier has its samples dropped). Both engines run the same script on the same nodes (HML's `data-bench` attributes):
+
+- Scroll: 60 steps of 120 px on `[data-bench=grid-scroll]`, one step per frame, turning back at either end. Each sample is one step's frame interval. KarUI dispatches a real wheel event (`ScrollEvent`) at the container's centre and times the interval between successive GPUI frames (next-frame callbacks, which run at the start of each frame, so an interval spans one presented frame). Electron sets `scrollTop` from the page and times the interval between successive `requestAnimationFrame` callbacks.
+- Long frames: scroll samples over 16.7 ms, summed over the runs.
+- Window active (Runs table): whether the window had focus as the drive started (KarUI asks for it first). GPUI holds an inactive window to 30 fps; Chromium does not throttle an unfocused window. A headless cage session has no keyboard, so a KarUI window there is never active.
+- Typing: `valheim` into `[data-bench=game-search]`, one key every 120 ms. Each sample runs from the keystroke to the start of the frame after the first frame that draws the page's new value (two frames in all: the frame with the change, and the next frame proving it was presented). KarUI dispatches a real keystroke and waits for the page to answer with the new `value` (a full round trip through React on the renderer thread); Electron sets the input's value and dispatches an `input` event (React renders it before the next frame), then waits two `requestAnimationFrame` callbacks.
+";

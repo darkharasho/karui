@@ -425,3 +425,23 @@ fn inline_numeric_line_height_is_unitless() {
     assert_eq!(style.flex_basis, Some(Len::Px(0.0)));
     assert_eq!(props(&t, 3).style.as_ref().unwrap().line_height, Some(Len::Px(20.0)));
 }
+
+/// `data-bench` (a no-op attribute the bench scripts find nodes by) is kept, unlike other `data-*`.
+#[test]
+fn data_bench_is_kept_and_findable() {
+    let mut t = Tree::new();
+    apply(
+        &mut t,
+        r#"[["c",3,"main",{"data-bench":"grid-scroll","data-other":"x"}],["c",4,"input",{"data-bench":"game-search"}],["a",3,4],["a",0,3]]"#,
+    );
+    assert_eq!(props(&t, 3).bench.as_deref(), Some("grid-scroll"));
+    assert_eq!(t.find_bench("grid-scroll"), Some(3));
+    assert_eq!(t.find_bench("game-search"), Some(4));
+    assert_eq!(t.find_bench("nothing"), None);
+    apply(&mut t, r#"[["p",3,{},["data-bench"]]]"#);
+    assert_eq!(props(&t, 3).bench, None);
+    assert_eq!(t.find_bench("grid-scroll"), None);
+    // A node off the tree is not found.
+    apply(&mut t, r#"[["r",0,3]]"#);
+    assert_eq!(t.find_bench("game-search"), None);
+}

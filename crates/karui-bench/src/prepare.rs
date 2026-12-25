@@ -87,12 +87,18 @@ fn copy_link(from: &Path, to: &Path) -> Result<()> {
 pub struct ProbeConfig<'a> {
     pub t0_ms: u128,
     pub report_url: &'a str,
+    /// The scripted scroll and typing after the first screen; `None` reports the first screen only.
+    pub drive: Option<&'a crate::DriveSpec>,
 }
 
 /// The probe file's text: a config line, then the probe.
 pub fn probe_with_config(probe_js: &str, config: &ProbeConfig) -> String {
+    let drive = match config.drive {
+        Some(spec) => format!("firstScreenOnly: false, drive: {}", serde_json::to_string(spec).expect("the spec serializes")),
+        None => "firstScreenOnly: true".to_string(),
+    };
     format!(
-        "window.__KARUI_PROBE = {{ t0: {}, report: {}, firstScreenOnly: true, engine: \"electron\" }};\n{probe_js}",
+        "window.__KARUI_PROBE = {{ t0: {}, report: {}, {drive}, engine: \"electron\" }};\n{probe_js}",
         config.t0_ms,
         serde_json::to_string(config.report_url).expect("a string serializes"),
     )

@@ -226,6 +226,21 @@ impl Tree {
         count
     }
 
+    /// The first reachable element whose `data-bench` is `name` (what the bench scripts drive).
+    pub fn find_bench(&self, name: &str) -> Option<u64> {
+        let mut stack: Vec<u64> = vec![BODY, ROOT];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(&id) else { continue };
+            if let NodeKind::Element { props, .. } = &n.kind
+                && props.bench.as_deref() == Some(name)
+            {
+                return Some(id);
+            }
+            stack.extend(n.children.iter().rev().copied());
+        }
+        None
+    }
+
     /// Applies a batch atomically: on `Err` the tree is exactly as it was before the call.
     pub fn apply(&mut self, ops: Vec<Op>) -> Result<Applied, TreeError> {
         let mut journal = Journal::new();
