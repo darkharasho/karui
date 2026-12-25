@@ -26,8 +26,6 @@ export default defineConfig({
     ...karui({
       cssEntry: 'src/assets/main.css',
       strict: true,
-      // Removed by the HML karui branch (Task 20): GithubDialog's switch dot.
-      allowUnsupported: ['after:bg-ember', 'after:opacity-0', 'after:rounded-full', 'after:size-2', 'peer-checked:after:opacity-100'],
       // HML's Electron Markdown view (components/Markdown.tsx) styles its HTML with `.md` rules.
       webOnly: ['.md']
     })

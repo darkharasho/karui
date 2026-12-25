@@ -17,7 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  HML_SHA: 07b6c62ec763418126d121a321a0aab817612998  # the head of darkharasho/hml karui (O3)
+  HML_SHA: dff49c03b53144d7ce18dc89a4b12a40410f120e  # the head of darkharasho/hml karui (O3)
 
 jobs:
   build:
