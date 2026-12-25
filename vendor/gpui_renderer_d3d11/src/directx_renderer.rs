@@ -90,6 +90,8 @@ pub struct D3D11Renderer {
 
     /// KarUI: blur shaders and textures, created by the first frame with a blur.
     blur: Option<DirectXBlur>,
+    /// KarUI: the viewport of the target being drawn (the window's or a blur layer's).
+    viewport: std::cell::Cell<D3D11_VIEWPORT>,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
@@ -241,6 +243,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             blur: None,
+            viewport: std::cell::Cell::new(D3D11_VIEWPORT::default()),
             skip_draws: false,
         })
     }
@@ -272,6 +275,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             blur: None,
+            viewport: std::cell::Cell::new(D3D11_VIEWPORT::default()),
             skip_draws: false,
         })
     }
@@ -283,11 +287,10 @@ impl D3D11Renderer {
 
     fn pre_draw(
         &self,
-        target: &ID3D11RenderTargetView,
+        target: &BlurTarget,
         clear_color: Option<&[f32; 4]>,
         depth_scale: f32,
     ) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
             .as_ref()
@@ -304,32 +307,31 @@ impl D3D11Renderer {
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
                 gamma_ratios,
-                viewport_size: [resources.viewport.Width, resources.viewport.Height],
+                viewport_size: [target.width as f32, target.height as f32],
                 grayscale_enhanced_contrast,
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                origin: [target.origin[0] as f32, target.origin[1] as f32],
             }],
         )?;
+        let viewport = target.viewport();
+        self.viewport.set(viewport);
         unsafe {
             if let Some(clear_color) = clear_color {
-                device_context.ClearRenderTargetView(target, clear_color);
+                device_context.ClearRenderTargetView(&target.rtv, clear_color);
             }
             device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
+                target.dsv.as_ref().context("missing depth stencil view")?,
                 D3D11_CLEAR_DEPTH.0,
                 0.0,
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(&[Some(target.clone())]),
-                resources.depth_stencil_view.as_ref(),
+                Some(&[Some(target.rtv.clone())]),
+                target.dsv.as_ref(),
             );
-            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            device_context.RSSetViewports(Some(slice::from_ref(&viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
             device_context
@@ -478,6 +480,8 @@ impl D3D11Renderer {
                 .context("render target view missing")?,
             width: resources.viewport.Width as u32,
             height: resources.viewport.Height as u32,
+            dsv: resources.depth_stencil_view.clone(),
+            origin: [0, 0],
         };
         // KarUI: blur shaders and textures exist only while frames have blurs.
         if scene.has_blur() {
@@ -510,7 +514,7 @@ impl D3D11Renderer {
         clear_color: Option<&[f32; 4]>,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&target.rtv, clear_color, depth_scale)?;
+        self.pre_draw(target, clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
         let devices = self.devices.clone().context("devices missing")?;
         let sampler = self.globals.sampler.clone();
@@ -537,7 +541,7 @@ impl D3D11Renderer {
                 .map_or(batches.len(), |index| start + index);
             let segment = &batches[start..end];
             if start > 0 {
-                self.clear_depth()?;
+                self.clear_depth(target)?;
             }
             let segment_quads: u32 = segment
                 .iter()
@@ -631,14 +635,14 @@ impl D3D11Renderer {
                     for blur in &scene.backdrop_blurs[range.clone()] {
                         self.draw_backdrop_blur(&devices, &sampler, target, blur)?;
                     }
-                    self.pre_draw(&target.rtv, None, depth_scale)?;
+                    self.pre_draw(target, None, depth_scale)?;
                 }
                 PrimitiveBatch::BlurLayers(range) => {
                     for layer in &scene.blur_layers[range.clone()] {
                         self.draw_blur_layer(&devices, &sampler, scene, target, layer)?;
                     }
                     // The layers' scenes replaced this scene's instance data.
-                    self.pre_draw(&target.rtv, None, depth_scale)?;
+                    self.pre_draw(target, None, depth_scale)?;
                     self.upload_scene_buffers(scene)?;
                 }
                 _ => {}
@@ -648,15 +652,11 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn clear_depth(&self) -> Result<()> {
+    fn clear_depth(&self, target: &BlurTarget) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         unsafe {
             devices.device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
+                target.dsv.as_ref().context("missing depth stencil view")?,
                 D3D11_CLEAR_DEPTH.0,
                 0.0,
                 0,
@@ -689,20 +689,33 @@ impl D3D11Renderer {
         let Some(layer_scene) = scene.layer_scenes.get(layer.scene as usize) else {
             return Ok(());
         };
+        let Some(region) = crate::directx_blur::layer_region(layer, target) else {
+            return Ok(());
+        };
         let Some(blurs) = self.blur.as_mut() else {
             return Ok(());
         };
-        // Target-sized, so the layer's scene draws at the same pixels.
-        let lent = blurs.lend(&devices.device, target.width, target.height, true)?;
-        self.encode_scene(layer_scene, &lent.target, Some(&[0.0; 4]))?;
-        let Some(blurs) = self.blur.as_mut() else {
-            return Ok(());
+        // The size of the layer's region, drawn at the same window pixels.
+        let (width, height) = crate::directx_blur::layer_texture_size(region);
+        let lent = blurs.lend(&devices.device, width, height, true)?;
+        let depth = blurs.lend_depth(&devices.device, width, height)?;
+        let layer_target = BlurTarget {
+            dsv: Some(depth.dsv.clone()),
+            origin: [target.origin[0] + region.x, target.origin[1] + region.y],
+            ..lent.target.clone()
         };
+        let drawn = self.encode_scene(layer_scene, &layer_target, Some(&[0.0; 4]));
+        let Some(blurs) = self.blur.as_mut() else {
+            return drawn;
+        };
+        blurs.release_depth(depth);
+        drawn?;
         let result = blurs.composite_layer(
             &devices.device,
             &devices.device_context,
             sampler,
             &lent.srv,
+            region,
             target,
             layer,
         );
@@ -795,12 +808,11 @@ impl D3D11Renderer {
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         // Equal endpoints collapse every shader depth to the same value.
         let viewport = D3D11_VIEWPORT {
             MinDepth: minimum_depth,
             MaxDepth: maximum_depth,
-            ..resources.viewport
+            ..self.viewport.get()
         };
         unsafe {
             devices
@@ -1426,7 +1438,8 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    /// KarUI: the window position of the render target's top-left pixel.
+    origin: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]

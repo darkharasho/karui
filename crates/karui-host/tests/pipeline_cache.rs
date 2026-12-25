@@ -91,13 +91,50 @@ fn store_is_atomic() {
 }
 
 #[test]
-fn store_clears_temp_files_a_dead_process_left() {
+fn store_clears_stale_temp_files_a_dead_process_left() {
     let d = dir();
-    std::fs::write(d.path().join(format!("{KEY}.4242.tmp")), b"half").unwrap();
+    let stale = d.path().join(format!("{KEY}.4242.0.tmp"));
+    std::fs::write(&stale, b"half").unwrap();
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&stale).unwrap().set_modified(hour_ago).unwrap();
     store_cache_bytes(d.path(), KEY, b"whole").unwrap();
     let names: Vec<String> = std::fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, vec![KEY.to_string()]);
+}
+
+#[test]
+fn store_keeps_a_temp_file_another_writer_is_still_writing() {
+    // Another live KarUI process (or thread) mid-write: its fresh temp file is not deleted.
+    let d = dir();
+    let busy = d.path().join(format!("{KEY}.4242.7.tmp"));
+    std::fs::write(&busy, b"half").unwrap();
+    store_cache_bytes(d.path(), KEY, b"whole").unwrap();
+    assert!(busy.exists(), "a fresh temp file was removed");
+    assert_eq!(load_cache_bytes(d.path(), KEY), Some(b"whole".to_vec()));
+}
+
+#[test]
+fn concurrent_stores_in_one_process_never_publish_a_partial_file() {
+    let d = dir();
+    let blobs: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 64 * 1024 * (usize::from(i) + 1)]).collect();
+    std::thread::scope(|scope| {
+        for blob in &blobs {
+            let path = d.path();
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    store_cache_bytes(path, KEY, blob).unwrap();
+                }
+            });
+        }
+    });
+    let stored = load_cache_bytes(d.path(), KEY).unwrap();
+    assert!(blobs.contains(&stored), "the cache file is a mix of writes ({} bytes)", stored.len());
+    let tmp_left = std::fs::read_dir(d.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(tmp_left, 0);
 }

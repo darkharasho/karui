@@ -67,7 +67,7 @@ impl PixelRect {
         })
     }
 
-    fn origin(&self) -> [f32; 2] {
+    pub fn origin(&self) -> [f32; 2] {
         [self.x as f32, self.y as f32]
     }
 
@@ -107,6 +107,7 @@ struct PooledTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     usage: wgpu::TextureUsages,
+    format: wgpu::TextureFormat,
     in_use: bool,
     used_this_frame: bool,
 }
@@ -288,7 +289,7 @@ impl BlurResources {
         self.pool.retain(|texture| texture.used_this_frame);
     }
 
-    /// Lends a texture of at least `width` x `height` with `usage`.
+    /// Lends a texture of at least `width` x `height` with `usage`, in the frame's format.
     pub fn lend(
         &mut self,
         device: &wgpu::Device,
@@ -297,10 +298,25 @@ impl BlurResources {
         usage: wgpu::TextureUsages,
         exact: bool,
     ) -> Lent {
+        let format = self.format;
+        self.lend_format(device, width, height, usage, format, exact)
+    }
+
+    /// Lends a texture of at least (or with `exact`, exactly) `width` x `height`.
+    pub fn lend_format(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        usage: wgpu::TextureUsages,
+        format: wgpu::TextureFormat,
+        exact: bool,
+    ) -> Lent {
         let fits = |texture: &PooledTexture| {
             let (w, h) = (texture.texture.width(), texture.texture.height());
             !texture.in_use
                 && texture.usage == usage
+                && texture.format == format
                 && if exact {
                     w == width && h == height
                 } else {
@@ -331,7 +347,7 @@ impl BlurResources {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: self.format,
+                    format,
                     usage,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
@@ -341,6 +357,7 @@ impl BlurResources {
                     texture,
                     view,
                     usage,
+                    format,
                     in_use: false,
                     used_this_frame: false,
                 });
@@ -556,14 +573,16 @@ impl BlurResources {
         target_texture: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
+        target_origin: [u32; 2],
         blur: &BackdropBlur,
     ) {
         let (width, height) = target_size;
-        let Some(region) = PixelRect::covering(blur.sample_bounds(), width, height) else {
+        let local = |bounds| shift(bounds, target_origin);
+        let Some(region) = PixelRect::covering(local(blur.sample_bounds()), width, height) else {
             return;
         };
         let drawn_bounds = blur.bounds.intersect(&blur.content_mask.bounds);
-        let Some(drawn) = PixelRect::covering(drawn_bounds, width, height) else {
+        let Some(drawn) = PixelRect::covering(local(drawn_bounds), width, height) else {
             return;
         };
         let plan = BlurPlan::new(blur.sigma.0);
@@ -611,14 +630,14 @@ impl BlurResources {
             Pipeline::Backdrop,
             BlurParams {
                 dst: drawn.as_vec4(),
-                shape: bounds_vec4(blur.bounds),
+                shape: bounds_vec4(local(blur.bounds)),
                 radii: [
                     radii.top_left.0,
                     radii.top_right.0,
                     radii.bottom_right.0,
                     radii.bottom_left.0,
                 ],
-                clip: bounds_vec4(*mask),
+                clip: bounds_vec4(local(*mask)),
                 orig_offset: [-(region.x as f32), -(region.y as f32)],
                 opacity: blur.opacity.clamp(0.0, 1.0),
                 ..Self::column_params(region, plan, 0.0)
@@ -631,8 +650,9 @@ impl BlurResources {
         self.release(copy);
     }
 
-    /// Blurs `layer_view` (a target-sized texture the layer's scene was drawn into, premultiplied)
-    /// and blends it over `target` within the layer's bounds.
+    /// Blurs `layer_view` (the layer's scene drawn premultiplied into a texture whose texel
+    /// (0, 0) is target pixel (`region.x`, `region.y`); see [`layer_region`]) and blends it over
+    /// `target` within the layer's bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_layer(
         &mut self,
@@ -640,19 +660,15 @@ impl BlurResources {
         encoder: &mut wgpu::CommandEncoder,
         sampler: &wgpu::Sampler,
         layer_view: &wgpu::TextureView,
+        region: PixelRect,
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
+        target_origin: [u32; 2],
         layer: &BlurLayer,
     ) {
         let (width, height) = target_size;
-        let Some(drawn) = PixelRect::covering(layer.bounds, width, height) else {
-            return;
-        };
-        let Some(region) = PixelRect::covering(
-            layer.bounds.dilate(blur_extent(layer.sigma)),
-            width,
-            height,
-        ) else {
+        let Some(drawn) = PixelRect::covering(shift(layer.bounds, target_origin), width, height)
+        else {
             return;
         };
         let plan = BlurPlan::new(layer.sigma.0);
@@ -661,7 +677,7 @@ impl BlurResources {
             encoder,
             sampler,
             layer_view,
-            [0.0, 0.0],
+            region.origin(),
             region,
             plan,
             1.0,
@@ -674,7 +690,7 @@ impl BlurResources {
             Pipeline::Layer,
             BlurParams {
                 dst: drawn.as_vec4(),
-                clip: bounds_vec4(layer.content_mask.bounds),
+                clip: bounds_vec4(shift(layer.content_mask.bounds, target_origin)),
                 ..Self::column_params(region, plan, 1.0)
             },
             &rows.view,
@@ -682,6 +698,40 @@ impl BlurResources {
             sampler,
         );
         self.release(rows);
+    }
+}
+
+/// The pixels of a `target_size` target (whose top-left pixel is window pixel `target_origin`)
+/// that a blur layer's texture covers: the layer's bounds and the blur's reach. The layer's
+/// scene is drawn into a texture of this size, not the target's.
+pub(crate) fn layer_region(
+    layer: &BlurLayer,
+    target_size: (u32, u32),
+    target_origin: [u32; 2],
+) -> Option<PixelRect> {
+    PixelRect::covering(
+        shift(layer.bounds.dilate(blur_extent(layer.sigma)), target_origin),
+        target_size.0,
+        target_size.1,
+    )
+}
+
+/// The texture size a layer region is drawn at (rounded up, so the pool can reuse it).
+pub(crate) fn layer_texture_size(region: PixelRect) -> (u32, u32) {
+    (
+        region.width.next_multiple_of(POOL_GRANULE),
+        region.height.next_multiple_of(POOL_GRANULE),
+    )
+}
+
+/// `bounds` in a render target whose top-left pixel is window pixel `origin`.
+fn shift(bounds: Bounds<ScaledPixels>, origin: [u32; 2]) -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: gpui::point(
+            bounds.origin.x - ScaledPixels(origin[0] as f32),
+            bounds.origin.y - ScaledPixels(origin[1] as f32),
+        ),
+        size: bounds.size,
     }
 }
 

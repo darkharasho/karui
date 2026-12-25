@@ -5,7 +5,13 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// A temp file older than this is left over from a process that died mid-write; younger ones
+/// may belong to a live writer (another thread or KarUI process) and are left alone.
+const STALE_TEMP: Duration = Duration::from_secs(10 * 60);
 
 /// Reads the cache blob `<dir>/<key>`. `None` when it is missing or unreadable. The bytes are
 /// not validated here: wgpu does that when the cache is created with `fallback: true`.
@@ -13,22 +19,31 @@ pub fn load_cache_bytes(dir: &Path, key: &str) -> Option<Vec<u8>> {
     std::fs::read(dir.join(key)).ok()
 }
 
-/// Writes `<dir>/<key>` atomically (a temp file in the same directory, then a rename), creating
-/// `dir` when needed. No temp file is left behind on failure.
+/// Writes `<dir>/<key>` atomically (a temp file of its own in the same directory, then a
+/// rename), creating `dir` when needed. No temp file is left behind on failure. Concurrent
+/// writers (threads or processes) each publish a whole file.
 pub fn store_cache_bytes(dir: &Path, key: &str, data: &[u8]) -> std::io::Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
     let target = dir.join(key);
-    // A process that exited mid-write leaves its temp file behind; clear those first.
+    // A process that exited mid-write leaves its temp file behind; clear those that are stale.
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.len() > key.len() && name.starts_with(key) && name.ends_with(".tmp") {
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_TEMP);
+            if stale && name.len() > key.len() && name.starts_with(key) && name.ends_with(".tmp") {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
-    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{key}.{}.{write}.tmp", std::process::id()));
     let written = std::fs::File::create(&tmp).and_then(|mut file| file.write_all(data));
     let result = written.and_then(|()| std::fs::rename(&tmp, &target));
     if result.is_err() {
@@ -44,6 +59,8 @@ pub(crate) struct PipelineCacheState {
     key: String,
     loaded_len: usize,
     saved: AtomicBool,
+    /// Serialises this process's saves; holds the length of the data on disk.
+    written_len: Mutex<usize>,
     /// KarUI: pipelines were created after the first save (the blur pipelines, made by the
     /// first frame with a blur), so the next presented frame saves again.
     resave: AtomicBool,
@@ -74,7 +91,7 @@ impl PipelineCacheState {
                 fallback: true,
             })
         };
-        Some(std::sync::Arc::new(Self { cache, dir, key, loaded_len, saved: AtomicBool::new(false), resave: AtomicBool::new(false) }))
+        Some(std::sync::Arc::new(Self { cache, dir, key, loaded_len, saved: AtomicBool::new(false), written_len: Mutex::new(loaded_len), resave: AtomicBool::new(false) }))
     }
 
     /// Called after the first presented frame: writes the cache on a background thread, once,
@@ -89,9 +106,12 @@ impl PipelineCacheState {
         self.save();
     }
 
-    /// KarUI: asks the next [`Self::save_once`] to save again, for pipelines created later.
+    /// KarUI: pipelines were just created. When the first save already ran, the next
+    /// [`Self::save_once`] saves again; otherwise the first save includes them.
     pub(crate) fn request_resave(&self) {
-        self.resave.store(true, Ordering::Release);
+        if self.saved.load(Ordering::Acquire) {
+            self.resave.store(true, Ordering::Release);
+        }
     }
 
     fn save(self: &std::sync::Arc<Self>) {
@@ -99,9 +119,10 @@ impl PipelineCacheState {
         let _ = std::thread::Builder::new()
             .name("karui-pipeline-cache".into())
             .spawn(move || {
+                let Ok(mut written_len) = state.written_len.lock() else { return };
                 let Some(data) = state.cache.get_data() else { return };
-                if data.len() != state.loaded_len {
-                    let _ = store_cache_bytes(&state.dir, &state.key, &data);
+                if data.len() != *written_len && store_cache_bytes(&state.dir, &state.key, &data).is_ok() {
+                    *written_len = data.len();
                 }
             });
     }

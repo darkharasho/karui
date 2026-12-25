@@ -25,6 +25,7 @@ fn styles() -> StyleTable {
         "glass":{"variant":"base","order":3,"decl":{"position":"absolute","left":{"px":60},"top":{"px":40},"width":{"px":120},"height":{"px":40},"radius":8,"backdropBlur":8}},
         "soft":{"variant":"base","order":4,"decl":{"blur":8}},
         "softer":{"variant":"base","order":6,"decl":{"blur":40}},
+        "small-square":{"variant":"base","order":7,"decl":{"position":"absolute","left":{"px":150},"top":{"px":40},"width":{"px":40},"height":{"px":40},"background":{"color":[1,1,1,1]},"blur":6}},
         "tint":{"variant":"base","order":5,"decl":{"background":{"color":[1,0,0,0.5]}}}
     },"root":{"fontSize":14}}"##,
     )
@@ -188,4 +189,22 @@ fn a_large_layer_blur_keeps_its_gaussian_shape() {
     }
     let falling = (60..200).all(|x| grey(&image, x, 60) + 2 >= grey(&image, x + 1, 60));
     assert!(falling, "the ramp is not monotonic");
+}
+
+#[test]
+fn a_small_layer_away_from_the_origin_blurs_in_place() {
+    // A 40 px white square at (150, 40), blurred with sigma 6: its layer texture covers only
+    // its region, offset from the window's origin, and must land at the same pixels.
+    let batch = r#"[["c",2,"div",{"className":"root"}],["c",3,"div",{"className":"small-square"}],["a",2,3],["a",0,2]]"#;
+    let image = capture(batch);
+    let along = |p: f64, low: f64, high: f64| phi((high - p) / 6.0) - phi((low - p) / 6.0);
+    let expected = |x: f64, y: f64| 255.0 * along(x, 150.0, 190.0) * along(y, 40.0, 80.0);
+    for (x, y) in [(170, 60), (150, 60), (190, 60), (170, 40), (170, 80), (144, 60), (196, 60), (170, 34), (170, 86), (150, 40), (160, 50)] {
+        let (got, want) = (f64::from(grey(&image, x, y)), expected(f64::from(x), f64::from(y)));
+        assert!((got - want).abs() <= 10.0, "({x}, {y}) is {got}, the Gaussian gives {want:.0}");
+    }
+    // Nothing outside the blur's reach.
+    for (x, y) in [(120, 60), (220, 60), (170, 10), (170, 110), (40, 60)] {
+        assert!(grey(&image, x, y) < 3, "({x}, {y}) is lit");
+    }
 }

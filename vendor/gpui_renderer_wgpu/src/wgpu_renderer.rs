@@ -68,6 +68,9 @@ struct GlobalParams {
     quad_count: u32,
     premultiplied_alpha: u32,
     pad: u32,
+    /// KarUI: the window position of the render target's top-left pixel.
+    origin: [f32; 2],
+    pad2: [f32; 2],
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -247,6 +250,10 @@ struct FrameTarget<'a> {
     size: Size<DevicePixels>,
     /// Whether the texture can be copied from (a backdrop blur reads the target).
     can_copy: bool,
+    /// The window pixel at the texture's top-left (non-zero for a blur layer's texture).
+    origin: [u32; 2],
+    /// A depth buffer of the same size; `None` uses the renderer's.
+    depth: Option<&'a wgpu::TextureView>,
 }
 
 /// KarUI: a scene's instance data and globals for this frame, and its blur layers' scenes'.
@@ -257,7 +264,9 @@ struct SceneEncoding {
     /// The index of the scene's first quad in the bound instance data (non-zero only on the
     /// texture transport, whose shaders index the instance texture absolutely).
     quad_base: u32,
-    layers: Vec<SceneEncoding>,
+    /// By layer scene: the region of this scene's target the layer's texture covers (`None`
+    /// when the layer is outside the target), and its encoding.
+    layers: Vec<(Option<crate::blur::PixelRect>, SceneEncoding)>,
 }
 
 fn is_blur_batch(batch: &PrimitiveBatch) -> bool {
@@ -1230,6 +1239,8 @@ impl WgpuRenderer {
                 .surface_config
                 .usage
                 .contains(wgpu::TextureUsages::COPY_SRC),
+            origin: [0, 0],
+            depth: None,
         };
         if let Err(error) = core.render_frame(scene, &target, wgpu::Color::TRANSPARENT, None) {
             log::error!("{error:#}");
@@ -1463,7 +1474,7 @@ impl WgpuRendererCore {
         let size = target.size;
         let mut instance_offset = 0;
         let encoding = self
-            .write_scene(scene, &mut instance_offset, size, true)
+            .write_scene(scene, &mut instance_offset, size, [0, 0], true)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -1538,6 +1549,7 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
         size: Size<DevicePixels>,
+        origin: [u32; 2],
         is_frame: bool,
     ) -> Result<SceneEncoding> {
         let bindings = self.write_instances(scene, instance_offset)?;
@@ -1555,6 +1567,8 @@ impl WgpuRendererCore {
             quad_count: 2 * quad_base + quad_count,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
             pad: 0,
+            origin: [origin[0] as f32, origin[1] as f32],
+            pad2: [0.0; 2],
         };
         let globals = if is_frame {
             self.resources().queue.write_buffer(
@@ -1593,9 +1607,32 @@ impl WgpuRendererCore {
                 ],
             }))
         };
+        // Each layer's scene is drawn into a texture the size of the layer's region.
+        let target_size = (size.width.0 as u32, size.height.0 as u32);
+        let mut regions = vec![None; scene.layer_scenes.len()];
+        for layer in &scene.blur_layers {
+            if let Some(slot) = regions.get_mut(layer.scene as usize) {
+                *slot = crate::blur::layer_region(layer, target_size, origin);
+            }
+        }
         let mut layers = Vec::with_capacity(scene.layer_scenes.len());
-        for layer_scene in &scene.layer_scenes {
-            layers.push(self.write_scene(layer_scene, instance_offset, size, false)?);
+        for (layer_scene, region) in scene.layer_scenes.iter().zip(regions) {
+            let (layer_size, layer_origin) = match region {
+                Some(region) => {
+                    let (width, height) = crate::blur::layer_texture_size(region);
+                    (
+                        Size {
+                            width: DevicePixels(width as i32),
+                            height: DevicePixels(height as i32),
+                        },
+                        [origin[0] + region.x, origin[1] + region.y],
+                    )
+                }
+                None => (size, origin),
+            };
+            let encoding =
+                self.write_scene(layer_scene, instance_offset, layer_size, layer_origin, false)?;
+            layers.push((region, encoding));
         }
         Ok(SceneEncoding {
             bindings,
@@ -1642,11 +1679,16 @@ impl WgpuRendererCore {
                         _ => 0,
                     })
                     .sum();
-                let depth_view = &self
-                    .depth_texture
-                    .as_ref()
-                    .context("depth texture missing")?
-                    .view;
+                let depth_view = match target.depth {
+                    Some(depth) => depth,
+                    None => {
+                        &self
+                            .depth_texture
+                            .as_ref()
+                            .context("depth texture missing")?
+                            .view
+                    }
+                };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("main_pass"),
                     timestamp_writes: queries
@@ -1735,6 +1777,7 @@ impl WgpuRendererCore {
                             target.texture,
                             target.view,
                             target_size,
+                            target.origin,
                             blur,
                         );
                     }
@@ -1742,27 +1785,42 @@ impl WgpuRendererCore {
                 PrimitiveBatch::BlurLayers(range) => {
                     for layer in &scene.blur_layers[range.clone()] {
                         let index = layer.scene as usize;
-                        let (Some(layer_scene), Some(layer_encoding)) =
+                        let (Some(layer_scene), Some((Some(region), layer_encoding))) =
                             (scene.layer_scenes.get(index), encoding.layers.get(index))
                         else {
                             continue;
                         };
+                        let region = *region;
                         let Some(blur_resources) = self.blur.as_mut() else {
                             continue;
                         };
-                        // Target-sized, so the layer's scene draws at the same pixels.
+                        // The size of the layer's region, drawn at the same window pixels.
+                        let (width, height) = crate::blur::layer_texture_size(region);
                         let lent = blur_resources.lend(
                             &self.resources.device,
-                            target_size.0,
-                            target_size.1,
+                            width,
+                            height,
                             crate::blur::LAYER_USAGE,
+                            true,
+                        );
+                        let depth = blur_resources.lend_format(
+                            &self.resources.device,
+                            width,
+                            height,
+                            wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            DEPTH_FORMAT,
                             true,
                         );
                         let layer_target = FrameTarget {
                             texture: &lent.texture,
                             view: &lent.view,
-                            size: target.size,
+                            size: Size {
+                                width: DevicePixels(width as i32),
+                                height: DevicePixels(height as i32),
+                            },
                             can_copy: true,
+                            origin: [target.origin[0] + region.x, target.origin[1] + region.y],
+                            depth: Some(&depth.view),
                         };
                         self.encode_scene(
                             encoder,
@@ -1780,11 +1838,14 @@ impl WgpuRendererCore {
                                 encoder,
                                 &resources.atlas_sampler,
                                 &lent.view,
+                                region,
                                 target.view,
                                 target_size,
+                                target.origin,
                                 layer,
                             );
                             blur_resources.release(lent);
+                            blur_resources.release(depth);
                         }
                     }
                 }
@@ -2983,6 +3044,8 @@ impl WgpuHeadlessRenderer {
                     view: &view,
                     size,
                     can_copy: true,
+                    origin: [0, 0],
+                    depth: None,
                 },
                 wgpu::Color::BLACK,
                 queries,

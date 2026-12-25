@@ -13,14 +13,14 @@ use gpui::{BackdropBlur, BlurLayer, Bounds, ScaledPixels, blur_extent};
 use windows::Win32::Graphics::{
     Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
     Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
+        D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC,
         D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BOX,
         D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-        ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+        ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
         ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
         ID3D11VertexShader,
     },
-    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC},
 };
 
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
@@ -108,13 +108,44 @@ impl BlurPlan {
     }
 }
 
-/// A render target: a texture, its view, and its size.
+/// A render target: a texture, its view, and its size; for drawing scenes into it also a
+/// depth buffer of the same size and the window pixel at its top-left.
 #[derive(Clone)]
 pub(crate) struct BlurTarget {
     pub texture: ID3D11Texture2D,
     pub rtv: ID3D11RenderTargetView,
     pub width: u32,
     pub height: u32,
+    pub dsv: Option<ID3D11DepthStencilView>,
+    pub origin: [u32; 2],
+}
+
+impl BlurTarget {
+    pub fn viewport(&self) -> D3D11_VIEWPORT {
+        D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.width as f32,
+            Height: self.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }
+    }
+}
+
+/// A pooled depth buffer lent for one blur layer.
+pub(crate) struct LentDepth {
+    index: usize,
+    pub dsv: ID3D11DepthStencilView,
+}
+
+struct PooledDepth {
+    _texture: ID3D11Texture2D,
+    dsv: ID3D11DepthStencilView,
+    width: u32,
+    height: u32,
+    in_use: bool,
+    used_this_frame: bool,
 }
 
 struct PooledTexture {
@@ -146,6 +177,7 @@ pub(crate) struct DirectXBlur {
     premultiplied_over: ID3D11BlendState,
     params: ID3D11Buffer,
     pool: Vec<PooledTexture>,
+    depth_pool: Vec<PooledDepth>,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +239,7 @@ impl DirectXBlur {
             params: crate::directx_renderer::create_constant_buffer::<BlurParams>(device)?
                 .context("blur params buffer")?,
             pool: Vec::new(),
+            depth_pool: Vec::new(),
         })
     }
 
@@ -216,11 +249,73 @@ impl DirectXBlur {
             texture.in_use = false;
             texture.used_this_frame = false;
         }
+        for depth in &mut self.depth_pool {
+            depth.in_use = false;
+            depth.used_this_frame = false;
+        }
     }
 
     /// Drops the textures the frame did not use.
     pub fn end_frame(&mut self) {
         self.pool.retain(|texture| texture.used_this_frame);
+        self.depth_pool.retain(|depth| depth.used_this_frame);
+    }
+
+    /// Lends a depth buffer of exactly `width` x `height`.
+    pub fn lend_depth(&mut self, device: &ID3D11Device, width: u32, height: u32) -> Result<LentDepth> {
+        let index = match self
+            .depth_pool
+            .iter()
+            .position(|depth| !depth.in_use && depth.width == width && depth.height == height)
+        {
+            Some(index) => index,
+            None => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width.max(1),
+                    Height: height.max(1),
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut texture = None;
+                let mut dsv = None;
+                unsafe {
+                    device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+                    let texture = texture.as_ref().context("blur depth texture")?;
+                    device.CreateDepthStencilView(texture, None, Some(&mut dsv))?;
+                }
+                self.depth_pool.push(PooledDepth {
+                    _texture: texture.context("blur depth texture")?,
+                    dsv: dsv.context("blur depth view")?,
+                    width,
+                    height,
+                    in_use: false,
+                    used_this_frame: false,
+                });
+                self.depth_pool.len() - 1
+            }
+        };
+        let depth = &mut self.depth_pool[index];
+        depth.in_use = true;
+        depth.used_this_frame = true;
+        Ok(LentDepth {
+            index,
+            dsv: depth.dsv.clone(),
+        })
+    }
+
+    pub fn release_depth(&mut self, lent: LentDepth) {
+        if let Some(depth) = self.depth_pool.get_mut(lent.index) {
+            depth.in_use = false;
+        }
     }
 
     /// Lends a texture of at least (or with `exact`, exactly) `width` x `height`.
@@ -285,6 +380,8 @@ impl DirectXBlur {
                         rtv: rtv.context("blur render target view")?,
                         width: desc.Width,
                         height: desc.Height,
+                        dsv: None,
+                        origin: [0, 0],
                     },
                     srv: srv.context("blur shader resource view")?,
                     exact,
@@ -477,12 +574,15 @@ impl DirectXBlur {
         target: &BlurTarget,
         blur: &BackdropBlur,
     ) -> Result<()> {
-        let Some(region) = PixelRect::covering(blur.sample_bounds(), target.width, target.height)
+        let local = |bounds| shift(bounds, target.origin);
+        let Some(region) =
+            PixelRect::covering(local(blur.sample_bounds()), target.width, target.height)
         else {
             return Ok(());
         };
         let drawn_bounds = blur.bounds.intersect(&blur.content_mask.bounds);
-        let Some(drawn) = PixelRect::covering(drawn_bounds, target.width, target.height) else {
+        let Some(drawn) = PixelRect::covering(local(drawn_bounds), target.width, target.height)
+        else {
             return Ok(());
         };
         let plan = BlurPlan::new(blur.sigma.0);
@@ -526,14 +626,14 @@ impl DirectXBlur {
             Pass::Backdrop,
             BlurParams {
                 dst: drawn.as_vec4(),
-                shape: bounds_vec4(blur.bounds),
+                shape: bounds_vec4(local(blur.bounds)),
                 radii: [
                     radii.top_left.0,
                     radii.top_right.0,
                     radii.bottom_right.0,
                     radii.bottom_left.0,
                 ],
-                clip: bounds_vec4(blur.content_mask.bounds),
+                clip: bounds_vec4(local(blur.content_mask.bounds)),
                 orig_offset: [-(region.x as f32), -(region.y as f32)],
                 opacity: blur.opacity.clamp(0.0, 1.0),
                 ..Self::column_params(region, plan, 0.0)
@@ -546,8 +646,9 @@ impl DirectXBlur {
         Ok(())
     }
 
-    /// Blurs `layer_srv` (a target-sized premultiplied texture the layer's scene was drawn
-    /// into) and blends it over `target` within the layer's bounds.
+    /// Blurs `layer_srv` (the layer's scene drawn premultiplied into a texture whose texel
+    /// (0, 0) is target pixel (`region.x`, `region.y`); see [`layer_region`]) and blends it over
+    /// `target` within the layer's bounds.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_layer(
         &mut self,
@@ -555,14 +656,12 @@ impl DirectXBlur {
         context: &ID3D11DeviceContext,
         sampler: &Option<ID3D11SamplerState>,
         layer_srv: &ID3D11ShaderResourceView,
+        region: PixelRect,
         target: &BlurTarget,
         layer: &BlurLayer,
     ) -> Result<()> {
-        let Some(drawn) = PixelRect::covering(layer.bounds, target.width, target.height) else {
-            return Ok(());
-        };
-        let Some(region) = PixelRect::covering(
-            layer.bounds.dilate(blur_extent(layer.sigma)),
+        let Some(drawn) = PixelRect::covering(
+            shift(layer.bounds, target.origin),
             target.width,
             target.height,
         ) else {
@@ -574,7 +673,7 @@ impl DirectXBlur {
             context,
             sampler,
             layer_srv,
-            [0.0, 0.0],
+            [region.x as f32, region.y as f32],
             region,
             plan,
             1.0,
@@ -586,7 +685,7 @@ impl DirectXBlur {
             Pass::Layer,
             BlurParams {
                 dst: drawn.as_vec4(),
-                clip: bounds_vec4(layer.content_mask.bounds),
+                clip: bounds_vec4(shift(layer.content_mask.bounds, target.origin)),
                 ..Self::column_params(region, plan, 1.0)
             },
             &rows.srv,
@@ -594,6 +693,35 @@ impl DirectXBlur {
         )?;
         self.release(rows);
         Ok(())
+    }
+}
+
+/// The pixels of `target` that a blur layer's texture covers: the layer's bounds and the
+/// blur's reach. The layer's scene is drawn into a texture of this size, not the target's.
+pub(crate) fn layer_region(layer: &BlurLayer, target: &BlurTarget) -> Option<PixelRect> {
+    PixelRect::covering(
+        shift(layer.bounds.dilate(blur_extent(layer.sigma)), target.origin),
+        target.width,
+        target.height,
+    )
+}
+
+/// The texture size a layer region is drawn at (rounded up, so the pool can reuse it).
+pub(crate) fn layer_texture_size(region: PixelRect) -> (u32, u32) {
+    (
+        region.width.next_multiple_of(POOL_GRANULE),
+        region.height.next_multiple_of(POOL_GRANULE),
+    )
+}
+
+/// `bounds` in a render target whose top-left pixel is window pixel `origin`.
+fn shift(bounds: Bounds<ScaledPixels>, origin: [u32; 2]) -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: gpui::point(
+            bounds.origin.x - ScaledPixels(origin[0] as f32),
+            bounds.origin.y - ScaledPixels(origin[1] as f32),
+        ),
+        size: bounds.size,
     }
 }
 
