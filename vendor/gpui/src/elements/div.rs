@@ -2655,7 +2655,8 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
+                // KarUI: `filter: blur()` draws the element and its children as one layer.
+                window.with_blur_layer(style.blur, |window| window.with_element_opacity(style.opacity, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_content_mask(
@@ -2745,7 +2746,7 @@ impl Interactivity {
                             );
                         });
                     });
-                });
+                }));
 
                 ((), element_state)
             },

@@ -9,7 +9,7 @@ use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+    BackdropBlur, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
     GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
@@ -5349,6 +5349,51 @@ impl Window {
         self.next_frame.scene.push_layer();
         let result = f(self);
         self.next_frame.scene.pop_layer();
+        result
+    }
+
+    /// KarUI: `backdrop-filter: blur(radius)`. What was painted before under `bounds`
+    /// (rounded by `corner_radii`, within the content mask) is replaced by its Gaussian blur
+    /// with standard deviation `radius`. Paint it before the element's own background.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let opacity = self.element_opacity();
+        if radius <= Pixels::ZERO || opacity <= 0. {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        self.next_frame.scene.insert_primitive(BackdropBlur {
+            order: 0,
+            sigma: radius.scale(scale_factor),
+            bounds: self.snap_bounds(bounds),
+            corner_radii: corner_radii.scale(scale_factor),
+            content_mask: self.snapped_content_mask(),
+            opacity,
+        });
+    }
+
+    /// KarUI: `filter: blur(radius)`. What `f` paints is drawn as one layer, blurred with
+    /// standard deviation `radius`, within the current content mask. `None` or zero paints
+    /// `f` as it is.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_blur_layer<R>(&mut self, radius: Option<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+        let Some(radius) = radius.filter(|radius| *radius > Pixels::ZERO) else {
+            return f(self);
+        };
+        let sigma = radius.scale(self.scale_factor());
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.push_blur_layer(sigma, content_mask);
+        let result = f(self);
+        self.next_frame.scene.pop_blur_layer();
         result
     }
 

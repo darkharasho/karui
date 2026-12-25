@@ -661,3 +661,23 @@ fn hover_colour_goes_under_a_gradient_background(cx: &mut TestAppContext) {
     let raised = karui_host::style_map::color(karui_tree::Rgba([0.1, 0.1, 0.12, 1.0]));
     assert_eq!(rig.view.read_with(rig.cx, |v, _| v.hover_background(3)), Some(raised));
 }
+
+#[gpui::test]
+fn blur_classes_reach_the_element(cx: &mut TestAppContext) {
+    let styles = StyleTable::from_json(
+        r#"{"classes":{
+            "box":{"variant":"base","order":1,"decl":{"width":{"px":100},"height":{"px":40}}},
+            "backdrop-blur-sm":{"variant":"base","order":2,"decl":{"backdropBlur":8}},
+            "blur-2xl":{"variant":"base","order":3,"decl":{"blur":40}},
+            "blur-none":{"variant":"base","order":4,"decl":{"blur":0}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap();
+    let batch = r#"[["c",3,"div",{"className":"box backdrop-blur-sm"}],["c",4,"div",{"className":"box blur-2xl"}],["c",5,"div",{"className":"box blur-2xl blur-none"}],["c",6,"div",{"className":"box"}],["a",0,3],["a",0,4],["a",0,5],["a",0,6]]"#;
+    let mut rig = Rig::open_with(cx, styles, batch);
+    let blur = |rig: &mut Rig, id| rig.view.read_with(rig.cx, |v, _| v.blur_of(id));
+    assert_eq!(blur(&mut rig, 3), (Some(8.0), None), "backdrop-blur-sm is a backdrop blur of sigma 8");
+    assert_eq!(blur(&mut rig, 4), (None, Some(40.0)), "blur-2xl is a layer blur of sigma 40");
+    assert_eq!(blur(&mut rig, 5), (None, Some(0.0)), "a later blur-none wins (zero draws nothing)");
+    assert_eq!(blur(&mut rig, 6), (None, None));
+}

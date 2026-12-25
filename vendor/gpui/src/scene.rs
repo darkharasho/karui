@@ -43,9 +43,17 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
+    /// Whether a native view or a blur was painted in the layer, which then
+    /// can't be drawn as one: what was painted after it has to cover it, and
+    /// a blur reads what was painted before it.
     has_native_view: bool,
+}
+
+/// KarUI: a blur layer being painted (see [`Scene::push_blur_layer`]).
+struct OpenBlurLayer {
+    scene: Box<Scene>,
+    sigma: ScaledPixels,
+    content_mask: ContentMask<ScaledPixels>,
 }
 
 #[derive(Default)]
@@ -64,7 +72,18 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    /// KarUI: `backdrop-filter: blur()` regions.
+    pub backdrop_blurs: Vec<BackdropBlur>,
+    /// KarUI: `filter: blur()` layers, each drawing one of [`Self::layer_scenes`].
+    pub blur_layers: Vec<BlurLayer>,
+    /// KarUI: the finished scenes that [`Self::blur_layers`] draw, by [`BlurLayer::scene`].
+    pub layer_scenes: Vec<Scene>,
     animations: Vec<SpriteAnimation>,
+    /// KarUI: the innermost open blur layer's primitives go to its scene. A
+    /// nested layer is open inside that scene, so this holds at most one.
+    open_blur_layers: Vec<OpenBlurLayer>,
+    /// KarUI: the union of the kept primitives' clipped bounds (a blur layer's extent).
+    painted_bounds: Option<Bounds<ScaledPixels>>,
 }
 
 #[expect(missing_docs)]
@@ -83,7 +102,77 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.backdrop_blurs.clear();
+        self.blur_layers.clear();
+        self.layer_scenes.clear();
         self.animations.clear();
+        self.open_blur_layers.clear();
+        self.painted_bounds = None;
+    }
+
+    /// Whether the scene, or a blur layer's scene in it, has a blur to draw.
+    pub fn has_blur(&self) -> bool {
+        !self.backdrop_blurs.is_empty() || !self.blur_layers.is_empty()
+    }
+
+    /// KarUI: starts a `filter: blur()` layer. What is painted until the matching
+    /// [`Self::pop_blur_layer`] is drawn into its own scene, which the renderer
+    /// draws offscreen, blurs with standard deviation `sigma` and composites
+    /// within `content_mask` as one primitive.
+    pub fn push_blur_layer(&mut self, sigma: ScaledPixels, content_mask: ContentMask<ScaledPixels>) {
+        self.paint_operations.push(PaintOperation::StartBlurLayer {
+            sigma,
+            content_mask: content_mask.clone(),
+        });
+        if let Some(open) = self.open_blur_layers.last_mut() {
+            open.scene.push_blur_layer(sigma, content_mask);
+        } else {
+            self.open_blur_layers.push(OpenBlurLayer {
+                scene: Box::default(),
+                sigma,
+                content_mask,
+            });
+        }
+    }
+
+    /// KarUI: ends the innermost blur layer and inserts it as a [`BlurLayer`].
+    pub fn pop_blur_layer(&mut self) {
+        self.paint_operations.push(PaintOperation::EndBlurLayer);
+        let Some(open) = self.open_blur_layers.last_mut() else {
+            debug_assert!(false, "unbalanced blur layers");
+            return;
+        };
+        if !open.scene.open_blur_layers.is_empty() {
+            open.scene.pop_blur_layer();
+            return;
+        }
+        let Some(open) = self.open_blur_layers.pop() else {
+            return;
+        };
+        let mut scene = *open.scene;
+        let Some(painted) = scene.painted_bounds else {
+            return;
+        };
+        let bounds = painted
+            .dilate(blur_extent(open.sigma))
+            .intersect(&open.content_mask.bounds);
+        if bounds.is_empty() {
+            return;
+        }
+        scene.finish();
+        // Only the sorted primitives are drawn; replay goes through this scene's operations.
+        scene.paint_operations = Vec::new();
+        scene.primitive_bounds.clear();
+        let index = self.layer_scenes.len() as u32;
+        self.layer_scenes.push(scene);
+        // Recorded after `EndBlurLayer`, so a replay recreates it there and skips this one.
+        self.try_insert_primitive(Primitive::BlurLayer(BlurLayer {
+            order: 0,
+            sigma: open.sigma,
+            bounds,
+            content_mask: open.content_mask,
+            scene: index,
+        }));
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -93,6 +182,12 @@ impl Scene {
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
     ) {
+        // KarUI: a sprite in a blur layer is drawn still (it is blurred anyway).
+        if !self.open_blur_layers.is_empty() {
+            sprite.animation = SpriteAnimationId::NONE;
+            self.try_insert_primitive(sprite.into());
+            return;
+        }
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
         if self.try_insert_primitive(sprite.into()) {
@@ -133,11 +228,16 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if let Some(open) = self.open_blur_layers.last_mut() {
+            open.scene.push_layer();
+            self.paint_operations.push(PaintOperation::StartLayer);
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             primitives: SmallVec::new(),
             bounds: Bounds::default(),
-            max_kind: PrimitiveKind::Shadow,
+            max_kind: PrimitiveKind::BackdropBlur,
             max_shared_kind: PrimitiveKind::NativeView,
             has_native_view: false,
         });
@@ -145,6 +245,11 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if let Some(open) = self.open_blur_layers.last_mut() {
+            open.scene.pop_layer();
+            self.paint_operations.push(PaintOperation::EndLayer);
+            return;
+        }
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
             while let Some(layer) = self.layers.pop_front() {
@@ -186,7 +291,7 @@ impl Scene {
                 continue;
             };
             let primitive = primitive.clone();
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().splits_layers() {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
             } else {
@@ -201,7 +306,7 @@ impl Scene {
             return;
         };
         let mut bounds = first.clipped_bounds();
-        let mut max_kind = PrimitiveKind::Shadow;
+        let mut max_kind = PrimitiveKind::BackdropBlur;
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for primitive in &primitives {
             let kind = primitive.kind();
@@ -223,10 +328,22 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        if let Some(open) = self.open_blur_layers.last_mut() {
+            let kept = open.scene.try_insert_primitive(primitive.clone());
+            if kept {
+                self.paint_operations
+                    .push(PaintOperation::Primitive(primitive));
+            }
+            return kept;
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
         }
+        self.painted_bounds = Some(match self.painted_bounds {
+            Some(bounds) => bounds.union(&clipped_bounds),
+            None => clipped_bounds,
+        });
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last()
@@ -235,7 +352,7 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_native_view |= kind.splits_layers();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -280,12 +397,21 @@ impl Scene {
                 order,
                 ..native_view
             }),
+            Primitive::BackdropBlur(blur) => self.backdrop_blurs.push(BackdropBlur { order, ..blur }),
+            Primitive::BlurLayer(layer) => self.blur_layers.push(BlurLayer { order, ..layer }),
         }
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
+                // `EndBlurLayer` inserts the layer again.
+                PaintOperation::Primitive(Primitive::BlurLayer(_)) => {}
+                PaintOperation::StartBlurLayer {
+                    sigma,
+                    content_mask,
+                } => self.push_blur_layer(*sigma, content_mask.clone()),
+                PaintOperation::EndBlurLayer => self.pop_blur_layer(),
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
@@ -305,6 +431,7 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        debug_assert!(self.open_blur_layers.is_empty(), "unbalanced blur layers");
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
@@ -322,6 +449,8 @@ impl Scene {
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
+        self.backdrop_blurs.sort_by_key(|blur| blur.order);
+        self.blur_layers.sort_by_key(|layer| layer.order);
         self.keep_first_painted_native_views();
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
@@ -389,6 +518,10 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            backdrop_blurs_start: 0,
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
+            blur_layers_start: 0,
+            blur_layers_iter: self.blur_layers.iter().peekable(),
         }
     }
 }
@@ -453,6 +586,11 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     allow(dead_code)
 )]
 pub(crate) enum PrimitiveKind {
+    /// KarUI: a blur comes before everything else in its draw order, and only
+    /// shares a draw order with what overlaps it when that is a blur too: it
+    /// reads what was drawn before it.
+    BackdropBlur,
+    BlurLayer,
     Shadow,
     #[default]
     Quad,
@@ -480,12 +618,22 @@ impl PrimitiveKind {
             kind => kind,
         }
     }
+
+    /// KarUI: a layer is inserted in parts around primitives of this kind.
+    fn splits_layers(self) -> bool {
+        matches!(self, Self::NativeView | Self::BackdropBlur | Self::BlurLayer)
+    }
 }
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer,
     EndLayer,
+    StartBlurLayer {
+        sigma: ScaledPixels,
+        content_mask: ContentMask<ScaledPixels>,
+    },
+    EndBlurLayer,
 }
 
 #[derive(Clone)]
@@ -500,6 +648,8 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    BackdropBlur(BackdropBlur),
+    BlurLayer(BlurLayer),
 }
 
 #[expect(missing_docs)]
@@ -515,6 +665,8 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
+            Primitive::BlurLayer(_) => PrimitiveKind::BlurLayer,
         }
     }
 
@@ -529,6 +681,8 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::BackdropBlur(blur) => &blur.bounds,
+            Primitive::BlurLayer(layer) => &layer.bounds,
         }
     }
 
@@ -541,6 +695,10 @@ impl Primitive {
     }
 
     fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+        // KarUI: a backdrop blur is ordered after everything it reads.
+        if let Primitive::BackdropBlur(blur) = self {
+            return blur.sample_bounds();
+        }
         self.transformation()
             .transform_bounds(*self.bounds())
             .intersect(&self.content_mask().bounds)
@@ -557,6 +715,8 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::BackdropBlur(blur) => &blur.content_mask,
+            Primitive::BlurLayer(layer) => &layer.content_mask,
         }
     }
 }
@@ -587,6 +747,10 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    backdrop_blurs_start: usize,
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
+    blur_layers_start: usize,
+    blur_layers_iter: Peekable<slice::Iter<'a, BlurLayer>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -628,6 +792,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.backdrop_blurs_iter.peek().map(|blur| blur.order),
+                PrimitiveKind::BackdropBlur,
+            ),
+            (
+                self.blur_layers_iter.peek().map(|layer| layer.order),
+                PrimitiveKind::BlurLayer,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -790,6 +962,34 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::BackdropBlur => {
+                let start = self.backdrop_blurs_start;
+                let mut end = start + 1;
+                self.backdrop_blurs_iter.next();
+                while self
+                    .backdrop_blurs_iter
+                    .next_if(|blur| (blur.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.backdrop_blurs_start = end;
+                Some(PrimitiveBatch::BackdropBlurs(start..end))
+            }
+            PrimitiveKind::BlurLayer => {
+                let start = self.blur_layers_start;
+                let mut end = start + 1;
+                self.blur_layers_iter.next();
+                while self
+                    .blur_layers_iter
+                    .next_if(|layer| (layer.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.blur_layers_start = end;
+                Some(PrimitiveBatch::BlurLayers(start..end))
+            }
         }
     }
 }
@@ -823,6 +1023,10 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// KarUI: blur what is drawn under each of these [`Scene::backdrop_blurs`], in order.
+    BackdropBlurs(Range<usize>),
+    /// KarUI: draw each of these [`Scene::blur_layers`] offscreen, blur it and composite it.
+    BlurLayers(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -856,6 +1060,8 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::BackdropBlurs(range) => format!("backdrop blurs ({})", range.len()),
+            Self::BlurLayers(range) => format!("blur layers ({})", range.len()),
         }
     }
 }
@@ -919,6 +1125,56 @@ impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
     }
+}
+
+/// KarUI: how far a Gaussian blur of standard deviation `sigma` reaches (3 sigma).
+pub fn blur_extent(sigma: ScaledPixels) -> ScaledPixels {
+    ScaledPixels((sigma.0 * 3.0).ceil())
+}
+
+/// KarUI: `backdrop-filter: blur()`. What is drawn before it under `bounds`
+/// (rounded by `corner_radii`, within `content_mask`) is replaced by its
+/// Gaussian blur of standard deviation `sigma`, mixed in by `opacity`.
+#[derive(Debug, Copy, Clone)]
+#[expect(missing_docs)]
+pub struct BackdropBlur {
+    pub order: DrawOrder,
+    pub sigma: ScaledPixels,
+    pub bounds: Bounds<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub opacity: f32,
+}
+
+impl BackdropBlur {
+    /// The pixels the blur reads: the drawn region and the blur's reach around it.
+    pub fn sample_bounds(&self) -> Bounds<ScaledPixels> {
+        let drawn = self.bounds.intersect(&self.content_mask.bounds);
+        if drawn.is_empty() {
+            return drawn;
+        }
+        drawn.dilate(blur_extent(self.sigma))
+    }
+}
+
+impl From<BackdropBlur> for Primitive {
+    fn from(blur: BackdropBlur) -> Self {
+        Primitive::BackdropBlur(blur)
+    }
+}
+
+/// KarUI: `filter: blur()`. [`Scene::layer_scenes`]`[scene]` is drawn into a
+/// transparent layer, blurred with standard deviation `sigma`, and drawn over
+/// what is below it within `bounds` (the layer's extent with the blur's reach,
+/// within `content_mask`).
+#[derive(Debug, Copy, Clone)]
+#[expect(missing_docs)]
+pub struct BlurLayer {
+    pub order: DrawOrder,
+    pub sigma: ScaledPixels,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub scene: u32,
 }
 
 /// The style of a border.

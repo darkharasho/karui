@@ -368,6 +368,9 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         s.box_shadow = Some(shadows_of(decl, ctx));
     }
     s.opacity = decl.opacity;
+    // Blur sigmas in px (GPUI draws nothing for zero, which a later `blur-none` sets).
+    s.backdrop_blur = decl.backdrop_blur.map(|sigma| px(sigma.max(0.0)));
+    s.blur = decl.blur.map(|sigma| px(sigma.max(0.0)));
     s.visibility = decl.visibility_hidden.map(|hidden| if hidden { Visibility::Hidden } else { Visibility::Visible });
     s.mouse_cursor = decl.cursor.map(|c| match c {
         kt::Cursor::Default => CursorStyle::Arrow,

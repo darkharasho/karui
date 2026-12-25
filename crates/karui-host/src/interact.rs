@@ -126,6 +126,8 @@ pub(crate) struct Shared {
     pub(crate) built_background: Rc<RefCell<HashMap<u64, gpui::Fill>>>,
     /// Each node's own opacity as last built, when it has one (for tests).
     pub(crate) built_opacity: Rc<RefCell<HashMap<u64, f32>>>,
+    /// Each node's own (backdrop blur, layer blur) sigmas as last built, when it has one (for tests).
+    pub(crate) built_blur: Rc<RefCell<HashMap<u64, (Option<f32>, Option<f32>)>>>,
     /// Each SVG's rotation (degrees) as last drawn, when its animation rotates it (for tests).
     pub(crate) rotations: Rc<RefCell<HashMap<u64, f32>>>,
     /// The node and font size (px) of the last title tooltips GPUI built, in order (for tests).

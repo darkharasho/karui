@@ -1,3 +1,4 @@
+mod blur;
 mod cosmic_text_system;
 pub mod pipeline_cache;
 mod wgpu_atlas;

@@ -197,6 +197,11 @@ impl WindowView {
         self.shared.built_background.borrow().get(&id).cloned()
     }
 
+    /// Node `id`'s own (backdrop blur, layer blur) sigmas in px as last built.
+    pub fn blur_of(&self, id: u64) -> (Option<f32>, Option<f32>) {
+        self.shared.built_blur.borrow().get(&id).copied().unwrap_or_default()
+    }
+
     /// Node `id`'s own opacity in the last frame, when it has one (an animation's included).
     pub fn opacity_of(&self, id: u64) -> Option<f32> {
         self.shared.built_opacity.borrow().get(&id).copied()
@@ -405,6 +410,7 @@ impl Render for WindowView {
         self.shared.gradients.borrow_mut().clear();
         self.shared.built_background.borrow_mut().clear();
         self.shared.built_opacity.borrow_mut().clear();
+        self.shared.built_blur.borrow_mut().clear();
         self.shared.rotations.borrow_mut().clear();
         self.shared.selection.borrow_mut().begin_frame();
         self.animator.begin(cx.background_executor().now());
@@ -1205,6 +1211,10 @@ impl Builder<'_, '_> {
         }
         if RECORD_DIAGNOSTICS && let Some(opacity) = style.opacity {
             self.shared.built_opacity.borrow_mut().insert(id, opacity);
+        }
+        if RECORD_DIAGNOSTICS && (style.backdrop_blur.is_some() || style.blur.is_some()) {
+            let sigma = |r: Option<Pixels>| r.map(f32::from);
+            self.shared.built_blur.borrow_mut().insert(id, (sigma(style.backdrop_blur), sigma(style.blur)));
         }
         let mut tip_probe = None;
         let mut el = self.element(id, &kids, handle.as_ref());
