@@ -50,3 +50,51 @@ fn session_serves_displays_and_stays_out_of_the_measured_tree() {
         stat.contains(") Z") || stat.is_empty()
     });
 }
+
+/// The session's seat has a keyboard (the bench's virtual keyboard), so the compositor gives the
+/// focused window keyboard focus and toolkits that count "active" as "has keyboard focus" (GPUI on
+/// Wayland) see their window active, as on a desktop.
+#[test]
+fn session_seat_has_a_keyboard() {
+    use wayland_client::protocol::{wl_registry, wl_seat};
+    use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+
+    #[derive(Default)]
+    struct Probe {
+        seat: Option<wl_seat::WlSeat>,
+        caps: Option<wl_seat::Capability>,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
+        fn event(p: &mut Self, reg: &wl_registry::WlRegistry, e: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+            if let wl_registry::Event::Global { name, interface, .. } = e {
+                if interface == "wl_seat" && p.seat.is_none() {
+                    p.seat = Some(reg.bind(name, 1, qh, ()));
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Probe {
+        fn event(p: &mut Self, _: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e {
+                p.caps = Some(c);
+            }
+        }
+    }
+
+    if !have_cage() {
+        eprintln!("cage not installed; skipping");
+        return;
+    }
+    let h = Headless::start().unwrap();
+    let display = h.env().into_iter().find(|(k, _)| *k == "WAYLAND_DISPLAY").unwrap().1;
+    let stream = std::os::unix::net::UnixStream::connect(h.runtime_dir().join(display)).unwrap();
+    let conn = Connection::from_socket(stream).unwrap();
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+    let mut probe = Probe::default();
+    queue.roundtrip(&mut probe).unwrap();
+    queue.roundtrip(&mut probe).unwrap();
+    let caps = probe.caps.expect("the seat reported its capabilities");
+    assert!(caps.contains(wl_seat::Capability::Keyboard), "{caps:?}");
+}

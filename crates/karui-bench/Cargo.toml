@@ -12,9 +12,17 @@ tiny_http = "0.12"
 sysinfo = "0.33"
 tempfile = "3"
 
+# The headless cage session's virtual keyboard (so windows in it can be focused, as on a desktop).
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+
 [target.'cfg(windows)'.dependencies]
 win32job = "2"
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
 ureq = "2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-client = "0.31"
