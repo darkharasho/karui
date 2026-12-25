@@ -294,9 +294,13 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-bench
 
-      # The HML-dependent tests skip without HML_DIR; bench-windows runs them with HML.
+      # With the staged HML checkout (hml/), so the HML-dependent tests run instead of skipping.
       - name: Test vite-plugin (Linux)
         if: runner.os == 'Linux'
+        env:
+          KARUI_REQUIRE_STAGE: "1"
+          KARUI_REQUIRE_HML: "1"
+          HML_DIR: ${{ github.workspace }}/hml
         run: nice -n 19 npx vitest run --maxWorkers=2 packages/vite-plugin
 
       # Modals, Escape, Ctrl+F, mod toggles, a README, the log viewer, the config editor, a file

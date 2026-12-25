@@ -44,4 +44,10 @@ globalThis.fetch = async function fixtureFetch(input) {
   throw new TypeError('fetch failed')
 }
 
+// The main process's own errors, counted by zero_js_errors_across_all_scenarios. An uncaught
+// exception keeps the app running here as Electron's default handler does (minus its error box).
+const describe = (e) => (e && e.stack) || String(e)
+process.on('uncaughtException', (e) => console.log(`karui-interact: main-error uncaught ${describe(e)}`))
+process.on('unhandledRejection', (e) => console.log(`karui-interact: main-error unhandled rejection ${describe(e)}`))
+
 require(path.join(stage, 'out', 'main', 'index.js'))

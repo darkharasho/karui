@@ -38,6 +38,8 @@ const SCENARIOS: &[&str] = &[
 ];
 
 const CHILD_ENV: &str = "KARUI_INTERACT_CHILD";
+/// What entry.js prints for each uncaught exception or unhandled rejection in the main process.
+const MAIN_ERROR: &str = "karui-interact: main-error";
 const DATA_ENV: &str = "KARUI_INTERACT_DATA";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(300);
 const WAIT: Duration = Duration::from_secs(30);
@@ -73,8 +75,11 @@ fn stage() -> Option<PathBuf> {
 
 struct Outcome {
     passed: bool,
-    /// The child's `js-errors=N` line (printed even when the scenario fails).
+    /// The child's `js-errors=N` line: renderer errors and rejected batches (printed even when
+    /// the scenario fails).
     js_errors: Option<usize>,
+    /// Uncaught exceptions and unhandled rejections in HML's main process (entry.js logs each).
+    main_errors: usize,
     output: String,
 }
 
@@ -111,6 +116,8 @@ fn run_child(name: &str) -> Outcome {
         .env("XDG_CONFIG_HOME", &data)
         .env("APPDATA", &data)
         .env("LOCALAPPDATA", &data)
+        // Covers are https URLs the host's own image loader would fetch: fail them at once.
+        .env(karui_host::images::OFFLINE_ENV, "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -148,6 +155,7 @@ fn run_child(name: &str) -> Outcome {
     }
     let lines: Vec<String> = rx.try_iter().collect();
     let js_errors = lines.iter().rev().find_map(|l| l.strip_prefix("js-errors=")?.trim().parse().ok());
+    let main_errors = lines.iter().filter(|l| l.contains(MAIN_ERROR)).count();
     let passed = status.is_some_and(|s| s.success()) && lines.iter().any(|l| l == &format!("scenario-passed {name}"));
     let mut output = lines.join("\n");
     if status.is_none() {
@@ -160,7 +168,7 @@ fn run_child(name: &str) -> Outcome {
     if passed {
         let _ = std::fs::remove_dir_all(&data);
     }
-    Outcome { passed, js_errors, output }
+    Outcome { passed, js_errors, main_errors, output }
 }
 
 fn scenario(name: &'static str) {
@@ -221,8 +229,10 @@ fn accent_colour_change_restyles_live() {
     scenario("accent_colour_change_restyles_live");
 }
 
-/// Every scenario's renderer errors and rejected batches, summed: there must be none. It shares
-/// the scenarios' runs (a scenario another test already ran is not run again).
+/// Every scenario's JS errors, summed: there must be none. That is the renderer's errors and
+/// rejected batches (`HostCore::error_count`) and the main process's uncaught exceptions and
+/// unhandled rejections (logged by entry.js). It shares the scenarios' runs (a scenario another
+/// test already ran is not run again).
 #[test]
 fn zero_js_errors_across_all_scenarios() {
     if std::env::var_os(CHILD_ENV).is_some() || stage().is_none() {
@@ -231,11 +241,11 @@ fn zero_js_errors_across_all_scenarios() {
     let mut report = Vec::new();
     for name in SCENARIOS {
         let o = outcome(name);
-        report.push(format!("{name}: {:?}", o.js_errors));
+        report.push(format!("{name}: renderer {:?}, main {}", o.js_errors, o.main_errors));
     }
     let missing: Vec<_> = SCENARIOS.iter().filter(|n| outcome(n).js_errors.is_none()).collect();
     assert!(missing.is_empty(), "no error count from {missing:?}:\n{}", report.join("\n"));
-    let total: usize = SCENARIOS.iter().map(|n| outcome(n).js_errors.unwrap()).sum();
+    let total: usize = SCENARIOS.iter().map(|n| outcome(n).js_errors.unwrap() + outcome(n).main_errors).sum();
     assert_eq!(total, 0, "JS errors per scenario:\n{}", report.join("\n"));
 }
 
@@ -271,8 +281,10 @@ fn scenario_child() {
     }
     // Let anything the last step started settle, so its errors count too.
     rig.settle(500);
+    // A clean exit is part of passing: the app quits within the timeout, with code 0.
+    let code = rig.finish();
+    assert_eq!(code, Some(0), "the app did not quit cleanly after the scenario");
     println!("scenario-passed {name}");
-    rig.finish();
 }
 
 // --- tree queries ---
@@ -661,7 +673,9 @@ impl Rig {
         self.settle(300);
     }
 
-    fn finish(mut self) {
+    /// Closes the window as the close button would and waits (10 s) for the app to quit; the
+    /// exit code once it has, `None` if it never did.
+    fn finish(mut self) -> Option<i32> {
         let host = self.host.take().unwrap();
         host.request_close();
         let start = Instant::now();
@@ -670,10 +684,10 @@ impl Rig {
         }
         let errors = host.core().borrow().error_count();
         println!("js-errors={errors}");
-        if host.exited().is_some() {
-            let code = host.finish();
-            println!("exit {code}");
-        }
+        host.exited()?;
+        let code = host.finish();
+        println!("exit {code}");
+        Some(code)
     }
 }
 
