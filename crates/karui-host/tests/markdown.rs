@@ -11,7 +11,7 @@ use base64::Engine as _;
 use gpui::{Bounds, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
 use karui_host::commands::HostCore;
 use karui_host::images::ImageStatus;
-use karui_host::markdown::{Block, Seg, parse, safe_href};
+use karui_host::markdown::{Bases, Block, Seg, parse, parse_with_bases, safe_href};
 use karui_host::view::{EventSink, WindowView};
 use karui_tree::{StyleTable, Tree};
 use serde_json::{Value, json};
@@ -304,6 +304,10 @@ fn readme_text_is_selectable_by_default(cx: &mut TestAppContext) {
 
 /// Every link target in a parsed document, and the text drawn as a link.
 fn doc_links(source: &str) -> Vec<(String, String)> {
+    doc_links_with(source, &Bases::default())
+}
+
+fn doc_links_with(source: &str, bases: &Bases) -> Vec<(String, String)> {
     fn walk(blocks: &[Block], out: &mut Vec<(String, String)>) {
         for b in blocks {
             match b {
@@ -328,7 +332,7 @@ fn doc_links(source: &str) -> Vec<(String, String)> {
         }
     }
     let mut out = Vec::new();
-    walk(&parse(source).blocks, &mut out);
+    walk(&parse_with_bases(source, bases).blocks, &mut out);
     out
 }
 
@@ -466,4 +470,112 @@ fn script_in_code_stays_literal_and_handlers_do_nothing(cx: &mut TestAppContext)
         rig.sent.borrow().iter().map(|e| e["type"].as_str().unwrap_or("").to_owned()).collect();
     // Every node's press and release go to the page (for `document` listeners); nothing more.
     assert!(kinds.iter().all(|k| ["linkclick", "selectionchange", "mousedown", "mouseup"].contains(&k.as_str())), "{kinds:?}");
+}
+
+const RAW: &str = "https://raw.githubusercontent.com/o/r/main/";
+const BLOB: &str = "https://github.com/o/r/blob/main/";
+
+/// The sources of the images in `source` as drawn with `bases`.
+fn image_srcs(source: &str, bases: &Bases) -> Vec<String> {
+    fn walk(blocks: &[Block], out: &mut Vec<String>) {
+        for b in blocks {
+            match b {
+                Block::Para { segs, .. } => {
+                    for seg in segs {
+                        if let Seg::Images(images) = seg {
+                            out.extend(images.iter().map(|i| i.src.clone()));
+                        }
+                    }
+                }
+                Block::Quote(b) | Block::Align { blocks: b, .. } => walk(b, out),
+                Block::List { items, .. } => items.iter().for_each(|i| walk(&i.blocks, out)),
+                Block::Table { rows } => rows.iter().flatten().for_each(|c| walk(&c.blocks, out)),
+                Block::Details { summary, body, .. } => {
+                    walk(summary, out);
+                    walk(body, out);
+                }
+                Block::Code(_) | Block::Rule => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&parse_with_bases(source, bases).blocks, &mut out);
+    out
+}
+
+#[test]
+fn relative_images_resolve_against_the_base() {
+    let bases = Bases::new(Some(&format!("{RAW}docs/")), None);
+    let source = "![a](shot.png) ![b](../a.png) ![c](/root.png) <img src=\"img/x.svg\" alt=\"d\"> ![e](https://x.test/e.png) ![f](#frag)";
+    assert_eq!(
+        image_srcs(source, &bases).iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "https://raw.githubusercontent.com/o/r/main/docs/shot.png",
+            "https://raw.githubusercontent.com/o/r/main/a.png",
+            "https://raw.githubusercontent.com/root.png",
+            "https://raw.githubusercontent.com/o/r/main/docs/img/x.svg",
+            "https://x.test/e.png",
+            "https://raw.githubusercontent.com/o/r/main/docs/#frag",
+        ]
+    );
+    let bases = Bases::new(Some(RAW), None);
+    assert_eq!(image_srcs("![x](docs/a.png)", &bases), [format!("{RAW}docs/a.png")]);
+}
+
+#[test]
+fn a_base_that_is_not_http_is_ignored_and_no_base_changes_nothing() {
+    for base in ["file:///home/u/", "app://x/", "javascript:alert(1)", "data:text/plain,x", "", "not a url", "ftp://x.test/"] {
+        let bases = Bases::new(Some(base), Some(base));
+        assert_eq!(bases, Bases::default(), "{base:?}");
+        assert_eq!(image_srcs("![x](docs/a.png)", &bases), vec!["docs/a.png"], "{base:?}");
+    }
+    assert_eq!(image_srcs("![x](docs/a.png)", &Bases::default()), ["docs/a.png"]);
+    assert_eq!(doc_links_with("[l](docs/a.md)", &Bases::default()), [("l".to_string(), "docs/a.md".to_string())]);
+}
+
+#[test]
+fn resolved_and_given_dangerous_sources_stay_rejected() {
+    let bases = Bases::new(Some(RAW), Some(BLOB));
+    let source = "![a](file:///etc/x.png) ![b](javascript:alert(1)) ![c](app://x.png) ![d](//evil.test/x.png) ![e](\\\\evil.test\\x.png)";
+    for src in image_srcs(source, &bases) {
+        // Either left as written (and so not loadable: no http(s) or data scheme) or on the base's host.
+        assert!(src.starts_with("https://raw.githubusercontent.com/") || !src.to_ascii_lowercase().starts_with("http"), "{src}");
+    }
+    assert_eq!(doc_links_with("[a](javascript:x) [b](file:///x) [c](//evil.test/x) [d](javascript&colon;x)", &bases), []);
+}
+
+#[test]
+fn relative_links_resolve_against_the_link_base_else_the_base() {
+    let both = Bases::new(Some(&format!("{RAW}docs/")), Some(&format!("{BLOB}docs/")));
+    let source = "[a](guide.md) [b](../LICENSE) [c](https://x.test/y) [d](mailto:a@b.c) <a href=\"sub/p.md\">h</a>";
+    let links: Vec<_> = doc_links_with(source, &both).into_iter().map(|(_, h)| h).collect();
+    assert_eq!(
+        links,
+        [
+            "https://github.com/o/r/blob/main/docs/guide.md",
+            "https://github.com/o/r/blob/main/LICENSE",
+            "https://x.test/y",
+            "mailto:a@b.c",
+            "https://github.com/o/r/blob/main/docs/sub/p.md",
+        ]
+    );
+    let only_base = Bases::new(Some(BLOB), None);
+    assert_eq!(doc_links_with("[a](x.md)", &only_base)[0].1, format!("{BLOB}x.md"));
+}
+
+#[gpui::test]
+fn markdown_base_prop_reaches_the_images(cx: &mut TestAppContext) {
+    let (view, cx, _rig) = open(cx, json!({ "source": "![x](docs/a.png)\n", "base": RAW }));
+    frames(cx, 2);
+    let images = view.read_with(cx, |v, _| v.markdown_images(MD));
+    assert_eq!(images.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), [format!("{RAW}docs/a.png")]);
+}
+
+#[gpui::test]
+fn markdown_without_base_keeps_relative_images_as_alt_text(cx: &mut TestAppContext) {
+    let (view, cx, _rig) = open(cx, json!({ "source": "![x](docs/a.png)\n", "base": "file:///tmp/" }));
+    frames(cx, 2);
+    let images = view.read_with(cx, |v, _| v.markdown_images(MD));
+    assert_eq!(images.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["docs/a.png"]);
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 0);
 }

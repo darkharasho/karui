@@ -20,6 +20,10 @@
 //! - Images load through the window's image loader (see `images`): only `http(s):` and `data:`
 //!   sources, lazily, fitted within 4096 px a side and the block's width, never enlarged, and
 //!   with no referrer (the loader sends none). Other sources show their alt text.
+//! - `base` (and `linkBase` for links, else `base`): an `http(s):` URL that relative image sources
+//!   and link targets resolve against, by standard URL resolution. The result is checked as if
+//!   it had been written (images http(s) only, links by [`safe_href`]); a base that is not
+//!   http(s) is ignored, and without one relative sources stay as they are.
 //! - `<details>` toggles on a click on its summary; the state is the element's own, the page
 //!   hears nothing.
 
@@ -264,11 +268,59 @@ struct DocBuilder {
     pending: Pending,
     images: usize,
     details: usize,
+    /// Where relative image sources and link targets resolve to (see [`Bases`]).
+    bases: Bases,
+}
+
+/// The `base` and `linkBase` props, parsed: only `http(s):` URLs count, anything else is ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Bases {
+    pub images: Option<String>,
+    pub links: Option<String>,
+}
+
+impl Bases {
+    /// `base` serves images, and links too unless `link_base` is given.
+    pub fn new(base: Option<&str>, link_base: Option<&str>) -> Bases {
+        let web = |b: Option<&str>| b.map(str::trim).filter(|b| web_url(b).is_some()).map(str::to_owned);
+        let images = web(base);
+        let links = web(link_base).or_else(|| images.clone());
+        Bases { images, links }
+    }
+}
+
+fn web_url(s: &str) -> Option<url::Url> {
+    url::Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+}
+
+/// `target` resolved against `base` when it is a relative reference (`a/b.png`, `../a`, `/a`,
+/// `?q`, `#h`); `None` when it is absolute (has a scheme), protocol-relative (`//host`, `\\host`:
+/// that names another host) or `base` is no web URL. The caller still applies its own check
+/// (`loadable`, [`safe_href`]) to the result.
+fn resolve_relative(base: Option<&str>, target: &str) -> Option<String> {
+    let base = web_url(base?)?;
+    let target: String = target.trim().chars().filter(|c| !c.is_control()).collect();
+    let mut lead = target.chars();
+    if matches!((lead.next(), lead.next()), (Some('/' | '\\'), Some('/' | '\\'))) {
+        return None;
+    }
+    match url::Url::parse(&target) {
+        Err(url::ParseError::RelativeUrlWithoutBase) => base.join(&target).ok().map(String::from),
+        _ => None,
+    }
 }
 
 /// Parses `source` as GitHub-flavoured Markdown with the README HTML allow-list.
 pub fn parse(source: &str) -> Doc {
+    parse_with_bases(source, &Bases::default())
+}
+
+/// [`parse`], resolving relative image sources and link targets against `bases`. A resolved
+/// source is still held to the same checks as a given one: images load only over http(s), a
+/// link only if [`safe_href`] allows it.
+pub fn parse_with_bases(source: &str, bases: &Bases) -> Doc {
     let mut b = DocBuilder {
+        bases: bases.clone(),
         stack: vec![(Frame::Root, Vec::new())],
         segs: Vec::new(),
         text: TextBuf::default(),
@@ -380,9 +432,17 @@ impl DocBuilder {
         }
     }
 
+    /// A link's target: `href` if [`safe_href`] allows it, resolved against the link base when
+    /// relative (and still allowed then); empty when it is no link.
+    fn link_target(&self, href: &str) -> String {
+        let Some(safe) = safe_href(href) else { return String::new() };
+        resolve_relative(self.bases.links.as_deref(), &safe).and_then(|r| safe_href(&r)).unwrap_or(safe)
+    }
+
     fn next_image(&mut self, src: String, alt: String, width: Option<f32>, height: Option<f32>) -> Image {
         let index = self.images;
         self.images += 1;
+        let src = resolve_relative(self.bases.images.as_deref(), &src).filter(|r| loadable(r)).unwrap_or(src);
         Image { src, alt, width, height, link: self.link(), index }
     }
 
@@ -569,7 +629,7 @@ impl DocBuilder {
             MdTag::Emphasis => self.italic += 1,
             MdTag::Strong => self.bold += 1,
             MdTag::Strikethrough => self.strike += 1,
-            MdTag::Link { dest_url, .. } => self.links.push((safe_href(&dest_url).unwrap_or_default(), false)),
+            MdTag::Link { dest_url, .. } => self.links.push((self.link_target(&dest_url), false)),
             MdTag::Image { dest_url, .. } => {
                 let image = self.next_image(dest_url.to_string(), String::new(), None, None);
                 self.image = Some(image);
@@ -747,7 +807,7 @@ impl DocBuilder {
             "code" => count(&mut self.html_code),
             "sub" | "sup" => {}
             "a" if on => {
-                let href = html_attr(attrs, "href").and_then(|h| safe_href(&h)).unwrap_or_default();
+                let href = html_attr(attrs, "href").map(|h| self.link_target(&h)).unwrap_or_default();
                 self.links.push((href, true));
             }
             // A stray `</a>` never closes a Markdown link around it.
@@ -1131,7 +1191,7 @@ impl Drawn {
 #[derive(Default)]
 pub(crate) struct MarkdownState {
     /// Each element's parsed source.
-    docs: HashMap<u64, (Arc<str>, Rc<Doc>)>,
+    docs: HashMap<u64, (Arc<str>, Bases, Rc<Doc>)>,
     /// `<details>` the user toggled, by (element, details number): open or not.
     open: HashMap<(u64, usize), bool>,
     drawn: HashMap<u64, Rc<RefCell<Drawn>>>,
@@ -1152,17 +1212,18 @@ impl MarkdownState {
     }
 
     /// Element `id`'s document for `source`, parsed once per source.
-    fn doc(&mut self, id: u64, source: &Arc<str>) -> Rc<Doc> {
+    fn doc(&mut self, id: u64, source: &Arc<str>, bases: &Bases) -> Rc<Doc> {
         self.seen.insert(id);
-        if let Some((have, doc)) = self.docs.get(&id)
+        if let Some((have, have_bases, doc)) = self.docs.get(&id)
+            && have_bases == bases
             && (Arc::ptr_eq(have, source) || **have == **source)
         {
             return doc.clone();
         }
         // A new document: its details start as it says.
         self.open.retain(|(node, _), _| *node != id);
-        let doc = Rc::new(parse(source));
-        self.docs.insert(id, (source.clone(), doc.clone()));
+        let doc = Rc::new(parse_with_bases(source, bases));
+        self.docs.insert(id, (source.clone(), bases.clone(), doc.clone()));
         doc
     }
 
@@ -1244,7 +1305,8 @@ impl Builder<'_, '_> {
     pub(crate) fn markdown_child(&mut self, id: u64, props: &Props, decl: &Decl) -> AnyElement {
         let empty: Arc<str> = Arc::from("");
         let source = props.source.as_ref().unwrap_or(&empty);
-        let doc = self.interact.markdown.doc(id, source);
+        let bases = Bases::new(props.base.as_deref(), props.link_base.as_deref());
+        let doc = self.interact.markdown.doc(id, source, &bases);
         let vars = self.ctx.vars.clone();
         let fonts = &self.ctx.font_fallback;
         let mono = crate::tags::MONOSPACE

@@ -173,6 +173,10 @@ pub struct Props {
     pub title: Option<String>,
     /// A `karui-markdown`'s `source`: its Markdown text.
     pub source: Option<Arc<str>>,
+    /// A `karui-markdown`'s `base`: the URL its relative images (and links) resolve against.
+    pub base: Option<Arc<str>>,
+    /// A `karui-markdown`'s `linkBase`: the URL its relative links resolve against, if not `base`.
+    pub link_base: Option<Arc<str>>,
     pub lazy: bool,
     pub events: EventMask,
     pub svg: BTreeMap<String, String>,
@@ -309,6 +313,8 @@ impl Props {
             "inert" => self.inert = false,
             "title" => self.title = None,
             "source" => self.source = None,
+            "base" => self.base = None,
+            "linkBase" => self.link_base = None,
             "loading" => self.lazy = false,
             "__hidden" => self.hidden = false,
             "data-bench" => self.bench = None,
@@ -357,6 +363,8 @@ impl Props {
             "inert" => self.inert = truthy(v) || matches!(v.as_str(), Some("" | "true")),
             "title" => self.title = text_of(v),
             "source" => self.source = text_of(v).map(Arc::from),
+            "base" => self.base = text_of(v).map(Arc::from),
+            "linkBase" => self.link_base = text_of(v).map(Arc::from),
             "loading" => self.lazy = v.as_str() == Some("lazy"),
             "__hidden" => self.hidden = truthy(v),
             "data-bench" => self.bench = text_of(v),

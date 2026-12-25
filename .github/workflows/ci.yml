@@ -36,7 +36,7 @@ jobs:
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 180
     env:
-      HML_SHA: 3b4257374e5c5eaac6ee55fd9f7cd3dbdab611b3  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase; the same as bench-windows
+      HML_SHA: 0984c8810218158aad0b3d551f2c3c1e3d92636c  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase; the same as bench-windows
     strategy:
       fail-fast: false
       matrix:
@@ -350,7 +350,7 @@ jobs:
     timeout-minutes: 120
     env:
       RESULTS: results/2026-12-m1-windows
-      HML_SHA: 3b4257374e5c5eaac6ee55fd9f7cd3dbdab611b3  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase
+      HML_SHA: 0984c8810218158aad0b3d551f2c3c1e3d92636c  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase
     steps:
       - uses: actions/checkout@v4
 
