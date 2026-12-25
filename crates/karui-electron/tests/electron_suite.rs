@@ -153,8 +153,12 @@ fn run(file: &Path, headers: &Headers) -> Option<Run> {
 }
 
 fn run_area(area: &str) {
+    run_files(area_files(area));
+}
+
+fn run_files(files: Vec<PathBuf>) {
     let mut failures = Vec::new();
-    for file in area_files(area) {
+    for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
         if source.lines().any(|l| l.trim().starts_with("// host-only:")) {
             continue;
@@ -201,6 +205,13 @@ fn run_area(area: &str) {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+/// `webUtils.getPathForFile` hands back the `path` of the file objects a drop carries.
+#[test]
+fn get_path_for_file_returns_path() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/electron/preload/get-path-for-file.js");
+    run_files(vec![case]);
 }
 
 /// `webContents.copy()` and friends reach the UI as `EditCommand`s for that window's web

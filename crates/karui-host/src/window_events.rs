@@ -45,6 +45,13 @@ impl MoveThrottle {
     }
 }
 
+impl MoveThrottle {
+    /// Forgets the move waiting for the next frame (the drag it belonged to is over).
+    pub(crate) fn cancel(&self) {
+        self.trailing.borrow_mut().take();
+    }
+}
+
 /// The union of the masks of every element in the tree and the page's listener mask.
 pub(crate) fn frame_mask(tree: &Tree, elements: &[u64]) -> EventMask {
     let mut mask = tree.listeners();

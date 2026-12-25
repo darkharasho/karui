@@ -420,7 +420,10 @@ describe('host events', () => {
         onWheel={() => seen.push('wheel')}
         onSubmit={() => seen.push('submit')}
         onDrop={() => seen.push('drop')}
-        onDragOver={() => seen.push('over')}
+        onDragOver={(e) => {
+          e.preventDefault();
+          seen.push('over');
+        }}
       >
         <span />
       </div>,
@@ -984,5 +987,56 @@ describe('host events', () => {
     // The host's `close` event reaches onClose and does not bubble.
     send({ type: 'close', target: el.id });
     expect(closed).toEqual(['close']);
+  });
+  it('drop exposes dataTransfer.files with path', async () => {
+    const seen: any[] = [];
+    await mount(
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          seen.push(['over', e.dataTransfer.dropEffect, e.clientX, e.clientY]);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          seen.push(['drop', e.dataTransfer.files, e.dataTransfer.types]);
+        }}
+      />,
+    );
+    const paths = ['/tmp/mods/a.zip', '/tmp/b b.zip'];
+    send({ type: 'dragover', target: 2, paths, x: 5, y: 6 });
+    send({ type: 'drop', target: 2, paths, x: 5, y: 6 });
+    expect(seen[0]).toEqual(['over', 'copy', 5, 6]);
+    const [, files, types] = seen[1];
+    expect(files).toEqual([
+      { name: 'a.zip', path: '/tmp/mods/a.zip', size: 0, type: '' },
+      { name: 'b b.zip', path: '/tmp/b b.zip', size: 0, type: '' },
+    ]);
+    expect(types).toEqual(['Files']);
+  });
+
+  it('drop without dragover preventDefault reaches window only', async () => {
+    const seen: string[] = [];
+    await mount(<div onDrop={() => seen.push('node')} />);
+    winListeners.set('drop', [() => seen.push('window')]);
+    docListeners.set('drop', [() => seen.push('document')]);
+    send({ type: 'drop', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    expect(seen).toEqual(['window']);
+    // A dragover that was not prevented does not make a target either.
+    send({ type: 'dragover', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    send({ type: 'drop', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    expect(seen).toEqual(['window', 'window']);
+  });
+
+  it('a prevented dragover (by the node or a window listener) makes the drop reach the node', async () => {
+    const seen: string[] = [];
+    await mount(<div onDrop={() => seen.push('node')} />);
+    winListeners.set('dragover', [(e) => e.preventDefault()]);
+    send({ type: 'dragover', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    send({ type: 'drop', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    expect(seen).toEqual(['node']);
+    // The drop ends the drag: the next one needs a new prevented dragover.
+    send({ type: 'drop', target: 2, paths: ['/a.zip'], x: 1, y: 1 });
+    expect(seen).toEqual(['node']);
   });
 });

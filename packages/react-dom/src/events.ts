@@ -46,6 +46,29 @@ const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scrol
 /** Events React runs at discrete priority. */
 const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop', 'linkclick']);
 
+/** What a dropped file is to the page: its name and the full path `webUtils.getPathForFile` returns. */
+export interface FileLike {
+  name: string;
+  path: string;
+  size: number;
+  type: string;
+}
+
+/** `dataTransfer` of an OS file drag: the files (with paths), `types: ['Files']` and `dropEffect`. */
+export interface DragData {
+  files: FileLike[];
+  types: string[];
+  dropEffect: string;
+}
+
+const DRAG_TYPES = new Set(['dragenter', 'dragover', 'dragleave', 'drop']);
+
+function dragData(native: Record<string, unknown>): DragData {
+  const paths = Array.isArray(native.paths) ? native.paths.map(String) : [];
+  const files = paths.map((path) => ({ name: path.slice(path.search(/[^/\\]*$/)), path, size: 0, type: '' }));
+  return { files, types: ['Files'], dropEffect: 'none' };
+}
+
 export class SyntheticEvent {
   type: string;
   target: unknown;
@@ -63,6 +86,8 @@ export class SyntheticEvent {
   code: string;
   /** `linkclick`: the clicked link's target. */
   href: string;
+  /** The drag events: the dragged files. */
+  dataTransfer!: DragData;
   ctrlKey: boolean;
   shiftKey: boolean;
   altKey: boolean;
@@ -74,8 +99,9 @@ export class SyntheticEvent {
     this.type = String(native.type);
     this.target = target;
     this.bubbles = !TARGET_ONLY.has(this.type);
-    this.clientX = Number(native.clientX ?? 0);
-    this.clientY = Number(native.clientY ?? 0);
+    this.clientX = Number(native.clientX ?? native.x ?? 0);
+    this.clientY = Number(native.clientY ?? native.y ?? 0);
+    if (DRAG_TYPES.has(this.type)) this.dataTransfer = dragData(native);
     this.button = Number(native.button ?? 0);
     this.deltaX = Number(native.deltaX ?? 0);
     this.deltaY = Number(native.deltaY ?? 0);
@@ -122,6 +148,18 @@ function runGlobal(event: SyntheticEvent, phase: 'capture' | 'bubble'): void {
     listening.dispatchEvent(event, phase);
     if (event.isPropagationStopped()) return;
   }
+}
+
+/** Whether the last `dragenter` or `dragover` was prevented: only then does a drop reach its node. */
+let dropAllowed = false;
+
+/** A drop on something that never prevented `dragover`: `window` listeners alone hear it. */
+function runWindowOnly(event: SyntheticEvent): void {
+  const g = globalThis as Listening;
+  if (typeof g.dispatchEvent !== 'function') return;
+  event.currentTarget = g;
+  g.dispatchEvent(event, 'capture');
+  if (!event.isPropagationStopped()) g.dispatchEvent(event, 'bubble');
 }
 
 function run(event: SyntheticEvent, target: KarElement | null): void {
@@ -219,7 +257,10 @@ export function dispatchHostEvent(json: string): void {
   const event = new SyntheticEvent(native, target ?? (container ? doc?.body : doc) ?? null);
   const go = () => {
     trackFocus(type, target);
-    run(event, target);
+    if (type === 'drop' && !dropAllowed) runWindowOnly(event);
+    else run(event, target);
+    if (type === 'dragenter' || type === 'dragover') dropAllowed = event.defaultPrevented;
+    else if (type === 'drop') dropAllowed = false;
     defaultAction(event, target);
   };
   try {

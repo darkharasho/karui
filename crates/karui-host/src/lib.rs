@@ -5,6 +5,7 @@ pub mod bench;
 pub mod commands;
 mod controls;
 mod disclosure;
+mod drag;
 mod edit;
 pub mod events;
 pub mod gradient;

@@ -27,7 +27,9 @@ function start(cfg, preload, cloneNative) {
 
   const { ipcRenderer, deliver } = createIpcRenderer(post, createWire(cloneNative));
   const contextBridge = createContextBridge(window);
-  const webUtils = { getPathForFile: () => '' };
+  // The files of a drop are `{ name, path, size, type }` objects (the preload and the page share one
+  // realm in this runtime), so the path is the object's own.
+  const webUtils = { getPathForFile: (file) => (file !== null && typeof file === 'object' && typeof file.path === 'string' ? file.path : '') };
 
   // The hook the host calls. Non-enumerable and fixed; a call with the wrong nonce does nothing.
   Object.defineProperty(window, '__rustronDeliver', {

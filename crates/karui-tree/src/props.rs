@@ -29,15 +29,38 @@ impl EventMask {
     pub const WHEEL: EventMask = EventMask(1 << 15);
     pub const SUBMIT: EventMask = EventMask(1 << 16);
     pub const TOGGLE: EventMask = EventMask(1 << 17);
-    /// `onDragEnter`, `onDragOver`, `onDragLeave` and `onDrop`.
-    pub const DRAG: EventMask = EventMask(1 << 18);
+    /// `onDragEnter`.
+    pub const DRAG_ENTER: EventMask = EventMask(1 << 18);
     /// `onInput` (`onChange` is [`EventMask::CHANGE`]).
     pub const INPUT: EventMask = EventMask(1 << 19);
     /// `onLinkClick` on a `karui-markdown`: a link in it was clicked.
     pub const LINK_CLICK: EventMask = EventMask(1 << 20);
+    /// `onDragOver`.
+    pub const DRAG_OVER: EventMask = EventMask(1 << 21);
+    /// `onDragLeave`.
+    pub const DRAG_LEAVE: EventMask = EventMask(1 << 22);
+    /// `onDrop`.
+    pub const DROP: EventMask = EventMask(1 << 23);
+    /// Any of the four OS file drag events.
+    pub const DRAG: EventMask = EventMask((1 << 18) | (1 << 21) | (1 << 22) | (1 << 23));
 
     pub fn contains(self, other: EventMask) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// Whether `self` and `other` have a bit in common.
+    pub fn intersects(self, other: EventMask) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// The bits both have.
+    pub fn intersection(self, other: EventMask) -> EventMask {
+        EventMask(self.0 & other.0)
+    }
+
+    /// The bits either has.
+    pub fn union(self, other: EventMask) -> EventMask {
+        EventMask(self.0 | other.0)
     }
 
     pub fn insert(&mut self, other: EventMask) {
@@ -70,7 +93,10 @@ impl EventMask {
             "wheel" => Self::WHEEL,
             "submit" => Self::SUBMIT,
             "toggle" => Self::TOGGLE,
-            "dragenter" | "dragover" | "dragleave" | "drop" => Self::DRAG,
+            "dragenter" => Self::DRAG_ENTER,
+            "dragover" => Self::DRAG_OVER,
+            "dragleave" => Self::DRAG_LEAVE,
+            "drop" => Self::DROP,
             "linkclick" => Self::LINK_CLICK,
             _ => return None,
         })
@@ -96,7 +122,10 @@ impl EventMask {
             "onWheel" => Self::WHEEL,
             "onSubmit" => Self::SUBMIT,
             "onToggle" => Self::TOGGLE,
-            "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop" => Self::DRAG,
+            "onDragEnter" => Self::DRAG_ENTER,
+            "onDragOver" => Self::DRAG_OVER,
+            "onDragLeave" => Self::DRAG_LEAVE,
+            "onDrop" => Self::DROP,
             "onInput" => Self::INPUT,
             "onLinkClick" => Self::LINK_CLICK,
             _ => return None,
@@ -248,12 +277,9 @@ impl Props {
         Ok(())
     }
 
-    /// Clears `ev` for a handler that went away. The four drag handlers share one bit, so it
-    /// stays once set: a surplus drag event costs a dispatch, a missing one a lost drop.
+    /// Clears `ev` for a handler that went away.
     fn clear_event(&mut self, ev: EventMask) {
-        if ev != EventMask::DRAG {
-            self.events.remove(ev);
-        }
+        self.events.remove(ev);
     }
 
     fn unset_key(&mut self, k: &str) {

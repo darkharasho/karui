@@ -469,6 +469,7 @@ impl Render for WindowView {
             page,
             move_handler: false,
             wheel_handler: false,
+            drag_handler: EventMask::default(),
             images: &mut self.images,
             animator: &mut self.animator,
             frame_images: FrameImages::default(),
@@ -527,10 +528,12 @@ impl Render for WindowView {
         // the last one; after all of them, start a window drag if the claimer is a drag region.
         let shared = self.shared.clone();
         let view = cx.entity().downgrade();
+        let drag_sink = self.sink.clone();
         let router = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 paint_listeners(&shared, window);
+                crate::drag::paint_listeners(&shared, drag_sink.clone(), window);
                 crate::controls::paint_listeners(&shared, view.clone(), window);
                 crate::selection::paint_listeners(&shared.selection, view.clone(), window);
                 let (down, up, click, toggle) =
@@ -675,6 +678,7 @@ pub(crate) struct Inherited {
     groups: Vec<SharedString>,
     move_handler: bool,
     wheel_handler: bool,
+    drag_handler: EventMask,
     text: TextFlow,
 }
 
@@ -716,6 +720,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) move_handler: bool,
     /// Some ancestor (or this node) has `onWheel`.
     pub(crate) wheel_handler: bool,
+    /// The drag handlers of this node and its ancestors (`EventMask::DRAG` bits).
+    pub(crate) drag_handler: EventMask,
     pub(crate) images: &'a mut ImageState,
     pub(crate) animator: &'a mut crate::animate::Animator,
     pub(crate) frame_images: FrameImages,
@@ -738,6 +744,7 @@ impl Builder<'_, '_> {
             groups: self.groups.clone(),
             move_handler: self.move_handler,
             wheel_handler: self.wheel_handler,
+            drag_handler: self.drag_handler,
             text: self.text,
         }
     }
@@ -749,6 +756,7 @@ impl Builder<'_, '_> {
         self.groups = from.groups;
         self.move_handler = from.move_handler;
         self.wheel_handler = from.wheel_handler;
+        self.drag_handler = from.drag_handler;
         self.text = from.text;
     }
 
@@ -774,6 +782,7 @@ impl Builder<'_, '_> {
             // Bare page: a click that lands on no node still reaches `document` listeners.
             el = self.pointer_listeners(el, ROOT, None, self.page.contains(EventMask::CLICK), false);
             el = self.move_listener(el, ROOT, self.page.contains(EventMask::MOUSE_MOVE));
+            el = self.drag_listeners(el, ROOT, self.page.intersection(EventMask::DRAG));
         }
         el.children(kids.into_iter().map(|(_, e)| e)).into_any_element()
     }
@@ -1022,6 +1031,8 @@ impl Builder<'_, '_> {
         let move_relevant = self.move_handler || self.page.contains(EventMask::MOUSE_MOVE);
         self.wheel_handler |= props.events.contains(EventMask::WHEEL);
         let wheel_relevant = self.wheel_handler || self.page.contains(EventMask::WHEEL);
+        self.drag_handler.insert(props.events.intersection(EventMask::DRAG));
+        let drag_relevant = self.drag_handler.union(self.page.intersection(EventMask::DRAG));
         if let Some(group) = &own_group {
             self.groups.push(group.clone());
         }
@@ -1298,6 +1309,7 @@ impl Builder<'_, '_> {
             (el, tip_probe) = self.title_tooltip(el, id, props.title.as_deref());
             el = self.move_listener(el, id, move_relevant);
             el = self.wheel_listener(el, id, wheel_relevant);
+            el = self.drag_listeners(el, id, drag_relevant);
         }
         // A fixed node covers what is behind it, as in a browser.
         if decl.position == Some(Position::Fixed) && !pointer_none {

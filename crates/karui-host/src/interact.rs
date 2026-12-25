@@ -100,6 +100,8 @@ pub(crate) struct Shared {
     /// The topmost node under the pointer for the `mousemove` being routed.
     pub(crate) moved: Rc<Pointer>,
     pub(crate) throttle: Rc<MoveThrottle>,
+    /// The OS file drag in progress (see `drag`).
+    pub(crate) drag: Rc<crate::drag::DragState>,
     /// Who handles the click being routed as a checkbox or radio toggle: the control itself, or
     /// (when the click is not on it) the label around it.
     pub(crate) toggle: Rc<Pointer>,

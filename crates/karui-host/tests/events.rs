@@ -1117,3 +1117,100 @@ fn tooltip_uses_the_inherited_text_style(cx: &mut TestAppContext) {
     redraw(cx);
     assert_eq!(view.read_with(cx, |v, _| v.tooltip_font_size(4)), Some(22.0), "the parent's size, not the root's 14");
 }
+
+fn files(names: &[&str]) -> gpui::ExternalPaths {
+    gpui::ExternalPaths(names.iter().map(std::path::PathBuf::from).collect())
+}
+
+#[gpui::test]
+fn external_drop_sends_paths_to_target(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onDragEnter":true,"onDragOver":true,"onDragLeave":true,"onDrop":true,"onMouseMove":true,"onMouseUp":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/tmp/a.zip", "/tmp/b.zip"]) });
+    let enter = rig.events("dragenter");
+    assert_eq!(enter.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(enter[0]["target"], 3);
+    assert_eq!(enter[0]["paths"], serde_json::json!(["/tmp/a.zip", "/tmp/b.zip"]));
+    assert!((enter[0]["x"].as_f64().unwrap() as f32 - f32::from(at.x)).abs() < 0.5);
+    assert!((enter[0]["y"].as_f64().unwrap() as f32 - f32::from(at.y)).abs() < 0.5);
+    assert_eq!(rig.events("dragover").len(), 1);
+    // Several moves in a frame: one `dragover`, then the latest at the next frame.
+    let step = |n: f32| at + gpui::point(gpui::px(n), gpui::px(0.));
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: step(1.) });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: step(2.) });
+    assert_eq!(rig.events("dragover").len(), 1, "{:?}", rig.sent.borrow());
+    next_frame(cx);
+    assert_eq!(rig.events("dragover").len(), 2);
+    assert_eq!(rig.events("dragenter").len(), 1, "still the same node");
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: step(2.) });
+    let drops = rig.events("drop");
+    assert_eq!(drops.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(drops[0]["target"], 3);
+    assert_eq!(drops[0]["paths"], serde_json::json!(["/tmp/a.zip", "/tmp/b.zip"]));
+    assert!(rig.events("dragleave").is_empty(), "a drop is not a leave");
+    // The drag is not a mouse interaction.
+    assert!(rig.events("mousemove").is_empty() && rig.events("mouseup").is_empty(), "{:?}", rig.sent.borrow());
+    // Nothing trails the drop.
+    next_frame(cx);
+    assert_eq!(rig.events("dragover").len(), 2);
+}
+
+#[gpui::test]
+fn dragleave_when_pointer_exits_window(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onDragEnter":true,"onDragLeave":true,"onDrop":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/tmp/a.zip"]) });
+    assert!(rig.events("dragleave").is_empty());
+    cx.simulate_event(gpui::FileDropEvent::Exited);
+    let leave = rig.events("dragleave");
+    assert_eq!(leave.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(leave[0]["target"], 3);
+    cx.simulate_event(gpui::FileDropEvent::Ended);
+    assert_eq!(rig.events("dragleave").len(), 1);
+}
+
+#[gpui::test]
+fn moving_between_nodes_enters_the_new_one_then_leaves_the_old(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onDragEnter":true,"onDragLeave":true}],["c",4,"div",{"className":"box","onDragEnter":true,"onDragLeave":true}],["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let (a, b) = view.read_with(cx, |v, _| (v.bounds_of(3).unwrap().center(), v.bounds_of(4).unwrap().center()));
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: a, paths: files(&["/x"]) });
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: b });
+    let kinds: Vec<(String, u64)> = rig
+        .sent
+        .borrow()
+        .iter()
+        .map(|e| (e["type"].as_str().unwrap().to_string(), e["target"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(kinds, [("dragenter".into(), 3), ("dragenter".into(), 4), ("dragleave".into(), 3)]);
+}
+
+#[gpui::test]
+fn a_page_without_drag_listeners_never_sees_a_file_drag(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box","onMouseMove":true,"onMouseUp":true,"onMouseEnter":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    rig.sent.borrow_mut().clear();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/x"]) });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: at });
+    // (GPUI counts nothing as hovered during a drag, so `mouseenter` waits for its end.)
+    let seen: Vec<String> = rig.sent.borrow().iter().map(|e| e["type"].as_str().unwrap().to_string()).collect();
+    assert!(seen.iter().all(|t| t == "mouseenter"), "{seen:?}");
+}
+
+#[gpui::test]
+fn a_window_drop_listener_gets_a_drop_on_any_node(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    rig.batch(r#"[["l","drop",true]]"#);
+    redraw(cx);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/x"]) });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: at });
+    let drops = rig.events("drop");
+    assert_eq!(drops.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(drops[0]["target"], 3);
+    assert!(rig.events("dragover").is_empty(), "no listener for it");
+}

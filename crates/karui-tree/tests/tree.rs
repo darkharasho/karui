@@ -311,9 +311,15 @@ fn listener_op_sets_page_mask() {
     // Handler props set the new node bits.
     apply(&mut t, r#"[["c",2,"div",{"onMouseMove":true,"onKeyUp":true,"onDrop":true,"onInput":true}]]"#);
     let NodeKind::Element { props, .. } = &t.node(2).unwrap().kind else { panic!() };
-    for bit in [EventMask::MOUSE_MOVE, EventMask::KEY_UP, EventMask::DRAG, EventMask::INPUT] {
+    for bit in [EventMask::MOUSE_MOVE, EventMask::KEY_UP, EventMask::DROP, EventMask::INPUT] {
         assert!(props.events.contains(bit));
     }
+    // The four drag handlers have a bit each, and each one clears.
+    apply(&mut t, r#"[["p",2,{"onDragEnter":true,"onDragOver":true},[]]]"#);
+    apply(&mut t, r#"[["p",2,{"onDrop":false},[]]]"#);
+    let NodeKind::Element { props, .. } = &t.node(2).unwrap().kind else { panic!() };
+    assert!(props.events.contains(EventMask::DRAG_ENTER) && props.events.contains(EventMask::DRAG_OVER));
+    assert!(!props.events.contains(EventMask::DROP) && !props.events.contains(EventMask::DRAG_LEAVE));
 }
 
 #[test]
