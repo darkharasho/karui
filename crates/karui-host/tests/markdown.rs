@@ -11,7 +11,7 @@ use base64::Engine as _;
 use gpui::{Bounds, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
 use karui_host::commands::HostCore;
 use karui_host::images::ImageStatus;
-use karui_host::markdown::{Bases, Block, Seg, parse, parse_with_bases, safe_href};
+use karui_host::markdown::{Bases, loadable, Block, Seg, parse, parse_with_bases, safe_href};
 use karui_host::view::{EventSink, WindowView};
 use karui_tree::{StyleTable, Tree};
 use serde_json::{Value, json};
@@ -515,7 +515,7 @@ fn relative_images_resolve_against_the_base() {
             "https://raw.githubusercontent.com/root.png",
             "https://raw.githubusercontent.com/o/r/main/docs/img/x.svg",
             "https://x.test/e.png",
-            "https://raw.githubusercontent.com/o/r/main/docs/#frag",
+            "#frag",
         ]
     );
     let bases = Bases::new(Some(RAW), None);
@@ -539,7 +539,7 @@ fn resolved_and_given_dangerous_sources_stay_rejected() {
     let source = "![a](file:///etc/x.png) ![b](javascript:alert(1)) ![c](app://x.png) ![d](//evil.test/x.png) ![e](\\\\evil.test\\x.png)";
     for src in image_srcs(source, &bases) {
         // Either left as written (and so not loadable: no http(s) or data scheme) or on the base's host.
-        assert!(src.starts_with("https://raw.githubusercontent.com/") || !src.to_ascii_lowercase().starts_with("http"), "{src}");
+        assert!(!loadable(&src) || src.starts_with("https://raw.githubusercontent.com/"), "{src}");
     }
     assert_eq!(doc_links_with("[a](javascript:x) [b](file:///x) [c](//evil.test/x) [d](javascript&colon;x)", &bases), []);
 }
@@ -578,4 +578,11 @@ fn markdown_without_base_keeps_relative_images_as_alt_text(cx: &mut TestAppConte
     let images = view.read_with(cx, |v, _| v.markdown_images(MD));
     assert_eq!(images.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["docs/a.png"]);
     assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 0);
+}
+
+#[test]
+fn fragment_only_links_stay_unresolved() {
+    let bases = Bases::new(Some(RAW), Some(BLOB));
+    let links: Vec<_> = doc_links_with("[t](#top) <a href=\"#x\">h</a> [u](p.md#s)", &bases).into_iter().map(|(_, h)| h).collect();
+    assert_eq!(links, ["#top", "#x", &format!("{BLOB}p.md#s")]);
 }

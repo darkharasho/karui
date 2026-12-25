@@ -294,14 +294,14 @@ fn web_url(s: &str) -> Option<url::Url> {
 }
 
 /// `target` resolved against `base` when it is a relative reference (`a/b.png`, `../a`, `/a`,
-/// `?q`, `#h`); `None` when it is absolute (has a scheme), protocol-relative (`//host`, `\\host`:
+/// `?q`); `None` when it is absolute (has a scheme), fragment-only (`#h`: that is the page shown, not the base), protocol-relative (`//host`, `\\host`:
 /// that names another host) or `base` is no web URL. The caller still applies its own check
 /// (`loadable`, [`safe_href`]) to the result.
 fn resolve_relative(base: Option<&str>, target: &str) -> Option<String> {
     let base = web_url(base?)?;
     let target: String = target.trim().chars().filter(|c| !c.is_control()).collect();
     let mut lead = target.chars();
-    if matches!((lead.next(), lead.next()), (Some('/' | '\\'), Some('/' | '\\'))) {
+    if target.starts_with('#') || matches!((lead.next(), lead.next()), (Some('/' | '\\'), Some('/' | '\\'))) {
         return None;
     }
     match url::Url::parse(&target) {
@@ -1115,7 +1115,7 @@ pub fn find_url(s: &str) -> Option<Range<usize>> {
 }
 
 /// Whether a Markdown image source is one the element loads: the web, or inline data.
-fn loadable(src: &str) -> bool {
+pub fn loadable(src: &str) -> bool {
     let lower = src.trim_start().get(..8).unwrap_or(src).to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("data:")
 }
