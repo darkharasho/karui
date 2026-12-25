@@ -44,6 +44,9 @@ pub(crate) struct PipelineCacheState {
     key: String,
     loaded_len: usize,
     saved: AtomicBool,
+    /// KarUI: pipelines were created after the first save (the blur pipelines, made by the
+    /// first frame with a blur), so the next presented frame saves again.
+    resave: AtomicBool,
 }
 
 impl PipelineCacheState {
@@ -71,15 +74,27 @@ impl PipelineCacheState {
                 fallback: true,
             })
         };
-        Some(std::sync::Arc::new(Self { cache, dir, key, loaded_len, saved: AtomicBool::new(false) }))
+        Some(std::sync::Arc::new(Self { cache, dir, key, loaded_len, saved: AtomicBool::new(false), resave: AtomicBool::new(false) }))
     }
 
     /// Called after the first presented frame: writes the cache on a background thread, once,
     /// when it differs in size from what was loaded.
     pub(crate) fn save_once(self: &std::sync::Arc<Self>) {
         if self.saved.swap(true, Ordering::AcqRel) {
+            if self.resave.swap(false, Ordering::AcqRel) {
+                self.save();
+            }
             return;
         }
+        self.save();
+    }
+
+    /// KarUI: asks the next [`Self::save_once`] to save again, for pipelines created later.
+    pub(crate) fn request_resave(&self) {
+        self.resave.store(true, Ordering::Release);
+    }
+
+    fn save(self: &std::sync::Arc<Self>) {
         let state = std::sync::Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("karui-pipeline-cache".into())

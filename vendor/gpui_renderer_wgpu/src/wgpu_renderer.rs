@@ -1491,6 +1491,10 @@ impl WgpuRendererCore {
                     self.frame_format,
                     self.pipeline_cache.as_deref().map(|state| &state.cache),
                 ));
+                // Saved with the others, so later launches don't compile them again.
+                if let Some(state) = &self.pipeline_cache {
+                    state.request_resave();
+                }
             }
             if let Some(blur) = &mut self.blur {
                 blur.begin_frame(&self.resources.device, blur_count(scene));
