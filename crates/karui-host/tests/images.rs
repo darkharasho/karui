@@ -535,7 +535,9 @@ fn app_dir(name: &str) -> std::path::PathBuf {
 fn img_loads_file_url_and_app_relative_path(cx: &mut TestAppContext) {
     let dir = app_dir("sources");
     let outside = format!("../karui-outside-{}.png", std::process::id());
-    let file_url = format!("file://{}", dir.join("art/logo.png").display());
+    // `file:///C:/x` on Windows (forward slashes: the batch is JSON), `file:///x` elsewhere.
+    let path = dir.join("art/logo.png").display().to_string().replace('\\', "/");
+    let file_url = if path.starts_with('/') { format!("file://{path}") } else { format!("file:///{path}") };
     let batch = format!(
         r#"[["c",3,"img",{{"src":"{file_url}","className":"icon"}}],
             ["c",4,"img",{{"src":"art/logo.png","className":"icon"}}],
