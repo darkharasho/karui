@@ -30,6 +30,19 @@ impl Page {
         preload: Option<&str>,
         layout: Option<std::sync::Arc<dyn LayoutSource>>,
     ) -> Page {
+        Page::start_full(page_script, preload, layout, None)
+    }
+
+    fn start_with_storage(page_script: &str, storage: &Path) -> Page {
+        Page::start_full(page_script, None, None, Some(storage.to_owned()))
+    }
+
+    fn start_full(
+        page_script: &str,
+        preload: Option<&str>,
+        layout: Option<std::sync::Arc<dyn LayoutSource>>,
+        storage_path: Option<PathBuf>,
+    ) -> Page {
         let nonce = "n0nce".to_owned();
         let user_script = renderer_user_script(&RendererConfig {
             nonce: nonce.clone(),
@@ -47,6 +60,7 @@ impl Page {
             viewport: (1280.0, 720.0),
             platform: "linux",
             layout,
+            storage_path,
         };
         let (tx, outputs) = channel();
         let (events, main_events) = unbounded_channel();
@@ -654,4 +668,149 @@ fn selectionchange_reaches_document_with_a_dispatcher_installed() {
     page.send(RendererInput::Event(r#"{"type":"selectionchange","text":"abc"}"#.into()));
     assert_eq!(page.next_output(), RendererOutput::Batch("doc abc".into()));
     page.finish();
+}
+
+/// A fresh store path under the system temp folder.
+fn store_path(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("karui-storage-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join("Local Storage").join("karui.json")
+}
+
+fn committed_text(page: &Page) -> String {
+    match page.next_output() {
+        RendererOutput::Batch(json) => json,
+        other => panic!("expected a batch, got {other:?}"),
+    }
+}
+
+#[test]
+fn clipboard_write_then_read_roundtrips() {
+    let page = Page::start(
+        r#"navigator.clipboard.writeText('share-code-42')
+             .then(() => navigator.clipboard.readText())
+             .then((t) => __karui.commit(JSON.stringify([['t', t]])))"#,
+        None,
+    );
+    // This test is the UI thread: it owns a clipboard and answers each request.
+    let mut clipboard = String::new();
+    loop {
+        match page.next_output() {
+            RendererOutput::ClipboardWrite { local_id, text } => {
+                clipboard = text;
+                page.send(RendererInput::Clipboard { local_id, text: None });
+            }
+            RendererOutput::ClipboardRead { local_id } => {
+                page.send(RendererInput::Clipboard { local_id, text: Some(clipboard.clone()) });
+            }
+            RendererOutput::Batch(json) => {
+                assert_eq!(json, r#"[["t","share-code-42"]]"#);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    page.finish();
+}
+
+#[test]
+fn clipboard_read_of_an_empty_clipboard_is_an_empty_string() {
+    let page = Page::start(
+        "navigator.clipboard.readText().then((t) => __karui.commit(JSON.stringify([[typeof t, t]])))",
+        None,
+    );
+    let RendererOutput::ClipboardRead { local_id } = page.next_output() else { panic!("no read") };
+    page.send(RendererInput::Clipboard { local_id, text: None });
+    assert_eq!(committed_text(&page), r#"[["string",""]]"#);
+    page.finish();
+}
+
+#[test]
+fn local_storage_survives_page_restart() {
+    let path = store_path("restart");
+    let page = Page::start_with_storage(
+        "localStorage.setItem('accent:repo', '#ff8800'); localStorage.setItem('b', '2'); localStorage.removeItem('b')",
+        &path,
+    );
+    // Nothing waits for the 250 ms timer: closing the page flushes.
+    page.finish();
+    assert!(path.exists(), "no store file at {}", path.display());
+
+    let page = Page::start_with_storage(
+        "__karui.commit(JSON.stringify([[localStorage.getItem('accent:repo'), localStorage.getItem('b'), localStorage.length]]))",
+        &path,
+    );
+    assert_eq!(committed_text(&page), r##"[["#ff8800",null,1]]"##);
+    page.finish();
+}
+
+#[test]
+fn another_windows_keys_survive_a_write() {
+    let path = store_path("merge");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // The page starts when the file holds `a`; another window then adds `other` before this one
+    // writes `mine`.
+    std::fs::write(&path, r#"{"a":"1"}"#).unwrap();
+    let page = Page::start_with_storage(
+        "setTimeout(() => localStorage.setItem('mine', 'x'), 300); setTimeout(() => __karui.commit('[[1]]'), 900)",
+        &path,
+    );
+    std::fs::write(&path, r#"{"a":"1","other":"2"}"#).unwrap();
+    assert_eq!(committed_text(&page), "[[1]]");
+    page.finish();
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, serde_json::json!({"a":"1","other":"2","mine":"x"}));
+}
+
+#[test]
+fn corrupt_store_is_set_aside() {
+    let path = store_path("corrupt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ not json").unwrap();
+    let page = Page::start_with_storage(
+        "__karui.commit(JSON.stringify([[localStorage.length]])); localStorage.setItem('k', 'v')",
+        &path,
+    );
+    let (mut warnings, mut batch) = (Vec::new(), None);
+    while batch.is_none() {
+        match page.outputs.recv_timeout(TIMEOUT).expect("no output in 10 s") {
+            RendererOutput::Console { level, message } if level == "warning" => warnings.push(message),
+            RendererOutput::Batch(json) if !json.starts_with(r#"[["l","#) => batch = Some(json),
+            _ => {}
+        }
+    }
+    assert_eq!(batch.unwrap(), "[[0]]");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("karui.json"), "{warnings:?}");
+    assert_eq!(std::fs::read_to_string(path.with_file_name("karui.json.bad")).unwrap(), "{ not json");
+    page.finish();
+    // The page started empty and kept working: its own write made a fresh store.
+    let stored = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap(), serde_json::json!({"k":"v"}));
+}
+
+#[test]
+fn writes_are_debounced_and_atomic() {
+    let path = store_path("debounce");
+    let page = Page::start_with_storage(
+        // 100 writes 5 ms apart: 500 ms in all, so a timer that was not restarted would fire twice.
+        "let i = 0; \
+         const tick = () => { localStorage.setItem('k', String(i)); if (++i < 100) setTimeout(tick, 5); \
+           else setTimeout(() => __karui.commit('[[0]]'), 700); }; \
+         tick();",
+        &path,
+    );
+    assert_eq!(committed_text(&page), "[[0]]");
+    // 100 quick writes became one file write, made after the quiet period...
+    assert_eq!(karui_renderer::storage_file_writes(&path), 1);
+    // ...and closing the page, with nothing changed since, writes nothing more.
+    page.finish();
+    assert_eq!(karui_renderer::storage_file_writes(&path), 1);
+    let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, serde_json::json!({"k":"99"}));
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(leftovers, ["karui.json"], "a temp file was left behind");
 }

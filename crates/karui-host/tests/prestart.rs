@@ -10,7 +10,7 @@ use std::time::Duration;
 use karui_electron::{UiCommand, UiEvent, WindowOp};
 use karui_renderer::RendererOutput;
 use karui_tree::Tag;
-use karui_host::commands::{HostCore, WindowBackend, ipc_channel, join_retired, retired_renderers};
+use karui_host::commands::{ClipboardAnswer, ClipboardRequest, HostCore, WindowBackend, ipc_channel, join_retired, retired_renderers};
 use karui_host::prestart::{PrestartParts, Prestarter, prepare_page};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -334,4 +334,66 @@ fn only_the_first_load_of_a_wc_is_prestarted() {
     assert!(map.lock().unwrap().is_empty());
     core.close_all();
     assert!(join_retired(Duration::from_secs(3)));
+}
+
+/// A backend with an in-memory clipboard, answering at once.
+#[derive(Default)]
+struct ClipboardBackend(String);
+
+impl WindowBackend for ClipboardBackend {
+    fn create(&mut self, _: u32, _: u32, _: &Value) {}
+    fn op(&mut self, _: u32, _: WindowOp) {}
+    fn batch_applied(&mut self, _: u32) {}
+    fn quit(&mut self, _: i32) {}
+    fn clipboard(&mut self, _: u32, _: u32, request: ClipboardRequest) -> ClipboardAnswer {
+        ClipboardAnswer::Now(match request {
+            ClipboardRequest::Write(text) => {
+                self.0 = text;
+                None
+            }
+            ClipboardRequest::Read => Some(self.0.clone()),
+        })
+    }
+}
+
+#[test]
+fn page_clipboard_requests_reach_the_backend_and_answers_the_page() {
+    let _guard = serial();
+    let mut rig = rig();
+    prestart(&rig.parts, 21, "clip.html");
+    create_window(&mut rig.core, 21);
+    load(&mut rig.core, 21, "clip.html");
+    let mut backend = ClipboardBackend::default();
+    let mut seen = None;
+    while seen.is_none() {
+        let (wc, out) = rig.outputs.recv_timeout(Duration::from_secs(20)).expect("renderer output");
+        rig.core.on_renderer_output(wc, out, &mut backend);
+        seen = std::iter::from_fn(|| rig.events.try_recv().ok()).find_map(|e| match e {
+            UiEvent::ConsoleMessage { message, .. } if message.starts_with("clipboard:") => Some(message),
+            _ => None,
+        });
+    }
+    assert_eq!(seen.unwrap(), "clipboard:hml://share/abc");
+    assert_eq!(backend.0, "hml://share/abc");
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn local_storage_lives_under_the_user_data_dir_and_survives_a_restart() {
+    let _guard = serial();
+    let user_data = std::env::temp_dir().join(format!("karui-prestart-userdata-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&user_data);
+    karui_host::prestart::set_user_data_dir(user_data.clone());
+    let store = user_data.join("Local Storage").join("karui.json");
+    for (wc, expect) in [(22, "1"), (23, "2")] {
+        let (core, parts) = core();
+        prestart(&parts, wc, "storage.html");
+        // Dropping the page closes its renderer, which saves the store as it ends.
+        drop(parts.map.lock().unwrap().remove(&wc));
+        assert!(join_retired(Duration::from_secs(5)));
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(stored, json!({ "n": expect }), "after page {wc}");
+        drop(core);
+    }
 }

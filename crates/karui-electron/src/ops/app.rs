@@ -45,6 +45,19 @@ fn app_data() -> PathBuf {
     }
 }
 
+/// What `app.getPath('userData')` is until the app sets it: the app data folder, then the app's
+/// name (`productName`, else `name`, else `Electron`, from the `package.json` in `app_dir`).
+pub fn default_user_data_dir(app_dir: &Path) -> PathBuf {
+    let manifest = std::fs::read_to_string(app_dir.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let field = |key: &str| {
+        manifest.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_owned)
+    };
+    let name = field("productName").or_else(|| field("name")).unwrap_or_else(|| "Electron".into());
+    app_data().join(name)
+}
+
 /// A user folder (`Desktop`, `Documents`, `Downloads`): from `user-dirs.dirs` on Linux, else under
 /// the home folder.
 fn user_dir(xdg_key: &str, fallback: &str) -> PathBuf {

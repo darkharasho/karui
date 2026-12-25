@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Hsla, IntoElement, Render, Rgba,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Context, Entity, Hsla, IntoElement, Render, Rgba,
     TitlebarOptions, Window, WindowDecorations, WindowOptions, div, px, size,
 };
 use gpui::{Bounds, QuitMode, WindowBounds};
@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::bench::{self, BenchOptions};
 use crate::idle::QuietTimer;
-use crate::commands::{HostCore, NodeFocus, WindowBackend, join_retired};
+use crate::commands::{ClipboardAnswer, ClipboardRequest, HostCore, NodeFocus, WindowBackend, join_retired};
 use crate::prestart::Prestarter;
 use crate::view::WindowView;
 
@@ -227,6 +227,7 @@ struct Effects {
     dirty: HashSet<u32>,
     focus: Vec<(u32, NodeFocus)>,
     edits: Vec<(u32, EditCommand)>,
+    clipboard: Vec<(u32, u32, ClipboardRequest)>,
     quit: Option<i32>,
 }
 
@@ -248,6 +249,11 @@ impl WindowBackend for Effects {
     }
     fn edit(&mut self, wc: u32, command: EditCommand) {
         self.edits.push((wc, command));
+    }
+    fn clipboard(&mut self, wc: u32, local_id: u32, request: ClipboardRequest) -> ClipboardAnswer {
+        // GPUI's clipboard needs the app context, which this backend does not have: `drain` runs it.
+        self.clipboard.push((wc, local_id, request));
+        ClipboardAnswer::Later
     }
 }
 
@@ -366,6 +372,16 @@ impl Ui {
             if let Some((handle, view)) = view {
                 let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.node_focus(op, window, cx)));
             }
+        }
+        for (wc, local_id, request) in effects.clipboard {
+            let answer = match request {
+                ClipboardRequest::Write(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    None
+                }
+                ClipboardRequest::Read => cx.read_from_clipboard().and_then(|item| item.text()),
+            };
+            self.core.borrow().clipboard_answer(wc, local_id, answer);
         }
         for (wc, command) in effects.edits {
             let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
@@ -536,6 +552,7 @@ impl Host {
         // The commands pass through the `karui-cmd` thread, which wakes the UI after each one (so
         // the UI drains only once a prestart for it is in place); the port's own waker does nothing.
         let (port, handle) = channel(Box::new(|| {}));
+        crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&options.app_dir.canonicalize()?));
         let spec = AppSpec {
             app_dir: options.app_dir.canonicalize()?,
             argv: Vec::new(),

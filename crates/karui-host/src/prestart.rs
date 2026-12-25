@@ -7,7 +7,7 @@
 //! The UI thread only ever takes the map lock briefly; file reads and the spawn happen outside it.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use karui_electron::{renderer_user_script, RendererConfig, UiCommand, UiEvent, WindowOp};
@@ -103,6 +103,16 @@ pub enum PageError {
     Scripts(String),
 }
 
+/// The app's `userData` folder, where pages keep `Local Storage/karui.json`.
+static USER_DATA: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Sets the folder that pages' `localStorage` lives under (`<dir>/Local Storage/karui.json`);
+/// with none set, a page's `localStorage` lasts only as long as the page. The host sets it from
+/// the app's `package.json` (what `app.getPath('userData')` is until the app moves it).
+pub fn set_user_data_dir(dir: PathBuf) {
+    *USER_DATA.lock().unwrap() = Some(dir);
+}
+
 /// Reads `url`'s page, starts its renderer and loads its style table. `preload` is the preload
 /// script's path. The caller reports (and counts) errors.
 pub fn prepare_page(
@@ -137,6 +147,7 @@ pub fn prepare_page(
         viewport,
         platform: platform(),
         layout: Some(Arc::new(layout.clone())),
+        storage_path: USER_DATA.lock().unwrap().as_ref().map(|d| d.join("Local Storage").join("karui.json")),
     };
     let styles_path = base.join("karui-styles.json");
     let mut styles_failed = false;

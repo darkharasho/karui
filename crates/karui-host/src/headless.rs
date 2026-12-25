@@ -61,6 +61,7 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
         })
     };
     let (port, handle) = channel(waker);
+    crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&options.app_dir.canonicalize()?));
     let spec = AppSpec {
         app_dir: options.app_dir.canonicalize()?,
         argv: Vec::new(),

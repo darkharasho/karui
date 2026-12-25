@@ -22,13 +22,16 @@ define('console', pageConsole);
 define('window', globalThis);
 define('self', globalThis);
 define('top', globalThis);
-dom.install({
+const page = dom.install({
   viewport: boot.viewport,
   platform: boot.platform,
   title: boot.title === null ? '' : boot.title,
   commit: (text) => ops.karuiCommit(text),
   layout: (id) => ops.karuiLayout(id),
   openExternal: (url) => ops.karuiOpenExternal(url),
+  clipboard: (kind, text) => ops.karuiClipboard(kind, text),
+  storage: { load: () => ops.karuiStorageLoad(), save: (patch) => ops.karuiStorageSave(patch) },
+  warn: (message) => ops.rendererConsole('warning', message),
   setTitle: (title) => ops.rendererTitle(title),
   report: (err) => ops.rendererConsole('error', `Uncaught ${err && err.stack ? err.stack : String(err)}`),
 });
@@ -90,12 +93,21 @@ ops.rendererLoaded();
   for (;;) {
     const next = await ops.rendererNext();
     // The window is gone: end this runtime even with timers still pending.
-    if (next === null) nodeProcess.exit(0);
+    if (next === null) {
+      try {
+        page.flushStorage();
+      } catch (err) {
+        uncaught(err);
+      }
+      nodeProcess.exit(0);
+    }
     try {
       if (next.kind === 'ipc') {
         globalThis.__rustronDeliver(boot.nonce, next.text);
       } else if (next.kind === 'event') {
         globalThis.__karuiDispatch(next.text);
+      } else if (next.kind === 'clipboard') {
+        page.clipboardAnswer(next.localId, next.text);
       } else if (next.kind === 'gcHint') {
         ops.gcShrink();
       } else {

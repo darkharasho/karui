@@ -49,6 +49,21 @@ pub enum NodeFocus {
     SetOpen(u64, bool, bool),
 }
 
+/// What the page asked of the clipboard.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipboardRequest {
+    Write(String),
+    Read,
+}
+
+/// How a backend answers a [`ClipboardRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipboardAnswer {
+    Now(Option<String>),
+    /// The backend answers through [`HostCore::clipboard_answer`] once it can.
+    Later,
+}
+
 /// What a host window system does for [`HostCore`].
 pub trait WindowBackend {
     /// A window was created (`options` are the `BrowserWindow` options).
@@ -61,6 +76,13 @@ pub trait WindowBackend {
     fn node_focus(&mut self, _wc: u32, _op: NodeFocus) {}
     /// Run an editing command (`webContents.copy()` and the like) on what has focus in `wc`.
     fn edit(&mut self, _wc: u32, _command: EditCommand) {}
+    /// The page of `wc` uses the clipboard. Returns the answer when it is known at once (the
+    /// clipboard's text for a read, `None` for a write or an empty clipboard); a backend that
+    /// answers later returns `None` from here and calls [`HostCore::clipboard_answer`] itself.
+    /// The default has no clipboard: writes are dropped and reads are empty.
+    fn clipboard(&mut self, _wc: u32, _local_id: u32, _request: ClipboardRequest) -> ClipboardAnswer {
+        ClipboardAnswer::Now(None)
+    }
     /// A link the user clicked (`http:`, `https:` or `mailto:` only; the core checks): hand it to
     /// the desktop, as `shell.openExternal` does.
     fn open_external(&mut self, url: &str) {
@@ -354,6 +376,13 @@ impl HostCore {
                 queue: Vec::new(),
             },
         );
+    }
+
+    /// Answers a clipboard request of `wc`'s page (see [`WindowBackend::clipboard`]).
+    pub fn clipboard_answer(&self, wc: u32, local_id: u32, text: Option<String>) {
+        if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
+            page.send(RendererInput::Clipboard { local_id, text });
+        }
     }
 
     /// Sends a host event (JSON) to the page of `wc`.
@@ -866,6 +895,16 @@ impl HostCore {
                     method,
                     headers: Vec::new(),
                 });
+            }
+            RendererOutput::ClipboardWrite { local_id, text } => {
+                if let ClipboardAnswer::Now(answer) = ui.clipboard(wc, local_id, ClipboardRequest::Write(text)) {
+                    self.clipboard_answer(wc, local_id, answer);
+                }
+            }
+            RendererOutput::ClipboardRead { local_id } => {
+                if let ClipboardAnswer::Now(answer) = ui.clipboard(wc, local_id, ClipboardRequest::Read) {
+                    self.clipboard_answer(wc, local_id, answer);
+                }
             }
             RendererOutput::OpenExternal(url) => {
                 if karui_electron::is_openable(&url) {

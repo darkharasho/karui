@@ -8,6 +8,7 @@
 #![allow(clippy::result_large_err)]
 
 mod html;
+mod storage;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +24,7 @@ use karui_js::{
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 pub use html::page_scripts_from_html;
+pub use storage::file_writes as storage_file_writes;
 
 include!(concat!(env!("OUT_DIR"), "/js_sources.rs"));
 
@@ -65,6 +67,9 @@ pub struct RendererBoot {
     pub platform: &'static str,
     /// The page's layout, for `karuiLayout`; without one every read is `null`.
     pub layout: Option<Arc<dyn LayoutSource>>,
+    /// The page's `localStorage` file (`<userData>/Local Storage/karui.json`); without one the
+    /// store lives in memory only.
+    pub storage_path: Option<std::path::PathBuf>,
 }
 
 /// What the host hands a renderer.
@@ -77,6 +82,12 @@ pub enum RendererInput {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+    },
+    /// The answer to a clipboard request the page made (`local_id` as in the request): the
+    /// clipboard's text for a read (`None` when it has none), `None` for a write.
+    Clipboard {
+        local_id: u32,
+        text: Option<String>,
     },
     /// A host event (JSON) for `__karuiDispatch`. `resize`, `visibilitychange`, window `focus` /
     /// `blur` and `selectionchange` (whose `text` is what `getSelection()` returns, owner decision
@@ -104,6 +115,10 @@ pub enum RendererOutput {
         url: String,
         method: String,
     },
+    /// `navigator.clipboard.writeText`: the host answers with [`RendererInput::Clipboard`].
+    ClipboardWrite { local_id: u32, text: String },
+    /// `navigator.clipboard.readText`: the host answers with [`RendererInput::Clipboard`].
+    ClipboardRead { local_id: u32 },
     /// The user clicked a link (`a[href]`, not default-prevented): the host decides whether to
     /// open it (http, https and mailto only).
     OpenExternal(String),
@@ -177,6 +192,9 @@ fn extension() -> Extension {
     ops.sync("karuiCommit", commit);
     ops.sync("karuiLayout", layout);
     ops.sync("karuiOpenExternal", open_external);
+    ops.sync("karuiClipboard", clipboard);
+    ops.sync("karuiStorageLoad", storage_load);
+    ops.sync("karuiStorageSave", storage_save);
     ops.async_op("rendererNext", next);
     Extension {
         ops,
@@ -286,6 +304,50 @@ fn open_external(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpE
     Ok(OpValue::Undefined)
 }
 
+/// `karuiClipboard(kind, text)`: `kind` is `"write"` or `"read"`; returns the request's id, which
+/// the host's answer ([`RendererInput::Clipboard`]) carries.
+fn clipboard(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let (kind, text) = (string_arg(&args, 0), string_arg(&args, 1));
+    let link = link(state)?;
+    let local_id = link.next_local_id;
+    link.next_local_id += 1;
+    (link.sink)(if kind == "write" {
+        RendererOutput::ClipboardWrite { local_id, text }
+    } else {
+        RendererOutput::ClipboardRead { local_id }
+    });
+    Ok(OpValue::Number(f64::from(local_id)))
+}
+
+/// `karuiStorageLoad()`: `{ items: [[key, value], ...], warning }` from the page's store file, or
+/// `null` when the page has no store. A store that cannot be read is set aside first.
+fn storage_load(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let Some(path) = link(state)?.boot.storage_path.clone() else { return Ok(OpValue::Null) };
+    let (items, warning) = storage::load(&path);
+    Ok(OpValue::Object(vec![
+        (
+            "items".into(),
+            OpValue::Array(
+                items
+                    .into_iter()
+                    .map(|(k, v)| OpValue::Array(vec![OpValue::String(k), OpValue::String(v)]))
+                    .collect(),
+            ),
+        ),
+        ("warning".into(), warning.map_or(OpValue::Null, OpValue::String)),
+    ]))
+}
+
+/// `karuiStorageSave(patch)`: merges the page's changes (JSON `{clear, set, remove}`) into the
+/// store file and writes it atomically. Returns an error message, or `null`.
+fn storage_save(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let Some(path) = link(state)?.boot.storage_path.clone() else { return Ok(OpValue::Null) };
+    Ok(match storage::save(&path, &string_arg(&args, 0)) {
+        Ok(()) => OpValue::Null,
+        Err(message) => OpValue::String(message),
+    })
+}
+
 /// `karuiLayout(id)`: node `id`'s layout once the host has drawn every batch this page committed,
 /// or `null`. Blocks this (the renderer's) thread for at most [`LAYOUT_READ_TIMEOUT`].
 fn layout(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
@@ -347,6 +409,11 @@ fn next(
         Ok(match next {
             Some(RendererInput::Ipc(text)) => message("ipc", text),
             Some(RendererInput::Event(text)) => message("event", text),
+            Some(RendererInput::Clipboard { local_id, text }) => OpValue::Object(vec![
+                ("kind".into(), OpValue::String("clipboard".into())),
+                ("localId".into(), OpValue::Number(f64::from(local_id))),
+                ("text".into(), text.map_or(OpValue::Null, OpValue::String)),
+            ]),
             Some(RendererInput::GcHint) => {
                 OpValue::Object(vec![("kind".into(), OpValue::String("gcHint".into()))])
             }

@@ -126,7 +126,9 @@ function rootAttributes(commit) {
   };
 }
 
-function install({ viewport, platform, title, commit, layout, openExternal, setTitle, report }) {
+function install({
+  viewport, platform, title, commit, layout, openExternal, setTitle, report, clipboard, storage, warn,
+}) {
   const win = globalThis;
   // The page-wide listener mask: the host sends any node's events of a type that `document` or
   // `window` listens for, so those listeners see events on nodes with no `onX` of their own.
@@ -199,18 +201,75 @@ function install({ viewport, platform, title, commit, layout, openExternal, setT
   });
   define(win, 'document', doc);
 
+  // `localStorage`: a synchronous map, loaded when the page starts. Changes go to the store file
+  // 250 ms after the last one (and when the page closes) as a patch of the keys this page touched,
+  // which the file's writer merges into what the file holds, so a window never clobbers keys it
+  // did not change.
   const store = new Map();
+  const loaded = storage.load();
+  if (loaded !== null) {
+    for (const [k, v] of loaded.items) store.set(k, v);
+    if (loaded.warning !== null) warn(loaded.warning);
+  }
+  const STORAGE_DELAY_MS = 250;
+  let dirty = new Map(); // key -> value, or null for a removal
+  let cleared = false;
+  let storageTimer = null;
+  const flushStorage = () => {
+    if (storageTimer !== null) clearTimeout(storageTimer);
+    storageTimer = null;
+    if (loaded === null || (dirty.size === 0 && !cleared)) return;
+    const patch = { clear: cleared, set: {}, remove: [] };
+    for (const [k, v] of dirty) {
+      if (v === null) patch.remove.push(k);
+      else patch.set[k] = v;
+    }
+    dirty = new Map();
+    cleared = false;
+    const failure = storage.save(JSON.stringify(patch));
+    if (failure !== null) warn(`localStorage: could not save: ${failure}`);
+  };
+  const changed = () => {
+    if (loaded === null) return;
+    if (storageTimer !== null) clearTimeout(storageTimer);
+    storageTimer = setTimeout(flushStorage, STORAGE_DELAY_MS);
+  };
   define(win, 'localStorage', {
     getItem: (key) => (store.has(String(key)) ? store.get(String(key)) : null),
-    setItem: (key, value) => void store.set(String(key), String(value)),
-    removeItem: (key) => void store.delete(String(key)),
-    clear: () => store.clear(),
+    setItem(key, value) {
+      key = String(key);
+      value = String(value);
+      store.set(key, value);
+      dirty.set(key, value);
+      changed();
+    },
+    removeItem(key) {
+      key = String(key);
+      if (!store.delete(key)) return;
+      dirty.set(key, null);
+      changed();
+    },
+    clear() {
+      if (store.size === 0 && !cleared && dirty.size === 0) return;
+      store.clear();
+      dirty = new Map();
+      cleared = true;
+      changed();
+    },
     key: (index) => [...store.keys()][index] ?? null,
     get length() {
       return store.size;
     },
   });
-  define(win, 'navigator', { platform });
+  // `navigator.clipboard`: the UI thread owns the clipboard; each call waits for its answer.
+  const pendingClipboard = new Map();
+  const askClipboard = (kind, text) =>
+    new Promise((resolve) => pendingClipboard.set(clipboard(kind, text), resolve));
+  const navigatorClipboard = {
+    writeText: (text) => askClipboard('write', String(text)).then(() => undefined),
+    readText: () => askClipboard('read', '').then((text) => text ?? ''),
+  };
+  define(win, 'navigator', { platform, clipboard: navigatorClipboard });
   define(win, 'Element', function Element() {});
   // The renderer runtime's frameless-window handling asks for the computed app region.
   define(win, 'getComputedStyle', () => ({ getPropertyValue: () => '' }));
@@ -268,6 +327,15 @@ function install({ viewport, platform, title, commit, layout, openExternal, setT
       win.dispatchEvent(event);
     }
   });
+  return {
+    flushStorage,
+    // The host's answer to a clipboard request.
+    clipboardAnswer(id, text) {
+      const resolve = pendingClipboard.get(id);
+      pendingClipboard.delete(id);
+      if (resolve) resolve(text);
+    },
+  };
 }
 
 module.exports = { install };
