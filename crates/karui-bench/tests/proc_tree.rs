@@ -74,3 +74,37 @@ fn dropping_kills_whole_tree() {
     assert!(!alive(gc), "grandchild alive");
     assert!(!alive(parent), "parent alive");
 }
+
+#[test]
+fn killing_one_tree_leaves_another_alone() {
+    let (mut killed, _) = start();
+    let (mut other, other_gc) = start();
+    killed.kill_tree();
+    let survived = alive(other.pid()) && alive(other_gc);
+    other.kill_tree();
+    assert!(survived, "the other tree was signalled too");
+}
+
+/// `kill` binaries disagree on how to read a negative pid (procps-ng 4.0.4 turns
+/// `kill -KILL -1730933` into `kill(-1)`), so the bench must never run one.
+#[test]
+fn sources_never_shell_out_to_kill() {
+    fn check(dir: &std::path::Path, seen: &mut usize) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                check(&path, seen);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                *seen += 1;
+                let text: String = std::fs::read_to_string(&path).unwrap().split_whitespace().collect();
+                for bin in ["kill", "/bin/kill", "/usr/bin/kill", "pkill", "killall"] {
+                    let call = format!("Command::new(\"{bin}\")");
+                    assert!(!text.contains(&call), "{} has {call}; use proc_tree::signal_group", path.display());
+                }
+            }
+        }
+    }
+    let mut seen = 0;
+    check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut seen);
+    assert!(seen > 0, "no sources found");
+}

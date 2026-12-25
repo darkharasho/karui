@@ -231,7 +231,8 @@ impl Spawned {
             }
         }
         // Catch stragglers that reparented away from the tree.
-        kill_group(self.pid());
+        // The group id equals the child's pid (`process_group(0)`).
+        let _ = signal_group(self.pid() as libc::pid_t, libc::SIGKILL);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -247,13 +248,25 @@ impl Drop for Spawned {
     }
 }
 
-#[cfg(not(windows))]
-fn kill_group(pgid: u32) {
-    // Process group id equals the child's pid (process_group(0)); shell out to avoid libc dep.
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{pgid}")])
-        .stderr(std::process::Stdio::null())
-        .status();
+/// Sends `sig` to every process in group `pgid`, with the syscall. Never shell out to `kill` for
+/// this: procps-ng 4.0.4 (Ubuntu 24.04) misreads `kill -KILL -1730933` as pid -1, which is every
+/// process of the user.
+///
+/// Refuses (`InvalidInput`, logged once) an id that cannot be a group the bench started: `pgid <= 1`
+/// (0 is the caller's own group; `killpg(1)` is `kill(-1)`, everything) and the caller's own group.
+#[cfg(unix)]
+pub(crate) fn signal_group(pgid: libc::pid_t, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: getpgrp has no preconditions and cannot fail.
+    if pgid <= 1 || pgid == unsafe { libc::getpgrp() } {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| eprintln!("karui-bench: refusing to send signal {sig} to process group {pgid}"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("refusing to signal process group {pgid}")));
+    }
+    // SAFETY: killpg has no memory effects.
+    if unsafe { libc::killpg(pgid, sig) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -265,4 +278,20 @@ fn pss_bytes(pid: u32) -> u64 {
         .find_map(|l| l.strip_prefix("Pss:"))
         .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
         .map_or(0, |kb| kb * 1024)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_group_refuses_ids_that_are_not_a_started_group() {
+        let own = unsafe { libc::getpgrp() };
+        for pgid in [0, 1, -1, -2, libc::pid_t::MIN, own] {
+            // Signal 0 only probes, so this test is harmless even if the refusal breaks.
+            let err = signal_group(pgid, 0).expect_err(&format!("group {pgid} was not refused"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{pgid}");
+            assert!(err.to_string().contains("refusing"), "{pgid}: {err}");
+        }
+    }
 }

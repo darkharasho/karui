@@ -6,6 +6,7 @@
 //! session's 0700 runtime dir). Cage and every launched app get its address, and the owner's
 //! `DBUS_SESSION_BUS_ADDRESS` is removed, so notifications, trays and portals never reach the
 //! owner's desktop. (`--visible` runs have no `Headless` session and keep the owner's bus.)
+use crate::proc_tree::signal_group;
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -197,8 +198,8 @@ fn start_bus(dir: &std::path::Path) -> Result<(Child, String)> {
 
 /// TERM then KILL the child's whole process group, and reap it.
 fn stop_group(child: &mut Child) {
-    let pgid = child.id();
-    let _ = Command::new("kill").args(["-TERM", &format!("-{pgid}")]).stderr(Stdio::null()).status();
+    let pgid = child.id() as libc::pid_t;
+    let _ = signal_group(pgid, libc::SIGTERM);
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -206,7 +207,7 @@ fn stop_group(child: &mut Child) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = Command::new("kill").args(["-KILL", &format!("-{pgid}")]).stderr(Stdio::null()).status();
+    let _ = signal_group(pgid, libc::SIGKILL);
     let _ = child.wait();
 }
 
@@ -216,3 +217,22 @@ impl Drop for Headless {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    #[test]
+    fn stopping_one_group_leaves_another_alone() {
+        let sleeper = || Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        let (mut stopped, mut other) = (sleeper(), sleeper());
+        stop_group(&mut stopped);
+        let status = stopped.try_wait().unwrap();
+        let other_exit = other.try_wait().unwrap();
+        // Clean up (by its own pid) before asserting, so a failure leaks nothing.
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTERM));
+        assert_eq!(other_exit, None, "the other group was signalled too");
+    }
+}

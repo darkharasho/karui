@@ -12,6 +12,10 @@ tiny_http = "0.12"
 sysinfo = "0.33"
 tempfile = "3"
 
+# Signals the process groups the bench started.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The headless cage session's virtual keyboard (so windows in it can be focused, as on a desktop).
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
