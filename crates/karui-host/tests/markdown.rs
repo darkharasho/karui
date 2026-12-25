@@ -11,7 +11,7 @@ use base64::Engine as _;
 use gpui::{Bounds, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
 use karui_host::commands::HostCore;
 use karui_host::images::ImageStatus;
-use karui_host::markdown::{Block, parse};
+use karui_host::markdown::{Block, Seg, parse};
 use karui_host::view::{EventSink, WindowView};
 use karui_tree::{StyleTable, Tree};
 use serde_json::{Value, json};
@@ -300,4 +300,148 @@ fn readme_text_is_selectable_by_default(cx: &mut TestAppContext) {
     frames(cx, 1);
     let last = rig.of_type("selectionchange").pop().expect("a selectionchange");
     assert_eq!(last["text"], "Title\nselect these words");
+}
+
+/// Every link target in a parsed document, and the text drawn as a link.
+fn doc_links(source: &str) -> Vec<(String, String)> {
+    fn walk(blocks: &[Block], out: &mut Vec<(String, String)>) {
+        for b in blocks {
+            match b {
+                Block::Para { segs, .. } => {
+                    for seg in segs {
+                        match seg {
+                            Seg::Text(t) => out.extend(t.links.iter().map(|(r, h)| (t.text[r.clone()].to_owned(), h.clone()))),
+                            Seg::Images(images) => out.extend(images.iter().filter_map(|i| Some((i.alt.clone(), i.link.clone()?)))),
+                        }
+                    }
+                }
+                Block::Code(t) => out.extend(t.links.iter().map(|(r, h)| (t.text[r.clone()].to_owned(), h.clone()))),
+                Block::Quote(b) | Block::Align { blocks: b, .. } => walk(b, out),
+                Block::List { items, .. } => items.iter().for_each(|i| walk(&i.blocks, out)),
+                Block::Table { rows } => rows.iter().flatten().for_each(|c| walk(&c.blocks, out)),
+                Block::Details { summary, body, .. } => {
+                    walk(summary, out);
+                    walk(body, out);
+                }
+                Block::Rule => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&parse(source).blocks, &mut out);
+    out
+}
+
+#[gpui::test]
+fn unsafe_hrefs_are_no_links(cx: &mut TestAppContext) {
+    let source = concat!(
+        "<a href=\"javascript:alert(1)\">js</a> <a href=\" JaVaScRiPt:alert(1)\">js2</a> ",
+        "<a href=\"java&#9;script:x\">js3</a> [d](data:text/html,x) [v](vbscript:x) [f](file:///etc/passwd) ",
+        "[c](myapp://open) [![badge](https://x.test/b.png)](javascript:x)\n\n",
+        "[rel](docs/a.md) [top](#top) [mail](mailto:a@b.c) <a href=\"https://ok.test\">ok</a>\n",
+    );
+    let links = doc_links(source);
+    assert_eq!(
+        links,
+        [
+            ("rel".into(), "docs/a.md".into()),
+            ("top".into(), "#top".into()),
+            ("mail".into(), "mailto:a@b.c".into()),
+            ("ok".to_owned(), "https://ok.test".to_owned()),
+        ],
+    );
+    let (view, cx, rig) = open(cx, json!({ "source": source, "onLinkClick": true }));
+    let runs = view.read_with(cx, |v, _| v.markdown_runs(MD));
+    for text in ["js", "js2", "js3", "d", "v", "f", "c"] {
+        assert!(runs.iter().all(|r| !(r.style.link && r.text.contains(text) && r.text.len() <= 3)), "{text} drawn as a link: {runs:?}");
+    }
+    // A click on the rejected links' text sends nothing.
+    let first = text_bounds(&view, cx, "js js2 js3 d v f c");
+    for dx in [2.0, 20.0, 40.0, 60.0, 80.0] {
+        click(cx, gpui::point(first.left() + px(dx), first.center().y));
+    }
+    assert!(rig.of_type("linkclick").is_empty(), "{:?}", rig.of_type("linkclick"));
+    let points = view.read_with(cx, |v, _| v.markdown_link_points(MD));
+    assert_eq!(points.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["docs/a.md", "#top", "mailto:a@b.c", "https://ok.test"]);
+}
+
+#[test]
+fn unclosed_or_stray_a_stays_in_its_block() {
+    // An unclosed <a> ends with its paragraph; a stray </a> never closes a Markdown link.
+    let links = doc_links("<a href=\"https://x.test\">open\n\nlater text\n\n[go <b>x</b></a> on](https://ok.test)\n");
+    assert_eq!(links, [("open".to_owned(), "https://x.test".to_owned()), ("go x on".to_owned(), "https://ok.test".to_owned())]);
+    // An unclosed <b> in an HTML block does not bold what follows it.
+    let doc = parse("<div><b>bold\n\nplain\n");
+    let Some(Block::Para { segs, .. }) = doc.blocks.last() else { panic!("{doc:?}") };
+    let Seg::Text(text) = &segs[0] else { panic!() };
+    assert!(text.spans.iter().all(|(_, s)| !s.bold), "{text:?}");
+}
+
+#[test]
+fn long_comments_and_stray_quotes_parse_in_linear_time() {
+    let lines = "some line of a long comment, with text\n".repeat(20_000);
+    let cases = [
+        format!("<!--\n{lines}-->\n\nafter **one**\n"),
+        format!("before\n\n<!--\n{lines}"),
+        format!("<div title=\"oops>\n{lines}\nafter **two**\n"),
+    ];
+    let start = Instant::now();
+    let docs: Vec<_> = cases.iter().map(|c| parse(c)).collect();
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(500), "parsing took {took:?}");
+    let texts = |doc: &karui_host::markdown::Doc| -> Vec<String> {
+        doc.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Para { segs, .. } => match segs.first() {
+                    Some(Seg::Text(t)) => Some(t.text.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(texts(&docs[0]), ["after one"]);
+    assert_eq!(texts(&docs[1]), ["before"], "an unclosed comment hides the rest, and is no text");
+    // The broken tag goes with its HTML block; the Markdown after the blank line is read.
+    assert_eq!(texts(&docs[2]), ["after two"]);
+}
+
+#[gpui::test]
+fn unsafe_image_sources_are_never_requested(cx: &mut TestAppContext) {
+    let source = "![f](file:///etc/x.png) <img src=\"app://x.png\" alt=\"a\"> ![r](img/x.png) <img src=\"karui-refused:x\" alt=\"k\">\n";
+    let (view, cx, rig) = open(cx, json!({ "source": source }));
+    frames(cx, 4);
+    let images = view.read_with(cx, |v, _| v.markdown_images(MD));
+    assert_eq!(images.len(), 4);
+    for (id, src) in &images {
+        assert_eq!(view.read_with(cx, |v, _| v.image_status(*id)), ImageStatus::Idle, "{src}");
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 0);
+    assert!(rig.of_type("load").is_empty() && rig.of_type("error").is_empty());
+}
+
+#[gpui::test]
+fn script_in_code_stays_literal_and_handlers_do_nothing(cx: &mut TestAppContext) {
+    let source = concat!(
+        "Use `<script>alert(1)</script>` here.\n\n```html\n<script src=\"x.js\"></script>\n<b>raw</b>\n```\n\n",
+        "<a href=\"https://ok.test\" onclick=\"evil()\" onmouseover=\"evil()\">ok</a> ",
+        "<img src=\"data:,x\" onerror=\"evil()\" onload=\"evil()\" alt=\"pic\"> <b onclick=\"evil()\">b</b>\n",
+    );
+    let (view, cx, rig) = open(cx, json!({ "source": source, "onLinkClick": true }));
+    let runs = view.read_with(cx, |v, _| v.markdown_runs(MD));
+    assert!(runs.iter().any(|r| r.text == "<script>alert(1)</script>" && r.style.code), "{runs:?}");
+    let all: Vec<String> = texts(&view, cx).into_iter().map(|(t, _)| t).collect();
+    assert!(all.iter().any(|t| t == "<script src=\"x.js\"></script>\n<b>raw</b>"), "{all:?}");
+    assert!(all.iter().all(|t| !t.contains("evil")), "{all:?}");
+    // The link still works, and goes nowhere else.
+    let points = view.read_with(cx, |v, _| v.markdown_link_points(MD));
+    let (href, at) = points.first().cloned().expect("the link");
+    assert_eq!(href, "https://ok.test");
+    click(cx, at);
+    assert_eq!(rig.of_type("linkclick").len(), 1);
+    let kinds: std::collections::BTreeSet<String> =
+        rig.sent.borrow().iter().map(|e| e["type"].as_str().unwrap_or("").to_owned()).collect();
+    // Every node's press and release go to the page (for `document` listeners); nothing more.
+    assert!(kinds.iter().all(|k| ["linkclick", "selectionchange", "mousedown", "mouseup"].contains(&k.as_str())), "{kinds:?}");
 }

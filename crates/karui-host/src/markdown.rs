@@ -15,7 +15,8 @@
 //!
 //! - Text is selectable: the element is a selection block by default (see `selection`).
 //! - A link click sends `{"type":"linkclick","target":id,"href":…}` to the page (`onLinkClick`)
-//!   and never navigates.
+//!   and never navigates. Only `http:`, `https:`, `mailto:` and relative targets are links (see
+//!   [`safe_href`]); any other link is plain text.
 //! - Images load through the window's image loader (see `images`): only `http(s):` and `data:`
 //!   sources, lazily, fitted within 4096 px a side and the block's width, never enlarged, and
 //!   with no referrer (the loader sends none). Other sources show their alt text.
@@ -242,7 +243,14 @@ struct DocBuilder {
     italic: u32,
     strike: u32,
     code: u32,
-    links: Vec<String>,
+    /// Inline styles opened by HTML tags (`<b>`…): reset where a block ends, so an unclosed tag
+    /// does not style the rest of the document.
+    html_bold: u32,
+    html_italic: u32,
+    html_code: u32,
+    /// The links being read, innermost last: each one's target (empty when it is none, or
+    /// unsafe) and whether an HTML `<a>` opened it (a Markdown link otherwise).
+    links: Vec<(String, bool)>,
     /// A fenced/indented code block or a `<pre>` being read: its text so far.
     pre: Option<String>,
     /// The `<pre>` (rather than a Markdown code block) is the one being read.
@@ -250,8 +258,10 @@ struct DocBuilder {
     /// A Markdown image being read: its alt text collects here.
     image: Option<Image>,
     pending_task: Option<bool>,
-    /// The start of an HTML tag cut off at the end of an HTML chunk.
+    /// The start of an HTML tag or comment cut off at the end of an HTML chunk (see `html`).
     pending_html: String,
+    /// What `pending_html` is: a comment, or a tag with its quote state where the scan stopped.
+    pending: Pending,
     images: usize,
     details: usize,
 }
@@ -266,12 +276,16 @@ pub fn parse(source: &str) -> Doc {
         italic: 0,
         strike: 0,
         code: 0,
+        html_bold: 0,
+        html_italic: 0,
+        html_code: 0,
         links: Vec::new(),
         pre: None,
         html_pre: false,
         image: None,
         pending_task: None,
         pending_html: String::new(),
+        pending: Pending::Tag(None),
         images: 0,
         details: 0,
     };
@@ -279,10 +293,7 @@ pub fn parse(source: &str) -> Doc {
     for event in Parser::new_ext(source, options) {
         b.event(event);
     }
-    if !b.pending_html.is_empty() {
-        let rest = std::mem::take(&mut b.pending_html);
-        b.html_text(&rest);
-    }
+    b.drop_pending_html();
     b.end_pre();
     while b.stack.len() > 1 {
         b.pop();
@@ -295,17 +306,34 @@ pub fn parse(source: &str) -> Doc {
 impl DocBuilder {
     fn style(&self) -> Style {
         Style {
-            bold: self.bold > 0,
-            italic: self.italic > 0,
+            bold: self.bold + self.html_bold > 0,
+            italic: self.italic + self.html_italic > 0,
             strike: self.strike > 0,
-            code: self.code > 0,
+            code: self.code + self.html_code > 0,
             link: self.link().is_some(),
         }
     }
 
-    /// The target of the link being read (an `<a>` without `href` is none).
+    /// The target of the link being read (an `<a>` without `href`, or with an unsafe one, is
+    /// none).
     fn link(&self) -> Option<String> {
-        self.links.last().filter(|h| !h.trim().is_empty()).cloned()
+        self.links.last().map(|(h, _)| h).filter(|h| !h.is_empty()).cloned()
+    }
+
+    /// Where a block ends: inline HTML left open (`<a>`, `<b>`…) ends with it, and so does an
+    /// HTML tag or comment cut off in it.
+    fn end_inline_html(&mut self) {
+        self.drop_pending_html();
+        if let Some(at) = self.links.iter().position(|(_, html)| *html) {
+            self.links.truncate(at);
+        }
+        (self.html_bold, self.html_italic, self.html_code) = (0, 0, 0);
+    }
+
+    /// Forgets an HTML tag or comment that never ended (a broken tag is no text).
+    fn drop_pending_html(&mut self) {
+        self.pending_html.clear();
+        self.pending = Pending::Tag(None);
     }
 
     fn blocks(&mut self) -> &mut Vec<Block> {
@@ -541,7 +569,7 @@ impl DocBuilder {
             MdTag::Emphasis => self.italic += 1,
             MdTag::Strong => self.bold += 1,
             MdTag::Strikethrough => self.strike += 1,
-            MdTag::Link { dest_url, .. } => self.links.push(dest_url.to_string()),
+            MdTag::Link { dest_url, .. } => self.links.push((safe_href(&dest_url).unwrap_or_default(), false)),
             MdTag::Image { dest_url, .. } => {
                 let image = self.next_image(dest_url.to_string(), String::new(), None, None);
                 self.image = Some(image);
@@ -551,6 +579,12 @@ impl DocBuilder {
     }
 
     fn end(&mut self, end: TagEnd) {
+        if matches!(
+            end,
+            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::Heading(_) | TagEnd::TableCell | TagEnd::Item
+        ) {
+            self.end_inline_html();
+        }
         match end {
             TagEnd::Paragraph => self.flush(),
             TagEnd::Heading(_) => self.close(|f| matches!(f, Frame::Heading(_))),
@@ -564,7 +598,10 @@ impl DocBuilder {
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
             TagEnd::Link => {
-                self.links.pop();
+                // The innermost Markdown link, with any `<a>` left open inside it.
+                if let Some(at) = self.links.iter().rposition(|(_, html)| !*html) {
+                    self.links.truncate(at);
+                }
             }
             _ => {}
         }
@@ -572,10 +609,47 @@ impl DocBuilder {
 
     // Raw HTML ---------------------------------------------------------------------------------
 
-    /// A chunk of raw HTML (a line of an HTML block, or an inline tag).
+    /// A chunk of raw HTML (a line of an HTML block, or an inline tag). A tag or comment cut off
+    /// at its end waits in `pending_html` for the next chunk; the scan resumes where it stopped,
+    /// so a long comment or a tag with a stray quote costs its length once, not once per line.
     fn html(&mut self, chunk: &str) {
-        let joined = std::mem::take(&mut self.pending_html) + chunk;
-        let mut rest = joined.as_str();
+        if self.pending_html.is_empty() {
+            self.html_from(chunk);
+            return;
+        }
+        let scanned = self.pending_html.len();
+        self.pending_html.push_str(chunk);
+        let rest = match self.pending {
+            Pending::Comment => {
+                // `-->` may straddle the chunks: look from two bytes back.
+                let mut from = scanned.saturating_sub(2);
+                while !self.pending_html.is_char_boundary(from) {
+                    from -= 1;
+                }
+                let Some(end) = self.pending_html[from..].find("-->") else { return };
+                self.pending_html[from + end + 3..].to_owned()
+            }
+            Pending::Tag(quote) => match tag_scan(&self.pending_html, scanned, quote) {
+                Ok(end) => {
+                    let tag = self.pending_html[..=end].to_owned();
+                    let rest = self.pending_html[end + 1..].to_owned();
+                    self.drop_pending_html();
+                    self.html_tag(&tag);
+                    rest
+                }
+                Err(quote) => {
+                    self.pending = Pending::Tag(quote);
+                    return;
+                }
+            },
+        };
+        self.drop_pending_html();
+        self.html_from(&rest);
+    }
+
+    /// [`DocBuilder::html`] of a chunk with nothing pending before it.
+    fn html_from(&mut self, chunk: &str) {
+        let mut rest = chunk;
         while !rest.is_empty() {
             let Some(open) = rest.find('<') else {
                 self.html_text(rest);
@@ -588,6 +662,7 @@ impl DocBuilder {
                     Some(end) => rest = &after[end + 3..],
                     None => {
                         self.pending_html = rest.to_owned();
+                        self.pending = Pending::Comment;
                         return;
                     }
                 }
@@ -599,12 +674,17 @@ impl DocBuilder {
                 rest = &rest[1..];
                 continue;
             }
-            let Some(end) = tag_end(rest) else {
-                self.pending_html = rest.to_owned();
-                return;
-            };
-            self.html_tag(&rest[..=end]);
-            rest = &rest[end + 1..];
+            match tag_scan(rest, 1, None) {
+                Ok(end) => {
+                    self.html_tag(&rest[..=end]);
+                    rest = &rest[end + 1..];
+                }
+                Err(quote) => {
+                    self.pending_html = rest.to_owned();
+                    self.pending = Pending::Tag(quote);
+                    return;
+                }
+            }
         }
     }
 
@@ -662,13 +742,19 @@ impl DocBuilder {
                 let style = self.style();
                 self.text.push("\n", style);
             }
-            "b" | "strong" => count(&mut self.bold),
-            "i" | "em" => count(&mut self.italic),
-            "code" => count(&mut self.code),
+            "b" | "strong" => count(&mut self.html_bold),
+            "i" | "em" => count(&mut self.html_italic),
+            "code" => count(&mut self.html_code),
             "sub" | "sup" => {}
-            "a" if on => self.links.push(html_attr(attrs, "href").unwrap_or_default()),
+            "a" if on => {
+                let href = html_attr(attrs, "href").and_then(|h| safe_href(&h)).unwrap_or_default();
+                self.links.push((href, true));
+            }
+            // A stray `</a>` never closes a Markdown link around it.
             "a" => {
-                self.links.pop();
+                if self.links.last().is_some_and(|(_, html)| *html) {
+                    self.links.pop();
+                }
             }
             "img" if on => {
                 let Some(src) = html_attr(attrs, "src") else { return };
@@ -768,19 +854,49 @@ fn align_of(value: &str) -> Option<Align> {
     }
 }
 
-/// The index of the `>` that ends the tag starting at `s[0]` (quoted values may hold `>`).
-fn tag_end(s: &str) -> Option<usize> {
-    let mut quote = None;
-    for (i, c) in s.char_indices().skip(1) {
+/// What a cut-off HTML chunk was in the middle of.
+#[derive(Clone, Copy)]
+enum Pending {
+    Comment,
+    /// A tag, and the quote its scan was inside.
+    Tag(Option<char>),
+}
+
+/// Scans the tag starting at `s[0]` from byte `from` (a char boundary), inside quote `quote`:
+/// the index of the `>` that ends it (quoted values may hold `>`), or the quote state where `s`
+/// ran out.
+fn tag_scan(s: &str, from: usize, mut quote: Option<char>) -> Result<usize, Option<char>> {
+    for (i, c) in s[from..].char_indices() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(c),
-            (None, '>') => return Some(i),
+            (None, '>') => return Ok(from + i),
             _ => {}
         }
     }
-    None
+    Err(quote)
+}
+
+/// `href` when it is safe to offer as a link: `http:`, `https:` or `mailto:`, or relative (a
+/// path, `?query` or `#fragment`, left for the page to resolve). Anything else (`javascript:`,
+/// `data:`, `file:`, `vbscript:`, an app's own scheme) is none. The scheme is read as a browser
+/// reads it: case-insensitively, with surrounding white space and control characters, and tabs
+/// and line breaks inside, ignored.
+pub fn safe_href(href: &str) -> Option<String> {
+    let trimmed = href.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let squeezed: String = trimmed.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
+    let scheme_end = squeezed.find(|c: char| matches!(c, ':' | '/' | '?' | '#'));
+    match scheme_end {
+        Some(i) if squeezed[i..].starts_with(':') => {
+            let scheme = squeezed[..i].to_ascii_lowercase();
+            matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| squeezed.clone())
+        }
+        _ => Some(trimmed.to_owned()),
+    }
 }
 
 /// The number a `width="120"` / `height="40px"` attribute starts with (a percentage is no size).
@@ -793,34 +909,56 @@ fn leading_number(v: &str) -> Option<f32> {
     digits.parse().ok().filter(|n: &f32| *n > 0.0)
 }
 
-/// Whether the attribute text has a bare or valued attribute `name`.
-fn has_attr(attrs: &str, name: &str) -> bool {
-    let lower = attrs.to_ascii_lowercase();
-    lower
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .any(|part| part == name || part.starts_with(&format!("{name}=")))
-}
-
-/// The value of attribute `name` in an HTML tag's attribute text (from sai-rs).
-fn html_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(i) = lower[from..].find(name) {
-        let at = from + i;
-        from = at + name.len();
-        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
-        let rest = attrs[from..].trim_start();
-        if !before_ok || !rest.starts_with('=') {
+/// An HTML tag's attributes in order, as (lower-case name, value): a quoted value is read whole,
+/// so a name inside one (`title=" href=x"`) is no attribute.
+fn parse_attrs(attrs: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut rest = attrs;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() {
+            return out;
+        }
+        let name_end = rest.find(|c: char| c.is_whitespace() || matches!(c, '=' | '/' | '>')).unwrap_or(rest.len());
+        if name_end == 0 {
+            // A stray `=` or `>`: skip it.
+            rest = &rest[rest.chars().next().map_or(1, char::len_utf8)..];
             continue;
         }
-        let rest = rest[1..].trim_start();
-        let value = match rest.chars().next()? {
-            q @ ('"' | '\'') => rest[1..].split(q).next()?,
-            _ => rest.split(|c: char| c.is_whitespace() || c == '>').next()?,
+        let name = rest[..name_end].to_ascii_lowercase();
+        rest = rest[name_end..].trim_start();
+        let Some(after) = rest.strip_prefix('=') else {
+            out.push((name, None));
+            continue;
         };
-        return Some(decode_entities(value));
+        rest = after.trim_start();
+        let value = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let body = &rest[1..];
+                let end = body.find(q).unwrap_or(body.len());
+                rest = body.get(end + 1..).unwrap_or("");
+                &body[..end]
+            }
+            _ => {
+                let end = rest.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(rest.len());
+                let value = &rest[..end];
+                rest = &rest[end..];
+                value
+            }
+        };
+        out.push((name, Some(decode_entities(value))));
     }
-    None
+}
+
+/// Whether the attribute text has attribute `name` (bare or with a value).
+fn has_attr(attrs: &str, name: &str) -> bool {
+    parse_attrs(attrs).iter().any(|(n, _)| n == name)
+}
+
+/// The value of attribute `name` in an HTML tag's attribute text (the first one wins, as in a
+/// browser).
+fn html_attr(attrs: &str, name: &str) -> Option<String> {
+    parse_attrs(attrs).into_iter().find(|(n, _)| n == name).and_then(|(_, v)| v)
 }
 
 /// Decodes the HTML entities READMEs use: the named basics and numeric ones.
@@ -1518,6 +1656,45 @@ mod tests {
         let Block::Para { segs, .. } = doc.blocks.last().unwrap() else { unreachable!() };
         let Seg::Text(text) = &segs[0] else { unreachable!() };
         assert_eq!(text.text.as_ref(), "x\ny & z");
+    }
+
+    #[test]
+    fn quoted_values_hide_names() {
+        let attrs = r#" title=" href=https://evil" href="https://good" alt='a "q" b' open"#;
+        assert_eq!(html_attr(attrs, "href").as_deref(), Some("https://good"));
+        assert_eq!(html_attr(attrs, "title").as_deref(), Some(" href=https://evil"));
+        assert_eq!(html_attr(attrs, "alt").as_deref(), Some(r#"a "q" b"#));
+        assert!(has_attr(attrs, "open"));
+        assert!(!has_attr(r#" data-open="1" title="open""#, "open"));
+        assert_eq!(html_attr(r#" src=x.png width=40>"#, "width").as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn only_safe_hrefs_are_links() {
+        for ok in ["https://x.test/a", "HTTP://x.test", "mailto:a@b.c", "docs/a.md", "../up", "#top", "?q=1", " https://x.test "] {
+            assert!(safe_href(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "javascript:alert(1)",
+            " JaVaScRiPt:alert(1)",
+            "java\tscript:alert(1)",
+            "java\nscript:x",
+            "\u{1}javascript:x",
+            "data:text/html,<b>x</b>",
+            "file:///etc/passwd",
+            "vbscript:msgbox",
+            "myapp://open",
+            "app://x",
+        ] {
+            assert_eq!(safe_href(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn tag_scan_resumes_with_its_quote_state() {
+        let s = r#"<a title="x>y" href=z>"#;
+        assert_eq!(tag_scan(&s[..12], 1, None), Err(Some('"')));
+        assert_eq!(tag_scan(s, 12, Some('"')), Ok(s.len() - 1));
     }
 
     #[test]
