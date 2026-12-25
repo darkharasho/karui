@@ -123,6 +123,40 @@ pub struct RunResult {
     pub condition: Condition,
 }
 
+/// How `interactive_fail` starts when the second (interactive) report never came or could not be
+/// read: such a run is re-run.
+pub const NO_INTERACTIVE_REPORT: &str = "no interactive report";
+/// A run with no probe report is re-run at most this many times.
+pub const MAX_RETRIES: usize = 2;
+
+/// Whether `r` produced no probe report: the first-screen report never came, or the interactive
+/// one did not (a report that came with a failure inside it is kept as it is).
+pub fn needs_retry(r: &RunResult) -> bool {
+    match &r.report {
+        None => true,
+        Some(p) => r.timed_out || p.interactive_fail.as_deref().is_some_and(|f| f.starts_with(NO_INTERACTIVE_REPORT)),
+    }
+}
+
+/// Runs `attempt` until it produces its probe reports, at most `1 + MAX_RETRIES` times. Returns
+/// the last attempt and how many retries it took.
+pub fn run_with_retries(mut attempt: impl FnMut() -> RunResult) -> (RunResult, usize) {
+    let mut result = attempt();
+    let mut retries = 0;
+    while needs_retry(&result) && retries < MAX_RETRIES {
+        retries += 1;
+        result = attempt();
+    }
+    (result, retries)
+}
+
+/// The report's line on retries.
+pub fn retries_line(karui: usize, electron: usize) -> String {
+    format!(
+        "\n- Retries (runs re-run because a probe report never came, at most {MAX_RETRIES} per run, warm-ups included): KarUI {karui}, Electron {electron}\n"
+    )
+}
+
 fn yes() -> bool {
     true
 }

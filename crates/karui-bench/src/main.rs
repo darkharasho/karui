@@ -4,7 +4,7 @@ use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_pr
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
 use karui_bench::report_server::ReportServer;
 use karui_bench::warm::{env_with_dirs, run_env, WarmStore};
-use karui_bench::{render_report, summarize, Condition, ConditionSummary, DriveSpec, Engine, ProbeReport, RunResult};
+use karui_bench::{render_report, retries_line, run_with_retries, summarize, NO_INTERACTIVE_REPORT, Condition, ConditionSummary, DriveSpec, Engine, ProbeReport, RunResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -258,8 +258,8 @@ fn run_once(args: &Args, engine: Engine, warm: Option<&WarmStore>, session: &Ses
             let second = server.wait_report(INTERACTIVE_TIMEOUT);
             match second.as_deref().map(serde_json::from_str::<ProbeReport>) {
                 Some(Ok(second)) => report.merge_interactive(second, memory_read_at),
-                Some(Err(e)) => report.interactive_fail = Some(format!("unparseable interactive report ({e})")),
-                None => report.interactive_fail = Some(format!("no interactive report within {INTERACTIVE_TIMEOUT:?}")),
+                Some(Err(e)) => report.interactive_fail = Some(format!("{NO_INTERACTIVE_REPORT} (unparseable: {e})")),
+                None => report.interactive_fail = Some(format!("{NO_INTERACTIVE_REPORT} within {INTERACTIVE_TIMEOUT:?}")),
             }
             if let Some(why) = &report.interactive_fail {
                 eprintln!("{name}: interactive: {why}");
@@ -532,14 +532,27 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
     };
     let mut all: Vec<RunResult> = Vec::new();
     let mut warmups: Vec<RunResult> = Vec::new();
+    // Retries per engine (KarUI, Electron) for runs that produced no probe report.
+    let retries = std::cell::Cell::new((0usize, 0usize));
+    let attempt = |engine: Engine, condition: Condition, run: &mut dyn FnMut() -> Result<RunResult>| {
+        let (r, n) = run_with_retries(|| {
+            run().unwrap_or_else(|e| {
+                eprintln!("run failed: {e:#}");
+                failed(engine, condition)
+            })
+        });
+        if n > 0 {
+            eprintln!("{engine:?}: re-ran {n} time(s) for a missing probe report");
+            let (k, e) = retries.get();
+            retries.set(if engine == Engine::Karui { (k + n, e) } else { (k, e + n) });
+        }
+        r
+    };
     if args.cold {
         for i in 0..args.runs {
             for engine in ordered(i) {
                 eprintln!("cold run {}/{} {:?}", i + 1, args.runs, engine);
-                all.push(run_once(args, engine, None, session).unwrap_or_else(|e| {
-                    eprintln!("run failed: {e:#}");
-                    failed(engine, Condition::Cold)
-                }));
+                all.push(attempt(engine, Condition::Cold, &mut || run_once(args, engine, None, session)));
             }
         }
     }
@@ -552,20 +565,14 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
         let store = WarmStore::new(&store_dir)?;
         for &engine in &engines {
             eprintln!("warm-up (discarded) {engine:?}");
-            let r = run_once(args, engine, Some(&store), session).unwrap_or_else(|e| {
-                eprintln!("warm-up failed: {e:#}");
-                failed(engine, Condition::Warm)
-            });
+            let r = attempt(engine, Condition::Warm, &mut || run_once(args, engine, Some(&store), session));
             eprintln!("warm-up {engine:?}: {}", serde_json::to_string(&r)?);
             warmups.push(r);
         }
         for i in 0..args.runs {
             for engine in ordered(i) {
                 eprintln!("warm run {}/{} {:?}", i + 1, args.runs, engine);
-                all.push(run_once(args, engine, Some(&store), session).unwrap_or_else(|e| {
-                    eprintln!("run failed: {e:#}");
-                    failed(engine, Condition::Warm)
-                }));
+                all.push(attempt(engine, Condition::Warm, &mut || run_once(args, engine, Some(&store), session)));
             }
         }
     }
@@ -575,7 +582,9 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
     std::fs::write(args.out.join("warmup.jsonl"), lines.join("\n") + "\n")?;
     let warm = args.warm.then(|| summarize_condition(&all, Condition::Warm, args.only));
     let cold = args.cold.then(|| summarize_condition(&all, Condition::Cold, args.only));
-    let md = render_report(&header(args), warm.as_ref(), cold.as_ref(), args.tolerance) + &raw_table(&all);
+    let (karui_retries, electron_retries) = retries.get();
+    let md = render_report(&(header(args) + &retries_line(karui_retries, electron_retries)), warm.as_ref(), cold.as_ref(), args.tolerance)
+        + &raw_table(&all);
     std::fs::write(args.out.join("report.md"), &md)?;
     println!("{md}");
     Ok(())

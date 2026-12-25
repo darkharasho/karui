@@ -369,3 +369,39 @@ fn long_frames_are_over_25_ms_not_vsync_jitter() {
     assert_eq!(summarize(&runs).long_frames, 2);
     assert!(gate::LONG_FRAME_DEFINITION.contains("25 ms"), "{}", gate::LONG_FRAME_DEFINITION);
 }
+
+// Runs with no probe report are re-run, a bounded number of times.
+
+#[test]
+fn a_run_without_a_probe_report_is_retried_at_most_twice() {
+    let ok = run(Some(rep(vec![16.0], vec![20.0])), false);
+    let no_first = run(None, true);
+    let mut no_second = ok.clone();
+    no_second.report.as_mut().unwrap().interactive_fail = Some(format!("{NO_INTERACTIVE_REPORT} within 30s"));
+    let mut partial = ok.clone();
+    partial.report.as_mut().unwrap().interactive_fail = Some("typing: keystroke 3 not drawn".into());
+    assert!(!needs_retry(&ok));
+    assert!(needs_retry(&no_first));
+    assert!(needs_retry(&no_second));
+    assert!(!needs_retry(&partial), "a report that came, even with a failure in it, is not re-run");
+
+    // Fails twice, then reports: 2 retries, the good run is kept.
+    let mut attempts = vec![ok.clone(), no_second.clone(), no_first.clone()];
+    let (r, retries) = run_with_retries(|| attempts.pop().unwrap());
+    assert_eq!(retries, 2);
+    assert!(!needs_retry(&r));
+    // Never reports: the first try plus MAX_RETRIES, then the last attempt is kept as it is.
+    let mut tries = 0;
+    let (r, retries) = run_with_retries(|| {
+        tries += 1;
+        no_first.clone()
+    });
+    assert_eq!((tries, retries, MAX_RETRIES), (3, 2, 2));
+    assert!(r.timed_out);
+}
+
+#[test]
+fn retries_are_stated_per_engine() {
+    let line = retries_line(0, 3);
+    assert!(line.contains("KarUI 0") && line.contains("Electron 3"), "{line}");
+}
