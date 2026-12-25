@@ -872,7 +872,14 @@ impl Builder<'_, '_> {
             tag,
             Tag::Span | Tag::Label | Tag::Button | Tag::Img | Tag::Svg | Tag::Input | Tag::Textarea | Tag::Select | Tag::A | Tag::Code | Tag::Output
         );
-        if inline_tag && decl.display.is_none() { Flow::Inline } else { Flow::Block }
+        // An absolutely positioned child is out of the flow: it stays a direct child (its
+        // insets are against this parent), never in an anonymous row. An inline child sized in
+        // percent (`size-full`) resolves them against this block in CSS, not against the line it
+        // sits in: it stays a direct child too (in a row its 100% height would be the row's).
+        let out_of_flow = decl.position == Some(Position::Absolute);
+        let pct = |l: Option<karui_tree::Len>| matches!(l, Some(karui_tree::Len::Pct(_)));
+        let percent_sized = pct(decl.width) || pct(decl.height);
+        if inline_tag && decl.display.is_none() && !out_of_flow && !percent_sized { Flow::Inline } else { Flow::Block }
     }
 
     /// A row that holds a run of inline children, so they sit side by side and shrink-wrap.

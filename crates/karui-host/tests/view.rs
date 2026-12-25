@@ -123,7 +123,11 @@ fn flow_styles() -> StyleTable {
             "gap-3":{"variant":"base","order":8,"decl":{"rowGap":{"px":12},"columnGap":{"px":12}}},
             "flex-1":{"variant":"base","order":9,"decl":{"flexGrow":1,"flexShrink":1,"flexBasis":{"pct":0}}},
             "shrink-0":{"variant":"base","order":10,"decl":{"flexShrink":0}},
-            "w-100":{"variant":"base","order":11,"decl":{"width":{"px":100}}}
+            "w-100":{"variant":"base","order":11,"decl":{"width":{"px":100}}},
+            "aspect-[3/4]":{"variant":"base","order":12,"decl":{"aspectRatio":0.75}},
+            "size-full":{"variant":"base","order":13,"decl":{"width":{"pct":100},"height":{"pct":100}}},
+            "relative":{"variant":"base","order":14,"decl":{"position":"relative"}},
+            "badge":{"variant":"base","order":15,"decl":{"position":"absolute","top":{"px":8},"left":{"px":8},"width":{"px":24},"height":{"px":24}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -172,6 +176,23 @@ fn explicit_block_shrink_wraps_its_inline_button(cx: &mut TestAppContext) {
     assert_eq!(b[0].size.width, px(300.), "the block span fills its parent");
     assert!(b[1].size.width < px(150.), "the button is {:?} in a {:?} block", b[1].size, b[0].size);
     assert_eq!(b[1].origin.x, b[0].origin.x);
+}
+
+/// HML's game card: `<button class="relative block aspect-[3/4]"><img class="size-full">` (and
+/// an absolute badge). The picture's 100% sizes resolve against the button, as a browser's do
+/// (against the block, not the line box it sits in).
+#[gpui::test]
+fn size_full_img_in_a_block_button_fills_it(cx: &mut TestAppContext) {
+    for (badge, class) in [(false, "relative block aspect-[3/4]"), (true, "relative block aspect-[3/4]")] {
+        let extra = if badge { r#",["c",6,"span",{"className":"badge"}],["a",4,6]"# } else { "" };
+        let batch = format!(
+            r#"[["c",3,"div",{{"className":"w-200"}}],["c",4,"button",{{"className":"{class}"}}],["c",5,"img",{{"className":"size-full"}}],["a",4,5]{extra},["a",3,4],["a",0,3]]"#
+        );
+        let b = laid_out(cx, &batch, &[4, 5]);
+        assert_eq!(b[0].size.width, px(200.), "{class} badge {badge}: the button");
+        assert!((b[0].size.height - px(200. / 0.75)).abs() < px(1.), "{class} badge {badge}: the button is {:?}", b[0].size);
+        assert_eq!(b[1], b[0], "{class} badge {badge}: the picture fills the button");
+    }
 }
 
 #[gpui::test]
