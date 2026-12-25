@@ -16,4 +16,5 @@ immediate arg true
 order 1
 order 2
 order 3
-refreshed ran after >= 50ms
+sentinel
+refreshed ran after sentinel

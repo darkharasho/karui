@@ -45,15 +45,19 @@ function immediates() {
 }
 
 function ordering() {
-  // Timers of different lengths run in deadline order; equal ones in insertion order.
-  setTimeout(() => console.log('order 3'), 15);
+  // Timers of different lengths run in deadline order; equal ones in insertion order. The 55ms
+  // gap means a preempted thread between the calls can't swap the long one with the short ones.
+  setTimeout(() => console.log('order 3'), 60);
   setTimeout(() => console.log('order 1'), 5);
   setTimeout(() => console.log('order 2'), 5);
 
-  // refresh() restarts the countdown.
-  const start = Date.now();
-  const late = setTimeout(() => {
-    console.log('refreshed ran after', Date.now() - start >= 50 ? '>= 50ms' : '< 50ms');
-  }, 30);
-  setTimeout(() => late.refresh(), 20);
+  // refresh() restarts the countdown. `late` is due at 100ms and would run before `sentinel`
+  // (130ms) if refresh() did nothing; `restart` (50ms) refreshes it, so it can't run before
+  // 150ms and `sentinel` comes first. The result depends only on the order of the deadlines,
+  // not on how long anything takes. `sentinel` is armed first, then `restart`, then `late`, so
+  // `restart` is always due before `late` however the loop is delayed.
+  setTimeout(() => console.log('sentinel'), 130);
+  let late;
+  setTimeout(() => late.refresh(), 50);
+  late = setTimeout(() => console.log('refreshed ran after sentinel'), 100);
 }

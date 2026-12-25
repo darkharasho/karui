@@ -21,13 +21,15 @@ function syncCases() {
   const timedOut = spawnSync(node, ['-e', 'setTimeout(() => {}, 10000)'], { timeout: 200 });
   console.log('spawnSync timeout', timedOut.status, timedOut.signal, timedOut.error.code);
   // The child exits at once, but a grandchild it started in the background still holds its
-  // stdout: the timeout stays in force until the pipes close, as in Node.
+  // stdout: the timeout stays in force until the pipes close, as in Node. The grandchild lives
+  // 10s and the timeout is 1.5s, so a slow shell start on a loaded machine still finishes (and
+  // prints) before the timeout; the elapsed-time check only has to tell 1.5s from 10s.
   const started = Date.now();
   const held = process.platform === 'win32'
-    ? spawnSync('cmd.exe', ['/d', '/c', 'start /b ping -n 4 127.0.0.1 >nul & echo hi'], { timeout: 300 })
-    : spawnSync('/bin/sh', ['-c', 'sleep 3 & echo hi'], { timeout: 300 });
+    ? spawnSync('cmd.exe', ['/d', '/c', 'start /b ping -n 11 127.0.0.1 >nul & echo hi'], { timeout: 1500 })
+    : spawnSync('/bin/sh', ['-c', 'sleep 10 & echo hi'], { timeout: 1500 });
   console.log('spawnSync grandchild', held.status, held.signal, held.error && held.error.code,
-    JSON.stringify(String(held.stdout).trim()), Date.now() - started < 2000);
+    JSON.stringify(String(held.stdout).trim()), Date.now() - started < 8000);
   console.log('execSync', JSON.stringify(String(execSync(`"${node}" -e "console.log(6 * 7)"`))));
 }
 
