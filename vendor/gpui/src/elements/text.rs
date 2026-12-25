@@ -674,7 +674,15 @@ impl TextMeasure {
         let wrap_width = if text_style.white_space == WhiteSpace::Normal {
             known_dimensions.width.or(match available_space.width {
                 crate::AvailableSpace::Definite(x) => Some(x),
-                _ => None,
+                // CSS's min-content size (a flex item's automatic minimum, a shrink-to-fit
+                // box's least width): wrapped at every break opportunity, as wide as the
+                // longest word. Without it a flex item could never shrink below one line.
+                crate::AvailableSpace::MinContent => Some(
+                    cx.text_system()
+                        .line_wrapper(text_style.font(), font_size)
+                        .min_content_width(text),
+                ),
+                crate::AvailableSpace::MaxContent => None,
             })
         } else {
             None

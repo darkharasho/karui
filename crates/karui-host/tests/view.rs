@@ -118,7 +118,12 @@ fn flow_styles() -> StyleTable {
             "text-left":{"variant":"base","order":3,"decl":{"textAlign":"left"}},
             "h-40":{"variant":"base","order":4,"decl":{"height":{"px":40}}},
             "w-200":{"variant":"base","order":5,"decl":{"width":{"px":200}}},
-            "flex":{"variant":"base","order":6,"decl":{"display":"flex"}}
+            "flex":{"variant":"base","order":6,"decl":{"display":"flex"}},
+            "w-300":{"variant":"base","order":7,"decl":{"width":{"px":300}}},
+            "gap-3":{"variant":"base","order":8,"decl":{"rowGap":{"px":12},"columnGap":{"px":12}}},
+            "flex-1":{"variant":"base","order":9,"decl":{"flexGrow":1,"flexShrink":1,"flexBasis":{"pct":0}}},
+            "shrink-0":{"variant":"base","order":10,"decl":{"flexShrink":0}},
+            "w-100":{"variant":"base","order":11,"decl":{"width":{"px":100}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -197,6 +202,22 @@ fn flex_button_keeps_its_own_alignment(cx: &mut TestAppContext) {
     let batch = r#"[["c",3,"div",{}],["c",4,"button",{"className":"flex h-40 w-200"}],["c",5,"span",{}],["t",6,"Mods"],["a",5,6],["a",4,5],["a",3,4],["a",0,3]]"#;
     let b = laid_out(cx, batch, &[4, 5]);
     assert_eq!((b[0].origin.x, b[0].origin.y), (b[1].origin.x, b[1].origin.y));
+}
+
+/// HML's share dialog: `<div class="flex gap-3"><p class="flex-1">{long note}</p><button
+/// class="shrink-0">`. The paragraph's automatic minimum width is its min-content width (its
+/// longest word), so it shrinks and wraps and the button stays inside the row.
+#[gpui::test]
+fn flex_1_paragraph_wraps_to_leave_room_for_a_shrink_0_button(cx: &mut TestAppContext) {
+    let note = "Anyone with the code can follow this profile and gets every change you make to it from now on";
+    let batch = format!(
+        r#"[["c",3,"div",{{"className":"flex gap-3 w-300"}}],["c",4,"p",{{"className":"flex-1"}}],["t",5,"{note}"],["c",6,"button",{{"className":"shrink-0 w-100"}}],["t",7,"Create"],["a",4,5],["a",6,7],["a",3,4],["a",3,6],["a",0,3]]"#
+    );
+    let b = laid_out(cx, &batch, &[3, 4, 6]);
+    let (row, p, button) = (b[0], b[1], b[2]);
+    assert!(button.right() <= row.right() + px(0.5), "the button sticks out of the row: row {row:?}, button {button:?}");
+    assert!(p.size.width <= px(188.5), "the paragraph did not shrink: {p:?}");
+    assert!(p.size.height > px(30.), "the paragraph did not wrap: {p:?}");
 }
 
 // State and width variants (Task 5). Each variant here widens a 10 px box to 50 px, so the box's
@@ -717,4 +738,26 @@ fn blur_classes_reach_the_element(cx: &mut TestAppContext) {
     assert_eq!(blur(&mut rig, 4), (None, Some(40.0)), "blur-2xl is a layer blur of sigma 40");
     assert_eq!(blur(&mut rig, 5), (None, Some(0.0)), "a later blur-none wins (zero draws nothing)");
     assert_eq!(blur(&mut rig, 6), (None, None));
+}
+
+/// GPUI's min-content measure for text (patched in vendor/gpui): the longest word, and wrapping
+/// at that width breaks only between words.
+#[gpui::test]
+fn text_min_content_is_the_longest_word(cx: &mut TestAppContext) {
+    cx.update(|app| {
+        let mut wrapper = app.text_system().line_wrapper(gpui::font("Noto Sans"), px(14.));
+        let text = "aaa bbbbbb cc dddd";
+        let width = wrapper.min_content_width(text);
+        assert_eq!(width, wrapper.min_content_width("bbbbbb "));
+        assert!(width > wrapper.min_content_width("dddd"));
+        let starts: Vec<usize> = wrapper
+            .wrap_line(&[gpui::LineFragment::text(text)], width, gpui::IndentAdjustment::NoIndent)
+            .map(|b| b.ix)
+            .collect();
+        assert!(!starts.is_empty(), "nothing wrapped at {width:?}");
+        for ix in &starts {
+            assert_eq!(text.as_bytes()[ix - 1], b' ', "a break inside a word at {ix}: {starts:?}");
+        }
+        assert_eq!(wrapper.min_content_width("one\nlonger"), wrapper.min_content_width("longer"));
+    });
 }

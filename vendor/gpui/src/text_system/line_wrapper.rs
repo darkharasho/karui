@@ -517,6 +517,28 @@ impl LineWrapper {
             .segment_str(text)
     }
 
+    /// CSS's min-content width of `text`: its widest run between two break opportunities
+    /// (its longest word, with the space after it), measured as [`Self::wrap_line`] measures,
+    /// so wrapping at this width never breaks inside a word. Lines (`\n`) are measured apart.
+    pub fn min_content_width(&mut self, text: &str) -> Pixels {
+        let mut widest = px(0.);
+        for line in text.split('\n') {
+            let mut start = 0;
+            for end in Self::break_indices(line).chain(iter::once(line.len())) {
+                if end <= start {
+                    continue;
+                }
+                // With its trailing space: wrap_line counts it on the word's line.
+                let word = &line[start..end];
+                let width = word.graphemes(true).map(|g| self.width_for_grapheme(g)).sum::<Pixels>();
+                widest = widest.max(width);
+                start = end;
+            }
+        }
+        // wrap_line sums a line's width as it goes: leave room for the rounding.
+        widest + px(0.05)
+    }
+
     #[inline(always)]
     fn width_for_char(&mut self, c: char) -> Pixels {
         width_for_char(
