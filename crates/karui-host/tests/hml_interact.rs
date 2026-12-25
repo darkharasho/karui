@@ -436,7 +436,6 @@ fn headless_cx() -> HeadlessAppContext {
     #[cfg(not(target_os = "linux"))]
     {
         // No headless renderer here: no screenshots, the rest is the same.
-        use gpui::Platform as _;
         HeadlessAppContext::with_platform(gpui_platform::current_platform(true).text_system(), Arc::new(()), || Ok(None))
     }
 }
