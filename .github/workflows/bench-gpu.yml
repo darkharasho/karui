@@ -17,7 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  HML_SHA: 634a969c2c3463917f59b4aefc592306becb981e
+  HML_SHA: 07b6c62ec763418126d121a321a0aab817612998  # the head of darkharasho/hml karui (O3)
 
 jobs:
   build:
@@ -90,12 +90,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check out HML at the pinned commit
+      - name: Check out HML's karui branch
         uses: actions/checkout@v4
         with:
           repository: darkharasho/hml
-          ref: ${{ env.HML_SHA }}
+          ref: karui
+          fetch-depth: 0
           path: hml
+
+      - name: Pin HML to HML_SHA (a commit on its karui branch)
+        shell: pwsh
+        run: |
+          git -C hml checkout --quiet --detach $env:HML_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C hml merge-base --is-ancestor $env:HML_SHA origin/karui
+          if ($LASTEXITCODE) { "::warning::HML_SHA $env:HML_SHA is not on darkharasho/hml's karui branch (rebased?): pin its new head" }
+          exit 0
 
       - name: Install Node
         uses: actions/setup-node@v4
@@ -110,7 +120,7 @@ jobs:
         run: npm ci
 
       - name: Stage HML (Electron and KarUI builds)
-        run: node scripts/stage-hml.mjs --hml hml
+        run: node scripts/stage-hml.mjs --hml hml --ref ${{ env.HML_SHA }}
 
       - name: Download binaries
         uses: actions/download-artifact@v4

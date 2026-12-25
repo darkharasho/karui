@@ -13,21 +13,33 @@ const config = resolve(dirname(fileURLToPath(import.meta.url)), '../../../apps/h
 const out = mkdtempSync(join(tmpdir(), 'karui-plugin-'))
 afterAll(() => rmSync(out, { recursive: true, force: true }))
 
-describe('karui vite plugin', () => {
-  it('builds_hml_renderer', { timeout: 600_000 }, async () => {
-    if (!HML_DIR) {
-      if (process.env.KARUI_REQUIRE_HML === '1') throw new Error('HML_DIR not set (KARUI_REQUIRE_HML=1)')
-      console.log('SKIPPED: HML_DIR not set')
-      return
-    }
+/** HML's renderer built once for KarUI (into `out`); its one script's text. */
+let hmlBuild: Promise<string> | undefined
+function buildHml(): Promise<string> {
+  hmlBuild ??= (async () => {
     process.env.HML_DIR = HML_DIR
     process.env.KARUI_OUT = out
     await build({ configFile: config, logLevel: 'warn' })
-
     const html = readFileSync(join(out, 'index.html'), 'utf8')
     expect(html.match(/<script\b/g)).toHaveLength(1)
     const src = /<script[^>]*\ssrc="([^"]+)"/.exec(html)![1]
-    const bundle = readFileSync(join(out, src.replace(/^\.?\//, '')), 'utf8')
+    return readFileSync(join(out, src.replace(/^\.?\//, '')), 'utf8')
+  })()
+  return hmlBuild
+}
+
+/** False (and the test skips) without HML_DIR, unless KARUI_REQUIRE_HML=1 makes that a failure. */
+function haveHml(): boolean {
+  if (HML_DIR) return true
+  if (process.env.KARUI_REQUIRE_HML === '1') throw new Error('HML_DIR not set (KARUI_REQUIRE_HML=1)')
+  console.log('SKIPPED: HML_DIR not set')
+  return false
+}
+
+describe('karui vite plugin', () => {
+  it('builds_hml_renderer', { timeout: 600_000 }, async () => {
+    if (!haveHml()) return
+    const bundle = await buildHml()
 
     expect(bundle).not.toContain('react-dom.production')
     expect(bundle).toContain('__karui')
@@ -40,6 +52,20 @@ describe('karui vite plugin', () => {
     }
     expect(Object.keys(styles.root).length).toBeGreaterThan(0)
     expect(readdirSync(out)).toContain('karui-styles.report.txt')
+  })
+
+  it('HML karui build uses main.karui.tsx and Markdown.karui.tsx', { timeout: 600_000 }, async () => {
+    if (!haveHml()) return
+    const bundle = await buildHml()
+    // Markdown.karui.tsx: READMEs are drawn by the host's karui-markdown element.
+    // (Booleans, so a failure doesn't print the whole bundle.)
+    // (react-dom's tag list names it too: look for an element made with props.)
+    expect(/[`"']karui-markdown[`"'],\s*\{/.test(bundle), 'bundle renders karui-markdown').toBe(true)
+    // Neither HML's Electron Markdown pipeline (marked + DOMPurify) nor any shim for it.
+    expect(/dompurify/i.test(bundle), 'bundle has DOMPurify').toBe(false)
+    expect(bundle.includes('marked(): input parameter'), 'bundle has marked').toBe(false)
+    // main.karui.tsx: the root is made without document.getElementById('root').
+    expect(/getElementById\(\s*[`"']root[`"']\s*\)/.test(bundle), "bundle looks up '#root'").toBe(false)
   })
 })
 
@@ -176,6 +202,19 @@ describe('strict CSS and platform files', () => {
     }
     const bundle = bundleOf(await buildFixture(files, true))
     expect(bundle).toContain('KARUI_MARK')
+  })
+
+  it('an html entry given from the root gets its karui platform file', { timeout: 120_000 }, async () => {
+    // HML's index.html loads `/src/main.tsx`; the KarUI build must run main.karui.tsx instead.
+    const files = {
+      ...app('flex'),
+      'index.html': '<!doctype html><script type="module" src="/main.ts"></script>',
+      'main.ts': `import './main.css'\nconsole.log('PLAIN_MARK')\n`,
+      'main.karui.ts': `import './main.css'\nconsole.log('KARUI_MARK')\n`
+    }
+    const bundle = bundleOf(await buildFixture(files))
+    expect(bundle).toContain('KARUI_MARK')
+    expect(bundle).not.toContain('PLAIN_MARK')
   })
 
   it('a platform file importing ./Foo gets the plain file', { timeout: 120_000 }, async () => {

@@ -148,15 +148,19 @@ export default function karui(opts: KarUiOptions): Plugin[] {
     }
   }
 
-  // React-Native-style platform files: `./X` resolves to X.karui.tsx / X.karui.ts when present.
+  // React-Native-style platform files: `./X` resolves to X.karui.tsx / X.karui.ts when present,
+  // as does an html entry given from the root (HML's `<script src="/src/main.tsx">`).
   const platform: Plugin = {
     name: 'karui:platform-files',
     enforce: 'pre',
     resolveId(source, importer) {
-      if (!importer || !source.startsWith('.') || importer.startsWith('\0')) return null
+      if (!importer || importer.startsWith('\0')) return null
       const from = normalize(importer.split('?')[0])
+      const fromRoot = source.startsWith('/') && from.endsWith('.html')
+      if (!source.startsWith('.') && !fromRoot) return null
       if (from.includes('/node_modules/') || source.includes('.karui.')) return null
-      const stem = resolve(dirname(from), source).replace(/\.(?:tsx|ts|jsx|js)$/, '')
+      const target = fromRoot ? join(root, source) : resolve(dirname(from), source)
+      const stem = target.replace(/\.(?:tsx|ts|jsx|js)$/, '')
       for (const ext of ['.karui.tsx', '.karui.ts']) {
         if (existsSync(stem + ext) && normalize(stem + ext) !== from) return normalize(stem + ext)
       }

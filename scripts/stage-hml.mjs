@@ -1,25 +1,37 @@
 // Stages HML built two ways from one commit, under target/stage/:
 //   electron/  HML's package.json, out/ from `electron-vite build`, a node_modules link
 //   karui/     the same, but out/renderer/ is the KarUI build (apps/hml)
-// Usage: node scripts/stage-hml.mjs --hml <dir>
+// Usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>]
 //
 // HML is only ever read. electron-vite writes a temp copy of its config next to the config file,
-// so it builds a copy of HML's sources (target/stage/.src) with HML's node_modules linked, and
-// the KarUI build writes through KARUI_OUT. A guard fails the script if HML changed.
+// so both builds run from a copy of HML's sources (target/stage/.src) with HML's node_modules
+// linked, and the KarUI build writes through KARUI_OUT. A guard fails the script if HML changed.
+// Without --ref the copy is HML's working tree; with it, the tree at that commit (say a pinned
+// commit on the `karui` branch), read through a temporary index outside HML, so HML's checkout,
+// index and branch stay as they are. node_modules is always the checkout's.
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, readdirSync, statSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, readFileSync, readdirSync, statSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
-const flag = args.indexOf('--hml')
-if (flag < 0 || !args[flag + 1]) {
-  console.error('usage: node scripts/stage-hml.mjs --hml <dir>')
+const option = (name) => {
+  const i = args.indexOf(name)
+  if (i >= 0 && !args[i + 1]) {
+    console.error('usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>]')
+    process.exit(2)
+  }
+  return i < 0 ? undefined : args[i + 1]
+}
+const hmlArg = option('--hml')
+const ref = option('--ref')
+if (!hmlArg) {
+  console.error('usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>]')
   process.exit(2)
 }
-const hml = resolve(args[flag + 1].replace(/^~(?=\/|$)/, homedir()))
+const hml = resolve(hmlArg.replace(/^~(?=\/|$)/, homedir()))
 if (!existsSync(join(hml, 'package.json'))) {
   console.error(`stage-hml: ${hml} is not an HML checkout`)
   process.exit(2)
@@ -59,18 +71,36 @@ function hmlFingerprint() {
 }
 const before = hmlFingerprint()
 
-const commit = spawnSync('git', ['-C', hml, 'rev-parse', 'HEAD'], { encoding: 'utf8' })
+const commit = spawnSync('git', ['-C', hml, 'rev-parse', '--verify', '--quiet', `${ref ?? 'HEAD'}^{commit}`], {
+  encoding: 'utf8'
+})
 if (commit.status !== 0) {
-  console.error('stage-hml: cannot read the HML commit')
-  process.exit(1)
+  console.error(ref ? `stage-hml: no commit ${ref} in ${hml}` : 'stage-hml: cannot read the HML commit')
+  process.exit(ref ? 2 : 1)
 }
 const hmlCommit = commit.stdout.trim()
+
+/** Writes HML's tree at `hmlCommit` under `dir` through a temporary index (HML's own is untouched). */
+function exportCommit(dir) {
+  const index = join(stage, '.src.index')
+  const env = { ...process.env, GIT_INDEX_FILE: index }
+  try {
+    run('git', ['-C', hml, 'read-tree', hmlCommit], { env })
+    run('git', ['-C', hml, 'checkout-index', '--all', '--force', `--prefix=${dir.replaceAll('\\', '/')}/`], { env })
+  } finally {
+    rmSync(index, { force: true })
+  }
+  const lock = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : '')
+  if (lock(join(dir, 'package-lock.json')) !== lock(join(hml, 'package-lock.json'))) {
+    console.warn(`stage-hml: warning: package-lock.json at ${ref} differs from the checkout's; node_modules is the checkout's`)
+  }
+}
 
 function prepare(name) {
   const dir = join(stage, name)
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(dir, { recursive: true })
-  cpSync(join(hml, 'package.json'), join(dir, 'package.json'))
+  cpSync(join(src, 'package.json'), join(dir, 'package.json'))
   // A junction on Windows (no privilege needed); a plain symlink elsewhere.
   symlinkSync(join(hml, 'node_modules'), join(dir, 'node_modules'), 'junction')
   return dir
@@ -79,14 +109,18 @@ function prepare(name) {
 const src = join(stage, '.src')
 let electron, karui
 try {
-  electron = prepare('electron')
   rmSync(src, { recursive: true, force: true })
   mkdirSync(src, { recursive: true })
-  // worker/src is imported by src/shared (a relative ../../worker path).
-  for (const name of ['src', 'worker/src', 'resources', 'electron.vite.config.ts', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json']) {
-    if (existsSync(join(hml, name))) mkdirSync(dirname(join(src, name)), { recursive: true })
-    if (existsSync(join(hml, name))) cpSync(join(hml, name), join(src, name), { recursive: true })
+  if (ref) {
+    exportCommit(src)
+  } else {
+    // worker/src is imported by src/shared (a relative ../../worker path).
+    for (const name of ['src', 'worker/src', 'resources', 'electron.vite.config.ts', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json']) {
+      if (existsSync(join(hml, name))) mkdirSync(dirname(join(src, name)), { recursive: true })
+      if (existsSync(join(hml, name))) cpSync(join(hml, name), join(src, name), { recursive: true })
+    }
   }
+  electron = prepare('electron')
   // A real node_modules of per-entry links, so Vite's cache (node_modules/.vite) and temp config
   // files land in the copy and never reach HML through a directory link.
   mkdirSync(join(src, 'node_modules'))
@@ -106,7 +140,7 @@ try {
   run(
     process.execPath,
     [join(repo, 'apps/hml/node_modules/vite/bin/vite.js'), 'build', '--config', join(repo, 'apps/hml/vite.config.ts')],
-    { cwd: repo, env: { ...process.env, HML_DIR: hml, KARUI_OUT: join(karui, 'out/renderer') } }
+    { cwd: repo, env: { ...process.env, HML_DIR: src, KARUI_OUT: join(karui, 'out/renderer') } }
   )
 } catch (e) {
   console.error(`stage-hml: ${e.message}`)

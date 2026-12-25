@@ -305,8 +305,8 @@ fn dom_shims_have_the_documented_shape() {
         "document.documentElement.style.setProperty('--a', 'b');\
          localStorage.setItem('k', 1);\
          __karui.commit(JSON.stringify([\
-           document.body.__karuiContainer, document.getElementById('root').__karuiContainer,\
-           document.getElementById('other'), document.documentElement.style.getPropertyValue('--a'),\
+           document.body.__karuiContainer, typeof document.getElementById,\
+           document.documentElement.style.getPropertyValue('--a'),\
            localStorage.getItem('k'), navigator.platform, String(getSelection()), typeof querySelector,\
            typeof MutationObserver, document.visibilityState]))",
         None,
@@ -316,7 +316,7 @@ fn dom_shims_have_the_documented_shape() {
     assert_eq!(
         page.next_output(),
         RendererOutput::Batch(
-            r#"[1,0,null,"b","1","linux","","undefined","undefined","visible"]"#.into()
+            r#"[1,"undefined","b","1","linux","","undefined","undefined","visible"]"#.into()
         )
     );
     page.finish();
@@ -324,17 +324,18 @@ fn dom_shims_have_the_documented_shape() {
 
 #[test]
 fn shims_for_hml_renderer_startup() {
-    // DOMPurify needs a document node and `Element`; the runtime's app-region handler needs
-    // `getComputedStyle`.
+    // The runtime's app-region handler needs `getComputedStyle`. There is no DOMPurify
+    // passthrough (no document node type, `Element` or `createElement`): READMEs are drawn by
+    // `karui-markdown`, and HTML never reaches a page unsanitised.
     let page = Page::start(
-        "__karui.commit(JSON.stringify([document.nodeType, typeof Element,\
+        "__karui.commit(JSON.stringify([typeof document.nodeType, typeof Element,\
          getComputedStyle(document.body).getPropertyValue('--x'),\
-         document.createElement('form').tagName]))",
+         typeof document.createElement]))",
         None,
     );
     assert_eq!(
         page.next_output(),
-        RendererOutput::Batch(r#"[9,"function","","FORM"]"#.into())
+        RendererOutput::Batch(r#"["undefined","undefined","","undefined"]"#.into())
     );
     page.finish();
 }

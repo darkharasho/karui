@@ -140,15 +140,9 @@ function install({
 
   const properties = new Map();
   const body = { __karuiContainer: 1 };
-  const root = { __karuiContainer: 0 };
   let documentTitle = title;
   const doc = eventTarget(
     {
-      // DOMPurify (HML's renderer) only registers its hooks when it sees a document and an
-      // `Element`; it then reports itself unsupported (no `implementation`), which the grid
-      // screen never reaches.
-      nodeType: 9,
-      createElement: (tag) => ({ tagName: String(tag).toUpperCase(), nodeType: 1 }),
       body,
       documentElement: {
         // CSS variables the page sets on the root (HML's gameTheme.ts accent tokens): each change
@@ -179,7 +173,6 @@ function install({
         },
         ...rootAttributes(commit),
       },
-      getElementById: (id) => (id === 'root' ? root : null),
       activeElement: body,
     },
     report,
@@ -280,7 +273,6 @@ function install({
     readText: () => askClipboard('read', '').then((text) => text ?? ''),
   };
   define(win, 'navigator', { platform, clipboard: navigatorClipboard });
-  define(win, 'Element', function Element() {});
   // The renderer runtime's frameless-window handling asks for the computed app region.
   define(win, 'getComputedStyle', () => ({ getPropertyValue: () => '' }));
   define(win, 'requestAnimationFrame', (callback) =>

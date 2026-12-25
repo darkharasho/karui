@@ -11,7 +11,7 @@ use base64::Engine as _;
 use gpui::{Bounds, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size};
 use karui_host::commands::HostCore;
 use karui_host::images::ImageStatus;
-use karui_host::markdown::{Block, Seg, parse};
+use karui_host::markdown::{Block, Seg, parse, safe_href};
 use karui_host::view::{EventSink, WindowView};
 use karui_tree::{StyleTable, Tree};
 use serde_json::{Value, json};
@@ -363,6 +363,28 @@ fn unsafe_hrefs_are_no_links(cx: &mut TestAppContext) {
     assert!(rig.of_type("linkclick").is_empty(), "{:?}", rig.of_type("linkclick"));
     let points = view.read_with(cx, |v, _| v.markdown_link_points(MD));
     assert_eq!(points.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["docs/a.md", "#top", "mailto:a@b.c", "https://ok.test"]);
+}
+
+#[test]
+fn safe_href_rejects_entities_and_protocol_relative_and_keeps_spaces() {
+    // Undecoded entities before the first `/`, `?` or `#` could hide a scheme (`javascript&colon;`,
+    // `javascript&#58` with no semicolon): no link.
+    for bad in ["javascript&colon;alert(1)", "javascript&#58alert(1)", "javascript&#x3A;x", "a&b"] {
+        assert_eq!(safe_href(bad), None, "{bad:?}");
+    }
+    // Protocol-relative targets (`//host`, `\\host`, `/\host`) could resolve to a UNC path on
+    // Windows: no link, also with tabs or line breaks between the slashes.
+    for bad in ["//evil.test/x", "\\\\evil\\share", "/\\evil.test", "\\/evil.test", " //evil.test", "/\t/evil.test"] {
+        assert_eq!(safe_href(bad), None, "{bad:?}");
+    }
+    // `&` after the first `/`, `?` or `#` is a query or path character.
+    assert_eq!(safe_href("https://x.test/?a=1&b=2").as_deref(), Some("https://x.test/?a=1&b=2"));
+    assert_eq!(safe_href("docs/a&b.md").as_deref(), Some("docs/a&b.md"));
+    assert_eq!(safe_href("/docs/a.md").as_deref(), Some("/docs/a.md"));
+    // Allowed schemes keep their spaces; only tabs and line breaks inside are dropped.
+    assert_eq!(safe_href("mailto:a@b.c?subject=hello world").as_deref(), Some("mailto:a@b.c?subject=hello world"));
+    assert_eq!(safe_href("  https://x.test/a b  ").as_deref(), Some("https://x.test/a b"));
+    assert_eq!(safe_href("htt\tps://x.test/\na").as_deref(), Some("https://x.test/a"));
 }
 
 #[test]

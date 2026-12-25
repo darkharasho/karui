@@ -882,20 +882,36 @@ fn tag_scan(s: &str, from: usize, mut quote: Option<char>) -> Result<usize, Opti
 /// path, `?query` or `#fragment`, left for the page to resolve). Anything else (`javascript:`,
 /// `data:`, `file:`, `vbscript:`, an app's own scheme) is none. The scheme is read as a browser
 /// reads it: case-insensitively, with surrounding white space and control characters, and tabs
-/// and line breaks inside, ignored.
+/// and line breaks inside, ignored. Also none:
+/// - an `&` before the first `/`, `?` or `#`: an entity left undecoded (`javascript&colon;`, or
+///   `&#58` with no semicolon) could hide a scheme;
+/// - a protocol-relative target (`//host`, `\\host`, `/\host`, `\/host`): resolved against a
+///   `file:` page it is a UNC path on Windows.
+///
+/// The link is the trimmed `href` with control characters (tabs, line breaks) inside removed;
+/// spaces stay (`mailto:a@b.c?subject=hello world`).
 pub fn safe_href(href: &str) -> Option<String> {
     let trimmed = href.trim_matches(|c: char| c.is_whitespace() || c.is_control());
     if trimmed.is_empty() {
         return None;
     }
-    let squeezed: String = trimmed.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
-    let scheme_end = squeezed.find(|c: char| matches!(c, ':' | '/' | '?' | '#'));
-    match scheme_end {
+    let cleaned: String = trimmed.chars().filter(|c| !c.is_control()).collect();
+    // What the scheme and the leading slashes are read from: no white space at all.
+    let squeezed: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut lead = squeezed.chars();
+    if matches!((lead.next(), lead.next()), (Some('/' | '\\'), Some('/' | '\\'))) {
+        return None;
+    }
+    let first_sep = squeezed.find(|c: char| matches!(c, '/' | '?' | '#')).unwrap_or(squeezed.len());
+    if squeezed[..first_sep].contains('&') {
+        return None;
+    }
+    match squeezed.find(|c: char| matches!(c, ':' | '/' | '?' | '#')) {
         Some(i) if squeezed[i..].starts_with(':') => {
             let scheme = squeezed[..i].to_ascii_lowercase();
-            matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| squeezed.clone())
+            matches!(scheme.as_str(), "http" | "https" | "mailto").then_some(cleaned)
         }
-        _ => Some(trimmed.to_owned()),
+        _ => Some(cleaned),
     }
 }
 
