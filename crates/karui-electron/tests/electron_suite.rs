@@ -4,11 +4,13 @@
 //! - `// exit: N` the expected exit code (default 0);
 //! - `// app-dir: <dir>` runs the app in that directory (next to the case) instead of the file,
 //!   as `electron <dir>` does;
+//! - `// args: a b` passes those arguments after the app (split on spaces);
 //! - `// stderr-contains: <text>` requires `<text>` in stderr (may repeat);
 //! - `// env: KEY=VALUE` sets an environment variable for the run (may repeat); `{tmp}` in the
 //!   value is a temp directory of the case's own, deleted after the run;
 //! - `// karui-only: <reason>` the case has no Electron reference output (its `.out` is written
 //!   by hand); `tools/electron-ref` skips it.
+//! - `// linux-only: <reason>` the case needs Linux; elsewhere it is skipped.
 //! - `// host-only: <reason>` the case needs the real host (a page, a CSS rewrite); this suite
 //!   skips it.
 //!
@@ -56,6 +58,7 @@ struct Headers {
     stderr_contains: Vec<String>,
     app_dir: Option<String>,
     env: Vec<(String, String)>,
+    args: Vec<String>,
 }
 
 fn parse_headers(source: &str) -> Headers {
@@ -69,6 +72,8 @@ fn parse_headers(source: &str) -> Headers {
             headers.exit = code.trim().parse().expect("`// exit:` needs an integer");
         } else if let Some(dir) = comment.strip_prefix("app-dir:") {
             headers.app_dir = Some(dir.trim().to_owned());
+        } else if let Some(args) = comment.strip_prefix("args:") {
+            headers.args = args.split_whitespace().map(str::to_owned).collect();
         } else if let Some(pair) = comment.strip_prefix("env:") {
             let (key, value) = pair
                 .trim()
@@ -138,6 +143,7 @@ fn run(file: &Path, headers: &Headers) -> Option<Run> {
     let tmp_path = tmp.0.to_string_lossy().into_owned();
     let mut child = Command::new(RUNNER)
         .arg(target)
+        .args(&headers.args)
         .current_dir(file.parent().unwrap())
         .envs(headers.env.iter().map(|(k, v)| (k, v.replace("{tmp}", &tmp_path))))
         .stdin(Stdio::null())
@@ -182,6 +188,10 @@ fn run_files(files: Vec<PathBuf>) {
     for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
         if source.lines().any(|l| l.trim().starts_with("// host-only:")) {
+            continue;
+        }
+        if !cfg!(target_os = "linux") && source.lines().any(|l| l.trim().starts_with("// linux-only:")) {
+            println!("SKIPPED (linux-only): {}", file.display());
             continue;
         }
         let headers = parse_headers(&source);

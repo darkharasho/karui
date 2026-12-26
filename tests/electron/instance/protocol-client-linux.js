@@ -1,4 +1,5 @@
 // karui-only: Linux registers the scheme with a desktop file and mimeapps.list
+// linux-only: the XDG files it reads are Linux's
 // env: XDG_DATA_HOME={tmp}/data
 // env: XDG_CONFIG_HOME={tmp}/config
 const fs = require('node:fs');
@@ -8,22 +9,16 @@ const { app } = require('electron');
 
 const scheme = 'karui-test-scheme';
 app.whenReady().then(() => {
-  if (process.platform !== 'linux') {
-    console.log('registered: true');
-    console.log('is default: true');
-    console.log('Exec="<exe>" --app-dir "<app>" %u');
-    console.log('x-scheme-handler/karui-test-scheme=karui-Electron-karui-test-scheme.desktop');
-    console.log('removed: true');
-    console.log('is default after: false');
-    console.log('files left: false false');
-    app.exit(0);
-    return;
-  }
   const data = process.env.XDG_DATA_HOME;
   const config = process.env.XDG_CONFIG_HOME;
   // Never the real ones: the owner's mod manager is the real nxm handler.
+  // A relative path (from a relative TMPDIR) would send KarUI to the real directories instead.
   for (const dir of [data, config]) {
-    if (!dir || !dir.startsWith(os.tmpdir() + path.sep)) throw new Error(`not a temp XDG dir: ${dir}`);
+    if (!dir || !path.isAbsolute(dir) || !dir.startsWith(os.tmpdir() + path.sep)) {
+      console.error(`not an absolute temp XDG dir: ${dir}`);
+      app.exit(1);
+      return;
+    }
   }
   console.log('registered:', app.setAsDefaultProtocolClient(scheme));
   console.log('is default:', app.isDefaultProtocolClient(scheme));

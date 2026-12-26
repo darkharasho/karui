@@ -45,13 +45,19 @@ fn deep_link_set(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError
     )))
 }
 
-/// `deepLinkIsSet(scheme, exe)`: whether the scheme opens `exe`.
+/// `deepLinkIsSet(scheme, exe, appName)`: whether the scheme opens `exe` (on Linux, through this
+/// app's own registration).
 fn deep_link_is_set(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    Ok(OpValue::Bool(imp::is_set(&text(&args, 0), &text(&args, 1))))
+    Ok(OpValue::Bool(imp::is_set(
+        &text(&args, 0),
+        &text(&args, 1),
+        &text(&args, 2),
+    )))
 }
 
+/// `deepLinkRemove(scheme, appName)`.
 fn deep_link_remove(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    Ok(OpValue::Bool(imp::remove(&text(&args, 0))))
+    Ok(OpValue::Bool(imp::remove(&text(&args, 0), &text(&args, 1))))
 }
 
 #[cfg(windows)]
@@ -110,7 +116,7 @@ mod imp {
             && reg(&["add", &command_key, "/ve", "/d", &value, "/f"])
     }
 
-    pub(super) fn is_set(scheme: &str, exe: &str) -> bool {
+    pub(super) fn is_set(scheme: &str, exe: &str, _: &str) -> bool {
         let output = Command::new("reg")
             .args([
                 "query",
@@ -126,7 +132,7 @@ mod imp {
         }
     }
 
-    pub(super) fn remove(scheme: &str) -> bool {
+    pub(super) fn remove(scheme: &str, _: &str) -> bool {
         !scheme.is_empty() && reg(&["delete", &key(scheme), "/f"])
     }
 }
@@ -310,11 +316,25 @@ mod imp {
         out
     }
 
-    /// `list` without the lines that set `key` under `[Default Applications]`.
-    fn without_default(list: &str, key: &str) -> String {
+    /// `list` with `file` taken out of what `key` is set to under `[Default Applications]`. The
+    /// line goes when no other value is left.
+    fn without_default(list: &str, key: &str, file: &str) -> String {
         lines(list, key)
-            .filter(|(_, v)| v.is_none())
-            .map(|(line, _)| line)
+            .map(|(line, value)| {
+                let Some(value) = value.filter(|v| v.split(';').any(|f| f == file)) else {
+                    return line.to_owned();
+                };
+                let rest: Vec<&str> = value
+                    .split(';')
+                    .filter(|f| !f.is_empty() && *f != file)
+                    .collect();
+                if rest.is_empty() {
+                    return String::new();
+                }
+                let semicolon = if value.ends_with(';') { ";" } else { "" };
+                let end = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                format!("{key}={}{semicolon}{end}", rest.join(";"))
+            })
             .collect()
     }
 
@@ -352,32 +372,48 @@ mod imp {
             && write_list(&list_path, &with_default(&list, &key, &file)).is_ok()
     }
 
-    pub(super) fn is_set(scheme: &str, exe: &str) -> bool {
+    pub(super) fn is_set(scheme: &str, exe: &str, app: &str) -> bool {
+        match (applications(), mimeapps()) {
+            (Some(applications), Some(list)) => is_set_in(&applications, &list, scheme, exe, app),
+            _ => false,
+        }
+    }
+
+    /// Whether the scheme's default is this app's own desktop file and that starts `exe`. Apps
+    /// share the `karui` binary, so the program alone would not tell them apart.
+    fn is_set_in(applications: &Path, list: &Path, scheme: &str, exe: &str, app: &str) -> bool {
         let handles = || {
-            let list = read_list(&mimeapps()?)?;
-            let file = default_of(&list, &mime_key(scheme))?.to_owned();
-            let entry = std::fs::read_to_string(applications()?.join(file)).ok()?;
+            let list = read_list(list)?;
+            let file = file_name(app, scheme);
+            if default_of(&list, &mime_key(scheme))? != file {
+                return Some(false);
+            }
+            let entry = std::fs::read_to_string(applications.join(file)).ok()?;
             let exec = entry.lines().find_map(|l| l.strip_prefix("Exec="))?;
             Some(program(exec)? == exe)
         };
         is_scheme(scheme) && handles().unwrap_or(false)
     }
 
-    /// Removes a registration KarUI made. Another program's handler for the scheme is left alone.
-    pub(super) fn remove(scheme: &str) -> bool {
+    pub(super) fn remove(scheme: &str, app: &str) -> bool {
+        match (applications(), mimeapps()) {
+            (Some(applications), Some(list)) => remove_in(&applications, &list, scheme, app),
+            _ => false,
+        }
+    }
+
+    /// Removes this app's registration. Another program's handler for the scheme, another KarUI
+    /// app's included, is left alone.
+    fn remove_in(applications: &Path, list_path: &Path, scheme: &str, app: &str) -> bool {
         let remove = || {
-            let list_path = mimeapps()?;
-            let list = read_list(&list_path)?;
+            let list = read_list(list_path)?;
             let key = mime_key(scheme);
-            let file = default_of(&list, &key)?;
-            let ours = file.starts_with("karui-")
-                && file.ends_with(&format!("-{scheme}.desktop"))
-                && !file.contains('/');
-            if !ours {
+            let file = file_name(app, scheme);
+            if default_of(&list, &key)? != file {
                 return None;
             }
-            write_list(&list_path, &without_default(&list, &key)).ok()?;
-            match std::fs::remove_file(applications()?.join(file)) {
+            write_list(list_path, &without_default(&list, &key, &file)).ok()?;
+            match std::fs::remove_file(applications.join(file)) {
                 Err(err) if err.kind() != ErrorKind::NotFound => None,
                 _ => Some(()),
             }
@@ -403,9 +439,47 @@ mod imp {
                 )
             );
             assert_eq!(default_of(&set, KEY), Some("k.desktop"));
-            assert_eq!(without_default(&set, KEY), other);
+            assert_eq!(without_default(&set, KEY, "k.desktop"), other);
             let replaced = with_default(&set, KEY, "l.desktop");
             assert_eq!(replaced, set.replace("=k.desktop", "=l.desktop"));
+        }
+
+        #[test]
+        fn removing_keeps_the_other_values() {
+            let list = format!("{SECTION}\r\n{KEY}=k.desktop;other.desktop;\r\nfoo=bar\r\n");
+            assert_eq!(
+                without_default(&list, KEY, "k.desktop"),
+                format!("{SECTION}\r\n{KEY}=other.desktop;\r\nfoo=bar\r\n")
+            );
+            let alone = format!("{SECTION}\n{KEY}=k.desktop;\n");
+            assert_eq!(
+                without_default(&alone, KEY, "k.desktop"),
+                format!("{SECTION}\n")
+            );
+        }
+
+        #[test]
+        fn another_app_on_the_same_binary_is_not_this_one() {
+            let dir =
+                std::env::temp_dir().join(format!("karui-deep-link-apps-{}", std::process::id()));
+            assert!(dir.is_absolute(), "{dir:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            let list = dir.join("mimeapps.list");
+            let exe = "/opt/karui";
+            let file = file_name("first", "nxm");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(&file), format!("Exec={} %u\n", quote(exe))).unwrap();
+            std::fs::write(&list, with_default("", KEY, &file)).unwrap();
+
+            assert!(is_set_in(&dir, &list, "nxm", exe, "first"));
+            assert!(!is_set_in(&dir, &list, "nxm", exe, "second"));
+            assert!(!remove_in(&dir, &list, "nxm", "second"));
+            assert!(dir.join(&file).exists());
+            assert!(is_set_in(&dir, &list, "nxm", exe, "first"));
+            assert!(remove_in(&dir, &list, "nxm", "first"));
+            assert!(!dir.join(&file).exists());
+            assert!(!is_set_in(&dir, &list, "nxm", exe, "first"));
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
@@ -437,11 +511,11 @@ mod imp {
         false
     }
 
-    pub(super) fn is_set(_: &str, _: &str) -> bool {
+    pub(super) fn is_set(_: &str, _: &str, _: &str) -> bool {
         false
     }
 
-    pub(super) fn remove(_: &str) -> bool {
+    pub(super) fn remove(_: &str, _: &str) -> bool {
         false
     }
 }

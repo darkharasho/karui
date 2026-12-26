@@ -1,0 +1,3 @@
+argv: ["<exe>","<app>","nxm://test/1","plain"]
+child argv: ["<exe>","<app>","nxm://test/2","second"]
+second-instance argv: ["<exe>","<app>","nxm://test/2","second"]

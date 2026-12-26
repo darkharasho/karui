@@ -14,8 +14,9 @@ define(process, 'resourcesPath', info.resourcesPath);
 define(process, 'defaultApp', false);
 define(process.versions, 'electron', info.electronVersion);
 define(process.versions, 'karui', info.karuiVersion);
-// `electron <app-dir>` has the app directory as argv[1], not its main script.
-if (info.isApp) process.argv.splice(1, 0, info.appDir);
+// `electron <app-dir> a b` has argv `[electron, <app-dir>, a, b]`: the app directory stands where
+// Node puts the main script.
+if (info.isApp) require('internal/process').setMainArgument(info.appDir);
 
 pump.start();
 setImmediate(() => {

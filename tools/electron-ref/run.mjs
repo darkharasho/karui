@@ -66,7 +66,9 @@ for (const name of only.length ? only : cases()) {
   // `// app-dir: <dir>` runs the app in that directory (relative to the case) as `electron <dir>`.
   const appDir = header(source, 'app-dir')[0];
   const target = appDir ? path.join(path.dirname(file), appDir) : file;
-  const run = spawnSync(electron, ['--no-sandbox', ...extra, target], {
+  // `// args: a b` passes those arguments after the app.
+  const appArgs = header(source, 'args')[0]?.split(/\s+/) ?? [];
+  const run = spawnSync(electron, ['--no-sandbox', ...extra, target, ...appArgs], {
     cwd: path.dirname(file),
     encoding: 'utf8',
     timeout: 60_000,

@@ -213,11 +213,11 @@ class App extends EventEmitter {
   }
 
   isDefaultProtocolClient(scheme, exe, args) {
-    return ops.deepLinkIsSet(String(scheme), this._protocolCommand(exe, args)[0]);
+    return ops.deepLinkIsSet(String(scheme), this._protocolCommand(exe, args)[0], name);
   }
 
   removeAsDefaultProtocolClient(scheme) {
-    return ops.deepLinkRemove(String(scheme));
+    return ops.deepLinkRemove(String(scheme), name);
   }
 
   _protocolCommand(exe, args) {
