@@ -213,8 +213,10 @@ mod imp {
 mod imp {
     //! Windows: a named pipe was tried first and hung the process at exit in CI, so the lock is a
     //! loopback TCP listener instead. `<userData>/KaruiSingleton` is created exclusively and holds
-    //! `<port> <token>`; a client must send the token with its payload, so another local program
-    //! can't pose as a second instance. A file nobody answers on is stale and taken over.
+    //! `<port> <token> <pid> <creation time, 100 ns units>`; a client must send the token with its
+    //! payload, so another local program can't pose as a second instance. A file whose holder no
+    //! longer runs is stale and taken over without connecting (Windows takes seconds to refuse a
+    //! connection to a closed loopback port). So is a file nobody answers on.
 
     use std::hash::{BuildHasher, Hasher};
     use std::io::{ErrorKind, Write};
@@ -222,7 +224,18 @@ mod imp {
     use std::path::Path;
     use std::time::Duration;
 
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
     use super::{converse, notify_blocking, IO_TIMEOUT};
+
+    /// The connect timeout for a file in the old `<port> <token>` format, which names no holder.
+    const OLD_FORMAT_TIMEOUT: Duration = Duration::from_millis(250);
 
     pub(super) struct Listener {
         inner: tokio::net::TcpListener,
@@ -241,10 +254,74 @@ mod imp {
         out
     }
 
-    fn read_endpoint(path: &Path) -> Option<(u16, String)> {
+    /// What the lock file says.
+    struct Endpoint {
+        port: u16,
+        token: String,
+        /// The holder's pid and creation time; `None` in the old two-field format.
+        holder: Option<(u32, u64)>,
+    }
+
+    fn read_endpoint(path: &Path) -> Option<Endpoint> {
         let text = std::fs::read_to_string(path).ok()?;
-        let (port, token) = text.trim().split_once(' ')?;
-        Some((port.parse().ok()?, token.to_owned()))
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let (port, token, holder) = match fields[..] {
+            [port, token] => (port, token, None),
+            [port, token, pid, created] => {
+                (port, token, Some((pid.parse().ok()?, created.parse().ok()?)))
+            }
+            _ => return None,
+        };
+        Some(Endpoint {
+            port: port.parse().ok()?,
+            token: token.to_owned(),
+            holder,
+        })
+    }
+
+    /// When the process behind `handle` started, in 100 ns units since 1601.
+    pub(super) fn creation_time(handle: HANDLE) -> Option<u64> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the four out pointers are valid for the call.
+        let ok = unsafe {
+            GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user)
+        };
+        (ok != 0).then(|| {
+            u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime)
+        })
+    }
+
+    /// Whether the process that wrote the lock file still runs: `pid` exists, has not exited and
+    /// started at `created` (otherwise the pid was reused).
+    pub(super) fn holder_alive(pid: u32, created: u64) -> bool {
+        // SAFETY: no pointers; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // A process we may not look at exists: let the connection decide.
+            // SAFETY: reads this thread's last error.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0;
+        // SAFETY: `handle` is open and `code` is valid for the call.
+        let exited = unsafe { GetExitCodeProcess(handle, &mut code) } != 0
+            && code != STILL_ACTIVE as u32;
+        let alive = !exited && creation_time(handle) == Some(created);
+        // SAFETY: `handle` came from `OpenProcess` and is closed once.
+        unsafe { CloseHandle(handle) };
+        alive
+    }
+
+    /// The lock file's contents for this process.
+    fn endpoint_line(port: u16, token: &str) -> String {
+        // SAFETY: the pseudo handle of this process needs no closing.
+        match creation_time(unsafe { GetCurrentProcess() }) {
+            Some(created) => format!("{port} {token} {} {created}", std::process::id()),
+            None => format!("{port} {token}"),
+        }
     }
 
     pub(super) fn acquire(endpoint: &str, payload: &str) -> Result<Option<Listener>, String> {
@@ -266,7 +343,9 @@ mod imp {
                         .map_err(|e| format!("{endpoint}: {e}"))?
                         .port();
                     let token = token();
-                    write!(file, "{port} {token}").map_err(|e| format!("{endpoint}: {e}"))?;
+                    // One write, so a reader never sees part of the line.
+                    file.write_all(endpoint_line(port, &token).as_bytes())
+                        .map_err(|e| format!("{endpoint}: {e}"))?;
                     drop(file);
                     let inner = tokio::net::TcpListener::from_std(std_listener)
                         .map_err(|e| format!("{endpoint}: {e}"))?;
@@ -276,9 +355,25 @@ mod imp {
                 Err(err) => return Err(format!("{endpoint}: {err}")),
             }
             match read_endpoint(path) {
-                Some((port, token)) => {
+                // The holder is gone (or its pid now names another process).
+                Some(Endpoint {
+                    holder: Some((pid, created)),
+                    ..
+                }) if !holder_alive(pid, created) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                Some(Endpoint {
+                    port,
+                    token,
+                    holder,
+                }) => {
                     let address = SocketAddr::from(([127, 0, 0, 1], port));
-                    match TcpStream::connect_timeout(&address, IO_TIMEOUT) {
+                    let timeout = if holder.is_some() {
+                        IO_TIMEOUT
+                    } else {
+                        OLD_FORMAT_TIMEOUT
+                    };
+                    match TcpStream::connect_timeout(&address, timeout) {
                         Ok(stream) => {
                             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -362,6 +457,25 @@ mod tests {
         assert!(listener.is_some());
         assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
         imp::cleanup(&endpoint);
+    }
+
+    #[test]
+    fn exited_holder_with_an_open_handle_is_dead() {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let created = imp::creation_time(child.as_raw_handle().cast()).unwrap();
+        assert!(imp::holder_alive(child.id(), created));
+        assert!(!imp::holder_alive(child.id(), created + 1), "a reused pid");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // `child` still holds a handle, so the pid can still be opened.
+        assert!(!imp::holder_alive(child.id(), created));
     }
 
     #[tokio::test]

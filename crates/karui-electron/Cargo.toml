@@ -25,6 +25,8 @@ futures-lite = "2.6"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "=0.8.1"
+# Whether the holder of the single-instance lock still runs.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 # Reads the toast history in `tests/notification.rs` (the version tauri-winrt-notification uses).
 [target.'cfg(windows)'.dev-dependencies]
