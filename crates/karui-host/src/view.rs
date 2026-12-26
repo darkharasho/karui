@@ -84,8 +84,10 @@ pub(crate) struct FrameInputs {
     pub(crate) tree_generation: u64,
     /// The focused node (`group-focus-*`, `has-focus-visible`).
     pub(crate) focused: Option<u64>,
-    /// The last input was the keyboard (`:focus-visible`).
+    /// The last input was the keyboard (GPUI drops hover styles then).
     pub(crate) keyboard: bool,
+    /// `:focus-visible` applies (`Window::karui_focus_visible`).
+    pub(crate) focus_visible: bool,
     /// The checked state the controls show, ahead of their props.
     pub(crate) shown_checked_gen: u64,
     /// The open state the details and dialogs show, ahead of their props.
@@ -459,23 +461,16 @@ impl WindowView {
     /// Scrolls every scroll container around `id` so that its top shows (as `scrollIntoView()`,
     /// block `start`). False when `id` was not laid out in the last frame.
     pub(crate) fn scroll_into_view(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
-        self.scroll_to_show(id, false, cx)
-    }
-
-    /// [`WindowView::scroll_into_view`]; with `only_clipped`, a scroll container that already
-    /// shows all of `id` stays where it is (as when Tab focuses a node).
-    pub(crate) fn scroll_to_show(&mut self, id: u64, only_clipped: bool, cx: &mut Context<Self>) -> bool {
         let Some(target) = self.bounds_of(id) else { return false };
         let core = self.core.clone();
         let Ok(core) = core.try_borrow() else { return false };
         let Some(tree) = core.tree(self.wc) else { return false };
         let scroll = self.scroll.borrow();
         let mut moved = Vec::new();
-        let (mut top, height) = (f32::from(target.top()), f32::from(target.size.height));
+        let mut top = f32::from(target.top());
         let mut at = tree.parent(id);
         while let Some(parent) = at {
-            let shows = |port: Bounds<Pixels>| top >= f32::from(port.top()) && top + height <= f32::from(port.bottom());
-            if let Some(handle) = scroll.get(&parent).filter(|h| !(only_clipped && shows(h.bounds()))) {
+            if let Some(handle) = scroll.get(&parent) {
                 let (offset, max) = (handle.offset(), f32::from(handle.max_offset().y));
                 let old = -f32::from(offset.y);
                 let new = (old + top - f32::from(handle.bounds().top())).clamp(0.0, max);
@@ -661,6 +656,7 @@ impl Render for WindowView {
             tree_generation: tree.generation(),
             focused: crate::variants::focused_node(&self.interact, window, cx),
             keyboard: window.last_input_was_keyboard(),
+            focus_visible: window.karui_focus_visible(),
             shown_checked_gen: self.interact.controls.checked_gen(),
             shown_open_gen: self.interact.disclosure.shown_gen(),
             viewport: (viewport_width, f32::from(viewport.height)),
@@ -683,8 +679,10 @@ impl Render for WindowView {
                 if last.focused != inputs.focused {
                     restyled.extend(last.focused.into_iter().chain(inputs.focused));
                 }
-                if last.keyboard != inputs.keyboard {
+                if last.focus_visible != inputs.focus_visible {
                     restyled.extend(inputs.focused);
+                }
+                if last.keyboard != inputs.keyboard {
                     let mut at = self.topmost_at(window.mouse_position());
                     while let Some(id) = at {
                         restyled.push(id);
@@ -753,7 +751,7 @@ impl Render for WindowView {
         }
         if let Some(shown_checked) = shown_checked {
             let states = Rc::new(walk.pass(|| {
-                crate::variants::node_states(tree, styles, inputs.focused, inputs.keyboard, &shown_checked, &cache.shown_open)
+                crate::variants::node_states(tree, styles, inputs.focused, inputs.focus_visible, &shown_checked, &cache.shown_open)
             }));
             if pieces {
                 // A node whose state changed draws differently: its piece renders again.
@@ -813,6 +811,7 @@ impl Render for WindowView {
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id) || kept.contains(id));
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id) || kept.contains(id));
+        self.interact.scroll_borders.retain(|id, _| self.scroll.borrow().contains_key(id));
         self.finish_images(frame_images, &kept, window, cx);
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id) || kept.contains(id));
         self.interact.controls.prune();
@@ -1805,6 +1804,10 @@ impl Builder<'_, '_> {
 
         let handle = (scroll_x || scroll_y).then(|| {
             self.seen_scroll.insert(id);
+            let (rem, widths) = (self.window.rem_size(), &style.border_widths);
+            let px_of = |w: Option<gpui::AbsoluteLength>| w.map_or(px(0.), |w| w.to_pixels(rem));
+            let borders = gpui::Edges { top: px_of(widths.top), right: px_of(widths.right), bottom: px_of(widths.bottom), left: px_of(widths.left) };
+            self.interact.scroll_borders.insert(id, borders);
             self.scroll.borrow_mut().entry(id).or_default().clone()
         });
         // Gradients GPUI cannot draw as the node's background: painted over it, behind the children.

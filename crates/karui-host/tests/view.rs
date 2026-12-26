@@ -465,7 +465,10 @@ fn focus_visible_variants_follow_keyboard_focus(cx: &mut TestAppContext) {
     assert_eq!((rig.width(2), rig.width(4)), (50.0, 50.0), "the last input was the keyboard");
     rig.cx.simulate_mouse_move(gpui::point(px(500.), px(500.)), None, gpui::Modifiers::none());
     rig.redraw();
-    assert_eq!((rig.width(2), rig.width(4)), (10.0, 10.0), "the mouse moved");
+    assert_eq!((rig.width(2), rig.width(4)), (50.0, 50.0), "moving the mouse keeps it");
+    rig.cx.simulate_click(gpui::point(px(500.), px(500.)), gpui::Modifiers::none());
+    rig.redraw();
+    assert_eq!((rig.width(2), rig.width(4)), (10.0, 10.0), "a press ends it");
 }
 
 // Task 6: lengths, inherited text-align, CSS order across the GPUI-state slots, divide, grid

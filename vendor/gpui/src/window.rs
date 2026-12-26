@@ -1741,6 +1741,8 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    /// KarUI: see `karui_focus_visible`.
+    karui_keyboard_focus: bool,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2945,6 +2947,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            karui_keyboard_focus: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4344,6 +4347,12 @@ impl Window {
     /// The current state of the keyboard's modifiers
     pub fn modifiers(&self) -> Modifiers {
         self.modifiers
+    }
+
+    /// KarUI: whether `:focus-visible` styles apply. A key press sets it and only a pointer press
+    /// clears it (as in Chromium): the pointer moving ends keyboard modality, not the focus ring.
+    pub fn karui_focus_visible(&self) -> bool {
+        self.karui_keyboard_focus
     }
 
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
@@ -7327,7 +7336,14 @@ impl Window {
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };
-        if self.last_input_modality != old_modality {
+        // KarUI: `:focus-visible` (see `karui_focus_visible`).
+        let old_keyboard_focus = self.karui_keyboard_focus;
+        self.karui_keyboard_focus = match &event {
+            PlatformInput::KeyDown(_) => true,
+            PlatformInput::MouseDown(_) | PlatformInput::Touch(_) => false,
+            _ => old_keyboard_focus,
+        };
+        if self.last_input_modality != old_modality || self.karui_keyboard_focus != old_keyboard_focus {
             // KarUI: redraw, keeping cached views (see `redraw_keeping_cached_views`).
             let was_dirty = self.invalidator.is_dirty();
             self.redraw_keeping_cached_views();

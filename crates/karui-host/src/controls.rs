@@ -292,16 +292,25 @@ fn labelled(tree: &Tree, label: u64) -> Option<u64> {
     None
 }
 
-/// The radios of `name`'s group that take input, in document order (`keep` is kept even when it
+/// The group radio `id` is in: the `form` around it (none outside one) and its `name`. `None` for
+/// another element and for a radio without a name, which is in no group.
+pub(crate) fn radio_key(tree: &Tree, id: u64) -> Option<(Option<u64>, &str)> {
+    let (tag, props) = element(tree, id)?;
+    let name = props.name.as_deref().filter(|n| !n.is_empty() && Kind::of(tag, props) == Some(Kind::Radio))?;
+    let mut form = tree.parent(id);
+    while form.is_some_and(|f| !element(tree, f).is_some_and(|(tag, _)| *tag == Tag::Form)) {
+        form = form.and_then(|f| tree.parent(f));
+    }
+    Some((form, name))
+}
+
+/// The radios of `keep`'s group that take input, in document order (`keep` is kept even when it
 /// does not).
-fn radio_group(tree: &Tree, name: &str, keep: u64) -> Vec<u64> {
+fn radio_group(tree: &Tree, keep: u64) -> Vec<u64> {
+    let Some(key) = radio_key(tree, keep) else { return Vec::new() };
     elements(tree)
         .into_iter()
-        .filter(|&id| {
-            element(tree, id).is_some_and(|(tag, props)| {
-                Kind::of(tag, props) == Some(Kind::Radio) && props.name.as_deref() == Some(name)
-            }) && (id == keep || !crate::tags::blocked(tree, id))
-        })
+        .filter(|&id| radio_key(tree, id) == Some(key) && (id == keep || !crate::tags::blocked(tree, id)))
         .collect()
 }
 
@@ -593,10 +602,27 @@ impl WindowView {
         };
         state.checked = checked;
         push_capped(&mut state.checked_in_flight, checked);
+        if kind == Kind::Radio {
+            self.uncheck_others(id);
+        }
         self.interact.controls.checked_gen += 1;
         (self.sink)(change_json(id, checked));
         self.pieces.mark_nodes(&[id]);
         cx.notify();
+    }
+
+    /// Radio `id` was checked: the rest of its group shows unchecked, as in a browser.
+    fn uncheck_others(&mut self, id: u64) {
+        for other in self.read_node(id, |tree, _, _| radio_group(tree, id)).unwrap_or_default() {
+            if other != id
+                && let Some(state) = self.interact.controls.states.get_mut(&other)
+                && state.checked
+            {
+                state.checked = false;
+                push_capped(&mut state.checked_in_flight, false);
+                self.pieces.mark_nodes(&[other]);
+            }
+        }
     }
 
     /// A click on `<label>` `label`: its checkbox or radio toggles; another control takes focus.
@@ -620,6 +646,15 @@ impl WindowView {
 
     /// Checkbox or radio `id` shows `checked` again: the page kept its old state.
     pub(crate) fn restore_checked(&mut self, id: u64, checked: bool, cx: &mut Context<Self>) {
+        // A radio the page refused to check: the group shows what its props say again.
+        let group = self.read_node(id, |tree, _, _| radio_group(tree, id)).unwrap_or_default();
+        for other in group.into_iter().filter(|&other| !checked && other != id) {
+            if let Some(state) = self.interact.controls.states.get_mut(&other) {
+                state.checked_in_flight.clear();
+                state.checked = state.prop_checked;
+                self.pieces.mark_nodes(&[other]);
+            }
+        }
         if let Some(state) = self.interact.controls.states.get_mut(&id) {
             state.checked_in_flight.clear();
             state.prop_checked = checked;
@@ -706,8 +741,7 @@ impl WindowView {
         match (kind, key) {
             (Some(Kind::Checkbox | Kind::Radio), "space") => self.toggle(id, window, cx),
             (Some(Kind::Radio), "up" | "left" | "down" | "right") => {
-                let Some(name) = props.name.as_deref() else { return };
-                let Some(group) = self.read_node(id, |tree, _, _| radio_group(tree, name, id)) else { return };
+                let Some(group) = self.read_node(id, |tree, _, _| radio_group(tree, id)) else { return };
                 let Some(at) = group.iter().position(|&r| r == id) else { return };
                 let next = match key {
                     "up" | "left" => group[(at + group.len() - 1) % group.len()],

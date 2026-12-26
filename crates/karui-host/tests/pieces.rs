@@ -1213,7 +1213,10 @@ fn keyboard_modality_redraws_only_the_pieces_it_reaches(cx: &mut TestAppContext)
     assert_eq!(widths(&mut rig), (50.0, 50.0, 50.0), "the last input was the keyboard: focus-visible shows in the pieces");
     rig.cx.simulate_mouse_move(gpui::point(gpui::px(900.), gpui::px(600.)), None, Modifiers::none());
     rig.cx.run_until_parked();
-    assert_eq!(widths(&mut rig), (100.0, 100.0, 100.0), "the mouse moved");
+    assert_eq!(widths(&mut rig), (50.0, 50.0, 50.0), "moving the mouse keeps the ring");
+    rig.cx.simulate_click(gpui::point(gpui::px(900.), gpui::px(600.)), Modifiers::none());
+    rig.cx.run_until_parked();
+    assert_eq!(widths(&mut rig), (100.0, 100.0, 100.0), "a press removes it, in the pieces too");
     assert_eq!(rig.renders(30), other, "a piece the modality never reached was reused");
 }
 

@@ -71,6 +71,8 @@ pub(crate) struct FocusEntry {
 /// What the view keeps between frames about interaction.
 #[derive(Default)]
 pub(crate) struct Interact {
+    /// Each scroll container's border widths (its scroll port is inside them).
+    pub(crate) scroll_borders: HashMap<u64, gpui::Edges<gpui::Pixels>>,
     pub(crate) inputs: HashMap<u64, InputState>,
     pub(crate) focus: HashMap<u64, FocusEntry>,
     /// Nodes whose `autoFocus` already took focus.

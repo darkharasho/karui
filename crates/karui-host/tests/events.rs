@@ -36,7 +36,12 @@ fn styles() -> StyleTable {
             "hidden":{"variant":"base","order":44,"decl":{"display":"none"}},
             "spacer":{"variant":"base","order":45,"decl":{"width":{"px":120},"height":{"px":200}}},
             "invisible":{"variant":"base","order":46,"decl":{"visibilityHidden":true}},
-            "focus-visible:wide":{"variant":"focus-visible","order":47,"decl":{"width":{"px":200}}}
+            "focus-visible:wide":{"variant":"focus-visible","order":47,"decl":{"width":{"px":200}}},
+            "item":{"variant":"base","order":48,"decl":{"width":{"px":40},"height":{"px":40},"flexShrink":0}},
+            "gap-200":{"variant":"base","order":49,"decl":{"width":{"px":200},"height":{"px":200},"flexShrink":0}},
+            "gap-60":{"variant":"base","order":50,"decl":{"width":{"px":60},"height":{"px":60},"flexShrink":0}},
+            "scroller-x":{"variant":"base","order":51,"decl":{"display":"flex","width":{"px":100},"height":{"px":100},"overflowX":"scroll"}},
+            "bordered":{"variant":"base","order":52,"decl":{"borderTopWidth":10,"borderRightWidth":10,"borderBottomWidth":10,"borderLeftWidth":10}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -1660,4 +1665,167 @@ fn tab_sees_nodes_committed_with_it(cx: &mut TestAppContext) {
     }
     cx.run_until_parked();
     assert_eq!(focused(&view, cx), Some(4));
+}
+
+/// Tabs through a scroller's buttons 4, 5 and 6 and checks how far it is scrolled after each.
+/// `batch`'s scroller is node 3; `left` measures along x.
+fn assert_tab_scrolls(cx: &mut TestAppContext, batch: &str, left: bool, steps: &[(bool, u64, f32)]) {
+    let (view, cx, rig) = open(cx, batch);
+    let at = |cx: &mut VisualTestContext| {
+        let origin = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().origin;
+        f32::from(if left { origin.x } else { origin.y })
+    };
+    let start = at(cx);
+    for &(shift, focus, scrolled) in steps {
+        assert_eq!(tab(&view, cx, &rig, shift), Some(focus));
+        assert_eq!(start - at(cx), scrolled, "after focusing node {focus}");
+    }
+}
+
+/// Buttons at 0..40, 80..120 and 320..360 of a 100 px port.
+const STOPS: [(bool, u64, f32); 6] = [
+    // All of it shows: no scroll.
+    (false, 4, 0.0),
+    // Part of it shows: to the closest edge, here the bottom (or right) one.
+    (false, 5, 20.0),
+    // None of it shows: centred.
+    (false, 6, 290.0),
+    (true, 5, 50.0),
+    // Part of it shows, past the start edge.
+    (true, 4, 0.0),
+    (false, 5, 20.0),
+];
+
+#[gpui::test]
+fn tab_scrolls_only_as_far_as_needed(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"scroller"}],["c",4,"button",{"className":"item"}],["c",10,"div",{"className":"item"}],
+        ["c",5,"button",{"className":"item"}],["c",11,"div",{"className":"gap-200"}],["c",6,"button",{"className":"item"}],["c",12,"div",{"className":"gap-200"}],
+        ["a",3,4],["a",3,10],["a",3,5],["a",3,11],["a",3,6],["a",3,12],["a",0,3]]"#;
+    assert_tab_scrolls(cx, batch, false, &STOPS);
+}
+
+#[gpui::test]
+fn tab_scrolls_sideways_too(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"scroller-x"}],["c",4,"button",{"className":"item"}],["c",10,"div",{"className":"item"}],
+        ["c",5,"button",{"className":"item"}],["c",11,"div",{"className":"gap-200"}],["c",6,"button",{"className":"item"}],["c",12,"div",{"className":"gap-200"}],
+        ["a",3,4],["a",3,10],["a",3,5],["a",3,11],["a",3,6],["a",3,12],["a",0,3]]"#;
+    assert_tab_scrolls(cx, batch, true, &STOPS);
+}
+
+#[gpui::test]
+fn tab_measures_the_scroll_port_inside_the_borders(cx: &mut TestAppContext) {
+    // The port is 80 px (10..90); button 5 is at 70..110 of the box, so 20 px of it are outside.
+    let batch = r#"[["c",3,"div",{"className":"scroller bordered"}],["c",4,"div",{"className":"gap-60"}],["c",5,"button",{"className":"item"}],
+        ["c",11,"div",{"className":"gap-200"}],["a",3,4],["a",3,5],["a",3,11],["a",0,3]]"#;
+    assert_tab_scrolls(cx, batch, false, &[(false, 5, 20.0)]);
+}
+
+#[gpui::test]
+fn shift_tab_from_a_non_stop_ahead_of_the_page_goes_to_the_highest_tabindex(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box","tabIndex":-1}],["c",4,"button",{"className":"box","tabIndex":2}],
+        ["c",5,"button",{"className":"box","tabIndex":1}],["c",6,"button",{"className":"box"}],["a",0,3],["a",0,4],["a",0,5],["a",0,6]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    for op in rig.batch(r#"[["p",3,{"__focus":true},[]]]"#) {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    redraw(cx);
+    assert_eq!(focused(&view, cx), Some(3));
+    assert_eq!(tab(&view, cx, &rig, true), Some(4));
+}
+
+#[gpui::test]
+fn only_the_first_summary_of_a_details_is_a_stop(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"details",{"open":true}],["c",4,"summary",{"className":"box"}],["c",5,"summary",{"className":"box"}],["a",3,4],["a",3,5],
+        ["c",6,"summary",{"className":"box"}],["c",7,"button",{"className":"box"}],["a",0,3],["a",0,6],["a",0,7]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let order: Vec<_> = (0..3).map(|_| tab(&view, cx, &rig, false).unwrap()).collect();
+    assert_eq!(order, [4, 7, 4]);
+}
+
+/// Button 3; group `g` (4, 5 checked, 6); group `h` (7 disabled, 8, 9, none checked); button 10.
+const RADIOS: &str = r#"[["c",3,"button",{"className":"box"}],
+    ["c",4,"input",{"type":"radio","name":"g","checked":false}],["c",5,"input",{"type":"radio","name":"g","checked":true}],["c",6,"input",{"type":"radio","name":"g","checked":false}],
+    ["c",7,"input",{"type":"radio","name":"h","disabled":true}],["c",8,"input",{"type":"radio","name":"h"}],["c",9,"input",{"type":"radio","name":"h"}],
+    ["c",10,"button",{"className":"box"}],["a",0,3],["a",0,4],["a",0,5],["a",0,6],["a",0,7],["a",0,8],["a",0,9],["a",0,10]]"#;
+
+#[gpui::test]
+fn a_radio_group_is_one_tab_stop(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, RADIOS);
+    let order: Vec<_> = (0..5).map(|_| tab(&view, cx, &rig, false).unwrap()).collect();
+    assert_eq!(order, [3, 5, 8, 10, 3], "the checked radio, or the first going forward");
+    let order: Vec<_> = (0..4).map(|_| tab(&view, cx, &rig, true).unwrap()).collect();
+    assert_eq!(order, [10, 9, 5, 3], "the checked radio, or the last going back");
+    // From a radio that is not the group's stop, Tab leaves the whole group.
+    for (shift, next) in [(false, 8), (true, 3)] {
+        for op in rig.batch(r#"[["p",4,{"__focus":true},[]]]"#) {
+            cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+        }
+        redraw(cx);
+        assert_eq!(tab(&view, cx, &rig, shift), Some(next));
+    }
+}
+
+#[gpui::test]
+fn radios_of_one_name_in_two_forms_are_two_groups(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"form",{}],["c",4,"input",{"type":"radio","name":"g"}],["c",5,"input",{"type":"radio","name":"g"}],["a",3,4],["a",3,5],
+        ["c",6,"form",{}],["c",7,"input",{"type":"radio","name":"g"}],["a",6,7],["c",8,"input",{"type":"radio"}],["c",9,"input",{"type":"radio"}],
+        ["a",0,3],["a",0,6],["a",0,8],["a",0,9]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let order: Vec<_> = (0..5).map(|_| tab(&view, cx, &rig, false).unwrap()).collect();
+    assert_eq!(order, [4, 7, 8, 9, 4], "radios without a name are each a stop");
+    cx.simulate_keystrokes("down");
+    redraw(cx);
+    assert_eq!(focused(&view, cx), Some(5), "arrows stay in the form's group");
+    cx.simulate_keystrokes("down");
+    redraw(cx);
+    assert_eq!(focused(&view, cx), Some(4));
+}
+
+#[gpui::test]
+fn arrows_move_and_check_within_a_radio_group_skipping_disabled(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"radio","name":"g","onChange":true}],["c",4,"input",{"type":"radio","name":"g","disabled":true}],
+        ["c",5,"input",{"type":"radio","name":"g","onChange":true}],["a",0,3],["a",0,4],["a",0,5]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    assert_eq!(tab(&view, cx, &rig, false), Some(3));
+    for (key, next) in [("right", 5), ("down", 3), ("left", 5), ("up", 3)] {
+        cx.simulate_keystrokes(key);
+        redraw(cx);
+        assert_eq!(focused(&view, cx), Some(next), "{key}");
+        let change = rig.events("change").pop().expect("a change");
+        assert_eq!((change["target"].as_u64(), change["checked"].as_bool()), (Some(next), Some(true)), "{key}");
+    }
+}
+
+#[gpui::test]
+fn focus_visible_stays_until_the_pointer_presses(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box focus-visible:wide"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let width = |cx: &mut VisualTestContext| f32::from(view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().size.width);
+    assert_eq!(tab(&view, cx, &rig, false), Some(3));
+    assert_eq!(width(cx), 200.0);
+    cx.simulate_mouse_move(off_the_node(), None, Modifiers::none());
+    redraw(cx);
+    assert_eq!(width(cx), 200.0, "moving the pointer keeps the ring");
+    cx.simulate_click(off_the_node(), Modifiers::none());
+    redraw(cx);
+    assert_eq!(width(cx), 120.0, "a press removes it");
+}
+
+#[gpui::test]
+fn a_radio_group_the_page_kept_shows_its_old_choice(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"radio","name":"g","checked":false,"onChange":true}],
+        ["c",4,"input",{"type":"radio","name":"g","checked":true,"onChange":true}],["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let click = |cx: &mut VisualTestContext, id| {
+        let at = view.read_with(cx, |v, _| v.bounds_of(id)).unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        redraw(cx);
+    };
+    click(cx, 3);
+    for op in rig.batch(r#"[["p",3,{"__restoreChecked":false},[]]]"#) {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    redraw(cx);
+    click(cx, 4);
+    assert_eq!(rig.events("change").len(), 1, "4 shows checked again, so a click changes nothing: {:?}", rig.sent.borrow());
 }
