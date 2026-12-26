@@ -1184,6 +1184,62 @@ runs before too). Scroll, long frames and launch are unchanged. Memory is up 5.6
 render frames' layout and paint are up 0.1-0.2 ms (the cached root's bookkeeping, measured under
 the higher load; a first run before a span-recording fix had layout 2.07 / 1.27 and memory 176.0).
 
+### Task 13 fix round 1 (Linux): idle CPU on a quiet machine
+
+KarUI `3bd31c1`. Besides the review fixes (group hitboxes restored in holes, no piece changes while
+a button is down), a spliced frame now keeps last frame's element states and line layouts whole
+(swapped maps and key-only line reuse) instead of moving 7,600 states and every line layout key by
+key. Same bench and flags as above, unpinned. No game or build was running (checked with `ps`).
+Load average 0.80 at the start of the first set, 1.11 at the start of the second (just after the
+release build) and 1.04 at its end.
+
+| Build | CPU (% of one core), 3 runs | Median | Result |
+|---|---|---|---|
+| `3bd31c1` | 4.1, 4.1, 4.0 | **4.1** | **PASS** (bar 5) |
+| `3bd31c1` (rebuilt, repeat) | 4.1, 4.1, 4.0 | 4.1 | PASS |
+
+Where a pulse frame's CPU goes (main-thread CPU time, from temporary timers not committed, measured
+under the game's load, so read the shares, not the sum):
+- the draw: 0.44 ms. That is copying the root's dispatch nodes, hitboxes and element state keys
+  around the hole, replaying its scene and clearing the old frame; the hole itself is 0.03 ms;
+- the present: 0.43 ms (the wgpu renderer encoding the whole scene);
+- outside both: 0.05 ms (the frame callback and the event loop).
+
+Every other thread was idle (`/proc/<pid>/task`: the JS, renderer, IPC and disk threads at 0.0%),
+and system time was 0.3 points of the 7%. With the swapped maps, the frame's finish went from
+0.29 ms to 0.007 ms and the line-layout copy from 0.13 ms to almost nothing. The earlier 8.8% was
+under the game's load; on the same loaded machine this build measured 6.0%.
+
+The draw still copies the root's frame state around the hole, so its cost grows with the page.
+Patching the last frame in place would remove most of the draw's 0.44 ms, but not the present's.
+Not done, since the bar is met.
+
+### Speed rows after fix round 1 (`BENCH_LINUX t13b`)
+
+6 warm runs per engine, pinned to CPUs 0-3, `results/m3-linux-t13b`. Load average 1.04 at the start,
+1.36 at the end. 6 of 6 runs completed on both engines.
+
+| Measure | Task 12b (`t12c`) | Task 13 (`t13`, loaded) | Fix round 1 (`t13b`) | Electron (`t13b`) | Speed gate (`t13b`) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 482.5 | 488.0 | 489.0 | 481.5 | PASS 1.016 |
+| memory (MB, PSS, warm) | 169.4 | 175.0 | 172.4 | 365.4 | PASS 0.472 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 1 | PASS (bar 5) |
+| typing median (ms) | 28.6 | 31.6 | 28.3 | 27.2 | HALF-GAP (bar 27.2, half-gap line 30.2) |
+| typing p95 (ms) | 43.7 | 43.6 | 43.6 | 32.6 | **FAIL** (bar 40.8, half-gap line 41.7) |
+
+| Part (medians per frame) | Scroll, `t12c` | Scroll, `t13b` | Typing, `t12c` | Typing, `t13b` |
+|---|---|---|---|---|
+| build (ms) | 1.27 | 1.28 | 0.78 | 0.75 |
+| layout (ms) | 1.73 | 1.78 | 0.99 | 1.02 |
+| paint (ms) | 0.43 | 0.44 | 0.22 | 0.23 |
+| pieces rendered | 42 | 42 | 2 | 3 |
+| nodes built | 419 | 419 | 61 | 61 |
+
+**Verdict: NO-GO, as before Task 13** (on typing p95). On a quiet machine the speed rows match
+Task 12b: the cached root adds about 0.05 ms of layout to a root render, and 3 MB of memory. The
+larger differences in the `t13` run came from the game's load.
+
 Titan: pending (controller).
 
 ## 2026-12-26: Task 12b on Titan
