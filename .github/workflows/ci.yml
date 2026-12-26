@@ -157,12 +157,6 @@ jobs:
           KARUI_REQUIRE_NODE: "1"
         run: cargo test -p karui-electron --release
 
-      # Notification against a private bus and a fake notification service (the Windows toast test
-      # is ignored; it runs on a test machine).
-      - name: Test karui-electron notification (Linux)
-        if: runner.os == 'Linux'
-        run: dbus-run-session -- cargo test --release -p karui-electron --test notification
-
       - name: Test karui-renderer (Linux)
         if: runner.os == 'Linux'
         run: cargo test --release -p karui-renderer

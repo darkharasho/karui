@@ -1,6 +1,6 @@
 'use strict';
 // `Notification`: a freedesktop notification (Linux) or a toast (Windows). The ops show and close
-// it; its events come back through `notificationNext`. `silent` is kept but not applied.
+// it; its events come back through `notificationNext`.
 
 const EventEmitter = require('node/events');
 const { makeEvent } = require('electron/event');
@@ -58,7 +58,7 @@ class Notification extends EventEmitter {
       });
     }
     const icon = typeof this.icon === 'string' ? this.icon : '';
-    ops.notificationShow(this._id, String(this.title), String(this.body), icon);
+    ops.notificationShow(this._id, String(this.title), String(this.body), icon, this.silent);
   }
 
   close() {

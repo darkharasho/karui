@@ -106,8 +106,7 @@ mod linux {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
-    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc::{channel, Receiver, Sender};
 
     use zbus::OwnedVariant;
 
@@ -179,6 +178,9 @@ mod linux {
         summary: String,
         body: String,
         actions: Vec<String>,
+        silent: bool,
+        /// The connection that sent `Notify`, where KDE Plasma sends its signals.
+        sender: String,
     }
 
     enum Call {
@@ -189,6 +191,8 @@ mod linux {
     struct Fake {
         calls: Sender<Call>,
         next_id: u32,
+        /// Never answers `GetServerInformation`.
+        hung: bool,
     }
 
     #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -202,8 +206,9 @@ mod linux {
             summary: String,
             body: String,
             actions: Vec<String>,
-            _hints: HashMap<String, OwnedVariant>,
+            hints: HashMap<String, OwnedVariant>,
             _expire_timeout: i32,
+            #[zbus(header)] header: zbus::message::Header<'_>,
         ) -> u32 {
             self.next_id += 1;
             let _ = self.calls.send(Call::Notify(Notify {
@@ -213,6 +218,10 @@ mod linux {
                 summary,
                 body,
                 actions,
+                silent: hints
+                    .get("suppress-sound")
+                    .is_some_and(|v| v.downcast_ref::<bool>() == Ok(true)),
+                sender: header.sender().map(ToString::to_string).unwrap_or_default(),
             }));
             self.next_id
         }
@@ -221,7 +230,10 @@ mod linux {
             let _ = self.calls.send(Call::Close(id));
         }
 
-        fn get_server_information(&self) -> (String, String, String, String) {
+        async fn get_server_information(&self) -> (String, String, String, String) {
+            if self.hung {
+                std::future::pending::<()>().await;
+            }
             ("fake".into(), "karui".into(), "1".into(), "1.2".into())
         }
     }
@@ -234,6 +246,10 @@ mod linux {
 
     impl Server {
         fn start(bus: &PrivateBus) -> Server {
+            Server::with(bus, false)
+        }
+
+        fn with(bus: &PrivateBus, hung: bool) -> Server {
             let (tx, calls) = channel();
             let connection = zbus::block_on(async {
                 zbus::connection::Builder::address(bus.address.as_str())
@@ -242,6 +258,7 @@ mod linux {
                         Fake {
                             calls: tx,
                             next_id: 40,
+                            hung,
                         },
                     )
                     .name(NAME)
@@ -259,25 +276,13 @@ mod linux {
             }
         }
 
-        /// Broadcasts `signal` until the app prints a line: the app subscribes only after
-        /// `Notify` returns, so one signal could be sent too early.
-        fn signal_until_line<B>(&self, app: &App, signal: &str, body: &B) -> String
+        /// Sends `signal` once, to `to` alone or to every client. The app is subscribed by
+        /// the time it has printed `show`.
+        fn signal<B>(&self, to: Option<&str>, signal: &str, body: &B)
         where
             B: serde::Serialize + zbus::zvariant::DynamicType,
         {
-            let deadline = Instant::now() + TIMEOUT;
-            loop {
-                zbus::block_on(
-                    self.connection
-                        .emit_signal(None::<&str>, PATH, NAME, signal, body),
-                )
-                .unwrap();
-                match app.lines.recv_timeout(Duration::from_millis(50)) {
-                    Ok(line) => return line,
-                    Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-                    Err(err) => panic!("no line after {signal}: {err}"),
-                }
-            }
+            zbus::block_on(self.connection.emit_signal(to, PATH, NAME, signal, body)).unwrap();
         }
     }
 
@@ -301,20 +306,35 @@ mod linux {
         assert_eq!(notify.body, "karui-test body");
         assert_eq!(notify.icon, "/karui-test/icon.png");
         assert_eq!(notify.actions.first().map(String::as_str), Some("default"));
+        assert!(!notify.silent);
         assert_eq!(app.line(), "show");
     }
 
+    #[test]
+    fn silent_suppresses_the_sound() {
+        let bus = PrivateBus::start();
+        let server = Server::start(&bus);
+        let _app = bus.app(
+            "const { app, Notification } = require('electron');\n\
+             app.whenReady().then(() => new Notification({ title: 'karui-test', silent: true }).show());\n",
+        );
+        assert!(server.notified().silent);
+    }
+
+    /// The signal is addressed to the sender of `Notify` alone, as KDE Plasma does.
     #[test]
     fn server_action_invoked_emits_click() {
         let bus = PrivateBus::start();
         let server = Server::start(&bus);
         let app = bus.app(SCRIPT);
-        let id = server.notified().id;
+        let notify = server.notified();
         assert_eq!(app.line(), "show");
-        assert_eq!(
-            server.signal_until_line(&app, "ActionInvoked", &(id, "default")),
-            "click"
+        server.signal(
+            Some(&notify.sender),
+            "ActionInvoked",
+            &(notify.id, "default"),
         );
+        assert_eq!(app.line(), "click");
         // A server closes a notification whose action was invoked.
         assert_eq!(app.line(), "close");
         app.wait();
@@ -327,10 +347,35 @@ mod linux {
         let app = bus.app(SCRIPT);
         let id = server.notified().id;
         assert_eq!(app.line(), "show");
-        assert_eq!(
-            server.signal_until_line(&app, "NotificationClosed", &(id, 2u32)),
-            "close"
+        server.signal(None, "NotificationClosed", &(id, 2u32));
+        assert_eq!(app.line(), "close");
+        app.wait();
+    }
+
+    #[test]
+    fn two_closed_in_one_burst_both_emit_close() {
+        let bus = PrivateBus::start();
+        let server = Server::start(&bus);
+        let app = bus.app(
+            "const { app, Notification } = require('electron');\n\
+             app.whenReady().then(() => {\n\
+               let left = 2;\n\
+               for (const title of ['a', 'b']) {\n\
+                 const n = new Notification({ title });\n\
+                 n.on('show', () => console.log('show'));\n\
+                 n.on('close', () => { console.log('close', title); if (--left === 0) app.exit(0); });\n\
+                 n.show();\n\
+               }\n\
+             });\n",
         );
+        let ids = [server.notified().id, server.notified().id];
+        assert_eq!([app.line(), app.line()], ["show", "show"]);
+        for id in ids {
+            server.signal(None, "NotificationClosed", &(id, 2u32));
+        }
+        let mut closed = [app.line(), app.line()];
+        closed.sort();
+        assert_eq!(closed, ["close a", "close b"]);
         app.wait();
     }
 
@@ -362,6 +407,33 @@ mod linux {
     }
 
     #[test]
+    fn close_before_the_server_replies_still_closes() {
+        let bus = PrivateBus::start();
+        let server = Server::start(&bus);
+        let app = bus.app(
+            "const { app, Notification } = require('electron');\n\
+             app.whenReady().then(() => {\n\
+               const n = new Notification({ title: 'karui-test early close' });\n\
+               n.on('show', () => console.log('show'));\n\
+               n.on('close', () => { console.log('close'); app.exit(0); });\n\
+               n.show();\n\
+               n.close();\n\
+             });\n",
+        );
+        let id = server.notified().id;
+        match server
+            .calls
+            .recv_timeout(TIMEOUT)
+            .expect("CloseNotification")
+        {
+            Call::Close(closed) => assert_eq!(closed, id),
+            Call::Notify(n) => panic!("a second Notify: {n:?}"),
+        }
+        assert_eq!([app.line(), app.line()], ["show", "close"]);
+        app.wait();
+    }
+
+    #[test]
     fn supported_with_a_service() {
         let bus = PrivateBus::start();
         let _server = Server::start(&bus);
@@ -370,6 +442,28 @@ mod linux {
              console.log(Notification.isSupported());\n\
              app.exit(0);\n",
         );
+        assert_eq!(app.line(), "true");
+        app.wait();
+    }
+
+    /// A service that owns the name and never replies; asking again must not pile up threads.
+    #[test]
+    fn hung_service_means_unsupported() {
+        let bus = PrivateBus::start();
+        let _server = Server::with(&bus, true);
+        let app = bus.app(
+            "const { app, Notification } = require('electron');\n\
+             const fs = require('node:fs');\n\
+             const threads = () => fs.readdirSync('/proc/self/task').length;\n\
+             const start = Date.now();\n\
+             const supported = Notification.isSupported();\n\
+             console.log(supported, Date.now() - start <= 600);\n\
+             const after = threads();\n\
+             for (let i = 0; i < 4; i++) Notification.isSupported();\n\
+             console.log(threads() <= after);\n\
+             app.exit(0);\n",
+        );
+        assert_eq!(app.line(), "false true");
         assert_eq!(app.line(), "true");
         app.wait();
     }

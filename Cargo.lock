@@ -3657,6 +3657,7 @@ name = "karui-electron"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-lite",
  "image",
  "karui-js",
  "notify-rust",
