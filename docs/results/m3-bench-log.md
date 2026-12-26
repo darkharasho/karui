@@ -1050,3 +1050,74 @@ Frame profile (medians per frame):
 Scroll frames render 40 cards instead of 369. CPU per scroll frame fell from about 28 ms to 10.5 ms, so
 Titan now scrolls at the display rate. The typing p95 is still the first key: a sub-pixel move of the grid
 snaps card heights, and 292 cards render again. Task 12b takes that on.
+
+## 2026-12-26: Task 12b, a sub-pixel move of a container replays its cached cards (Linux)
+
+KarUI `e09e070` (on `7de85d0`). The vendored GPUI snaps a cached view's box, and the host's measured
+piece root, from its parent's snapped origin together with its siblings
+(`Window::snap_layout_to_parent`), instead of in window coordinates. A grid moved by a fraction of a
+device pixel then moves its cards by whole device pixels at the same snapped size, so Task 12's
+moved-origin replay applies (`docs/notes/vendor-gpui.md`). HML `c6b247d`, Electron 44.8.0, same staged
+apps as A0.
+
+**Conditions.** Headless cage session, `BENCH_LINUX t12c` (6 warm runs per engine,
+`--baseline bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3. Load average at start / end:
+2.35 / 1.04 (`results/m3-linux-t12c`; above 1 from the release build just before, under the
+protocol's 4); repeat 0.84 / 0.44 (`results/m3-linux-t12c-repeat`). 6 of 6 runs completed on both
+engines in both.
+
+| Measure | Before (Task 12 fix, `t12b`) | Task 12b (`t12c`) | Task 12b repeat | Electron (`t12c`) | Speed gate (`t12c`) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 478.5 | 482.5 | 469.5 | 467.5 | PASS 1.032 |
+| memory (MB, PSS, warm) | 168.5 | 169.4 | 169.4 | 351.8 | PASS 0.482 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 0 | PASS (bar 5) |
+| typing median (ms) | 28.4 | 28.6 | 31.0 | 27.2 | HALF-GAP (bar 27.2, half-gap line 30.2); repeat **FAIL** |
+| typing p95 (ms) | 43.7 | 43.7 | 43.8 | 32.9 | **FAIL** (bar 41.1, half-gap line 41.7) |
+| first key (ms, 6 runs) | 43.5 to 43.9 | 42.5 to 43.9 | 30.9, then 43.4 to 44.0 | 31.8 to 33.1 | |
+| later keys: median / mean (ms) | 28.3 / 28.6 | 28.5 / 29.2 | 28.6 / 30.0 | | |
+
+### Frame profile (KarUI, medians per frame)
+
+| Part | Scroll, `t12b` | Scroll, `t12c` | Typing, `t12b` | Typing, `t12c` |
+|---|---|---|---|---|
+| frames | 360 | 360 | 181 | 189 |
+| style (ms) | 0.15 | 0.15 | 0.10 | 0.09 |
+| build (ms) | 1.28 | 1.27 | 0.79 | 0.78 |
+| layout (ms) | 1.71 | 1.73 | 0.96 | 0.99 |
+| paint (ms) | 0.42 | 0.43 | 0.22 | 0.22 |
+| present (ms) | 0.82 | 0.81 | 0.86 | 0.87 |
+| of which pieces (ms) | 0.53 | 0.52 | 0.42 | 0.42 |
+| pieces rendered | 42 | 42 | 2 | 2 |
+| nodes built | 419 | 419 | 61 | 61 |
+| CPU: style + build + layout + paint (ms) | 3.56 | 3.58 | 2.07 | 2.08 |
+
+| First key's frame (the frame that hides Favorites and Your games) | `t12b` | `t12c` | `t12c` repeat |
+|---|---|---|---|
+| nodes built | 2391 | 263 | 263 to 271 |
+| pieces rendered | 292 | 28 | 28 to 29 |
+| CPU (ms, range over 6 runs) | 11.7 to 12.4 | 3.2 to 3.4 | 3.1 to 3.3 |
+| of which layout (ms) | 5.7 to 6.2 | 1.6 to 1.7 | 1.6 to 1.7 |
+
+**Verdict (warm, against the A0 baseline): NO-GO** on typing p95 in both runs (43.7 / 43.8 against
+the half-gap line 41.7), and the repeat's median. Scroll, long frames, launch and memory pass.
+
+- **The first key's frame does a quarter of the work.** It renders 28 pieces and builds 263 nodes in
+  3.2 ms of CPU, against 292, 2391 and 12 ms. The 28 are the cards whose visible part changed: the
+  grid moves up by the two sections' height, so about two rows come into view, plus the card under
+  the pointer. Every card that stays fully in view, or out of view, is replayed. The two frames after
+  it render about 31 pieces each, as before this change: cards entering the lazy-image range are
+  drawn again to request their covers (Task 12's concern 2).
+- **The first key's time didn't move: 43.4 to 44.0 ms in 11 of 12 runs.** The cache misses weren't
+  what put it over the line. The sample spans the key, the page's round trip (React on the
+  renderer thread), the frame that draws the new value and the next frame, on a 16.0 ms frame clock.
+  A 43.7 ms sample means the value was drawn in the second tick after the key. Its frame's CPU fell
+  from 12 to 3 ms with no change in the sample, so the time before that frame is the page's answer
+  arriving after the first tick. In the one repeat run where the answer made the first tick, the
+  first key took 30.9 ms, under Electron's 31.8 to 33.1. What's left is the first key's round trip
+  (React hiding two sections of cards), not the frame.
+- **Typing median.** Later keys still fall into the 20 and 28 ms tick classes, and which class
+  holds 4 of 7 keys decides the median, as in every run since Task 11. The typing frames are
+  unchanged: 61 nodes and 2.1 ms of CPU.
+
+Titan: pending (controller).
