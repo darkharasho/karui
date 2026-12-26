@@ -1,6 +1,6 @@
 # KarUI M3: speed first, plus the small Electron-layer gaps
 
-Date: 2026-12-26. Status: owner picked approach C and the stopping rule (§2); whole doc awaiting owner review.
+Date: 2026-12-26. Status: approved by owner 2026-12-26 (approach C; stopping rule in §2).
 Parent spec: [2026-12-20-karui-design.md](2026-12-20-karui-design.md) (§7 milestones).
 Inputs: [docs/results/m2.md](../../results/m2.md) ("Carried to M3", bench tables).
 
