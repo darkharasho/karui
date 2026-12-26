@@ -22,6 +22,7 @@ pub mod launch;
 pub mod layout_store;
 pub mod markdown;
 pub mod prestart;
+mod publish;
 mod scroll_events;
 mod select;
 mod selection;

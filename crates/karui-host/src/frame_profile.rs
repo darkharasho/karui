@@ -27,8 +27,8 @@ pub enum DrivePhase {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrameProfile {
-    /// The whole-tree passes before the build (element ids, disclosure, scroll wants, the frame's
-    /// event mask, node states).
+    /// The whole-tree passes before the build (element ids, disclosure, scroll wants, node
+    /// states), run only when their inputs changed (see `view::FrameInputs`).
     pub walk: f64,
     /// Style resolution (`styled_decl`).
     pub style: f64,

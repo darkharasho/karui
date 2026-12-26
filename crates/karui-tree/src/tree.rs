@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{EventMask, Op, Props, TreeError, Vars, parse_css_color};
 
@@ -146,6 +147,42 @@ pub struct Applied {
     pub bad_vars: Vec<(String, String)>,
 }
 
+/// Generations come from one counter for every tree, so two trees (a page and the page that
+/// replaced it) never share one.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// How many reachable elements have each [`EventMask`] bit, and how many there are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    bits: [u32; 32],
+    elements: usize,
+}
+
+impl Counts {
+    fn add(&mut self, events: EventMask, sign: i32) {
+        let raw = events.bits();
+        for (bit, count) in self.bits.iter_mut().enumerate() {
+            if raw & (1 << bit) != 0 {
+                *count = count.checked_add_signed(sign).expect("event counts stay in step with the tree");
+            }
+        }
+    }
+
+    fn mask(&self) -> EventMask {
+        let mut raw = 0u32;
+        for (bit, count) in self.bits.iter().enumerate() {
+            if *count > 0 {
+                raw |= 1 << bit;
+            }
+        }
+        EventMask::from_bits(raw)
+    }
+}
+
 #[derive(Debug)]
 pub struct Tree {
     nodes: HashMap<u64, Node>,
@@ -157,6 +194,10 @@ pub struct Tree {
     /// The document root's CSS variables that hold a colour (`v` ops), for the styles' var and
     /// mix colours. Shared with each frame's styling.
     vars: Arc<Vars>,
+    /// Bumped by every batch that changed something (see [`Tree::generation`]).
+    generation: u64,
+    /// The reachable elements' event bits and count, kept as the tree changes.
+    counts: Counts,
 }
 
 impl Default for Tree {
@@ -181,7 +222,57 @@ impl Tree {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT, container());
         nodes.insert(BODY, container());
-        Tree { nodes, listeners: EventMask::default(), root_attrs: BTreeMap::new(), vars: Arc::default() }
+        Tree {
+            nodes,
+            listeners: EventMask::default(),
+            root_attrs: BTreeMap::new(),
+            vars: Arc::default(),
+            generation: next_generation(),
+            counts: Counts::default(),
+        }
+    }
+
+    /// Changes whenever a batch changes the tree (nodes, props, listeners, root attributes or
+    /// variables), and only then: an empty or failed batch leaves it. Unique across trees.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The page listeners plus the events of every element reachable from the containers: the
+    /// event types the host must send at all. Kept as the tree changes, so reading it is cheap.
+    pub fn mask_union(&self) -> EventMask {
+        self.counts.mask().union(self.listeners)
+    }
+
+    /// How many elements are reachable from the containers (the containers excluded).
+    pub fn element_count(&self) -> usize {
+        self.counts.elements
+    }
+
+    /// Whether `id` hangs from a container (or is one).
+    fn reachable(&self, id: u64) -> bool {
+        let mut at = id;
+        loop {
+            if at == ROOT || at == BODY {
+                return true;
+            }
+            match self.nodes.get(&at).and_then(|n| n.parent) {
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// Adds (`sign` 1) or takes away (-1) the elements of `id`'s subtree from the counts.
+    fn count_subtree(&mut self, id: u64, sign: i32) {
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            if let Some(Node { kind: NodeKind::Element { props, .. }, children, .. }) = self.nodes.get(&n) {
+                self.counts.add(props.events, sign);
+                self.counts.elements = self.counts.elements.checked_add_signed(sign as isize).expect("element count in step");
+                stack.extend(children.iter().copied());
+            }
+        }
     }
 
     /// The events the page listens for on `document` and `window`.
@@ -248,6 +339,7 @@ impl Tree {
         let listeners = self.listeners;
         let mut root_attrs = None;
         let vars = self.vars.clone();
+        let counts = self.counts;
         for (index, op) in ops.into_iter().enumerate() {
             if matches!(op, Op::RootAttr { .. }) && root_attrs.is_none() {
                 root_attrs = Some(self.root_attrs.clone());
@@ -255,6 +347,7 @@ impl Tree {
             if let Err(e) = self.apply_op(index, op, &mut journal, &mut applied) {
                 self.listeners = listeners;
                 self.vars = vars;
+                self.counts = counts;
                 if let Some(attrs) = root_attrs {
                     self.root_attrs = attrs;
                 }
@@ -270,6 +363,13 @@ impl Tree {
                 }
                 return Err(e);
             }
+        }
+        let changed = !journal.is_empty()
+            || self.listeners != listeners
+            || !Arc::ptr_eq(&self.vars, &vars)
+            || root_attrs.is_some_and(|before| before != self.root_attrs);
+        if changed {
+            self.generation = next_generation();
         }
         Ok(applied)
     }
@@ -305,6 +405,9 @@ impl Tree {
     /// Takes `child` out of its current parent's children, if it has one.
     fn detach(&mut self, child: u64, journal: &mut Journal) {
         let Some(p) = self.nodes.get(&child).and_then(|n| n.parent) else { return };
+        if self.reachable(p) {
+            self.count_subtree(child, -1);
+        }
         self.touch(p, journal);
         self.touch(child, journal);
         if let Some(pn) = self.nodes.get_mut(&p) {
@@ -360,6 +463,11 @@ impl Tree {
                 };
                 let mut merged = props.clone();
                 merged.try_merge(&set, &unset).map_err(|e| Self::invalid(index, e))?;
+                let before = props.events;
+                if merged.events != before && self.reachable(id) {
+                    self.counts.add(before, -1);
+                    self.counts.add(merged.events, 1);
+                }
                 self.touch(id, journal);
                 if let Some(Node { kind: NodeKind::Element { props, .. }, .. }) = self.nodes.get_mut(&id) {
                     *props = merged;
@@ -382,6 +490,9 @@ impl Tree {
                 self.touch(child, journal);
                 self.nodes.get_mut(&parent).expect("checked").children.push(child);
                 self.nodes.get_mut(&child).expect("checked").parent = Some(parent);
+                if self.reachable(parent) {
+                    self.count_subtree(child, 1);
+                }
             }
             Op::Insert { parent, child, before } => {
                 self.check_attachable(index, parent, child)?;
@@ -398,6 +509,9 @@ impl Tree {
                 let at = p.children.iter().position(|&c| c == before).expect("before is a child");
                 p.children.insert(at, child);
                 self.nodes.get_mut(&child).expect("checked").parent = Some(parent);
+                if self.reachable(parent) {
+                    self.count_subtree(child, 1);
+                }
             }
             Op::Remove { parent, child } => {
                 self.require_parent(index, parent)?;
@@ -441,6 +555,11 @@ impl Tree {
             Op::Clear { container } => {
                 self.require_parent(index, container)?;
                 let kids = self.nodes[&container].children.clone();
+                if self.reachable(container) {
+                    for &k in &kids {
+                        self.count_subtree(k, -1);
+                    }
+                }
                 self.touch(container, journal);
                 self.nodes.get_mut(&container).expect("checked").children.clear();
                 for k in kids {

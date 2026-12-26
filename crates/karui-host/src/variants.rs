@@ -1,8 +1,10 @@
-//! State variants: once a frame, before styling, one pass over the tree works out each element's
+//! State variants: before styling, one pass over the tree works out each element's
 //! [`NodeState`] (disabled, open, parent open, last child, group focus, peer checked, has-*), and
 //! the builder lays the matching variants of its style over the base (see
 //! `StyleTable::computed`, used by `text_flow`'s `styled_decl`). Width and root-attribute
-//! variants read the `PageState`.
+//! variants read the `PageState`. The pass runs only in frames whose `FrameInputs` changed (the
+//! tree, focus, keyboard, the controls' and disclosures' shown state, the window size); other
+//! frames reuse its result.
 
 use std::collections::{HashMap, HashSet};
 

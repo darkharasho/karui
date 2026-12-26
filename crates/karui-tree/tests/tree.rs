@@ -457,3 +457,91 @@ fn two_restores_in_one_batch_are_both_reported() {
     assert_eq!(applied.restore, [(2, "a".to_owned()), (4, "b".to_owned())]);
     assert_eq!(applied.restore_checked, [(3, true), (5, false)]);
 }
+
+#[test]
+fn tree_generation_bumps_only_on_change() {
+    let mut t = Tree::new();
+    let g0 = t.generation();
+    apply(&mut t, "[]");
+    assert_eq!(t.generation(), g0, "an empty batch changes nothing");
+    apply(&mut t, FIRST_RENDER);
+    let g1 = t.generation();
+    assert!(g1 > g0);
+    apply(&mut t, r#"[["p",4,{"className":"other"},[]]]"#);
+    let g2 = t.generation();
+    assert!(g2 > g1, "a prop change bumps it");
+    // A failed batch leaves the tree, and so the generation, as it was.
+    apply_err(&mut t, r#"[["p",4,{"className":"x"},[]],["a",99,4]]"#);
+    assert_eq!(t.generation(), g2);
+    // Listening for what is already listened for changes nothing; a new listener does.
+    apply(&mut t, r#"[["l","keyup",true]]"#);
+    let g3 = t.generation();
+    assert!(g3 > g2);
+    apply(&mut t, r#"[["l","keyup",true]]"#);
+    assert_eq!(t.generation(), g3);
+    apply(&mut t, r#"[["rattr","data-x","1"]]"#);
+    assert!(t.generation() > g3, "a root attribute bumps it");
+    // Two trees never share a generation, so a view that switches pages cannot mistake one for
+    // the other.
+    assert_ne!(Tree::new().generation(), Tree::new().generation());
+}
+
+/// The mask and element count the incremental counters must match: a walk of every reachable
+/// element, the page listeners included in the mask.
+fn walked(t: &Tree) -> (karui_tree::EventMask, usize) {
+    let mut mask = t.listeners();
+    let mut count = 0;
+    let mut stack: Vec<u64> = t.children(ROOT).iter().chain(t.children(BODY)).copied().collect();
+    while let Some(id) = stack.pop() {
+        if let Some(karui_tree::Node { kind: NodeKind::Element { props, .. }, children, .. }) = t.node(id) {
+            mask.insert(props.events);
+            count += 1;
+            stack.extend(children.iter().copied());
+        }
+    }
+    (mask, count)
+}
+
+#[test]
+fn mask_union_and_element_count_follow_every_edit() {
+    use karui_tree::EventMask;
+    let mut t = Tree::new();
+    let check = |t: &Tree, step: &str| assert_eq!((t.mask_union(), t.element_count()), walked(t), "after {step}");
+    check(&t, "new");
+    // A detached subtree does not count until it is attached.
+    apply(&mut t, r#"[["c",2,"div",{"onScroll":true}],["c",3,"button",{"onClick":true}],["t",4,"x"],["a",3,4],["a",2,3]]"#);
+    check(&t, "detached create");
+    assert_eq!(t.element_count(), 0);
+    apply(&mut t, r#"[["a",0,2]]"#);
+    check(&t, "attach");
+    assert!(t.mask_union().contains(EventMask::SCROLL) && t.mask_union().contains(EventMask::CLICK));
+    // Two nodes share a bit: removing one handler keeps it.
+    apply(&mut t, r#"[["c",5,"div",{"onClick":true}],["a",1,5]]"#);
+    check(&t, "second click");
+    apply(&mut t, r#"[["p",3,{},["onClick"]]]"#);
+    check(&t, "unset one click");
+    assert!(t.mask_union().contains(EventMask::CLICK));
+    apply(&mut t, r#"[["p",5,{"onClick":false,"onKeyUp":true},[]]]"#);
+    check(&t, "set props");
+    assert!(!t.mask_union().contains(EventMask::CLICK));
+    // A prop change on a detached node does not count.
+    apply(&mut t, r#"[["c",6,"div",{}],["p",6,{"onWheel":true},[]]]"#);
+    check(&t, "detached set props");
+    assert!(!t.mask_union().contains(EventMask::WHEEL));
+    // Moving a subtree from one container to the other, and inside the tree.
+    apply(&mut t, r#"[["a",1,2],["c",7,"span",{"onMouseMove":true}],["i",1,7,2]]"#);
+    check(&t, "move and insert");
+    // Page listeners are in the mask too.
+    apply(&mut t, r#"[["l","wheel",true]]"#);
+    check(&t, "listener");
+    // A failed batch puts the counters back with the tree.
+    apply_err(&mut t, r#"[["r",1,2],["c",8,"div",{"onDrop":true}],["a",0,8],["a",99,8]]"#);
+    check(&t, "failed batch");
+    assert!(t.mask_union().contains(EventMask::SCROLL));
+    apply(&mut t, r#"[["r",1,2]]"#);
+    check(&t, "remove");
+    assert!(!t.mask_union().contains(EventMask::SCROLL));
+    apply(&mut t, r#"[["clear",1]]"#);
+    check(&t, "clear");
+    assert_eq!(t.element_count(), 0);
+}

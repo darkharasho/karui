@@ -3,14 +3,15 @@
 //! node events are sent at all (see `Tree::listeners`).
 //!
 //! A node's own `onX` handlers are in its [`EventMask`]; a type that `document` or `window`
-//! listens for is in the page mask. The union of both for the whole frame is `Shared::mask`.
+//! listens for is in the page mask. The union of both for the whole frame is `Shared::mask`, read
+//! from `Tree::mask_union` (kept by the tree as it changes, so no frame walks the tree for it).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{Context, KeyUpEvent, MouseMoveEvent, Window, WindowVisibility};
-use karui_tree::{EventMask, Tree};
+use karui_tree::EventMask;
 use serde_json::json;
 
 use crate::edit::{selection_of, with_selection};
@@ -50,17 +51,6 @@ impl MoveThrottle {
     pub(crate) fn cancel(&self) {
         self.trailing.borrow_mut().take();
     }
-}
-
-/// The union of the masks of every element in the tree and the page's listener mask.
-pub(crate) fn frame_mask(tree: &Tree, elements: &[u64]) -> EventMask {
-    let mut mask = tree.listeners();
-    for id in elements {
-        if let Some(karui_tree::Node { kind: karui_tree::NodeKind::Element { props, .. }, .. }) = tree.node(*id) {
-            mask.insert(props.events);
-        }
-    }
-    mask
 }
 
 /// A window-level event with no node: `focus`, `blur`.

@@ -17,7 +17,13 @@ fn styles() -> StyleTable {
             "scroller":{"variant":"base","order":1,"decl":{"width":{"px":200},"height":{"px":200},"overflowY":"scroll"}},
             "box":{"variant":"base","order":2,"decl":{"width":{"px":160},"height":{"px":100}}},
             "divide-y":{"variant":"base","order":3,"decl":{"divideY":1}},
-            "fixed":{"variant":"base","order":4,"decl":{"position":"fixed"}}
+            "fixed":{"variant":"base","order":4,"decl":{"position":"fixed"}},
+            "group":{"variant":"base","order":5,"decl":{},"group":true},
+            "peer":{"variant":"base","order":6,"decl":{},"peer":true},
+            "small":{"variant":"base","order":7,"decl":{"display":"block","width":{"px":10},"height":{"px":10}}},
+            "group-focus-within:wide":{"variant":"group-focus-within","order":20,"decl":{"width":{"px":50}}},
+            "peer-checked:wide":{"variant":"peer-checked","order":21,"decl":{"width":{"px":50}}},
+            "[&[open]]:wide":{"variant":"open","order":22,"decl":{"width":{"px":50}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -139,15 +145,12 @@ fn idle_window_adds_no_profiles(cx: &mut TestAppContext) {
     assert!(profiles.is_empty(), "{profiles:?}");
 }
 
-#[gpui::test]
-fn scroll_frame_records_whole_tree_passes(cx: &mut TestAppContext) {
-    let (view, cx) = open(cx);
-    view.update(cx, |v, _| v.take_frame_profiles());
-    let at = view.read_with(cx, |v, _| v.bounds_of(2)).expect("the scroller was laid out").center();
+fn wheel(view: &Entity<WindowView>, cx: &mut VisualTestContext, id: u64, dy: f32) {
+    let at = view.read_with(cx, |v, _| v.bounds_of(id)).expect("laid out").center();
     cx.update(|window, app| {
         let event = gpui::ScrollEvent {
             position: at,
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
             modifiers: gpui::Modifiers::none(),
             touch_phase: gpui::TouchPhase::Moved,
             source: Default::default(),
@@ -155,10 +158,148 @@ fn scroll_frame_records_whole_tree_passes(cx: &mut TestAppContext) {
         window.dispatch_event(gpui::PlatformInput::Scroll(event), app);
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn scroll_frame_makes_no_whole_tree_pass(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    // A wheel first, so the frames after it start from the same input state.
+    wheel(&view, cx, 2, -10.);
+    view.update(cx, |v, _| v.take_frame_profiles());
+    wheel(&view, cx, 2, -110.);
     let top = view.read_with(cx, |v, _| v.bench_scroll_metrics(2)).map(|(top, _)| top);
     assert_eq!(top, Some(120.0), "the wheel scrolled the grid");
     let profiles = view.update(cx, |v, _| v.take_frame_profiles());
     assert!(!profiles.is_empty(), "the scroll drew a frame");
-    // Today a scroll frame walks the whole tree (Task 6 makes this 0).
-    assert!(profiles.iter().any(|p| p.whole_tree_passes >= 1), "{profiles:?}");
+    assert!(profiles.iter().all(|p| p.whole_tree_passes == 0), "{profiles:?}");
+    // The frame still knows the page: the element count comes from the reused list.
+    assert!(profiles.iter().all(|p| p.elements == 50), "{profiles:?}");
+    // The boxes moved with the scroll (the frame was really drawn, from the reused data).
+    let y = view.read_with(cx, |v, _| f32::from(v.bounds_of(3).unwrap().top()));
+    let scroller = view.read_with(cx, |v, _| f32::from(v.bounds_of(2).unwrap().top()));
+    assert_eq!(y, scroller - 120.0);
+}
+
+/// A view on `batch` with a page that commits more batches, its window active (focus works).
+struct Rig<'a> {
+    view: Entity<WindowView>,
+    cx: &'a mut VisualTestContext,
+    core: Rc<RefCell<HostCore>>,
+}
+
+struct NoWindows;
+
+impl karui_host::commands::WindowBackend for NoWindows {
+    fn node_focus(&mut self, _: u32, _: karui_host::commands::NodeFocus) {}
+    fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}
+    fn op(&mut self, _: u32, _: karui_electron::WindowOp) {}
+    fn batch_applied(&mut self, _: u32) {}
+    fn quit(&mut self, _: i32) {}
+}
+
+impl Rig<'_> {
+    fn open<'a>(cx: &'a mut TestAppContext, batch: &str) -> Rig<'a> {
+        let core = core_with(styles(), batch);
+        let page = core.clone();
+        let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        Rig { view, cx, core: page }
+    }
+
+    /// One frame (and whatever it asks for).
+    fn frame(&mut self) {
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+    }
+
+    /// Delivers the platform's next frame (tests have no frame loop): runs what the view asked
+    /// for with `on_next_frame`.
+    fn next_frame(&mut self) -> usize {
+        let ran = self.cx.update(|window, app| window.simulate_next_frame(app));
+        self.cx.run_until_parked();
+        ran
+    }
+
+    fn width(&mut self, id: u64) -> f32 {
+        let b = self.view.read_with(self.cx, |v, _| v.bounds_of(id)).unwrap_or_else(|| panic!("node {id} not laid out"));
+        f32::from(b.size.width)
+    }
+
+    fn passes(&mut self) -> Vec<u32> {
+        self.view.update(self.cx, |v, _| v.take_frame_profiles()).iter().map(|p| p.whole_tree_passes).collect()
+    }
+
+    fn focus(&mut self, op: karui_host::commands::NodeFocus) {
+        let view = self.view.clone();
+        self.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+        self.cx.run_until_parked();
+    }
+
+    fn click(&mut self, id: u64) {
+        let at = self.view.read_with(self.cx, |v, _| v.bounds_of(id)).expect("laid out").center();
+        self.cx.simulate_click(at, gpui::Modifiers::none());
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn focus_change_recomputes_node_states(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"group"}],["c",4,"button",{"className":"small"}],["c",5,"div",{"className":"small group-focus-within:wide"}],
+        ["a",3,4],["a",3,5],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    assert_eq!(rig.width(5), 10.0);
+    rig.passes();
+    rig.focus(karui_host::commands::NodeFocus::Focus(4));
+    rig.frame();
+    assert_eq!(rig.width(5), 50.0, "focus moved into the group, with no tree change");
+    assert!(rig.passes().iter().any(|&n| n > 0), "the focus change recomputed the node states");
+    // Nothing changed since: the frame reuses the states, and the style still applies.
+    rig.frame();
+    assert_eq!(rig.passes(), [0]);
+    assert_eq!(rig.width(5), 50.0);
+    rig.focus(karui_host::commands::NodeFocus::Blur(4));
+    rig.frame();
+    assert_eq!(rig.width(5), 10.0, "focus left the group");
+}
+
+#[gpui::test]
+fn checkbox_click_restyles_its_peer_without_a_tree_change(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"checkbox","className":"peer"}],["c",4,"div",{"className":"small peer-checked:wide"}],["a",0,3],["a",0,4]]"#;
+    let mut rig = Rig::open(cx, batch);
+    rig.frame();
+    assert_eq!(rig.width(4), 10.0);
+    // The page never answers (a static page): only the shown state changes.
+    rig.click(3);
+    assert_eq!(rig.width(4), 50.0, "the click checked the peer");
+    rig.click(3);
+    assert_eq!(rig.width(4), 10.0, "and unchecked it");
+}
+
+#[gpui::test]
+fn summary_click_restyles_its_details_without_a_tree_change(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"details",{"className":"small [&[open]]:wide"}],["c",4,"summary",{"className":"small"}],["a",3,4],["a",0,3]]"#;
+    let mut rig = Rig::open(cx, batch);
+    rig.frame();
+    assert_eq!(rig.width(3), 10.0);
+    rig.click(4);
+    assert_eq!(rig.width(3), 50.0, "the click opened the details");
+    rig.click(4);
+    assert_eq!(rig.width(3), 10.0, "and closed it");
+}
+
+/// A control syncs to its new prop while the frame is built, after the node states were worked
+/// out: the view asks for the next frame, so the peer does not wait for some unrelated one.
+#[gpui::test]
+fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"type":"checkbox","className":"peer"}],["c",4,"div",{"className":"small peer-checked:wide"}],["a",0,3],["a",0,4]]"#;
+    let mut rig = Rig::open(cx, batch);
+    rig.frame();
+    assert_eq!(rig.width(4), 10.0);
+    rig.core
+        .borrow_mut()
+        .on_renderer_output(1, karui_renderer::RendererOutput::Batch(r#"[["p",3,{"checked":true},[]]]"#.into()), &mut NoWindows);
+    rig.frame();
+    assert!(rig.next_frame() > 0, "the view asked for another frame");
+    assert_eq!(rig.width(4), 50.0);
 }

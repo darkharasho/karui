@@ -261,3 +261,61 @@ fn frame_that_never_finishes_costs_one_capped_wait() {
     assert_eq!(store.read(3, 3, READ).map(|l| l.w), Some(7.0));
     assert!(start.elapsed() < FRAME_WAIT, "{:?}", start.elapsed());
 }
+
+fn at_x(x: f32) -> NodeLayout {
+    NodeLayout { x, w: 10.0, visible: true, ..NodeLayout::default() }
+}
+
+#[test]
+fn publish_delta_keeps_unchanged_nodes_readable() {
+    let store = LayoutStore::new();
+    store.publish(1, [(3, at_x(1.0)), (4, at_x(2.0))].into_iter());
+    // The next frame moved node 4 only: node 3 is still there, at its old place.
+    store.begin_frame();
+    store.publish_delta(2, [(4, at_x(5.0))].into_iter(), std::iter::empty());
+    let start = Instant::now();
+    assert_eq!(store.read(3, 2, READ), Some(at_x(1.0)));
+    assert_eq!(store.read(4, 2, READ), Some(at_x(5.0)));
+    assert!(start.elapsed() < Duration::from_millis(50), "the delta published generation 2");
+    // An empty delta still publishes its generation (a frame where nothing moved).
+    store.begin_frame();
+    store.publish_delta(3, std::iter::empty(), std::iter::empty());
+    let start = Instant::now();
+    assert_eq!(store.read(3, 3, READ), Some(at_x(1.0)));
+    assert!(start.elapsed() < Duration::from_millis(50));
+}
+
+#[test]
+fn publish_delta_forgets_gone_nodes() {
+    let store = LayoutStore::new();
+    store.publish(1, [(3, at_x(1.0)), (4, at_x(2.0))].into_iter());
+    store.publish_delta(2, [(5, at_x(3.0))].into_iter(), [4].into_iter());
+    assert_eq!(store.read(4, 2, READ), None);
+    assert_eq!(store.read(3, 2, READ), Some(at_x(1.0)));
+    assert_eq!(store.read(5, 2, READ), Some(at_x(3.0)));
+}
+
+/// Scroll-only frames publish deltas; the store must hold what a full publish would.
+#[gpui::test]
+fn scrolled_frames_publish_current_layout(cx: &mut TestAppContext) {
+    let (cx, rig) = open(cx, SCROLLER);
+    let row = rig.store().read(12, 0, READ).unwrap();
+    let off = rig.store().read(19, 0, READ).unwrap();
+    rig.batch(cx, r#"[["p",3,{"__scrollTop":150},[]]]"#);
+    redraw(cx);
+    let moved = rig.store().read(12, 1, READ).unwrap();
+    assert!(near(moved.y, row.y - 150.0), "{moved:?} was {row:?}");
+    assert!(near(rig.store().read(3, 1, READ).unwrap().scroll_top, 150.0));
+    // A scroll with no batch: the view scrolls the container itself.
+    cx.update(|window, app| rig.view.update(app, |v, cx| v.node_focus(NodeFocus::ScrollTop(3, 400.0), window, cx)));
+    redraw(cx);
+    let moved = rig.store().read(19, 1, READ).unwrap();
+    assert!(near(moved.y, off.y - 400.0), "{moved:?} was {off:?}");
+    assert!(near(rig.store().read(3, 1, READ).unwrap().scroll_top, 400.0));
+    // Removing a node and adding one: the store follows.
+    rig.batch(cx, r#"[["r",3,19],["c",20,"div",{"className":"row"}],["a",3,20]]"#);
+    redraw(cx);
+    assert_eq!(rig.store().read(19, 2, READ), None);
+    assert!(rig.store().read(20, 2, READ).is_some_and(|l| near(l.h, 100.0)));
+    assert!(rig.store().read(10, 2, READ).is_some());
+}

@@ -114,8 +114,9 @@ impl ControlState {
     }
 
     /// Follows the props: an echo of a sent state is dropped from the in-flight list, anything
-    /// else replaces what is shown.
-    fn sync(&mut self, props: &Props, kind: Kind) {
+    /// else replaces what is shown. True when the checked state shown changed.
+    fn sync(&mut self, props: &Props, kind: Kind) -> bool {
+        let shown = self.checked;
         if self.prop_checked != props.checked {
             self.prop_checked = props.checked;
             match self.checked_in_flight.iter().position(|&sent| sent == props.checked) {
@@ -141,6 +142,7 @@ impl ControlState {
                 }
             }
         }
+        self.checked != shown
     }
 }
 
@@ -395,13 +397,25 @@ pub(crate) struct Controls {
     pub(crate) states: HashMap<u64, ControlState>,
     /// The controls the frame being built met.
     seen: HashSet<u64>,
+    /// Bumped whenever the checked state the controls show changes (or a control's state is
+    /// dropped, so its prop shows again): the state variants read it (see `FrameInputs`).
+    checked_gen: u64,
 }
 
 impl Controls {
     /// End of a frame: forgets the controls it did not meet.
     pub(crate) fn prune(&mut self) {
         let seen = std::mem::take(&mut self.seen);
+        let before = self.states.len();
         self.states.retain(|id, _| seen.contains(id));
+        if self.states.len() != before {
+            self.checked_gen += 1;
+        }
+    }
+
+    /// Changes whenever [`WindowView::shown_checked`] may have.
+    pub(crate) fn checked_gen(&self) -> u64 {
+        self.checked_gen
     }
 }
 
@@ -412,7 +426,9 @@ impl Builder<'_, '_> {
         let controls = &mut self.interact.controls;
         controls.seen.insert(id);
         let state = controls.states.entry(id).or_insert_with(|| ControlState::new(props));
-        state.sync(props, kind);
+        if state.sync(props, kind) {
+            controls.checked_gen += 1;
+        }
         if decl.appearance_none == Some(true) {
             return None;
         }
@@ -550,6 +566,7 @@ impl WindowView {
         };
         state.checked = checked;
         push_capped(&mut state.checked_in_flight, checked);
+        self.interact.controls.checked_gen += 1;
         (self.sink)(change_json(id, checked));
         cx.notify();
     }
@@ -579,6 +596,7 @@ impl WindowView {
             state.checked_in_flight.clear();
             state.prop_checked = checked;
             state.checked = checked;
+            self.interact.controls.checked_gen += 1;
             cx.notify();
         }
     }

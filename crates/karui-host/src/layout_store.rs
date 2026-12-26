@@ -1,7 +1,9 @@
 //! A page's layout as its window last drew it, for the renderer to read synchronously
 //! (`karuiLayout`: `getBoundingClientRect`, `offsetWidth`, `scrollTop`, ...).
 //!
-//! The view publishes every element node after each frame's prepaint, stamped with the page's
+//! The view publishes every element node after a page's first frame, and after each later frame
+//! only the nodes whose layout changed and the ones that are gone ([`LayoutStore::publish_delta`]),
+//! stamped with the page's
 //! generation (the number of batches `HostCore` had applied when the frame was built). A read on
 //! the renderer thread waits for the generation of the page's last commit, so it sees what that
 //! commit drew. The timeout is for a window that is not drawing. While a frame is being built the
@@ -33,6 +35,11 @@ struct State {
     drawing: bool,
     /// When the last frame was published.
     last_frame: Option<Instant>,
+    /// Nodes [`LayoutStore::forget`] dropped since the view last took them (kept only once a frame
+    /// was published, so a page nothing draws does not collect them).
+    forgotten: Vec<u64>,
+    /// A frame was published: the view keeps a copy of what the store holds.
+    tracked: bool,
 }
 
 #[derive(Default)]
@@ -63,11 +70,46 @@ impl LayoutStore {
         let mut state = self.0.state.lock().unwrap();
         state.nodes.clear();
         state.nodes.extend(nodes);
+        state.forgotten.clear();
+        state.tracked = true;
+        Self::published(state, generation);
+        self.0.drawn.notify_all();
+    }
+
+    /// A frame of generation `generation` was laid out, and differs from the last one published
+    /// only in `changed` (new or moved nodes) and `gone` (nodes it no longer has): every other node
+    /// keeps its layout. Readers wake as for [`LayoutStore::publish`], even when both are empty.
+    pub fn publish_delta(
+        &self,
+        generation: u64,
+        changed: impl Iterator<Item = (u64, NodeLayout)>,
+        gone: impl Iterator<Item = u64>,
+    ) {
+        let mut state = self.0.state.lock().unwrap();
+        for id in gone {
+            state.nodes.remove(&id);
+        }
+        state.nodes.extend(changed);
+        state.tracked = true;
+        Self::published(state, generation);
+        self.0.drawn.notify_all();
+    }
+
+    fn published(mut state: std::sync::MutexGuard<'_, State>, generation: u64) {
         state.published = state.published.max(generation);
         state.drawing = false;
         state.last_frame = Some(Instant::now());
-        drop(state);
-        self.0.drawn.notify_all();
+    }
+
+    /// The nodes [`LayoutStore::forget`] dropped since the last call: a view that publishes deltas
+    /// must send them in full again should they come back.
+    pub(crate) fn take_forgotten(&self) -> Vec<u64> {
+        std::mem::take(&mut self.0.state.lock().unwrap().forgotten)
+    }
+
+    /// Whether `self` and `other` are the same store.
+    pub(crate) fn same(&self, other: &LayoutStore) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Marks `generation` as drawn without new layout (a batch that changed nothing: the host
@@ -108,7 +150,10 @@ impl LayoutStore {
 
     /// Node `id` is gone (its batch removed it): reads answer `None` from now on.
     pub fn forget(&self, id: u64) {
-        self.0.state.lock().unwrap().nodes.remove(&id);
+        let mut state = self.0.state.lock().unwrap();
+        if state.nodes.remove(&id).is_some() && state.tracked {
+            state.forgotten.push(id);
+        }
     }
 }
 

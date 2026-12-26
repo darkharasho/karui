@@ -42,11 +42,11 @@ use crate::interact::RECORD_DIAGNOSTICS;
 use crate::commands::{HostCore, NodeFocus};
 use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
-use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
 use crate::frame_profile::{BuildCounters, DrivePhase, FrameProfile, Profiles, Walk};
-use crate::scroll_events::{ScrollWants, ScrollWatch};
-use crate::window_events::{frame_mask, paint_listeners};
+use crate::publish::{Publish, Published};
+use crate::scroll_events::ScrollWants;
+use crate::window_events::paint_listeners;
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, paint, px_of, state_refinement};
 use crate::text_flow::{DISC_MARKER, Divide, Styled as NodeStyle, TextFlow, fit_content, shape_text};
 
@@ -77,6 +77,41 @@ pub(crate) struct AutoFillUse {
 }
 
 type SharedBounds = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
+
+/// Everything the whole-tree passes at the start of a frame read besides the style table (which
+/// lives as long as the page, and so as long as its tree). While these are the same as last frame,
+/// so is what the passes would produce, and the frame reuses it: a frame that only scrolls, hovers
+/// or animates walks no tree. Hover, active and animation states are not here: GPUI applies them
+/// while the elements are built, every frame. Width variants and window size reach the styles,
+/// which are resolved every frame too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrameInputs {
+    /// The tree's nodes, props, listeners, root attributes and variables ([`Tree::generation`]).
+    pub(crate) tree_generation: u64,
+    /// The focused node (`group-focus-*`, `has-focus-visible`).
+    pub(crate) focused: Option<u64>,
+    /// The last input was the keyboard (`:focus-visible`).
+    pub(crate) keyboard: bool,
+    /// The checked state the controls show, ahead of their props.
+    pub(crate) shown_checked_gen: u64,
+    /// The open state the details and dialogs show, ahead of their props.
+    pub(crate) shown_open_gen: u64,
+    pub(crate) viewport: (f32, f32),
+}
+
+/// What the whole-tree passes produced for [`FrameInputs`]. Shared pieces are `Rc`s, so a frame
+/// that reuses them copies nothing.
+#[derive(Default)]
+pub(crate) struct FrameCache {
+    pub(crate) inputs: Option<FrameInputs>,
+    /// The element nodes reachable from the containers (see `element_ids`).
+    pub(crate) elements: Rc<Vec<u64>>,
+    /// The open state each details and dialog shows.
+    pub(crate) shown_open: HashMap<u64, bool>,
+    pub(crate) wants: Rc<ScrollWants>,
+    /// Each element's state, for the state variants.
+    pub(crate) states: Rc<HashMap<u64, NodeState>>,
+}
 type ScrollHandles = Rc<RefCell<HashMap<u64, ScrollHandle>>>;
 
 /// Sends a host event (JSON) to the page.
@@ -102,6 +137,10 @@ pub struct WindowView {
     pub(crate) animator: crate::animate::Animator,
     /// The last frames' profiles (see [`crate::frame_profile`]).
     pub(crate) profiles: Profiles,
+    /// The whole-tree passes' results, for as long as their inputs stay the same.
+    pub(crate) frame_cache: FrameCache,
+    /// What the last frame published to the layout store (see [`crate::publish`]).
+    pub(crate) published: Rc<RefCell<Published>>,
     /// Window-level listeners (keys, bounds, activation), kept for as long as the view lives.
     pub(crate) _subs: Vec<Subscription>,
 }
@@ -130,6 +169,8 @@ impl WindowView {
             images: ImageState::default(),
             animator: Default::default(),
             profiles: Profiles::default(),
+            frame_cache: FrameCache::default(),
+            published: Rc::default(),
             _subs: Vec::new(),
         }
     }
@@ -445,7 +486,25 @@ impl Render for WindowView {
         if let Some(store) = &core_layout_store {
             store.begin_frame();
         }
-        self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
+        let view_id = cx.entity_id();
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let inputs = FrameInputs {
+            tree_generation: tree.generation(),
+            focused: crate::variants::focused_node(&self.interact, window, cx),
+            keyboard: window.last_input_was_keyboard(),
+            shown_checked_gen: self.interact.controls.checked_gen(),
+            shown_open_gen: self.interact.disclosure.shown_gen(),
+            viewport: (viewport_width, f32::from(viewport.height)),
+        };
+        let last_inputs = self.frame_cache.inputs.replace(inputs);
+        let tree_changed = last_inputs.is_none_or(|l| l.tree_generation != inputs.tree_generation);
+        if tree_changed {
+            // Forget what is kept about nodes that are gone.
+            self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
+            self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
+            self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
+        }
         self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();
         self.shared.gradients.borrow_mut().clear();
@@ -455,43 +514,49 @@ impl Render for WindowView {
         self.shared.rotations.borrow_mut().clear();
         self.shared.selection.borrow_mut().begin_frame();
         self.animator.begin(cx.background_executor().now());
-        // The whole-tree passes: each walks every element (see `frame_profile`).
+        // The whole-tree passes, each walking every element (see `frame_profile`), run only when
+        // what they read changed (see `FrameInputs`).
         let mut walk = Walk::default();
-        let elements = walk.pass(|| element_ids(tree));
-        let element_count = elements.len();
-        let shown_open = walk.pass(|| self.interact.disclosure.sync(tree, &elements));
+        let shown_checked = (last_inputs != Some(inputs)).then(|| self.shown_checked());
+        let cache = &mut self.frame_cache;
+        if tree_changed {
+            cache.elements = Rc::new(walk.pass(|| element_ids(tree)));
+            cache.shown_open = walk.pass(|| self.interact.disclosure.sync(tree, &cache.elements));
+            let page = tree.listeners();
+            cache.wants = Rc::new(walk.pass(|| ScrollWants {
+                all: page.contains(EventMask::SCROLL),
+                nodes: cache
+                    .elements
+                    .iter()
+                    .copied()
+                    .filter(|id| matches!(tree.node(*id), Some(Node { kind: NodeKind::Element { props, .. }, .. }) if props.events.contains(EventMask::SCROLL)))
+                    .collect(),
+            }));
+        } else if last_inputs.is_some_and(|l| l.shown_open_gen != inputs.shown_open_gen) {
+            cache.shown_open = self.interact.disclosure.shown();
+        }
+        if let Some(shown_checked) = shown_checked {
+            cache.states = Rc::new(walk.pass(|| {
+                crate::variants::node_states(tree, styles, inputs.focused, inputs.keyboard, &shown_checked, &cache.shown_open)
+            }));
+        }
+        let element_count = cache.elements.len();
         let page = tree.listeners();
-        let wants = walk.pass(|| ScrollWants {
-            all: page.contains(EventMask::SCROLL),
-            nodes: elements
-                .iter()
-                .copied()
-                .filter(|id| matches!(tree.node(*id), Some(Node { kind: NodeKind::Element { props, .. }, .. }) if props.events.contains(EventMask::SCROLL)))
-                .collect(),
-        });
-        self.shared.mask.set(walk.pass(|| frame_mask(tree, &elements)));
+        self.shared.mask.set(tree.mask_union());
         let publish = Publish {
             store: core_layout_store,
             generation: core_generation,
-            elements,
+            elements: cache.elements.clone(),
             bounds: self.last_bounds.clone(),
             drawn: self.drawn.clone(),
             scroll: self.scroll.clone(),
             watch: self.shared.scroll_watch.clone(),
-            wants,
+            wants: cache.wants.clone(),
             sink: self.sink.clone(),
             after: self.interact.disclosure.take_queued(),
+            last: self.published.clone(),
         };
-        self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
-        self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
-        let view_id = cx.entity_id();
-        let viewport = window.viewport_size();
-        let viewport_width = f32::from(viewport.width);
-        let focused = crate::variants::focused_node(&self.interact, window, cx);
-        let shown_checked = self.shown_checked();
-        let keyboard = window.last_input_was_keyboard();
-        let states =
-            walk.pass(|| crate::variants::node_states(tree, styles, focused, keyboard, &shown_checked, &shown_open));
+        let states = cache.states.clone();
         let mut builder = Builder {
             tree,
             styles,
@@ -567,6 +632,11 @@ impl Render for WindowView {
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
         self.fonts = Some(ctx.font_fallback);
         self.selection_after_frame(window, cx);
+        // A control met its new prop, or one was dropped, while the frame was built (after the
+        // node states were worked out from the old state): draw again with the new state.
+        if (self.interact.controls.checked_gen(), self.interact.disclosure.shown_gen()) != (inputs.shown_checked_gen, inputs.shown_open_gen) {
+            window.on_next_frame(move |_, cx| cx.notify(view_id));
+        }
         // Only while a transition or animation runs: an idle window draws nothing.
         if self.animator.finish() {
             window.request_animation_frame();
@@ -659,7 +729,7 @@ impl Render for WindowView {
 
 /// The element nodes reachable from the containers (the containers themselves excluded).
 fn element_ids(tree: &Tree) -> Vec<u64> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(tree.element_count());
     let mut stack: Vec<u64> = tree.children(ROOT).iter().chain(tree.children(BODY)).copied().collect();
     while let Some(id) = stack.pop() {
         if let Some(Node { kind: NodeKind::Element { .. }, children, .. }) = tree.node(id) {
@@ -668,61 +738,6 @@ fn element_ids(tree: &Tree) -> Vec<u64> {
         }
     }
     out
-}
-
-/// What a frame publishes to the page's layout store once it is laid out.
-struct Publish {
-    store: Option<LayoutStore>,
-    /// The page's generation when the frame was built.
-    generation: u64,
-    elements: Vec<u64>,
-    bounds: SharedBounds,
-    drawn: Rc<RefCell<HashSet<u64>>>,
-    scroll: ScrollHandles,
-    watch: Rc<ScrollWatch>,
-    wants: ScrollWants,
-    sink: EventSink,
-    /// Events that wait for this frame's layout (see `disclosure`).
-    after: Vec<String>,
-}
-
-impl Publish {
-    /// Every element: where it was drawn, or not visible (hidden, or under a hidden ancestor).
-    /// Then the containers that scrolled since the last frame are reported, so a handler reads
-    /// the new `scrollTop` from the store it was just published to.
-    fn run(&self) {
-        self.publish();
-        for event in &self.after {
-            (self.sink)(event.clone());
-        }
-        self.watch.check(&self.scroll.borrow(), &self.drawn.borrow(), &self.wants, &self.sink);
-    }
-
-    fn publish(&self) {
-        let Some(store) = &self.store else { return };
-        let (bounds, drawn, scroll) = (self.bounds.borrow(), self.drawn.borrow(), self.scroll.borrow());
-        let layout = |id: u64| {
-            let Some(b) = bounds.get(&id).filter(|_| drawn.contains(&id)) else {
-                return NodeLayout::default();
-            };
-            let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-            let (scroll_top, scroll_height, client_height) = match scroll.get(&id) {
-                Some(handle) => crate::scroll_events::metrics(handle),
-                None => (0.0, h, h),
-            };
-            NodeLayout {
-                x: f32::from(b.origin.x),
-                y: f32::from(b.origin.y),
-                w,
-                h,
-                scroll_top,
-                scroll_height,
-                client_height,
-                visible: true,
-            }
-        };
-        store.publish(self.generation, self.elements.iter().map(|&id| (id, layout(id))));
-    }
 }
 
 /// A child's part in its parent's flow.
@@ -760,7 +775,7 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) seen_autofill: HashSet<u64>,
     pub(crate) viewport_width: f32,
     /// Each element's state this frame, for the state variants.
-    pub(crate) states: HashMap<u64, NodeState>,
+    pub(crate) states: Rc<HashMap<u64, NodeState>>,
     pub(crate) view_id: EntityId,
     /// `position: fixed` nodes met while building, in tree order, with their z-index and what
     /// they inherit (a fixed node sits in the overlay, but inherits from where it is in the tree).

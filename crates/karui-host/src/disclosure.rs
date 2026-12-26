@@ -34,6 +34,9 @@ pub(crate) struct Disclosures {
     /// Events (JSON) waiting for the frame that draws the new state: the page reads layout in
     /// its handler (`offsetWidth` of a menu's body), and a browser fires `toggle` after layout.
     queued: Vec<String>,
+    /// Bumped whenever a summary click or a script write changes what is shown (see
+    /// `FrameInputs`). A changed `open` prop is a tree change, so `sync` needs no bump.
+    shown_gen: u64,
 }
 
 impl Disclosures {
@@ -55,7 +58,18 @@ impl Disclosures {
             seen.insert(id);
         }
         self.entries.retain(|id, _| seen.contains(id));
+        self.shown()
+    }
+
+    /// The shown state of every details and dialog, as `sync` last returned it plus any change
+    /// since (not a tree walk).
+    pub(crate) fn shown(&self) -> HashMap<u64, bool> {
         self.entries.iter().map(|(id, e)| (*id, e.shown)).collect()
+    }
+
+    /// Changes whenever a shown state changed other than through the tree.
+    pub(crate) fn shown_gen(&self) -> u64 {
+        self.shown_gen
     }
 
     /// The events to send once the frame being built is laid out and published.
@@ -131,6 +145,7 @@ impl WindowView {
         entry.1.shown = !entry.1.shown;
         let event = toggle_json(entry.0, entry.1.shown);
         self.interact.disclosure.queued.push(event);
+        self.interact.disclosure.shown_gen += 1;
         cx.notify();
     }
 
@@ -146,6 +161,7 @@ impl WindowView {
                 close.then(|| crate::events::node_json("close", id))
             };
             self.interact.disclosure.queued.extend(event);
+            self.interact.disclosure.shown_gen += 1;
             cx.notify();
         }
         true

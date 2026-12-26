@@ -44,6 +44,15 @@ impl EventMask {
     /// Any of the four OS file drag events.
     pub const DRAG: EventMask = EventMask((1 << 18) | (1 << 21) | (1 << 22) | (1 << 23));
 
+    /// The raw bits.
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_bits(bits: u32) -> EventMask {
+        EventMask(bits)
+    }
+
     pub fn contains(self, other: EventMask) -> bool {
         self.0 & other.0 == other.0
     }
