@@ -148,6 +148,44 @@ impl Render for Blank {
     }
 }
 
+/// Splits karui's command line into its own flags and the app's arguments. A link (`nxm://…`, as
+/// the registered protocol command passes it) ends karui's flags: whatever follows it is the app's,
+/// so a crafted link can't add one.
+pub fn split_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    const FLAGS: [&str; 5] = [
+        "--smoke",
+        "--headless",
+        "--no-renderer",
+        "--exit-after-first-screen",
+        "--close-after-first-screen",
+    ];
+    const VALUE_FLAGS: [&str; 4] = ["--app-dir", "--bench-report", "--bench-t0", "--bench-drive"];
+    // A scheme of two letters or more, so that `C:\…` is not one.
+    let is_link = |arg: &str| {
+        arg.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.len() > 1
+                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        })
+    };
+    let (mut own, mut app) = (Vec::new(), Vec::new());
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if FLAGS.contains(&arg.as_str()) {
+            own.push(arg.clone());
+        } else if VALUE_FLAGS.contains(&arg.as_str()) {
+            own.push(arg.clone());
+            own.extend(rest.next().cloned());
+        } else {
+            app.push(arg.clone());
+            if is_link(arg) {
+                app.extend(rest.by_ref().cloned());
+            }
+        }
+    }
+    (own, app)
+}
+
 /// `karui --smoke`: JS evaluates `1 + 1` on the `main-js` thread, a 400x300 window draws its
 /// first frame, and the result is printed. Returns the process exit code.
 pub fn smoke() -> anyhow::Result<i32> {
@@ -204,6 +242,8 @@ const SHUTDOWN: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default)]
 pub struct AppOptions {
     pub app_dir: PathBuf,
+    /// The app's own arguments (a deep link, say): `process.argv` after the app directory.
+    pub argv: Vec<String>,
     /// Run the main process and open windows, but never start a renderer runtime (the bench's
     /// renderer-cost baseline).
     pub no_renderer: bool,
@@ -613,7 +653,7 @@ impl Host {
         crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&options.app_dir.canonicalize()?));
         let spec = AppSpec {
             app_dir: options.app_dir.canonicalize()?,
-            argv: Vec::new(),
+            argv: options.argv.clone(),
             exec_path: std::env::current_exe()?,
             cwd: std::env::current_dir()?,
         };
@@ -791,4 +831,23 @@ pub fn run(options: AppOptions) -> anyhow::Result<i32> {
             move |cx: &mut App| Host::pump(ui, inbox, cx)
         });
     Ok(host.finish())
+}
+
+#[cfg(test)]
+mod split_args_tests {
+    use super::split_args;
+
+    fn split(line: &str) -> (Vec<String>, Vec<String>) {
+        split_args(&line.split(' ').map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_link_is_the_apps_and_ends_karuis_flags() {
+        let (own, app) = split("--headless --app-dir C:\\app nxm://a --smoke");
+        assert_eq!(own, ["--headless", "--app-dir", "C:\\app"]);
+        assert_eq!(app, ["nxm://a", "--smoke"]);
+        let (own, app) = split("--app-dir d file.txt --bench-report http://x --no-renderer");
+        assert_eq!(own, ["--app-dir", "d", "--bench-report", "http://x", "--no-renderer"]);
+        assert_eq!(app, ["file.txt"]);
+    }
 }

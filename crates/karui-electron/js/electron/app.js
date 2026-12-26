@@ -204,11 +204,12 @@ class App extends EventEmitter {
     ops.instanceRelease();
   }
 
-  // Windows registers the scheme for the current user; elsewhere these report false. A KarUI app
-  // is started as `karui --app-dir <dir>`; the default argument here is the app directory alone.
+  // Windows registers the scheme for the current user, Linux with a desktop file and
+  // mimeapps.list; elsewhere these report false. A KarUI app is started as
+  // `karui --app-dir <dir>`, so that is the default argument list.
   setAsDefaultProtocolClient(scheme, exe, args) {
-    const [command, argText] = this._protocolCommand(exe, args);
-    return ops.deepLinkSet(String(scheme), command, argText);
+    const [command, list] = this._protocolCommand(exe, args);
+    return ops.deepLinkSet(String(scheme), command, list, name);
   }
 
   isDefaultProtocolClient(scheme, exe, args) {
@@ -220,8 +221,8 @@ class App extends EventEmitter {
   }
 
   _protocolCommand(exe, args) {
-    const list = Array.isArray(args) ? args : info.isApp ? [info.appDir] : [];
-    return [exe ? String(exe) : info.execPath, list.map((a) => `"${a}"`).join(' ')];
+    const list = Array.isArray(args) ? args.map(String) : ['--app-dir', info.appDir];
+    return [exe ? String(exe) : info.execPath, list];
   }
 
   // Windows: the id taskbar grouping and notifications use. Stored; elsewhere nothing happens.

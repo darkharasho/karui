@@ -1,6 +1,8 @@
 //! `setAsDefaultProtocolClient` and friends. Windows registers the scheme under
-//! `HKCU\Software\Classes` (with `reg.exe`, as the registry's own tool); elsewhere Electron needs a
-//! desktop file the app does not have, so these report `false`.
+//! `HKCU\Software\Classes` (with `reg.exe`, as the registry's own tool). Linux writes a desktop
+//! file in `$XDG_DATA_HOME/applications` and makes it the scheme's default in
+//! `$XDG_CONFIG_HOME/mimeapps.list`. macOS takes the scheme from the app bundle, so these report
+//! `false` there.
 
 use karui_js::{OpError, OpRegistry, OpState, OpValue};
 
@@ -17,12 +19,29 @@ fn text(args: &[OpValue], i: usize) -> String {
     }
 }
 
-/// `deepLinkSet(scheme, exe, args)`: the command is `"<exe>" [args] "%1"`.
+fn list(args: &[OpValue], i: usize) -> Vec<String> {
+    match args.get(i) {
+        Some(OpValue::Array(items)) => (0..items.len()).map(|i| text(items, i)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether an argument of the registered command can stand unquoted: a plain flag.
+#[cfg(any(windows, target_os = "linux"))]
+fn is_bare(arg: &str) -> bool {
+    arg.starts_with('-')
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_=".contains(c))
+}
+
+/// `deepLinkSet(scheme, exe, args, appName)`: registers `"<exe>" <args> <the link>`.
 fn deep_link_set(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     Ok(OpValue::Bool(imp::set(
         &text(&args, 0),
         &text(&args, 1),
-        &text(&args, 2),
+        &list(&args, 2),
+        &text(&args, 3),
     )))
 }
 
@@ -37,8 +56,9 @@ fn deep_link_remove(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpEr
 
 #[cfg(windows)]
 mod imp {
-    use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    use super::is_bare;
 
     fn key(scheme: &str) -> String {
         format!(r"HKCU\Software\Classes\{scheme}")
@@ -51,27 +71,43 @@ mod imp {
             .is_ok_and(|out| out.status.success())
     }
 
-    pub(super) fn set(scheme: &str, exe: &str, args: &str) -> bool {
+    /// `arg` in quotes, as the C runtime reads it back.
+    fn quote(arg: &str) -> String {
+        let mut out = String::from("\"");
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            if c == '"' {
+                // Backslashes before a quote are doubled, and the quote gets its own.
+                out.extend(std::iter::repeat_n('\\', backslashes + 1));
+            }
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+            out.push(c);
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes));
+        out.push('"');
+        out
+    }
+
+    pub(super) fn set(scheme: &str, exe: &str, args: &[String], _: &str) -> bool {
         if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
             return false;
         }
         let key = key(scheme);
         let command_key = format!(r"{key}\shell\open\command");
-        let extra = if args.is_empty() {
-            String::new()
-        } else {
-            format!("{args} ")
-        };
-        // The value holds quotes, so it is passed as it must reach reg.exe's own parser.
-        let value = format!("\\\"{exe}\\\" {extra}\\\"%1\\\"");
-        let command_ok = Command::new("reg")
-            .args(["add", &command_key, "/ve", "/f", "/d"])
-            .raw_arg(format!("\"{value}\""))
-            .output()
-            .is_ok_and(|out| out.status.success());
+        let mut value = quote(exe);
+        for arg in args {
+            value.push(' ');
+            if is_bare(arg) {
+                value.push_str(arg);
+            } else {
+                value.push_str(&quote(arg));
+            }
+        }
+        value.push_str(" \"%1\"");
+        // std escapes the value's own quotes the way reg.exe reads them.
         reg(&["add", &key, "/ve", "/d", &format!("URL:{scheme}"), "/f"])
             && reg(&["add", &key, "/v", "URL Protocol", "/d", "", "/f"])
-            && command_ok
+            && reg(&["add", &command_key, "/ve", "/d", &value, "/f"])
     }
 
     pub(super) fn is_set(scheme: &str, exe: &str) -> bool {
@@ -95,9 +131,309 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod imp {
-    pub(super) fn set(_: &str, _: &str, _: &str) -> bool {
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+
+    use super::is_bare;
+
+    const SECTION: &str = "[Default Applications]";
+
+    /// `$<var>` if it is absolute, else `<home>/<fallback>` (the XDG base directory rules).
+    fn base(var: &str, fallback: &str) -> Option<PathBuf> {
+        let absolute =
+            |dir: std::ffi::OsString| Some(PathBuf::from(dir)).filter(|d| d.is_absolute());
+        std::env::var_os(var)
+            .and_then(absolute)
+            .or_else(|| Some(std::env::var_os("HOME").and_then(absolute)?.join(fallback)))
+    }
+
+    fn applications() -> Option<PathBuf> {
+        Some(base("XDG_DATA_HOME", ".local/share")?.join("applications"))
+    }
+
+    fn mimeapps() -> Option<PathBuf> {
+        Some(base("XDG_CONFIG_HOME", ".config")?.join("mimeapps.list"))
+    }
+
+    /// A URI scheme (RFC 3986): nothing that could add a line or a key to `mimeapps.list`.
+    fn is_scheme(scheme: &str) -> bool {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    }
+
+    fn mime_key(scheme: &str) -> String {
+        format!("x-scheme-handler/{scheme}")
+    }
+
+    /// `karui-<app name>-<scheme>.desktop`, with anything awkward in a file id replaced.
+    fn file_name(app: &str, scheme: &str) -> String {
+        let app: String = app
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        format!("karui-{app}-{scheme}.desktop")
+    }
+
+    /// One quoted argument of an `Exec` line: escaped for the quotes, then as a desktop file
+    /// string (which doubles every backslash), with `%` doubled so it is no field code.
+    fn quote(arg: &str) -> String {
+        let mut out = String::from("\"");
+        for c in arg.chars() {
+            match c {
+                '\\' => out.push_str(r"\\\\"),
+                '"' | '`' | '$' => {
+                    out.push_str(r"\\");
+                    out.push(c);
+                }
+                '%' => out.push_str("%%"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// The program of an `Exec` value: what [`quote`] wrote, or a bare first word.
+    fn program(exec: &str) -> Option<String> {
+        // The string escapes come off first, then the quoting.
+        let mut value = String::new();
+        let mut chars = exec.chars();
+        while let Some(c) = chars.next() {
+            value.push(if c == '\\' { chars.next()? } else { c });
+        }
+        let Some(quoted) = value.strip_prefix('"') else {
+            return value
+                .split_whitespace()
+                .next()
+                .map(|w| w.replace("%%", "%"));
+        };
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out.replace("%%", "%")),
+                '\\' => out.push(chars.next()?),
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    /// The text of `mimeapps.list` (empty if there is none). `None` if it can't be read, so that
+    /// it is never overwritten.
+    fn read_list(path: &Path) -> Option<String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == ErrorKind::NotFound => Some(String::new()),
+            Err(_) => None,
+        }
+    }
+
+    /// Replaces the file in one step, through a symlink if it is one.
+    fn write_list(path: &Path, text: &str) -> std::io::Result<()> {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temp = path.with_extension(format!("list.karui-{}", std::process::id()));
+        std::fs::write(&temp, text)?;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let _ = std::fs::set_permissions(&temp, meta.permissions());
+        }
+        std::fs::rename(&temp, &path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        })
+    }
+
+    /// The lines of `list`, each with whether it sets `key` under `[Default Applications]`.
+    fn lines<'a>(list: &'a str, key: &'a str) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+        let mut inside = false;
+        list.split_inclusive('\n').map(move |line| {
+            if line.trim_start().starts_with('[') {
+                inside = line.trim() == SECTION;
+            }
+            let value = line
+                .split_once('=')
+                .filter(|(k, _)| inside && k.trim() == key)
+                .map(|(_, v)| v.trim());
+            (line, value)
+        })
+    }
+
+    /// The first desktop file `key` is set to.
+    fn default_of<'a>(list: &'a str, key: &'a str) -> Option<&'a str> {
+        lines(list, key).find_map(|(_, value)| value?.split(';').next().filter(|v| !v.is_empty()))
+    }
+
+    /// `list` with `key=value` under `[Default Applications]`; every other line is kept.
+    fn with_default(list: &str, key: &str, value: &str) -> String {
+        let entry = format!("{key}={value}\n");
+        let mut had = lines(list, key).any(|(_, v)| v.is_some());
+        let mut out = String::new();
+        let mut written = false;
+        for (line, old) in lines(list, key) {
+            if old.is_some() {
+                if had {
+                    out.push_str(&entry);
+                    (had, written) = (false, true);
+                }
+                continue;
+            }
+            out.push_str(line);
+            if !had && !written && line.trim() == SECTION {
+                if !line.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&entry);
+                written = true;
+            }
+        }
+        if !written {
+            if !out.is_empty() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            out.push_str(&format!("{SECTION}\n{entry}"));
+        }
+        out
+    }
+
+    /// `list` without the lines that set `key` under `[Default Applications]`.
+    fn without_default(list: &str, key: &str) -> String {
+        lines(list, key)
+            .filter(|(_, v)| v.is_none())
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    pub(super) fn set(scheme: &str, exe: &str, args: &[String], app: &str) -> bool {
+        let mut words = std::iter::once(exe).chain(args.iter().map(String::as_str));
+        if !is_scheme(scheme) || words.any(|w| w.contains(char::is_control)) {
+            return false;
+        }
+        let (Some(applications), Some(list_path)) = (applications(), mimeapps()) else {
+            return false;
+        };
+        let Some(list) = read_list(&list_path) else {
+            return false;
+        };
+        let mut exec = quote(exe);
+        for arg in args {
+            exec.push(' ');
+            if is_bare(arg) {
+                exec.push_str(arg);
+            } else {
+                exec.push_str(&quote(arg));
+            }
+        }
+        let name: String = app
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\\')
+            .collect();
+        let key = mime_key(scheme);
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nNoDisplay=true\nExec={exec} %u\nMimeType={key};\n"
+        );
+        let file = file_name(app, scheme);
+        std::fs::create_dir_all(&applications).is_ok()
+            && std::fs::write(applications.join(&file), entry).is_ok()
+            && write_list(&list_path, &with_default(&list, &key, &file)).is_ok()
+    }
+
+    pub(super) fn is_set(scheme: &str, exe: &str) -> bool {
+        let handles = || {
+            let list = read_list(&mimeapps()?)?;
+            let file = default_of(&list, &mime_key(scheme))?.to_owned();
+            let entry = std::fs::read_to_string(applications()?.join(file)).ok()?;
+            let exec = entry.lines().find_map(|l| l.strip_prefix("Exec="))?;
+            Some(program(exec)? == exe)
+        };
+        is_scheme(scheme) && handles().unwrap_or(false)
+    }
+
+    /// Removes a registration KarUI made. Another program's handler for the scheme is left alone.
+    pub(super) fn remove(scheme: &str) -> bool {
+        let remove = || {
+            let list_path = mimeapps()?;
+            let list = read_list(&list_path)?;
+            let key = mime_key(scheme);
+            let file = default_of(&list, &key)?;
+            let ours = file.starts_with("karui-")
+                && file.ends_with(&format!("-{scheme}.desktop"))
+                && !file.contains('/');
+            if !ours {
+                return None;
+            }
+            write_list(&list_path, &without_default(&list, &key)).ok()?;
+            match std::fs::remove_file(applications()?.join(file)) {
+                Err(err) if err.kind() != ErrorKind::NotFound => None,
+                _ => Some(()),
+            }
+        };
+        is_scheme(scheme) && remove().is_some()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const KEY: &str = "x-scheme-handler/nxm";
+
+        #[test]
+        fn default_is_set_and_removed_keeping_other_lines() {
+            let other = "[Added Associations]\nx-scheme-handler/nxm=a.desktop;\n\n[Default Applications]\ntext/html=b.desktop\n";
+            let set = with_default(other, KEY, "k.desktop");
+            assert_eq!(
+                set,
+                other.replace(
+                    "tions]\ntext",
+                    "tions]\nx-scheme-handler/nxm=k.desktop\ntext"
+                )
+            );
+            assert_eq!(default_of(&set, KEY), Some("k.desktop"));
+            assert_eq!(without_default(&set, KEY), other);
+            let replaced = with_default(&set, KEY, "l.desktop");
+            assert_eq!(replaced, set.replace("=k.desktop", "=l.desktop"));
+        }
+
+        #[test]
+        fn a_missing_section_is_added() {
+            let entry = format!("{SECTION}\n{KEY}=k.desktop\n");
+            assert_eq!(with_default("", KEY, "k.desktop"), entry);
+            let other = "[Added Associations]\nfoo=bar";
+            assert_eq!(
+                with_default(other, KEY, "k.desktop"),
+                format!("{other}\n\n{entry}")
+            );
+        }
+
+        #[test]
+        fn an_awkward_program_path_reads_back() {
+            let exe = r#"/opt/a b/$x`y"z\w%u/karui"#;
+            assert_eq!(
+                program(&format!("{} --app-dir %u", quote(exe))),
+                Some(exe.to_owned())
+            );
+            assert_eq!(quote(r"a\b$"), r#""a\\\\b\\$""#);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod imp {
+    pub(super) fn set(_: &str, _: &str, _: &[String], _: &str) -> bool {
         false
     }
 

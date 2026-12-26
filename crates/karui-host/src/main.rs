@@ -7,12 +7,12 @@ use karui_host::launch::{self, AppOptions};
 /// The most the SpiderMonkey nursery grows to, in MiB.
 const NURSERY_MIB: u32 = 1;
 
-const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [--no-renderer] [--bench-report <url> --bench-t0 <unix ms> [--bench-drive <spec.json>]]\n       karui --headless --app-dir <dir> [--exit-after-first-screen] [--close-after-first-screen]";
+const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [app args…] [--no-renderer] [--bench-report <url> --bench-t0 <unix ms> [--bench-drive <spec.json>]]\n       karui --headless --app-dir <dir> [app args…] [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
     // Before any thread starts, so none of them gets an arena of its own beyond the cap.
     karui_host::idle::cap_malloc_arenas(karui_host::idle::ARENA_MAX);
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (args, app_args) = launch::split_args(&std::env::args().skip(1).collect::<Vec<_>>());
     let flag = |name: &str| args.iter().any(|a| a == name);
     #[cfg(target_os = "linux")]
     if flag("--smoke") || (!flag("--headless") && flag("--app-dir")) {
@@ -34,6 +34,7 @@ fn main() {
         match value("--app-dir") {
             Some(dir) => headless::run(HeadlessOptions {
                 app_dir: PathBuf::from(dir),
+                argv: app_args,
                 exit_after_first_screen: flag("--exit-after-first-screen"),
                 close_after_first_screen: flag("--close-after-first-screen"),
             }),
@@ -69,7 +70,7 @@ fn main() {
                 leave(2);
             }
         };
-        launch::run(AppOptions { app_dir: PathBuf::from(dir), no_renderer: flag("--no-renderer"), bench })
+        launch::run(AppOptions { app_dir: PathBuf::from(dir), argv: app_args, no_renderer: flag("--no-renderer"), bench })
     } else {
         eprintln!("{USAGE}");
         leave(2);

@@ -23,6 +23,8 @@ const SHUTDOWN: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default)]
 pub struct HeadlessOptions {
     pub app_dir: PathBuf,
+    /// The app's own arguments (a deep link, say): `process.argv` after the app directory.
+    pub argv: Vec<String>,
     pub exit_after_first_screen: bool,
     pub close_after_first_screen: bool,
 }
@@ -75,7 +77,7 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
     crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&options.app_dir.canonicalize()?));
     let spec = AppSpec {
         app_dir: options.app_dir.canonicalize()?,
-        argv: Vec::new(),
+        argv: options.argv.clone(),
         exec_path: std::env::current_exe()?,
         cwd: std::env::current_dir()?,
     };

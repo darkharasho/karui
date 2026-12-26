@@ -1,0 +1,7 @@
+registered: true
+is default: true
+Exec="<exe>" --app-dir "<app>" %u
+x-scheme-handler/karui-test-scheme=karui-Electron-karui-test-scheme.desktop
+removed: true
+is default after: false
+files left: false false

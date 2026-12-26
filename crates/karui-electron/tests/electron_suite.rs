@@ -5,7 +5,8 @@
 //! - `// app-dir: <dir>` runs the app in that directory (next to the case) instead of the file,
 //!   as `electron <dir>` does;
 //! - `// stderr-contains: <text>` requires `<text>` in stderr (may repeat);
-//! - `// env: KEY=VALUE` sets an environment variable for the run (may repeat);
+//! - `// env: KEY=VALUE` sets an environment variable for the run (may repeat); `{tmp}` in the
+//!   value is a temp directory of the case's own, deleted after the run;
 //! - `// karui-only: <reason>` the case has no Electron reference output (its `.out` is written
 //!   by hand); `tools/electron-ref` skips it.
 //! - `// host-only: <reason>` the case needs the real host (a page, a CSS rewrite); this suite
@@ -109,15 +110,36 @@ struct Run {
     stderr: String,
 }
 
+/// What `{tmp}` stands for in a case's `// env:` values; removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn for_case(file: &Path) -> TempDir {
+        let case = file.file_stem().unwrap().to_string_lossy();
+        let dir = std::env::temp_dir().join(format!("karui-case-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run(file: &Path, headers: &Headers) -> Option<Run> {
     let target = match &headers.app_dir {
         Some(dir) => file.parent().unwrap().join(dir),
         None => file.to_path_buf(),
     };
+    let tmp = TempDir::for_case(file);
+    let tmp_path = tmp.0.to_string_lossy().into_owned();
     let mut child = Command::new(RUNNER)
         .arg(target)
         .current_dir(file.parent().unwrap())
-        .envs(headers.env.iter().map(|(k, v)| (k, v)))
+        .envs(headers.env.iter().map(|(k, v)| (k, v.replace("{tmp}", &tmp_path))))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
