@@ -1284,97 +1284,157 @@ matches t12c within 0.35 ms per phase. Titan has no idle gate. Linux idle passed
 
 ## 2026-12-26: Task 15, the typing round trip traced key by key (Linux)
 
-KarUI `1e9f36b` (on `8482614`, on `d376733`). The drive now follows each key through the round trip
-(`TypingTrace` in the interactive report). The host stamps the `input` event's send, and the
-answer batch's receipt (after the page check) and apply. The renderer thread stamps when it took the
-`input` event off its queue and when it committed the answer. The drive reads the drawing frame and
-the next. The bench prints a "Typing trace (KarUI, medians)" table. The second commit fixes a drive
-race the trace exposed. An answer applied after a frame had started was counted as drawn by that
-frame, so one key of 84 (in `t15a`, at `8482614`) ended a frame early. The drive now takes the
-first frame that started after the answer was applied. No trim was taken; see below. HML `c6b247d`,
-same staged apps as A0.
+KarUI `4c833c9` (on `0f0ce34`, `1e9f36b`, `8482614`, on `d376733`). HML `c6b247d`, same staged apps
+as A0.
 
-**Conditions.** Headless cage session, `BENCH_LINUX t15` (6 warm runs per engine,
-`--baseline bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3, nothing else building. Load
-average at start / end: 2.58 / 1.32 (`results/m3-linux-t15`); repeat 1.16 / 1.14
-(`results/m3-linux-t15-repeat`). 6 of 6 runs completed on both engines in both. The repeat's Electron
-had 13 long frames, all in one run. The two runs before the drive fix (`t15a`, `t15a-repeat`, at
-`8482614`) read typing 28.2 / 43.5 and 28.3 / 43.7.
+- **The trace (`8482614`).** The drive now follows each key through the round trip (`TypingTrace` in
+  the interactive report), and the bench prints a "Typing trace (KarUI, medians)" table.
+  - The host stamps three points: the `input` event's send, the answer batch's receipt (after the
+    page check), and its apply.
+  - The renderer thread stamps two: when the page's dispatcher starts on the `input` event (just
+    before `__karuiDispatch`), and when it commits the answer.
+  - The drive reads the drawing frame and the next.
+- **A drive race the trace exposed (`1e9f36b`).** An answer applied after a frame had started was
+  counted as drawn by that frame, so one key of 84 (in `t15a`, at `8482614`) ended a frame early. The
+  drive now takes the first frame that started after the answer was applied.
+- **Two fixes after review (`4c833c9`).**
+  - The drive now focuses the field, then waits two frames with frames running, then sends key 0.
+    That matches Electron's probe (`probe.js`: focus, then two `requestAnimationFrame`s). Before, it
+    focused just before key 0.
+  - A decoded cover now notifies the view at the next frame (`window.on_next_frame`, as a piece's
+    image-ready does), not at once. A key that arrives between a decode and the next frame is then
+    no longer preceded by a draw, and the cover still draws in that same frame.
 
-| Measure | Before (Task 13 fix, `t13b`) | Task 15 (`t15`) | Task 15 repeat | Electron (`t15`) | Speed gate (`t15`) |
-|---|---|---|---|---|---|
-| launch to first screen (ms) | 489.0 | 485.0 | 481.0 | 490.0 | PASS 0.990 |
-| memory (MB, PSS, warm) | 172.4 | 173.4 | 173.3 | 359.1 | PASS 0.483 |
-| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
-| long frames (of 360) | 0 | 0 | 0 | 1 | PASS (bar 5) |
-| typing median (ms) | 28.3 | 29.5 | 28.4 | 27.8 | HALF-GAP (bar 27.8, half-gap line 30.2); repeat HALF-GAP |
-| typing p95 (ms) | 43.6 | 43.7 | 43.7 | 33.1 | **FAIL** (bar 41.4, half-gap line 41.7); repeat **FAIL** |
-| first key (ms, 6 runs) | | 41.2 to 46.4 | 42.0 to 43.7 | 32.3 to 33.4 | |
-| later keys: median / mean (ms) | | 28.3 / 29.2 | 28.2 / 28.9 | | |
+**Conditions.** Headless cage session, pinned to CPUs 0-3, nothing else building. Each run is
+`BENCH_LINUX` with 6 warm runs per engine and `--baseline bench/baselines/m3-a0-linux.json`. 6 of 6
+runs completed on both engines in every run.
+
+- `t15` at `1e9f36b`: load average at start / end 2.58 / 1.32; repeat 1.16 / 1.14. The repeat's
+  Electron had 13 long frames, all in one run. The two runs before the drive fix (`t15a`,
+  `t15a-repeat`, at `8482614`) read typing 28.2 / 43.5 and 28.3 / 43.7.
+- `t15b` at `4c833c9`: **load above the protocol's 4.** A game the owner was playing took about
+  3.3 cores the whole time. I waited about 25 minutes and the load never dropped below 4.6.
+  - `t15b`: 4.76 / 5.13; repeat 4.59 / 5.26. Earlier tries at load 7 to 9 are kept in
+    `results/m3-linux-t15b-try1` and `-try1-repeat`; they read typing 35.5 / 43.7 and 34.7 / 43.1.
+  - The load shows on the renderer thread: later keys' page time went from 3.7 to 4.7 ms. Read
+    `t15b`'s typing medians with that in mind; its first-key stages and pre-key draws are the point.
+
+| Measure | Before (`t13b`) | `t15` | `t15` repeat | `t15b` | `t15b` repeat | Electron (`t15b`) | Speed gate (`t15b`) |
+|---|---|---|---|---|---|---|---|
+| launch to first screen (ms) | 489.0 | 485.0 | 481.0 | 501.0 | 508.0 | 518.5 | PASS 0.966 |
+| memory (MB, PSS, warm) | 172.4 | 173.4 | 173.3 | 166.0 | 167.0 | 349.8 | PASS 0.475 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 0 | 1 | 2 | PASS (bar 5) |
+| typing median (ms) | 28.3 | 29.5 | 28.4 | 28.4 | 33.2 | 27.6 | HALF-GAP (bar 27.6, half-gap line 30.2); repeat **FAIL** |
+| typing p95 (ms) | 43.6 | 43.7 | 43.7 | 44.0 | 43.8 | 32.7 | **FAIL** (bar 40.9, half-gap line 41.7); repeat **FAIL** |
+| first key (ms, 6 runs) | | 41.2 to 46.4 | 42.0 to 43.7 | 42.4 to 47.7 | 43.0 to 46.8 | 32.2 to 33.0 | |
+| later keys: median / mean (ms) | | 28.3 / 29.2 | 28.2 / 28.9 | 28.2 / 29.7 | 28.8 / 30.8 | | |
+| later keys with a draw before the key | | 8 of 36 | 7 of 36 | 0 of 36 | 0 of 36 | | |
+
+The repeat's median of 33.2 is the frame grid, not a new cost. KarUI's samples fall in two classes
+about 8 ms apart (see "Later keys" below). In the repeat, 21 of 42 samples are in the lower class
+(at most 29.1 ms) and the next is 31.3, so the median sits on the gap: (31.3 + 35.1) / 2. Under
+load, the slower page time pushes a few keys into the upper class.
 
 ### Frame profile (KarUI, medians per frame)
 
-| Part | Scroll, `t13b` | Scroll, `t15` | Typing, `t13b` | Typing, `t15` |
-|---|---|---|---|---|
-| frames | 360 | 360 | | 179 |
-| style (ms) | | 0.15 | | 0.10 |
-| build (ms) | 1.28 | 1.34 | 0.75 | 0.81 |
-| layout (ms) | 1.78 | 1.79 | 1.02 | 1.04 |
-| paint (ms) | 0.44 | 0.43 | 0.23 | 0.23 |
-| present (ms) | | 0.88 | | 0.91 |
-| pieces rendered | 42 | 42 | 3 | 3 |
-| nodes built | 419 | 419 | 61 | 61 |
+| Part | Scroll, `t13b` | Scroll, `t15` | Scroll, `t15b` | Typing, `t13b` | Typing, `t15` | Typing, `t15b` |
+|---|---|---|---|---|---|---|
+| frames | 360 | 360 | 360 | | 179 | 167 |
+| style (ms) | | 0.15 | 0.17 | | 0.10 | 0.11 |
+| build (ms) | 1.28 | 1.34 | 1.43 | 0.75 | 0.81 | 0.88 |
+| layout (ms) | 1.78 | 1.79 | 2.05 | 1.02 | 1.04 | 1.22 |
+| paint (ms) | 0.44 | 0.43 | 0.51 | 0.23 | 0.23 | 0.29 |
+| present (ms) | | 0.88 | 0.43 | | 0.91 | 0.35 |
+| pieces rendered | 42 | 42 | 43 | 3 | 3 | 3 |
+| nodes built | 419 | 419 | 421 | 61 | 61 | 61 |
+
+The `t15b` repeat matches `t15b` within 0.08 ms per part. The 5 to 15% rise in build, layout and
+paint over `t15` is the load (the same nodes and pieces are built).
 
 ### Typing trace (KarUI, medians, ms after the key)
 
-| Stage | First key, `t15` (6) | First key, repeat (6) | Later keys, `t15` (36) | Later keys, repeat (36) |
-|---|---|---|---|---|
-| key to `input` sent (host) | 3.0 | 3.0 | 0.0 | 0.0 |
-| queued until the renderer takes it | 0.2 | 0.2 | 0.1 | 0.1 |
-| page: handlers, React, commit | 11.2 | 11.3 | 3.7 | 3.8 |
-| batch transfer to the UI thread | 1.2 | 0.9 | 0.0 | 0.0 |
-| batch apply | 0.1 | 0.1 | 0.0 | 0.0 |
-| wait for the drawing frame | 11.8 | 11.9 | 8.3 | 8.9 |
-| drawing frame to the next (sample end) | 16.0 | 16.0 | 16.0 | 16.0 |
-| key to answer applied | 15.5 | 15.8 | 4.0 | 4.2 |
-| sample | 43.0 | 43.7 | 28.3 | 28.2 |
+| Stage | First key, `t15` | First key, `t15b` | First key, `t15b` repeat | Later keys, `t15` | Later keys, `t15b` | Later keys, `t15b` repeat |
+|---|---|---|---|---|---|---|
+| key to `input` sent (host) | 3.0 | 3.5 | 3.8 | 0.0 | 0.0 | 0.0 |
+| queued until the page's dispatcher runs it | 0.2 | 0.2 | 0.2 | 0.1 | 0.1 | 0.1 |
+| page: handlers, React, commit | 11.2 | 12.9 | 13.8 | 3.7 | 4.7 | 4.8 |
+| batch transfer to the UI thread | 1.2 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| batch apply | 0.1 | 0.1 | 0.1 | 0.0 | 0.0 | 0.0 |
+| wait for the drawing frame | 11.8 | 11.0 | 9.6 | 8.3 | 8.0 | 7.8 |
+| drawing frame to the next (sample end) | 16.0 | 16.0 | 16.0 | 16.0 | 16.0 | 16.0 |
+| key to answer applied | 15.5 | 17.1 | 17.9 | 4.0 | 4.9 | 5.0 |
+| sample | 43.0 | 44.0 | 43.5 | 28.3 | 28.2 | 28.8 |
 
-**Verdict (warm, against the A0 baseline): NO-GO** on typing p95 in both runs (43.7 against the
-half-gap line 41.7). Scroll, long frames, launch and memory pass, and the median is HALF-GAP. The
-trace adds nothing measurable: the typing frames match `t13b` within 0.06 ms per phase.
+In `t15`, the "queued" stage ended when the renderer took the event off its queue. Since `4c833c9`,
+it ends when the page's dispatcher starts on it. Both read 0.1 to 0.2 ms.
 
-- **No renderer queueing (trim 2 not taken).** The `input` event waits 0.1 to 0.2 ms for the
-  renderer thread (largest of 84 keys: 0.22 ms). Nothing on that thread runs ahead of it.
-- **No missed frame (trim 3 not taken).** Every answer is drawn by the first frame that starts after
-  it is applied. The wait is 0.0 to 13.2 ms, never more than a frame. A batch that comes in while
-  the UI thread is busy waits for it (transfer over 1 ms on 17 of 84 keys, at most 8.1 ms), and is
-  still drawn in the next frame.
-- **Trim 1 confirmed.** `answer_batch_rebuilds_only_touched_pieces`: the answer frames render no
-  list item and build only the 4 nodes outside them. HML's typing frames build 61 nodes and render
-  3 pieces.
-- **Later keys: the page's 3.7 ms and the frame grid.** Each sample is the time to the answer
-  (4.0 ms: React 2.8 to 5.6 ms on the renderer thread, the rest under 0.3 ms), plus the wait for
-  the next 16.0 ms tick (0 to 16), plus one frame. Keys come every 120 ms, which is 7.5 ticks, so
-  consecutive keys land half a frame apart. That is why samples alternate between about 20-28 and
-  28-36 ms. Electron's keys are 7.2 frames apart at 16.7 ms, so its samples step down 3.3 ms a key
-  (33, 30, 27, 24.5, 21.7, 18.4, then 32). It answers in about 1 ms, where KarUI takes 4.
-- **A draw before the key on 15 of 72 later keys.** When the window is dirty as a key arrives, GPUI
-  draws it before it routes the key (`Window::dispatch_key_event`). That delays the `input` event by
-  2.2 to 2.5 ms. Those keys averaged 31.7 / 33.4 ms, against 28.5 / 27.8 for the rest. In a
-  diagnostic run (temporary backtraces, not committed), the later keys' dirty windows came from
-  covers arriving (`start_image_loader` notifying the view). Cards that the first key's hide
-  brought into view load their covers over the next keys.
-- **The first key: React's two-section hide and the drive's own focus.** In both runs the first key
-  is the top sample of every run, so it sets p95. Its answer is applied 15.5 ms after the key:
-  - 3.0 ms in the draw before the key. The drive focuses the field just before the first key, so
-    the window is dirty with the focus change.
-  - 11.2 ms of page time. React hides Favorites and Your games on the renderer thread (SpiderMonkey).
-  - About 1 ms of transfer.
+**Verdict (warm, against the A0 baseline): NO-GO** on typing p95 in every run (43.7 to 44.0 against
+the half-gap line 41.7). Scroll, long frames, launch and memory pass. The median is HALF-GAP in
+`t15`, `t15` repeat and `t15b`, and FAIL in the loaded `t15b` repeat. The trace itself adds nothing
+measurable: `t15`'s typing frames match `t13b` within 0.06 ms per part.
 
-  With ticks 16.0 ms apart, an answer at 15.5 ms almost never makes the first tick, so the sample is
-  about 43.7 ms. Getting the first key under the half-gap line needs the answer well inside one
-  frame. That means a cheaper page render for the hide (React's work, not the host's), and a field
-  already focused before the key. Neither is a trim on this task's list, and special-casing HML or
-  the bench is out, so both are reported, not done.
+**A0's half-gap lines use the old drive.** A0's KarUI typing numbers, which the half-gap lines are
+computed from, were measured with the drive that focused the field just before the first key.
+That put the focus draw in front of key 0. Electron's probe never had it.
+
+- **No renderer queueing (trim 2 not taken).** The `input` event waits 0.1 to 0.2 ms before the
+  page's dispatcher runs it (largest of 84 keys: 0.22 ms in `t15`, 0.57 ms in the loaded `t15b`).
+  Nothing on the renderer thread runs ahead of it.
+- **No missed frame (trim 3 not taken), by construction.**
+  - The UI thread is single. An answer batch is applied there between frames, never during one.
+  - Applying it calls `batch_applied`, which invalidates the touched pieces and calls `cx.notify`
+    (`piece.rs:1118-1121`). That marks the window dirty.
+  - GPUI's frame callback draws a dirty window at its next frame (`window.rs:2550-2556`).
+  - So an applied answer is drawn by the first frame that starts after it, and there is no later
+    frame for it to miss. `typing_answer_applied_after_a_frame_started_is_drawn_by_the_next` pins
+    the drive's side of this.
+- **Trim 1 confirmed.** `answer_batch_rebuilds_only_touched_pieces`: the answer frames render no list
+  item and build only the 4 nodes outside them. HML's typing frames build 61 nodes and render 3
+  pieces.
+- **Later keys: the page's 3.7 ms and the frame grid.** Each sample has three parts: the time to the
+  answer, the wait for the next 16.0 ms tick (0 to 16 ms), and one frame.
+  - The time to the answer is 4.0 ms in `t15`: React takes 2.8 to 5.6 ms on the renderer thread,
+    and the rest is under 0.3 ms.
+  - Keys come every 120 ms, which is 7.5 ticks, so consecutive keys land half a frame apart. That
+    is why samples alternate between about 20-28 and 28-36 ms.
+  - Electron's keys are 7.2 frames apart at 16.7 ms, so its samples step down 3.3 ms a key (33, 30,
+    27, 24.5, 21.7, 18.4, then 32). It answers in about 1 ms, where KarUI takes 4.
+- **Pre-key draws from covers: fixed (`4c833c9`).** When the window is dirty as a key arrives, GPUI
+  draws it before it routes the key (`Window::dispatch_key_event`).
+  - In `t15`, that delayed the `input` event by 2.2 to 2.5 ms on 15 of 72 later keys. Those keys
+    averaged 31.7 / 33.4 ms, against 28.5 / 27.8 for the rest.
+  - The dirty windows came from covers arriving: the image pump notified the view as soon as a
+    decode landed. Cards that the first key's hide brought into view load their covers over the
+    next keys.
+  - The pump now notifies at the next frame. In `t15b`, 0 of 72 later keys have a draw before the
+    key.
+  - Tests:
+    - `decoded_cover_is_drawn_by_the_next_frame`: the cover still draws in that frame.
+    - `key_after_a_decode_is_not_preceded_by_a_draw`.
+    - `image_ready_inside_cached_piece_repaints` and the images suite still pass.
+- **The first key, after the focus fix.** In every run the first key is the top sample, so it sets
+  p95. In `t15b` its answer is applied 17.1 ms after the key:
+  - **3.5 ms (repeat 3.8) in a draw before the key.** The `t15` text called the 3.0 ms there the
+    drive's own focus. That was a drive asymmetry, and `4c833c9` removed it: the field is now
+    focused two frames earlier, and `typing_focuses_the_field_two_frames_before_the_first_key` pins
+    the order.
+  - The draw that remains is GPUI's, and it is a real KarUI cost. The first key-down after mouse
+    input flips GPUI's input modality from mouse to keyboard. That flip calls
+    `redraw_keeping_cached_views()` (vendored `window.rs:7319-7328`), which marks the window dirty.
+    `dispatch_key_event` then draws before it routes the key (`window.rs:7749`). In `t15`, the focus
+    change and the modality flip were dirty together, so they cost one draw.
+  - A user's first key after using the mouse pays the same draw. The vendored GPUI could run the
+    modality redraw after the key is dispatched instead of before. That is not on this task's trim
+    list, so it is reported for a ruling, not done.
+  - **12.9 ms (repeat 13.8) of page time, under load.** It was 11.2 at load 1 to 2. React hides
+    Favorites and Your games on the renderer thread (SpiderMonkey).
+  - **Transfer 0.0 ms.** It was about 1 ms in `t15`, where the focus change was still in front of
+    key 0. The trace does not show what held the UI thread then.
+
+  With ticks 16.0 ms apart, an answer at 15 to 18 ms misses the first tick, so the sample is about
+  43.5 ms. Getting the first key under the half-gap line needs the answer well inside one frame.
+  That means a cheaper page render for the hide (React's work, not the host's) and no modality
+  draw before the key. Special-casing HML or the bench is out.
 
 Titan: pending (controller).
