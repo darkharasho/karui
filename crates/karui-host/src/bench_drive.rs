@@ -456,7 +456,11 @@ async fn typing(
                 .map_err(|_| CLOSED.to_string())?;
             loop {
                 let frame = next_frame(window, cx, stayed).await?;
-                if with_view(window, view, cx, |v, app| v.bench_shows(id, &expected, app))? {
+                // A frame draws right after its start: an answer applied after this frame started
+                // (its batch came in on a later turn of the UI thread, before this read) is drawn
+                // by the next frame, not this one.
+                let applied = PROBE.with_borrow(|p| p.as_ref().and_then(|p| p.answer).map(|(_, applied, _)| applied));
+                if drawn_by(frame, applied) && with_view(window, view, cx, |v, app| v.bench_shows(id, &expected, app))? {
                     let presented = next_frame(window, cx, stayed).await?;
                     samples.push(ms(presented.saturating_duration_since(pressed)));
                     let probe = PROBE.take();
@@ -474,6 +478,12 @@ async fn typing(
     PROBE.set(None);
     karui_renderer::trace::arm(false);
     result
+}
+
+/// Whether the frame that started at `frame` drew an answer applied at `applied` (`None`: not
+/// seen by the probe, as for an uncontrolled field; the field's text decides then).
+fn drawn_by(frame: Instant, applied: Option<Instant>) -> bool {
+    applied.is_none_or(|applied| applied <= frame)
 }
 
 /// The trace of the key pressed at `pressed` from what was stamped for it.
@@ -509,5 +519,20 @@ fn trace_of(
         batch_applied: after(applied),
         drawn: after(drawn),
         presented: after(presented),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_applied_after_a_frame_started_is_not_drawn_by_it() {
+        let frame = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(drawn_by(frame, Some(frame - ms(3))), "applied before the frame started");
+        assert!(drawn_by(frame, Some(frame)));
+        assert!(!drawn_by(frame, Some(frame + ms(1))), "applied after the frame started");
+        assert!(drawn_by(frame, None), "no probe answer: the field's text decides");
     }
 }
