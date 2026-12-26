@@ -1185,3 +1185,24 @@ render frames' layout and paint are up 0.1-0.2 ms (the cached root's bookkeeping
 the higher load; a first run before a span-recording fix had layout 2.07 / 1.27 and memory 176.0).
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 12b on Titan
+
+`BENCH_TITAN t12c` at ffbb1c2 (a sub-pixel container move replays its cards). 6 warm runs per engine with
+the A0 Titan baseline; all runs completed.
+
+| Measure | KarUI | Electron | Result | t12 KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 681.0 | 693.0 | PASS (0.983) | 698.5 |
+| memory (MB) | 163.8 | 352.5 | PASS (0.465) | 162.3 |
+| scroll frame median (ms) | 16.7 | 16.7 | HALF-GAP (equal to the bar at display precision) | 16.7 |
+| long frames (of 360) | 0 | 0 | PASS | 0 |
+| typing median (ms) | 37.9 | 23.5 | HALF-GAP (line 43.7) | 37.8 |
+| typing p95 (ms) | 54.5 | 32.4 | HALF-GAP (line 77.5) | 73.3 |
+
+**Verdict (warm, gating): HALF-GAP.** Cold is NO-GO (reported, not gating).
+
+On Linux the first key didn't get faster when its frame's CPU dropped from 12 ms to 3.2 ms, because Linux
+frames already fit inside a tick. On Titan, where that frame cost about three times as much, the typing p95
+fell by 19 ms. Typing on both platforms is now bounded by what happens before the frame: the round trip to
+the page, React's work and applying the batch. Task 15's trace splits those up.
