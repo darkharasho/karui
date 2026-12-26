@@ -777,3 +777,35 @@ The repeat's profile reads the same within 0.02 ms (typing 61 nodes, 3 pieces).
   record and Taffy layout, and the probe's second layout of each measured card.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 11 on Titan (before the review fixes)
+
+`BENCH_TITAN t11` at e8563a9 (pieces on, before fix round 1's `6bdb290`). 6 warm runs per engine with the
+A0 Titan baseline; all runs completed.
+
+| Measure | KarUI | Electron | Result | Task 7 KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 700.0 | 684.0 | PASS (1.023) | 680.0 |
+| memory (MB) | 163.0 | 352.5 | PASS (0.462) | 159.8 |
+| scroll frame median (ms) | 41.2 | 16.7 | FAIL (half-gap line 27.9) | 34.0 |
+| long frames (of 360) | 354 | 0 | FAIL (half-gap line 179.5) | 348 |
+| typing median (ms) | 35.3 | 25.3 | HALF-GAP (line 43.7) | 54.2 |
+| typing p95 (ms) | 124.2 | 32.8 | FAIL (half-gap line 77.5) | 98.6 |
+
+Frame profile (medians per frame):
+
+| | Scroll | Typing |
+|---|---|---|
+| style (ms) | 1.61 | 0.39 |
+| build (ms) | 12.95 | 3.44 |
+| layout (ms) | 13.03 | 4.21 |
+| paint (ms) | 6.42 | 0.68 |
+| present (ms) | 0.66 | 0.54 |
+| nodes built | 3051 | 69 |
+
+Typing frames now rebuild 69 nodes instead of about 3,000. Their CPU time fell from about 21 ms to 8 ms,
+and the typing median closed more than half its gap. The p95 is the first key, where focus, the modality
+switch and the grid moving all re-render every card; fix round 1 targets that. Scroll got worse: every
+wheel step moves every card, so each card misses GPUI's cache (ruling F4), and a missed piece costs more
+than building it in place. Task 12's moved-origin replay is the fix. Titan after fix round 1 is measured
+with Task 12's run.
