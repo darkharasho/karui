@@ -1424,9 +1424,8 @@ That put the focus draw in front of key 0. Electron's probe never had it.
     `redraw_keeping_cached_views()` (vendored `window.rs:7319-7328`), which marks the window dirty.
     `dispatch_key_event` then draws before it routes the key (`window.rs:7749`). In `t15`, the focus
     change and the modality flip were dirty together, so they cost one draw.
-  - A user's first key after using the mouse pays the same draw. The vendored GPUI could run the
-    modality redraw after the key is dispatched instead of before. That is not on this task's trim
-    list, so it is reported for a ruling, not done.
+  - A user's first key after using the mouse pays the same draw. The controller ruled to take it:
+    `c50d311` moves the modality redraw to after the key is dispatched (see `t15c` below).
   - **12.9 ms (repeat 13.8) of page time, under load.** It was 11.2 at load 1 to 2. React hides
     Favorites and Your games on the renderer thread (SpiderMonkey).
   - **Transfer 0.0 ms.** It was about 1 ms in `t15`, where the focus change was still in front of
@@ -1436,5 +1435,66 @@ That put the focus draw in front of key 0. Electron's probe never had it.
   43.5 ms. Getting the first key under the half-gap line needs the answer well inside one frame.
   That means a cheaper page render for the hide (React's work, not the host's) and no modality
   draw before the key. Special-casing HML or the bench is out.
+
+### After the modality fix (`t15c`, KarUI `c50d311`)
+
+`c50d311` changes the vendored GPUI (`docs/notes/vendor-gpui.md`, "The input-modality switch
+doesn't draw before a key"). When the first key-down after mouse input switches the modality, and
+that switch is the only thing that dirtied the window, `dispatch_key_event` routes the key without
+drawing first. The next frame then draws the modality's styles together with the key's change.
+- `first_key_after_mouse_input_is_not_preceded_by_a_draw` fails without the change (2 draws for the
+  key against 1).
+- `focus_visible_shows_by_the_frame_that_draws_the_first_keys_answer` checks the modality's styles
+  still show by the answer's frame.
+- The Task 11 modality tests and the focus and hover piece tests still pass.
+
+The same commit makes the trace's host stamps optional. A stamp the probe never made now reads
+"missing" instead of being filled in from the drawing frame; no key in `t15c` had one.
+
+Load average at start / end: 3.69 / 3.56 (`results/m3-linux-t15c`); repeat 3.10 / 3.40. The game was
+still running, and I waited for the load to drop below 4 before starting. 6 of 6 runs completed on
+both engines in both.
+
+| Measure | `t15b` | `t15c` | `t15c` repeat | Electron (`t15c`) | Speed gate (`t15c`) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 501.0 | 498.5 | 499.5 | 522.5 | PASS 0.954 |
+| memory (MB, PSS, warm) | 166.0 | 178.1 | 178.1 | 357.6 | PASS 0.498 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 2 | PASS (bar 5) |
+| typing median (ms) | 28.4 | 28.2 | 29.8 | 27.9 | HALF-GAP (bar 27.9, half-gap line 30.2); repeat HALF-GAP |
+| typing p95 (ms) | 44.0 | 43.6 | 44.9 | 32.8 | **FAIL** (bar 41.0, half-gap line 41.7); repeat **FAIL** |
+| first key (ms, 6 runs) | 42.4 to 47.7 | 27.7 to 44.1 | 41.5 to 57.0 | 32.2 to 33.1 | |
+| first key: key to `input` sent (median) | 3.5 | 0.0 | 0.0 | | |
+| later keys: median / mean (ms) | 28.2 / 29.7 | 28.2 / 28.8 | 28.3 / 29.4 | | |
+| later keys with a draw before the key | 0 of 36 | 0 of 36 | 2 of 36 | | |
+
+Memory reads 178.1 in both `t15c` runs, against 173.4 in `t15` and 166 to 167 in `t15b`. Nothing
+in this change holds memory, and the readings move by this much between sessions. Close-out's clean
+runs should confirm it.
+
+Typing frames (medians, `t15c`): style 0.09, build 0.78, layout 1.08, paint 0.24 ms, 3 pieces, 61
+nodes built. That is within 0.04 ms of `t15`.
+
+**The first key, stage by stage (medians, `t15c` / repeat):**
+- 0.0 / 0.0 ms from the key to the `input` event going out. It was 3.5 / 3.8 ms; the draw before
+  the key is gone.
+- 0.2 ms queued before the page's dispatcher runs it.
+- 12.0 / 14.5 ms of page time (the two-section hide in React).
+- 1.5 / 1.8 ms of transfer, then the answer is applied at 15.9 / 17.9 ms.
+
+The first key still sets p95, because its answer comes in around one frame after the key, as
+before. Where the commit lands decides it:
+- In 2 of the 6 `t15c` runs, the commit landed just before a tick, and the first key read 27.7 ms.
+- In most of the others, the commit (at about 11.5 to 13 ms) arrived while the UI thread was
+  drawing that tick's frame. That frame is the deferred draw of the key's own change and the
+  modality's styles. The batch waited 3 to 4 ms for the frame to finish, was applied just after it
+  started, and was drawn by the next tick: about 43.6 ms.
+- So the draw has moved from before the key to the tick, and on the first key it now sometimes
+  holds the answer back instead.
+- What would bring the first key inside the half-gap line is still the page time: React's 12 ms
+  hide puts the commit close to the first tick.
+
+**Verdict (warm, against the A0 baseline): NO-GO** on typing p95 in both runs (43.6 / 44.9 against
+the half-gap line 41.7). Median HALF-GAP in both; scroll, long frames, launch and memory pass.
 
 Titan: pending (controller).
