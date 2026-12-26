@@ -4,11 +4,12 @@
 //! borders, `fit-content` sizes that must not stretch).
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{AlignContent, AlignItems, FlexDirection, StyleRefinement};
 use karui_tree::{
-    ComputedStyle, Decl, Len, ListStyle, Node, NodeKind, PageState, Props, Tag, TextAlign, TextTransform, WhiteSpace,
+    Color, ComputedStyle, Decl, Len, ListStyle, Node, NodeKind, PageState, Props, Tag, TextAlign, TextTransform, WhiteSpace,
 };
 
 use crate::view::Builder;
@@ -138,12 +139,21 @@ impl Styled {
     }
 }
 
+/// A parent's `divide-y`: the border's width and colour, and the parent's first shown element
+/// child, which gets none.
+pub(crate) type Divide = Option<(f32, Option<Color>, Option<u64>)>;
+
 impl Builder<'_, '_> {
     /// Node `id`'s style: its classes in its state this frame (cached; see
-    /// `StyleTable::computed`), a parent's divider, then the inline style.
-    pub(crate) fn styled_decl(&mut self, id: u64, props: &Props) -> Styled {
+    /// `StyleTable::computed`), a parent's divider, then the inline style. Resolved once per
+    /// frame: nothing it reads changes while the frame is built.
+    pub(crate) fn styled_decl(&mut self, id: u64, props: &Props) -> Rc<Styled> {
+        if let Some(styled) = self.styled.get(&id) {
+            return styled.clone();
+        }
         let start = std::time::Instant::now();
-        let styled = self.styled_decl_uncounted(id, props);
+        let styled = Rc::new(self.styled_decl_uncounted(id, props));
+        self.styled.insert(id, styled.clone());
         self.counters.style += start.elapsed();
         self.counters.styles_computed += 1;
         styled
@@ -181,17 +191,33 @@ impl Builder<'_, '_> {
 
     /// `divide-y` on `id`'s parent: the top border `id` gets, unless it is the parent's first
     /// shown element child.
-    fn divider_for(&mut self, id: u64) -> Option<(f32, Option<karui_tree::Color>)> {
+    fn divider_for(&mut self, id: u64) -> Option<(f32, Option<Color>)> {
+        let parent = self.tree.parent(id)?;
+        let (width, color, first) = self.divide_of(parent)?;
+        (first != Some(id)).then_some((width, color))
+    }
+
+    /// `parent`'s divider, resolved once per frame however many children ask.
+    fn divide_of(&mut self, parent: u64) -> Divide {
+        if let Some(divide) = self.divides.get(&parent) {
+            return divide.clone();
+        }
+        let divide = self.divide_of_uncached(parent);
+        self.divides.insert(parent, divide.clone());
+        divide
+    }
+
+    fn divide_of_uncached(&mut self, parent: u64) -> Divide {
         let tree = self.tree;
-        let parent = tree.parent(id)?;
         let Some(Node { kind: NodeKind::Element { props, .. }, .. }) = tree.node(parent) else { return None };
         props.class_name.as_ref()?;
+        self.counters.divider_parent_lookups += 1;
         let decl = &self.computed_for(parent, props).decl;
         let width = decl.divide_y.filter(|w| *w > 0.0)?;
         let first = tree.children(parent).iter().copied().find(|&c| {
             matches!(tree.node(c), Some(Node { kind: NodeKind::Element { props, .. }, .. }) if !props.hidden)
         });
-        (first != Some(id)).then_some((width, decl.divide_color.clone()))
+        Some((width, decl.divide_color.clone(), first))
     }
 }
 

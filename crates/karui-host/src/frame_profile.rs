@@ -43,6 +43,8 @@ pub struct FrameProfile {
     pub nodes_built: u32,
     /// `styled_decl` computations.
     pub styles_computed: u32,
+    /// Parents whose style was resolved for their children's `divide-y` border.
+    pub divider_parent_lookups: u32,
     pub whole_tree_passes: u32,
     /// Element nodes in the page.
     pub elements: u32,
@@ -60,6 +62,7 @@ pub(crate) fn ms(d: Duration) -> f64 {
 pub(crate) struct BuildCounters {
     pub(crate) style: Duration,
     pub(crate) styles_computed: u32,
+    pub(crate) divider_parent_lookups: u32,
     pub(crate) nodes_built: u32,
 }
 
@@ -97,6 +100,7 @@ impl Profiles {
             build: ms(render.saturating_sub(walk).saturating_sub(build.style)),
             nodes_built: build.nodes_built,
             styles_computed: build.styles_computed,
+            divider_parent_lookups: build.divider_parent_lookups,
             whole_tree_passes: passes,
             elements: elements.try_into().unwrap_or(u32::MAX),
             phase: self.phase,

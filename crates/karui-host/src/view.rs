@@ -48,7 +48,7 @@ use crate::frame_profile::{BuildCounters, DrivePhase, FrameProfile, Profiles, Wa
 use crate::scroll_events::{ScrollWants, ScrollWatch};
 use crate::window_events::{frame_mask, paint_listeners};
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, paint, px_of, state_refinement};
-use crate::text_flow::{DISC_MARKER, TextFlow, fit_content, shape_text};
+use crate::text_flow::{DISC_MARKER, Divide, Styled as NodeStyle, TextFlow, fit_content, shape_text};
 
 static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -536,6 +536,8 @@ impl Render for WindowView {
             parent_flex: None,
             select: None,
             stack: Default::default(),
+            styled: HashMap::with_capacity(element_count),
+            divides: HashMap::new(),
             counters: BuildCounters::default(),
         };
 
@@ -799,6 +801,10 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) select: Option<crate::selection::Cursor>,
     /// The stacking context being built (see `stacking`).
     pub(crate) stack: crate::stacking::Stack,
+    /// Each element's style this frame, filled on first use (see `styled_decl`).
+    pub(crate) styled: HashMap<u64, Rc<NodeStyle>>,
+    /// Each parent's `divide-y` this frame.
+    pub(crate) divides: HashMap<u64, Divide>,
     /// What this render built and styled (see `frame_profile`).
     pub(crate) counters: BuildCounters,
 }
