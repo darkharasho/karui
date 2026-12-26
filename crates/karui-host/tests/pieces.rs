@@ -133,6 +133,7 @@ impl Rig<'_> {
     }
 
     /// The page commits `json`; the view hears what it touched, as from the real backend.
+    /// Applies a batch; the view's notify draws the batch's frame before this returns.
     fn batch(&mut self, json: &str) {
         let mut backend = Backend::default();
         self.core.borrow_mut().on_renderer_output(PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
@@ -436,41 +437,94 @@ fn next_frame(rig: &mut Rig) -> usize {
 }
 
 #[gpui::test]
-fn parent_width_change_not_from_the_window_relays_cached_piece(cx: &mut TestAppContext) {
-    let batch = r#"[["c",5,"div",{"className":"w-200"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],["a",5,10],["a",0,5]]"#;
+fn ancestor_width_change_not_from_the_window_relays_cached_piece_next_frame(cx: &mut TestAppContext) {
+    // The change is two levels up (a side panel narrowing the column): no touched node predicts
+    // it, so it takes the one correction frame the piece asks for (docs/notes/pieces.md).
+    let batch = r#"[["c",4,"div",{"className":"w-200"}],["c",5,"div",{}],["c",10,"div",{}],["t",11,"x"],["a",10,11],
+        ["a",5,10],["a",4,5],["a",0,4]]"#;
     let mut rig = open(cx, batch, &[10]);
     assert_eq!(width(rig.bounds(10)), 200.0);
-    // The parent narrows: no node of the piece is touched, the window keeps its size.
-    rig.batch(r#"[["p",5,{"className":"w-100"},[]]]"#);
-    rig.frame();
+    rig.batch(r#"[["p",4,{"className":"w-100"},[]]]"#);
+    // The batch's own frame laid the piece out at its cached width; the frame it asks for
+    // corrects it with no other input.
     assert!(next_frame(&mut rig) >= 1, "the stale piece asked for the frame that corrects it");
     assert_eq!(width(rig.bounds(10)), 100.0, "the piece fills its narrower parent");
 }
 
 #[gpui::test]
-fn sibling_that_grows_a_flex_row_stretches_cached_piece(cx: &mut TestAppContext) {
+fn parent_width_change_relays_cached_piece_in_the_same_frame(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"w-200"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],["a",5,10],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_eq!(width(rig.bounds(10)), 200.0);
+    rig.batch(r#"[["p",5,{"className":"w-100"},[]]]"#);
+    assert_eq!(width(rig.bounds(10)), 100.0, "the first frame after the batch");
+}
+
+#[gpui::test]
+fn sibling_that_grows_then_shrinks_a_flex_row_restretches_cached_piece(cx: &mut TestAppContext) {
     let batch = r#"[["c",5,"div",{"className":"flex w-200"}],["c",10,"div",{"className":"w-100"}],["t",11,"x"],["a",10,11],
         ["c",20,"div",{"className":"w-100 h-40"}],["a",5,10],["a",5,20],["a",0,5]]"#;
     let mut rig = open(cx, batch, &[10]);
     assert_eq!(height(rig.bounds(10)), 40.0, "stretched to the row");
     rig.batch(r#"[["p",20,{"className":"w-100 h-200"},[]]]"#);
-    rig.frame();
-    assert!(next_frame(&mut rig) >= 1, "the stale piece asked for the frame that corrects it");
-    assert_eq!(height(rig.bounds(10)), 200.0, "stretched to the taller row");
+    assert_eq!(height(rig.bounds(10)), 200.0, "stretched to the taller row on the first frame");
+    rig.settle();
+    rig.batch(r#"[["p",20,{"className":"w-100 h-40"},[]]]"#);
+    assert_eq!(height(rig.bounds(10)), 40.0, "back to the shorter row on the first frame");
+    rig.settle();
+    assert_eq!(height(rig.bounds(10)), 40.0, "and it stays there");
 }
 
 #[gpui::test]
-fn sibling_piece_that_grows_a_grid_row_stretches_cached_piece(cx: &mut TestAppContext) {
-    // Two pieces in one grid row; the second one's text wraps to many lines.
+fn sibling_text_that_grows_a_flex_row_stretches_cached_piece_in_the_same_frame(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"flex w-200"}],["c",10,"div",{"className":"w-100"}],["t",11,"x"],["a",10,11],
+        ["c",20,"div",{"className":"w-100"}],["t",21,"y"],["a",20,21],["a",5,10],["a",5,20],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let before = height(rig.bounds(10));
+    rig.batch(r#"[["x",21,"one two three four five six seven eight nine ten eleven twelve"]]"#);
+    let row = height(rig.bounds(20));
+    assert!(row > before * 2.0, "the sibling wraps: {before} -> {row}");
+    assert_eq!(height(rig.bounds(10)), row, "stretched to the row on the first frame");
+}
+
+#[gpui::test]
+fn sibling_piece_that_grows_then_shrinks_a_grid_row_restretches_cached_piece(cx: &mut TestAppContext) {
+    // Two pieces in one grid row; the second one's text wraps to many lines, then back. Its change
+    // touches only its own piece: the first follows the row through its cached box.
     let batch = r#"[["c",5,"div",{"className":"grid grid-cols-2 w-200"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],
         ["c",20,"div",{}],["t",21,"y"],["a",20,21],["a",5,10],["a",5,20],["a",0,5]]"#;
     let mut rig = open(cx, batch, &[10, 20]);
     let before = height(rig.bounds(10));
+    let renders = rig.renders(10);
     rig.batch(r#"[["x",21,"one two three four five six seven eight nine ten eleven twelve"]]"#);
-    rig.settle();
     let row = height(rig.bounds(20));
     assert!(row > before * 2.0, "the second piece wraps: {before} -> {row}");
-    assert_eq!(height(rig.bounds(10)), row, "the first piece stretches to the row");
+    assert_eq!(height(rig.bounds(10)), row, "the first piece stretches to the row on the first frame");
+    rig.settle();
+    rig.batch(r#"[["x",21,"y"]]"#);
+    assert_eq!(height(rig.bounds(20)), before);
+    assert_eq!(height(rig.bounds(10)), before, "the row shrinks back on the first frame");
+    rig.settle();
+    assert_eq!(height(rig.bounds(10)), before, "and stays");
+    assert!(rig.renders(10) > renders);
+}
+
+#[gpui::test]
+fn card_added_to_or_removed_from_a_grid_restretches_cached_piece_in_the_same_frame(cx: &mut TestAppContext) {
+    // [30 (h-80), piece 10] share a row; a card put first moves 10 into a row of its own.
+    let batch = r#"[["c",5,"div",{"className":"grid grid-cols-2 w-200"}],["c",30,"div",{"className":"h-80"}],
+        ["c",10,"div",{}],["t",11,"x"],["a",10,11],["a",5,30],["a",5,10],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_eq!(height(rig.bounds(10)), 80.0, "stretched to its row");
+    let left = f32::from(rig.bounds(5).origin.x);
+    rig.batch(r#"[["c",9,"div",{"className":"h-40"}],["i",5,9,30]]"#);
+    let own = height(rig.bounds(10));
+    assert!(own < 40.0, "alone in its row it is as tall as its text: {own}");
+    assert_eq!(f32::from(rig.bounds(10).origin.x), left, "in the first column");
+    rig.settle();
+    rig.batch(r#"[["r",5,9]]"#);
+    assert_eq!(height(rig.bounds(10)), 80.0, "back beside the tall card on the first frame");
+    assert_eq!(f32::from(rig.bounds(10).origin.x), left + 100.0);
 }
 
 #[gpui::test]
