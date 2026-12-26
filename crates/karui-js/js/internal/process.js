@@ -37,7 +37,7 @@ Object.defineProperty(process, Symbol.toStringTag, { value: 'process', configura
 
 process.title = 'node';
 process.version = NODE_VERSION;
-process.versions = { node: NODE_VERSION.slice(1), rustron: info.version };
+process.versions = { node: NODE_VERSION.slice(1), karui: info.version };
 process.arch = info.arch;
 process.platform = info.platform;
 process.pid = info.pid;

@@ -2,7 +2,7 @@
 //!
 //! - `processInfo()`: `{ pid, ppid, platform, arch, execPath, argv0, args, version, timeOrigin,
 //!   tty: [stdin, stdout, stderr] }`, where `args` are the arguments after the script, `version`
-//!   is Rustron's, `timeOrigin` the wall-clock time (ms since the epoch) the process started, and
+//!   is KarUI's, `timeOrigin` the wall-clock time (ms since the epoch) the process started, and
 //!   `tty` says which standard streams are terminals;
 //! - `processCwd()`, `processChdir(dir)`;
 //! - `processHrtime()`: nanoseconds since the process started (monotonic), as a BigInt;
@@ -33,7 +33,7 @@ pub(super) fn register(registry: &mut OpRegistry) {
     registry.sync("envKeys", env_keys);
 }
 
-/// When the process started, as far as Rustron knows: the first time this is called, which
+/// When the process started, as far as KarUI knows: the first time this is called, which
 /// `OpState::new` does.
 pub(crate) fn start() -> &'static (Instant, SystemTime) {
     static START: OnceLock<(Instant, SystemTime)> = OnceLock::new();
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn env_round_trip() {
         let mut state = state();
-        let key = || OpValue::String("RUSTRON_OPS_PROCESS_TEST".into());
+        let key = || OpValue::String("KARUI_OPS_PROCESS_TEST".into());
         env_set(&mut state, vec![key(), OpValue::String("v".into())]).unwrap();
         assert_eq!(
             env_get(&mut state, vec![key()]).unwrap(),

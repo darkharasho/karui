@@ -64,7 +64,7 @@ pub fn renderer_user_script(cfg: &RendererConfig) -> String {
         "preloadPath": cfg.preload.as_ref().map(|(p, _)| p.to_string_lossy().into_owned()),
         "versions": {
             "electron": crate::ELECTRON_VERSION,
-            "rustron": env!("CARGO_PKG_VERSION"),
+            "karui": env!("CARGO_PKG_VERSION"),
         },
     });
     let mut out = String::new();
@@ -105,7 +105,7 @@ pub fn renderer_user_script(cfg: &RendererConfig) -> String {
 /// The text of an IPC message in a console line from the page with `nonce`; `None` for any other
 /// console line (including one that tries the prefix with the wrong nonce).
 pub fn transport_text<'a>(message: &'a str, nonce: &str) -> Option<&'a str> {
-    let rest = message.strip_prefix("\u{1}rustron:")?;
+    let rest = message.strip_prefix("\u{1}karui:")?;
     let rest = rest.strip_prefix(nonce)?;
     rest.strip_prefix(':')
 }
@@ -113,7 +113,7 @@ pub fn transport_text<'a>(message: &'a str, nonce: &str) -> Option<&'a str> {
 /// The script that hands `text` (codec text) to the page's runtime.
 pub fn deliver_script(nonce: &str, text: &str) -> String {
     format!(
-        "window.__rustronDeliver({}, {});",
+        "window.__karuiDeliver({}, {});",
         serde_json::Value::from(nonce),
         serde_json::Value::from(text)
     )
@@ -125,8 +125,8 @@ mod tests {
 
     #[test]
     fn transport_text_checks_the_nonce() {
-        assert_eq!(transport_text("\u{1}rustron:abc:{}", "abc"), Some("{}"));
-        assert_eq!(transport_text("\u{1}rustron:abd:{}", "abc"), None);
+        assert_eq!(transport_text("\u{1}karui:abc:{}", "abc"), Some("{}"));
+        assert_eq!(transport_text("\u{1}karui:abd:{}", "abc"), None);
         assert_eq!(transport_text("hello", "abc"), None);
     }
 }

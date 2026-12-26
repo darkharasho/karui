@@ -1,4 +1,4 @@
-// rustron-only: Electron's error text differs; the check is that the preload cannot load `fs`
+// karui-only: Electron's error text differs; the check is that the preload cannot load `fs`
 const path = require('node:path');
 const { app, ipcMain } = require('electron');
 const { openTestWindow } = require('../_harness');

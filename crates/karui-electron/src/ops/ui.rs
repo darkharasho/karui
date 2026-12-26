@@ -31,7 +31,7 @@ pub(crate) fn register(registry: &mut OpRegistry) {
 fn ui_send(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let command = UiCommand::from_op_value(args.first().unwrap_or(&OpValue::Undefined))?;
     let Some(Commands(sender)) = state.extra::<Commands>() else {
-        return Err(OpError::with_code("ERR_RUSTRON_NO_UI", "no UI is attached"));
+        return Err(OpError::with_code("ERR_KARUI_NO_UI", "no UI is attached"));
     };
     Ok(OpValue::Bool(sender.send(command)))
 }
@@ -45,7 +45,7 @@ fn ui_next(
         let events = state.borrow_mut().take_extra::<Events>();
         let Some(Events(mut rx)) = events else {
             return Err(OpError::with_code(
-                "ERR_RUSTRON_NO_UI",
+                "ERR_KARUI_NO_UI",
                 "no UI is attached, or uiNext is already waiting",
             ));
         };

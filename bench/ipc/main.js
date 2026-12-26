@@ -1,7 +1,7 @@
 // IPC latency: 1000 sequential `invoke` round trips of a 1 KB object, page to main and back.
-// Runs unchanged under Electron and Rustron:
+// Runs unchanged under Electron and KarUI:
 //   electron --no-sandbox bench/ipc          (reference)
-//   rustron-host --headless bench/ipc        (add no flag for a window)
+//   karui --headless --app-dir bench/ipc     (drop --headless for a window)
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain } = require('electron');
 

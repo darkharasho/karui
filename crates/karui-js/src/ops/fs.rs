@@ -1422,7 +1422,7 @@ mod tests {
 
     #[test]
     fn mkdir_recursive_reports_the_first_dir_made() {
-        let root = std::env::temp_dir().join(format!("rustron-fs-unit-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("karui-fs-unit-{}", std::process::id()));
         let deep = root.join("a").join("b");
         let first = call(
             mkdir,
@@ -1487,7 +1487,7 @@ mod tests {
 
     #[test]
     fn closing_twice_is_ebadf() {
-        let path = std::env::temp_dir().join(format!("rustron-fs-fd-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("karui-fs-fd-{}", std::process::id()));
         let flags = constants_value("O_CREAT") | constants_value("O_WRONLY");
         let fd = call(
             open,

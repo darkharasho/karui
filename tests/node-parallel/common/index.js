@@ -1,4 +1,4 @@
-// Rustron's small stand-in for Node's test/common (Node v24.22.3), covering only what the listed
+// KarUI's small stand-in for Node's test/common (Node v24.22.3), covering only what the listed
 // tests use. Helper semantics follow Node's test/common/index.js.
 //
 // Any other helper is missing on purpose: reading it throws an error naming the helper, and the
@@ -124,12 +124,12 @@ function strict(obj, prefix) {
     get(target, key, receiver) {
       if (typeof key === 'symbol' || key in target || probes.has(key))
         return Reflect.get(target, key, receiver);
-      throw new Error(`rustron common shim: missing helper ${prefix}${key}`);
+      throw new Error(`karui common shim: missing helper ${prefix}${key}`);
     },
   });
 }
 
 // tmpdir.js and fixtures.js guard their exports the same way.
-helpers[Symbol.for('rustron.common.strict')] = strict;
+helpers[Symbol.for('karui.common.strict')] = strict;
 
 module.exports = strict(helpers, '');

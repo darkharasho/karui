@@ -23,7 +23,7 @@
 
 // Adapted from Node v24.22.3 lib/url.js (licence above), with fileURLToPath, pathToFileURL,
 // domainToASCII/domainToUnicode and urlToHttpOptions from lib/internal/url.js. Changes: URL and
-// URLSearchParams are rustron's (internal/web/url.js); domain conversion and url.format(URL) use
+// URLSearchParams are karui's (internal/web/url.js); domain conversion and url.format(URL) use
 // the URL ops (src/ops/url.rs); URLPattern and fileURLToPathBuffer are not provided.
 
 const { ops, primordials } = internal;

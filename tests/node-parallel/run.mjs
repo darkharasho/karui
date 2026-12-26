@@ -15,7 +15,7 @@
 //
 // A test's `// Flags:` line is not passed on: karui-node takes no Node options. (Two listed
 // files, test-buffer-zero-fill-cli.js and test-process-emitwarning.js, fail under `node` without
-// their flags; Rustron passes them as Node does with the flags.)
+// their flags; KarUI passes them as Node does with the flags.)
 
 import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -89,7 +89,7 @@ function selectFiles(args) {
 function hint(file, out) {
   const source = readFileSync(path.join(root, 'parallel', file), 'utf8');
   if (/^\/\/ Flags:.*--expose-internals/m.test(source) || /internalBinding\(/.test(source)) return 'internals';
-  const missing = out.match(/rustron common shim: missing helper ([A-Za-z_][\w.]*)/);
+  const missing = out.match(/karui common shim: missing helper ([A-Za-z_][\w.]*)/);
   if (missing) return `common: ${missing[1]}`;
   const module = out.match(/Cannot find module '\.\.\/common\/([^']+)'|\.\.\/common\/([\w.]+)/);
   if (module && /find|resolve|not found/i.test(out)) return `common: ${module[1] || module[2]}`;

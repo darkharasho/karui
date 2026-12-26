@@ -6,7 +6,7 @@
 //!
 //! Also the engine primitives `gc()`, a full, non-incremental GC, and `gcShrink()`, the same that
 //! also gives back empty chunks. The bootstrap exposes them as the globals `gc` and `gcShrink`
-//! only when `RUSTRON_EXPOSE_GC=1` (Node's `--expose-gc`), for tests.
+//! only when `KARUI_EXPOSE_GC=1` (Node's `--expose-gc`), for tests.
 
 use std::ffi::c_void;
 use std::ptr;

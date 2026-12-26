@@ -1,6 +1,6 @@
 'use strict';
 
-const base = process.env.RUSTRON_TEST_HTTP;
+const base = process.env.KARUI_TEST_HTTP;
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const openBig = async () => Number(await (await fetch(`${base}/open-big`)).text());

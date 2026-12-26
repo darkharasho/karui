@@ -99,7 +99,7 @@ fn locale() -> String {
 fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
     let Some(info) = state.extra::<AppInfo>() else {
         return Err(OpError::with_code(
-            "ERR_RUSTRON_NO_APP",
+            "ERR_KARUI_NO_APP",
             "no app is attached",
         ));
     };
@@ -143,7 +143,7 @@ fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
         ("locale", OpValue::String(locale())),
         ("windows", OpValue::Bool(cfg!(windows))),
         (
-            "rustronVersion",
+            "karuiVersion",
             OpValue::String(env!("CARGO_PKG_VERSION").into()),
         ),
         (

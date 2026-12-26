@@ -140,7 +140,7 @@ fn extension() -> Extension {
 fn link(state: &mut OpState) -> Result<&mut Link, OpError> {
     state
         .extra::<Link>()
-        .ok_or_else(|| OpError::with_code("ERR_RUSTRON_NO_UI", "no page is attached"))
+        .ok_or_else(|| OpError::with_code("ERR_KARUI_NO_UI", "no page is attached"))
 }
 
 fn text(value: &str) -> OpValue {

@@ -1,4 +1,4 @@
-// rustron-only: synthetic input, injected by the host's --test-input flag
+// karui-only: synthetic input, injected by the host's --test-input flag
 // host-args: --test-input {"key":"a","code":"KeyA","ctrl":true}
 const path = require('node:path');
 const { app } = require('electron');

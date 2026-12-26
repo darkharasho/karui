@@ -1,5 +1,5 @@
 {
-  "name": "rustron-hml-tests",
+  "name": "karui-hml-tests",
   "private": true,
   "type": "module",
   "description": "Bundles HML's vitest tests with a small vitest shim and runs them on karui-node",

@@ -6,11 +6,10 @@
 //!   as `electron <dir>` does;
 //! - `// stderr-contains: <text>` requires `<text>` in stderr (may repeat);
 //! - `// env: KEY=VALUE` sets an environment variable for the run (may repeat);
-//! - `// rustron-only: <reason>` the case has no Electron reference output (its `.out` is written
+//! - `// karui-only: <reason>` the case has no Electron reference output (its `.out` is written
 //!   by hand); `tools/electron-ref` skips it.
-//!
 //! - `// host-only: <reason>` the case needs the real host (a page, a CSS rewrite); this suite
-//!   skips it and `crates/rustron-host/tests/e2e.rs` runs it.
+//!   skips it.
 //!
 //! Files starting with `_` and the `.preload.js`/`.page.js` siblings are not cases. The `.out`
 //! files are Electron 44.8.0's stdout (`tools/electron-ref`). One `#[test]` per area:

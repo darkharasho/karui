@@ -120,7 +120,7 @@ class WebContents extends EventEmitter {
     this._check();
     if (!devToolsWarned) {
       devToolsWarned = true;
-      console.warn('webContents.openDevTools() is not supported by Rustron');
+      console.warn('webContents.openDevTools() is not supported by KarUI');
     }
   }
 

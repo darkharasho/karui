@@ -1,5 +1,5 @@
 //! `karui-ext-test <file> [args…]`: `karui-node` with a test extension (one sync op, one
-//! built-in module, `rustron-test-ext`) and Electron's error policy. For `tests/js/extension`.
+//! built-in module, `karui-test-ext`) and Electron's error policy. For `tests/js/extension`.
 
 // `OpError` mirrors Node's error fields by design; ops return it by value.
 #![allow(clippy::result_large_err)]
@@ -22,7 +22,7 @@ fn extension() -> Extension {
             ),
             ("ext-test/setup.js", "globalThis.extensionSetupRan = true;"),
         ],
-        builtins: &[("rustron-test-ext", "ext-test/hello.js")],
+        builtins: &[("karui-test-ext", "ext-test/hello.js")],
         setup: Some("ext-test/setup.js"),
     }
 }

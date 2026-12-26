@@ -1,7 +1,7 @@
-// rustron-only: Windows registers the scheme in HKCU; elsewhere the checks are skipped
+// karui-only: Windows registers the scheme in HKCU; elsewhere the checks are skipped
 const { app } = require('electron');
 
-const scheme = 'rustron-test-scheme';
+const scheme = 'karui-test-scheme';
 app.whenReady().then(() => {
   if (process.platform === 'win32') {
     const check = (label, ok) => {

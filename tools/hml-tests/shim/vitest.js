@@ -90,10 +90,10 @@ function createExpect() {
   expect.extend = (matchers) => chai.expect.extend(expect, matchers)
   expect.addEqualityTesters = (testers) => addCustomEqualityTesters(testers)
   expect.soft = () => {
-    throw new Error('expect.soft is not supported by the rustron vitest shim')
+    throw new Error('expect.soft is not supported by the karui vitest shim')
   }
   expect.poll = () => {
-    throw new Error('expect.poll is not supported by the rustron vitest shim')
+    throw new Error('expect.poll is not supported by the karui vitest shim')
   }
   expect.unreachable = (message) => {
     chai.assert.fail(`expected${message ? ` "${message}" ` : ' '}not to be reached`)
@@ -321,10 +321,10 @@ export const vi = {
     return factory()
   },
   mock() {
-    throw new Error('vi.mock is unsupported by the rustron vitest shim (bundle.mjs skips these tests)')
+    throw new Error('vi.mock is unsupported by the karui vitest shim (bundle.mjs skips these tests)')
   },
   async importActual() {
-    throw new Error('vi.importActual is unsupported by the rustron vitest shim (it is only used with vi.mock)')
+    throw new Error('vi.importActual is unsupported by the karui vitest shim (it is only used with vi.mock)')
   }
 }
 export const vitest = vi
@@ -413,7 +413,7 @@ function formatTitle(template, items, idx) {
 
 function makeEach(register) {
   return (cases, ...rest) => {
-    if (rest.length > 0) throw new Error('.each with a template-literal table is not supported by the rustron vitest shim')
+    if (rest.length > 0) throw new Error('.each with a template-literal table is not supported by the karui vitest shim')
     return (name, optionsOrFn, fnOrOptions) => {
       const { options, handler } = parseArgs(optionsOrFn, fnOrOptions)
       const arrayOnly = cases.every(Array.isArray)
@@ -812,6 +812,6 @@ export async function __runCollectedTests() {
 }
 
 // bundle.mjs appends a call to this after the test file's top level.
-globalThis.__rustronVitestShimRun = __runCollectedTests
+globalThis.__karuiVitestShimRun = __runCollectedTests
 
 export default { describe, it, test, suite, expect, vi, vitest, beforeAll, afterAll, beforeEach, afterEach }

@@ -1,4 +1,4 @@
-//! The single-instance lock. The endpoint is a Unix socket (`<userData>/RustronSingleton`) or, on
+//! The single-instance lock. The endpoint is a Unix socket (`<userData>/KaruiSingleton`) or, on
 //! Windows, a loopback listener named by that file; JS picks the path. The first instance listens. A later
 //! one connects, sends one JSON line (`{ argv, cwd, additionalData }`), waits for the line `ok`,
 //! and is told it did not get the lock.
@@ -37,7 +37,7 @@ fn text(args: &[OpValue], i: usize) -> String {
 }
 
 fn failure(err: impl std::fmt::Display) -> OpError {
-    OpError::with_code("ERR_RUSTRON_SINGLE_INSTANCE", err.to_string())
+    OpError::with_code("ERR_KARUI_SINGLE_INSTANCE", err.to_string())
 }
 
 /// `instanceLock(endpoint, payload)`: `true` when this process now holds the lock, `false` when
@@ -212,7 +212,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     //! Windows: a named pipe was tried first and hung the process at exit in CI, so the lock is a
-    //! loopback TCP listener instead. `<userData>/RustronSingleton` is created exclusively and holds
+    //! loopback TCP listener instead. `<userData>/KaruiSingleton` is created exclusively and holds
     //! `<port> <token>`; a client must send the token with its payload, so another local program
     //! can't pose as a second instance. A file nobody answers on is stale and taken over.
 

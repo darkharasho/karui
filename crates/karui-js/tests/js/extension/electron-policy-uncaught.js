@@ -1,4 +1,4 @@
-// rustron-only
+// karui-only
 // stderr-contains: A JavaScript error occurred in the main process
 // An uncaught exception in the main process does not end the app (Electron shows an error box
 // and goes on). The box blocks under a real Electron, so the case replaces it.

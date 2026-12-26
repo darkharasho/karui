@@ -1,4 +1,4 @@
-// rustron-only
+// karui-only
 try {
   require('./fixtures/addon/fake.node');
 } catch (err) {

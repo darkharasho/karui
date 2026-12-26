@@ -23,7 +23,7 @@
 
 // Adapted from Node v24.22.3 lib/events.js (licence above). Changes: Node's internal helpers
 // (kEmptyObject, spliceOne, FixedQueue, addAbortListener, the event_target hooks) are defined
-// here or come from rustron's internal modules; `process` is rustron's internal one;
+// here or come from karui's internal modules; `process` is karui's internal one;
 // EventEmitterAsyncResource has no async context (there is no async_hooks). This file
 // only requires internal modules, as internal/process.js loads it before the built-in loader
 // runs (node:events is that same instance).

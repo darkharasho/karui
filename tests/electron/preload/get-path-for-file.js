@@ -1,4 +1,4 @@
-// rustron-only: Electron's webUtils.getPathForFile throws for anything that is not a real File; the page's files here are the `{name, path, size, type}` objects a file drop carries.
+// karui-only: Electron's webUtils.getPathForFile throws for anything that is not a real File; the page's files here are the `{name, path, size, type}` objects a file drop carries.
 const path = require('node:path');
 const { app, ipcMain } = require('electron');
 const { openTestWindow } = require('../_harness');

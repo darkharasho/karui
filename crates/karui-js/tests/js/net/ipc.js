@@ -8,8 +8,8 @@ const path = require('path');
 
 const windows = process.platform === 'win32';
 const socketPath = windows
-  ? `\\\\.\\pipe\\rustron-test-${process.pid}`
-  : path.join(os.tmpdir(), `rustron-test-${process.pid}.sock`);
+  ? `\\\\.\\pipe\\karui-test-${process.pid}`
+  : path.join(os.tmpdir(), `karui-test-${process.pid}.sock`);
 if (!windows) fs.rmSync(socketPath, { force: true });
 
 const server = net.createServer((conn) => {

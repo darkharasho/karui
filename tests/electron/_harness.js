@@ -2,7 +2,7 @@
 // Shared by the cases under tests/electron: `openTestWindow` makes a window that shows a generated
 // page, prints the page's console lines as `[renderer] <message>`, and resolves when the page has
 // loaded. `describe(value)` (_describe.js) is a global of the page and the preload. It runs under
-// Electron and under Rustron.
+// Electron and under KarUI.
 //
 //   const { openTestWindow } = require('../_harness');
 //   openTestWindow({ preload: path.join(__dirname, 'x.preload.js'), page: path.join(__dirname, 'x.page.js') })
@@ -26,7 +26,7 @@ async function openTestWindow({ preload, page, show = false, webPreferences = {}
   // The preload gets `describe` too: it is copied next to a temporary file.
   let preloadPath = preload;
   if (preload) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rustron-preload-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karui-preload-'));
     preloadPath = path.join(dir, path.basename(preload));
     fs.writeFileSync(preloadPath, describeSource + fs.readFileSync(preload, 'utf8'));
   }

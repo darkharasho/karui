@@ -1,4 +1,4 @@
-// rustron-only
+// karui-only
 'use strict';
 
 // `bigint: true` is not supported yet: it throws instead of being ignored.

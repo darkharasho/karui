@@ -1,5 +1,5 @@
 // Manual check for frameless windows (not run by any suite):
-//   rustron-host tests/electron/manual/frameless
+//   karui --app-dir tests/electron/manual/frameless
 // Drag the bar, double-click it to maximize, resize from each edge, type in the input (dead keys,
 // IME), copy and paste with another app, and press the file button for the open dialog.
 const path = require('node:path');

@@ -169,7 +169,7 @@ class App extends EventEmitter {
   requestSingleInstanceLock(additionalData) {
     if (this._lockHeld) return true;
     const userData = getPath('userData');
-    const endpoint = pathModule.join(userData, 'RustronSingleton');
+    const endpoint = pathModule.join(userData, 'KaruiSingleton');
     const payload = JSON.stringify({ argv: process.argv, cwd: process.cwd(), additionalData: additionalData ?? {} });
     const acquired = ops.instanceLock(endpoint, payload);
     if (acquired) {
@@ -204,8 +204,8 @@ class App extends EventEmitter {
     ops.instanceRelease();
   }
 
-  // Windows registers the scheme for the current user; elsewhere these report false. A Rustron app
-  // is started as `rustron-host <app-dir>`, so the app directory is the default argument.
+  // Windows registers the scheme for the current user; elsewhere these report false. A KarUI app
+  // is started as `karui --app-dir <dir>`; the default argument here is the app directory alone.
   setAsDefaultProtocolClient(scheme, exe, args) {
     const [command, argText] = this._protocolCommand(exe, args);
     return ops.deepLinkSet(String(scheme), command, argText);

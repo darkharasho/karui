@@ -1,4 +1,4 @@
-const key = 'RUSTRON_TEST_ENV_VAR';
+const key = 'KARUI_TEST_ENV_VAR';
 console.log(process.env[key]);
 process.env[key] = 42;
 console.log(process.env[key], typeof process.env[key]);

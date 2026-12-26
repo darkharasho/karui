@@ -1,4 +1,4 @@
-// rustron-only: D10, notifications are unsupported in M3
+// karui-only: D10, notifications are unsupported in M3
 const { app, Notification } = require('electron');
 
 app.whenReady().then(() => {

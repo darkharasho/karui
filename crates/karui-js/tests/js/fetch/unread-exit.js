@@ -1,8 +1,8 @@
-// rustron-only
+// karui-only
 // A response whose body is never read does not keep the process alive, with or without a signal.
 'use strict';
 
-const base = process.env.RUSTRON_TEST_HTTP;
+const base = process.env.KARUI_TEST_HTTP;
 
 async function main() {
   const plain = await fetch(`${base}/big`);

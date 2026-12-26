@@ -36,7 +36,7 @@ function fromPartition(partition) {
   partition = String(partition);
   if (!partitionWarned) {
     partitionWarned = true;
-    console.warn('Rustron: session partitions share the default session in this version');
+    console.warn('KarUI: session partitions share the default session in this version');
   }
   let session = sessions.get(partition);
   if (!session) sessions.set(partition, (session = new Session(partition)));

@@ -42,7 +42,7 @@ const {
 } = primordials;
 
 // Adapted from Node v24.22.3 lib/path.js (licence above). Changes: Node's internal constants,
-// validators and `isWindows` come from rustron's own modules, and `matchesGlob` (which needs
+// validators and `isWindows` come from karui's own modules, and `matchesGlob` (which needs
 // Node's glob matcher) throws ERR_METHOD_NOT_IMPLEMENTED.
 
 const {

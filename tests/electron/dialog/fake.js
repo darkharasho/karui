@@ -1,5 +1,5 @@
-// rustron-only: the fake UI answers dialogs from RUSTRON_FAKE_DIALOG
-// env: RUSTRON_FAKE_DIALOG={"canceled":false,"filePaths":["/tmp/a.txt"],"filePath":"/tmp/b.txt"}
+// karui-only: the fake UI answers dialogs from KARUI_FAKE_DIALOG
+// env: KARUI_FAKE_DIALOG={"canceled":false,"filePaths":["/tmp/a.txt"],"filePath":"/tmp/b.txt"}
 const { app, dialog, BrowserWindow } = require('electron');
 
 app.whenReady().then(async () => {

@@ -37,7 +37,7 @@ fn gc_shrink_collects_garbage() {
     set_default_gc_tuning(GcTuning::low_memory(2));
     // SAFETY: nothing else in this process reads the environment while this test runs; the other
     // test never touches it.
-    unsafe { std::env::set_var("RUSTRON_EXPOSE_GC", "1") };
+    unsafe { std::env::set_var("KARUI_EXPOSE_GC", "1") };
     let mut runtime = runtime();
     let code = runtime
         .run_main(MainEntry::Eval(

@@ -84,7 +84,7 @@ function createContextBridge(window) {
       });
     },
     exposeInIsolatedWorld() {
-      throw new Error('contextBridge.exposeInIsolatedWorld is not supported by Rustron');
+      throw new Error('contextBridge.exposeInIsolatedWorld is not supported by KarUI');
     },
   };
 }

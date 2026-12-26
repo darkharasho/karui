@@ -179,7 +179,7 @@
   );
 
   // Node's --expose-gc, for tests: a full GC.
-  if (ops.envGet('RUSTRON_EXPOSE_GC') === '1') {
+  if (ops.envGet('KARUI_EXPOSE_GC') === '1') {
     defineValue('gc', ops.gc, false);
     defineValue('gcShrink', ops.gcShrink, false);
   }

@@ -12,7 +12,7 @@ fn karui_node(args: &[&str]) -> std::process::Output {
 #[test]
 fn version() {
     let out = karui_node(&["--version"]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "v24.22.3-rustron.0\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v24.22.3-karui.0\n");
     assert_eq!(out.status.code(), Some(0));
 }
 
@@ -69,7 +69,7 @@ fn unreadable_entry_prints_the_real_error() {
         eprintln!("note: running as root; skipping the EACCES case");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("rustron-cli-eacces-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("karui-cli-eacces-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("noperm.js");
     std::fs::write(&file, "console.log('read')").unwrap();

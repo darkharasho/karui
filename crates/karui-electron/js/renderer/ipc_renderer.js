@@ -32,11 +32,11 @@ function createIpcRenderer(post, wire) {
     }
 
     sendSync() {
-      throw new Error('ipcRenderer.sendSync is not supported by Rustron');
+      throw new Error('ipcRenderer.sendSync is not supported by KarUI');
     }
 
     postMessage() {
-      throw new Error('ipcRenderer.postMessage is not supported by Rustron');
+      throw new Error('ipcRenderer.postMessage is not supported by KarUI');
     }
   }
   const ipcRenderer = new IpcRenderer();

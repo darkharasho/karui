@@ -3,7 +3,7 @@ console.log(typeof process.hrtime.bigint());
 console.log(process.argv.length >= 2);
 console.log(process.version);
 console.log(process.versions.node);
-console.log(typeof process.versions.rustron === 'string' || process.versions.rustron === undefined);
+console.log(typeof process.versions.karui === 'string' || process.versions.karui === undefined);
 console.log(process.argv[1] === __filename, process.argv0.length > 0, typeof process.execPath);
 console.log(process.platform === 'linux' || process.platform === 'win32' || process.platform === 'darwin');
 console.log(['x64', 'arm64', 'ia32', 'arm'].includes(process.arch));

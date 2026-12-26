@@ -181,7 +181,7 @@ async function main() {
           'const require = __hmlCreateRequire(import.meta.url);'
       },
       // The shim runs the collected tests once the test file's top level has finished.
-      footer: { js: 'globalThis.__rustronVitestShimRun?.();' }
+      footer: { js: 'globalThis.__karuiVitestShimRun?.();' }
     })
     const source = readFileSync(path.join(hml, test), 'utf8')
     const electron = electronImports(result.metafile)

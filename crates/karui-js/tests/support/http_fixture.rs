@@ -1,6 +1,6 @@
 //! A local HTTP/1.1 server for fetch's tests. `start()` runs it on a thread of its own, on
 //! 127.0.0.1 at a free port, and returns its base URL (`http://127.0.0.1:<port>`), which the JS
-//! tests get as `RUSTRON_TEST_HTTP`.
+//! tests get as `KARUI_TEST_HTTP`.
 //!
 //! Routes:
 //! - `GET /text`: `hello from the fixture`, with `x-fixture: yes`;

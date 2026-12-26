@@ -21,7 +21,7 @@
 'use strict';
 
 // Adapted from Node v24.22.3 lib/assert.js (licence above). Changes: AssertionError is
-// rustron's (internal/assert/assertion_error.js: Node's properties, simpler messages);
+// karui's (internal/assert/assertion_error.js: Node's properties, simpler messages);
 // assert.ok's generated message does not quote the source; assert.CallTracker is not provided.
 
 const { primordials } = internal;

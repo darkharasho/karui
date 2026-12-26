@@ -145,7 +145,7 @@ function getValidStdio(stdio) {
     if (slot === 'inherit' && i < 3) slot = i;
     if (slot !== null && typeof slot === 'object' && typeof slot.fd === 'number') slot = slot.fd;
     if (i >= 3) {
-      if (slot !== 'ignore') throw new ERR_INVALID_ARG_VALUE(`stdio[${i}]`, stdio[i], 'is not supported by Rustron');
+      if (slot !== 'ignore') throw new ERR_INVALID_ARG_VALUE(`stdio[${i}]`, stdio[i], 'is not supported by KarUI');
       continue;
     }
     if (slot === 'pipe' || slot === 'ignore') {
@@ -153,7 +153,7 @@ function getValidStdio(stdio) {
     } else if (typeof slot === 'number' && Number.isInteger(slot) && slot >= 0 && slot <= 2) {
       slots.push(slot === i ? 'inherit' : slot);
     } else if (slot === 'ipc') {
-      throw new ERR_INVALID_ARG_VALUE('stdio', stdio, 'cannot have an IPC channel in Rustron');
+      throw new ERR_INVALID_ARG_VALUE('stdio', stdio, 'cannot have an IPC channel in KarUI');
     } else {
       throw new ERR_INVALID_ARG_VALUE('stdio', stdio);
     }

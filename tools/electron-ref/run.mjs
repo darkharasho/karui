@@ -59,8 +59,8 @@ let failed = 0;
 for (const name of only.length ? only : cases()) {
   const file = path.join(root, `${name}.js`);
   const source = readFileSync(file, 'utf8');
-  if (header(source, 'rustron-only').length) {
-    console.log(`skip  ${name} (rustron-only)`);
+  if (header(source, 'karui-only').length) {
+    console.log(`skip  ${name} (karui-only)`);
     continue;
   }
   // `// app-dir: <dir>` runs the app in that directory (relative to the case) as `electron <dir>`.

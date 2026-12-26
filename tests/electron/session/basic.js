@@ -1,4 +1,4 @@
-// rustron-only: partitions share the default session here (Electron gives each its own protocol registry)
+// karui-only: partitions share the default session here (Electron gives each its own protocol registry)
 const { app, session, protocol } = require('electron');
 
 app.whenReady().then(async () => {

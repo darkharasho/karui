@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 
 function makeTmp(name) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `rustron-${name}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `karui-${name}-`));
   process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

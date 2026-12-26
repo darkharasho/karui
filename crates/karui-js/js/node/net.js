@@ -1,6 +1,6 @@
 'use strict';
 
-// node:net for rustron, following Node v24.22.3's behaviour: TCP servers and sockets, and local
+// node:net for karui, following Node v24.22.3's behaviour: TCP servers and sockets, and local
 // sockets (a Unix socket on POSIX, a named pipe `\\.\pipe\name` on Windows), over the ops of
 // src/ops/net.rs. A Socket is a Duplex over an io.rs stream: reads, writes and closes go through
 // internal/stream_rid.js, and end() is `ops.ioShutdown`. Not here: socket timeouts, keep-alive

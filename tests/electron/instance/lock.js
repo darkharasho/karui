@@ -6,7 +6,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { app } = require('electron');
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rustron-lock-'));
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karui-lock-'));
 app.setPath('userData', dir);
 console.log('lock:', app.requestSingleInstanceLock({ from: 'first' }));
 console.log('hasSingleInstanceLock:', app.hasSingleInstanceLock());
@@ -19,7 +19,7 @@ app.whenReady().then(() => {
   // Under Electron the child needs the same flag the runner passes.
   const flags = process.versions.chrome ? ['--no-sandbox'] : [];
   const child = spawn(process.execPath, [...flags, path.join(__dirname, 'lock.child.js'), 'nxm://test/1'], {
-    env: { ...process.env, RUSTRON_LOCK_TEST_DIR: dir },
+    env: { ...process.env, KARUI_LOCK_TEST_DIR: dir },
   });
   let output = '';
   child.stdout.on('data', (chunk) => {

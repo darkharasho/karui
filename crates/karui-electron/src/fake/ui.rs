@@ -237,10 +237,10 @@ fn finish(page: Renderer) {
     }
 }
 
-/// The answer to a dialog: `RUSTRON_FAKE_DIALOG` (JSON `{canceled, filePaths, filePath}`), or
+/// The answer to a dialog: `KARUI_FAKE_DIALOG` (JSON `{canceled, filePaths, filePath}`), or
 /// cancelled when it is not set.
 fn fake_dialog(request_id: u32, kind: DialogKind) -> UiEvent {
-    let answer: Value = std::env::var("RUSTRON_FAKE_DIALOG")
+    let answer: Value = std::env::var("KARUI_FAKE_DIALOG")
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| serde_json::json!({ "canceled": true }));

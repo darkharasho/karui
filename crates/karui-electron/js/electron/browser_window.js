@@ -50,11 +50,11 @@ class BrowserWindow extends EventEmitter {
     super();
     const prefs = options.webPreferences || {};
     if (prefs.nodeIntegration === true || prefs.contextIsolation === false) {
-      throw new Error('Rustron requires contextIsolation and no nodeIntegration');
+      throw new Error('KarUI requires contextIsolation and no nodeIntegration');
     }
     if (prefs.sandbox === true && !BrowserWindow._sandboxWarned) {
       BrowserWindow._sandboxWarned = true;
-      console.warn('Rustron ignores webPreferences.sandbox in this version (the renderer is not sandboxed)');
+      console.warn('KarUI ignores webPreferences.sandbox in this version (the renderer is not sandboxed)');
     }
     this.id = nextId++;
     this._destroyed = false;

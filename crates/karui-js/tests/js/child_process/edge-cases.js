@@ -45,7 +45,7 @@ function stdin(next) {
 
 // A batch file on Windows and a shell script on POSIX, each run with `shell: true`.
 function shellScript(next) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rustron-cp-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'karui-cp-'));
   let file;
   if (process.platform === 'win32') {
     file = path.join(dir, 'say hi.cmd');

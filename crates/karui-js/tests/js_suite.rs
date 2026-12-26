@@ -3,16 +3,16 @@
 //!
 //! - `// exit: N` sets the expected exit code (default 0);
 //! - `// stderr-contains: <text>` requires `<text>` in stderr (may repeat);
-//! - `// rustron-only` (or `// rustron-only: <reason>`) skips the Node comparison (for tests of internals).
+//! - `// karui-only` (or `// karui-only: <reason>`) skips the Node comparison (for tests of internals).
 //!
-//! Headers are the leading `//` comment lines of the file. Unless a file is `rustron-only`, the same
+//! Headers are the leading `//` comment lines of the file. Unless a file is `karui-only`, the same
 //! checks also run against `node` when it is Node v24.22.3, so the `.out` files stay Node's output.
 //! Without that Node the comparison is skipped with a note, unless `KARUI_REQUIRE_NODE=1` (set in
 //! CI), which makes it a failure.
 //!
 //! Files whose name starts with `_` are helpers for the tests next to them, not tests.
 //!
-//! Every run gets `RUSTRON_TEST_HTTP`, the base URL of the local HTTP server of
+//! Every run gets `KARUI_TEST_HTTP`, the base URL of the local HTTP server of
 //! `support/http_fixture.rs`, started once per test binary.
 //!
 //! One `#[test]` per area directory: `cargo test -p karui-js --test js_suite <area>`.
@@ -26,9 +26,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const RUSTRON_NODE: &str = env!("CARGO_BIN_EXE_karui-node");
+const KARUI_NODE: &str = env!("CARGO_BIN_EXE_karui-node");
 /// `karui-node` with the test extension and Electron's error policy: runs the `extension` area.
-const RUSTRON_EXT_TEST: &str = env!("CARGO_BIN_EXE_karui-ext-test");
+const KARUI_EXT_TEST: &str = env!("CARGO_BIN_EXE_karui-ext-test");
 /// How long one test file may run.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -67,7 +67,7 @@ js_areas! {
 struct Headers {
     exit: i32,
     stderr_contains: Vec<String>,
-    rustron_only: bool,
+    karui_only: bool,
 }
 
 fn parse_headers(source: &str) -> Headers {
@@ -81,8 +81,8 @@ fn parse_headers(source: &str) -> Headers {
             headers.exit = code.trim().parse().expect("`// exit:` needs an integer");
         } else if let Some(text) = comment.strip_prefix("stderr-contains:") {
             headers.stderr_contains.push(text.trim().to_owned());
-        } else if comment == "rustron-only" || comment.starts_with("rustron-only:") {
-            headers.rustron_only = true;
+        } else if comment == "karui-only" || comment.starts_with("karui-only:") {
+            headers.karui_only = true;
         }
     }
     headers
@@ -152,7 +152,7 @@ fn run(program: &str, file: &Path) -> Option<Output> {
     let mut child = Command::new(program)
         .arg(file)
         .current_dir(file.parent().unwrap())
-        .env("RUSTRON_TEST_HTTP", http_fixture_url())
+        .env("KARUI_TEST_HTTP", http_fixture_url())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -236,12 +236,12 @@ fn run_area(area: &str) {
             .unwrap_or_else(|e| panic!("reading {}: {e}", out_file.display()))
             .replace("\r\n", "\n");
         let program = if area == "extension" {
-            RUSTRON_EXT_TEST
+            KARUI_EXT_TEST
         } else {
-            RUSTRON_NODE
+            KARUI_NODE
         };
         check(program, &file, &headers, &expected, &mut failures);
-        if !headers.rustron_only {
+        if !headers.karui_only {
             if let Some(node) = reference_node() {
                 check(node, &file, &headers, &expected, &mut failures);
             }

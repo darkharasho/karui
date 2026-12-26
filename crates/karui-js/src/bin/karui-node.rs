@@ -5,8 +5,8 @@ use std::process::exit;
 
 use karui_js::{MainEntry, Runtime, RuntimeOptions};
 
-/// Node's version this runtime follows, with Rustron's own suffix.
-const VERSION: &str = "v24.22.3-rustron.0";
+/// Node's version this runtime follows, with KarUI's own suffix.
+const VERSION: &str = "v24.22.3-karui.0";
 
 /// Node's exit code for bad command-line options.
 const EXIT_BAD_OPTION: i32 = 9;

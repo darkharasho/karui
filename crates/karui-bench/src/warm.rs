@@ -29,9 +29,9 @@ impl Condition {
 pub const RESEED_FILES: &[&str] = &["settings.json", "cache/ecosystem.json"];
 
 /// Process-lock files a killed app leaves in userData; they are never carried to the next run.
-/// `RustronSingleton` is KarUI's single-instance endpoint: on Windows a stale one makes the next launch
+/// `KaruiSingleton` is KarUI's single-instance endpoint: on Windows a stale one makes the next launch
 /// wait ~2 s for the TCP connect to a dead loopback port to fail, and a clean exit removes it.
-const LOCK_FILES: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile", "RustronSingleton"];
+const LOCK_FILES: &[&str] = &["SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile", "KaruiSingleton"];
 
 fn engine_dir(engine: Engine) -> &'static str {
     match engine {

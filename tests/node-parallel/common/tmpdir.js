@@ -1,4 +1,4 @@
-// Rustron's stand-in for Node's test/common/tmpdir.js: `path` and `refresh()` only.
+// KarUI's stand-in for Node's test/common/tmpdir.js: `path` and `refresh()` only.
 //
 // The directory is tests/node-parallel/.tmp.<TEST_SERIAL_ID or 0>, as in Node, so run.mjs can give
 // each parallel worker its own. refresh() empties it, and the process removes it on exit.
@@ -36,4 +36,4 @@ function refresh() {
   }
 }
 
-module.exports = common[Symbol.for('rustron.common.strict')]({ path: tmpPath, refresh }, 'tmpdir.');
+module.exports = common[Symbol.for('karui.common.strict')]({ path: tmpPath, refresh }, 'tmpdir.');

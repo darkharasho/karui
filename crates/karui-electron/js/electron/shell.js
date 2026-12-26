@@ -15,7 +15,7 @@ const shell = {
       throw new Error('Failed to open URL: ' + String(url));
     }
     if (!ALLOWED.has(parsed.protocol)) {
-      throw new Error(`Rustron only opens http, https and mailto links (not ${parsed.protocol})`);
+      throw new Error(`KarUI only opens http, https and mailto links (not ${parsed.protocol})`);
     }
     const error = ops.shellOpen(parsed.href);
     if (error) throw new Error(`Failed to open URL: ${error}`);

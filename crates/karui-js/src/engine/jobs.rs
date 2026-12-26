@@ -70,7 +70,7 @@ unsafe extern "C" fn get_host_defined_global(_: *mut RawJSContext, _: MutableHan
     true
 }
 
-/// Only the Debugger API asks the queue to drain itself, and Rustron has no debugger; the event
+/// Only the Debugger API asks the queue to drain itself, and KarUI has no debugger; the event
 /// loop drains with [`run_microtasks`].
 unsafe extern "C" fn run_jobs(_: *mut RawJSContext) {}
 

@@ -1,9 +1,9 @@
-// rustron-only
+// karui-only
 // fetch against the local HTTP server the test harness starts (tests/support/http_fixture.rs),
-// whose URL is in RUSTRON_TEST_HTTP.
+// whose URL is in KARUI_TEST_HTTP.
 'use strict';
 
-const base = process.env.RUSTRON_TEST_HTTP;
+const base = process.env.KARUI_TEST_HTTP;
 
 async function main() {
   const text = await fetch(`${base}/text`);

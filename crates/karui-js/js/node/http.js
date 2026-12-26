@@ -1,6 +1,6 @@
 'use strict';
 
-// node:http for rustron, following Node v24.22.3's behaviour: the server side only, on hyper (the
+// node:http for karui, following Node v24.22.3's behaviour: the server side only, on hyper (the
 // ops of src/ops/http.rs). An http.Server is a net.Server whose connections live in Rust: it takes
 // requests rather than sockets. An IncomingMessage is a Readable over the request body's io.rs
 // stream. A ServerResponse buffers what is written and sends it, with its head, on end(). Not
@@ -331,7 +331,7 @@ class Server extends net.Server {
 
   [kListen](target) {
     if (target.kind !== 'tcp') {
-      throw new Error('rustron: an http server listens on TCP only');
+      throw new Error('karui: an http server listens on TCP only');
     }
     return ops.httpListen(target);
   }

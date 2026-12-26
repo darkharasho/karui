@@ -5,7 +5,7 @@
     <div class="bar" id="bar"><button class="[-webkit-app-region:no-drag]" id="btn">x</button></div>
     <div class="inline" id="inline"></div><p id="plain">plain</p>
     <script>
-      const region = (id) => getComputedStyle(document.getElementById(id)).getPropertyValue('--rustron-app-region').trim() || '(none)';
+      const region = (id) => getComputedStyle(document.getElementById(id)).getPropertyValue('--karui-app-region').trim() || '(none)';
       window.addEventListener('load', () => {
         console.log('bar:', region('bar'), 'button:', region('btn'), 'inline:', region('inline'), 'plain:', region('plain'));
       });

@@ -1,6 +1,6 @@
 // Bundles each package in PACKAGES into ../js/vendor/<name>.js as a CommonJS module body, the
 // shape karui-js built-ins have: `(exports, require, module, internal)`. Built-in modules the
-// packages require (`buffer`, `events`, ...) stay external, so at run time they reach Rustron's
+// packages require (`buffer`, `events`, ...) stay external, so at run time they reach KarUI's
 // own built-ins. Each file starts with the package's licence, and LICENSES.md lists them all.
 //
 // Run with Node v24.22.3: `npm install && npm run vendor`.
@@ -28,15 +28,15 @@ const PACKAGES = {
   'web-streams': { name: 'web-streams-polyfill', entry: 'web-streams-polyfill' },
 };
 
-// Node built-ins a vendored package may require; they resolve to Rustron's at run time.
+// Node built-ins a vendored package may require; they resolve to KarUI's at run time.
 const EXTERNAL = ['buffer', 'events', 'string_decoder', 'util', 'stream', 'process'];
 
 // Requires that reach a built-in another way, kept external: the npm packages' trailing-slash
 // form (`process/`, which in Node skips the same-named built-in) becomes the built-in, and
 // `abort-controller` stays as it is, since readable-stream only requires it when
-// `globalThis.AbortController` is missing, which it never is in Rustron.
+// `globalThis.AbortController` is missing, which it never is in KarUI.
 const builtinsPlugin = {
-  name: 'rustron-builtins',
+  name: 'karui-builtins',
   setup(build) {
     build.onResolve({ filter: /^(process\/|string_decoder\/|abort-controller)$/ }, (args) => ({
       path: args.path.replace(/\/$/, ''),

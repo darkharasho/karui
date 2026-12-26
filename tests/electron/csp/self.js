@@ -1,5 +1,5 @@
 // app-dir: self-app
-// rustron-only: the page is served by Rustron's app protocol (D6); Electron loads it from file://
+// karui-only: the page is served by KarUI's app protocol (D6); Electron loads it from file://
 // A page with HML's exact CSP and a module script: it passes only when 'self' matches app: URLs.
 const path = require('node:path');
 const { app, BrowserWindow } = require('electron');

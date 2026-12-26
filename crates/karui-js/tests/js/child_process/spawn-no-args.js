@@ -17,7 +17,7 @@ child.on('error', (err) => {
 });
 child.on('exit', () => {});
 try {
-  child.spawn({ file: 'rustron-no-such-command-for-spawn' });
+  child.spawn({ file: 'karui-no-such-command-for-spawn' });
 } catch (err) {
   console.log('spawn failed:', report(err));
   console.log('spawnfile', child.spawnfile, 'spawnargs', JSON.stringify(child.spawnargs));

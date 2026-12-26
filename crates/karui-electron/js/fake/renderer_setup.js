@@ -2,7 +2,7 @@
 // Runs in a fake renderer's runtime before anything else: turns the runtime into a page. `window`
 // is the global object, `console` posts to the UI, Node's `process` and `Buffer` are removed from
 // the global scope, then the renderer user script and the page's scripts run, and a loop hands the
-// messages the UI sends to the page's `__rustronDeliver`.
+// messages the UI sends to the page's `__karuiDeliver`.
 
 const { ops } = internal;
 const util = require('internal/loader').requireBuiltin('util');
@@ -90,7 +90,7 @@ Object.defineProperty(globalThis, '__karuiCloneNative', {
   writable: false,
   configurable: true,
 });
-run(boot.userScript, 'rustron:renderer-runtime');
+run(boot.userScript, 'karui:renderer-runtime');
 delete globalThis.__karuiCloneNative;
 for (const [index, script] of boot.pageScripts.entries()) run(script, `page-script-${index}`);
 ops.rendererLoaded();
@@ -107,7 +107,7 @@ ops.rendererLoaded();
     }
     const text = next;
     try {
-      globalThis.__rustronDeliver(boot.nonce, text);
+      globalThis.__karuiDeliver(boot.nonce, text);
     } catch (err) {
       ops.rendererConsole('error', `Uncaught ${err && err.stack ? err.stack : String(err)}`);
     }

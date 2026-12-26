@@ -129,7 +129,7 @@ function escapeName(name) {
 function encodeMultipart(form) {
   const encoder = new TextEncoder();
   const random = `${Math.floor(Math.random() * 1e11)}`.padStart(11, '0');
-  const boundary = `----formdata-rustron-0${random}`;
+  const boundary = `----formdata-karui-0${random}`;
   const chunks = [];
   for (const [name, value] of formDataEntries(form)) {
     let head = `--${boundary}\r\nContent-Disposition: form-data; name="${escapeName(name)}"`;

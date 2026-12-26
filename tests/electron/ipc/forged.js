@@ -1,4 +1,4 @@
-// rustron-only: a page that forges transport messages without the window's nonce
+// karui-only: a page that forges transport messages without the window's nonce
 // host-only: the fake UI shows forged lines as console messages; the host drops them
 const path = require('node:path');
 const { app, ipcMain } = require('electron');

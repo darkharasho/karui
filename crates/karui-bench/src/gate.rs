@@ -57,7 +57,7 @@ pub const LONG_FRAME_DEFINITION: &str = "Long frames: scroll frame intervals ove
 /// Which gate to apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateKind {
-    /// Rustron's full parity gate: every measure.
+    /// KarUI's full parity gate: every measure.
     Parity,
     /// The spike gate (spec section 6): only launch and memory decide.
     Spike,

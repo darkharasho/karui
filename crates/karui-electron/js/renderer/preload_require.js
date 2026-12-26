@@ -23,7 +23,7 @@ function createPreloadRequire(electron, window) {
   return function preloadRequire(name) {
     const bare = String(name).startsWith('node:') ? String(name).slice(5) : String(name);
     if (Object.prototype.hasOwnProperty.call(modules, bare)) return modules[bare];
-    throw new Error(`module not found: ${name} (Rustron preload sandbox)`);
+    throw new Error(`module not found: ${name} (KarUI preload sandbox)`);
   };
 }
 

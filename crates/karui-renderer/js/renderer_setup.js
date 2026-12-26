@@ -2,7 +2,7 @@
 // Runs in a renderer's runtime before anything else: turns the runtime into a page. `window` is
 // the global object, `console` posts to the host, Node's `process` and `Buffer` are removed from
 // the global scope, then the renderer user script and the page's scripts run, and a loop hands the
-// messages the host sends to the page (`__rustronDeliver` for IPC, `__karuiDispatch` for events).
+// messages the host sends to the page (`__karuiDeliver` for IPC, `__karuiDispatch` for events).
 
 const { ops } = internal;
 const util = require('internal/loader').requireBuiltin('util');
@@ -103,7 +103,7 @@ ops.rendererLoaded();
     }
     try {
       if (next.kind === 'ipc') {
-        globalThis.__rustronDeliver(boot.nonce, next.text);
+        globalThis.__karuiDeliver(boot.nonce, next.text);
       } else if (next.kind === 'event') {
         globalThis.__karuiDispatch(next.text);
       } else if (next.kind === 'clipboard') {

@@ -1,4 +1,4 @@
-// rustron-only: Electron would open file: URLs; Rustron refuses non-web schemes, like HML's own allow-list
+// karui-only: Electron would open file: URLs; KarUI refuses non-web schemes, like HML's own allow-list
 const { app, shell } = require('electron');
 
 app.whenReady().then(async () => {

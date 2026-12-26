@@ -1,4 +1,4 @@
-// rustron-only: D10, safeStorage reports unavailable until M5
+// karui-only: D10, safeStorage reports unavailable until M5
 const { app, safeStorage } = require('electron');
 
 app.whenReady().then(() => {

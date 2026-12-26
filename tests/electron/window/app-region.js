@@ -1,5 +1,5 @@
 // app-dir: app-region-app
-// rustron-only: the app protocol's app-region rewrite (decision D8); Electron has no such property
+// karui-only: the app protocol's app-region rewrite (decision D8); Electron has no such property
 // host-only: it needs the real page and the app protocol
 const path = require('node:path');
 const { app, BrowserWindow } = require('electron');

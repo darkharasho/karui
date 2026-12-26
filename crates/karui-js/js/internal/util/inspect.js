@@ -22,7 +22,7 @@
 
 // Adapted from Node v24.22.3 lib/internal/util/inspect.js: util.inspect, util.format and
 // util.formatWithOptions, with Node's output. Changes from Node:
-// - internalBinding('util') is replaced by JS (own non-index keys) and rustron's ops (promise
+// - internalBinding('util') is replaced by JS (own non-index keys) and karui's ops (promise
 //   state, the built-in class of an object);
 // - SpiderMonkey's `err.stack` holds only frames (`fn@file:line:col`), so getStackString turns
 //   it into V8's form (`Name: message\n    at fn (file:line:col)`);
@@ -887,7 +887,7 @@ function getPrefix(constructor, tag, fallback, size = '') {
 // Look up the keys of the object.
 // A function's own keys in V8's order: the ones it is made with (length, name, arguments,
 // caller, prototype) first, then the rest as they are. SpiderMonkey adds length and name lazily,
-// after the others. (Rustron addition.)
+// after the others. (KarUI addition.)
 const kFunctionOwnKeys = ['length', 'name', 'arguments', 'caller', 'prototype'];
 function v8FunctionKeyOrder(keys) {
   const first = ArrayPrototypeFilter(kFunctionOwnKeys, (key) => ArrayPrototypeIncludes(keys, key));
