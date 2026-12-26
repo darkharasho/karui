@@ -397,6 +397,8 @@ pub(crate) struct Controls {
     pub(crate) states: HashMap<u64, ControlState>,
     /// The controls the frame being built met.
     seen: HashSet<u64>,
+    /// The reused pieces' nodes, which count as met (see `piece`).
+    kept: crate::piece::Kept,
     /// Bumped whenever the checked state the controls show changes (or a control's state is
     /// dropped, so its prop shows again): the state variants read it (see `FrameInputs`).
     checked_gen: u64,
@@ -404,8 +406,8 @@ pub(crate) struct Controls {
 
 impl Controls {
     /// These nodes count as met this frame (a reused piece's, see `piece`).
-    pub(crate) fn keep(&mut self, ids: &HashSet<u64>) {
-        self.seen.extend(ids);
+    pub(crate) fn keep(&mut self, ids: &crate::piece::Kept) {
+        self.kept = ids.clone();
     }
 
     /// Drops what a piece render marked (the frame's prune has run; the piece's record counts).
@@ -416,8 +418,9 @@ impl Controls {
     /// End of a frame: forgets the controls it did not meet.
     pub(crate) fn prune(&mut self) {
         let seen = std::mem::take(&mut self.seen);
+        let kept = std::mem::take(&mut self.kept);
         let before = self.states.len();
-        self.states.retain(|id, _| seen.contains(id));
+        self.states.retain(|id, _| seen.contains(id) || kept.contains(id));
         if self.states.len() != before {
             self.checked_gen += 1;
         }

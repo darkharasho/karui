@@ -3055,6 +3055,16 @@ impl Window {
         }
     }
 
+    /// KarUI: schedules a redraw like [`Window::refresh`], but cached views that are not dirty
+    /// are still reused. Focus, blur and input-modality changes use it: they change only state
+    /// styles (`focus`, `focus_visible`, `in_focus`, hover under keyboard input), and KarUI, whose
+    /// only cached views are its pieces, notifies the pieces that hold the nodes affected.
+    pub fn redraw_keeping_cached_views(&mut self) {
+        if self.invalidator.not_drawing() {
+            self.invalidator.set_dirty(true);
+        }
+    }
+
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
@@ -3089,7 +3099,8 @@ impl Window {
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        // KarUI: redraw, keeping cached views (see `redraw_keeping_cached_views`).
+        self.redraw_keeping_cached_views();
     }
 
     /// Remove focus from all elements within this context's window.
@@ -3105,7 +3116,8 @@ impl Window {
         }
         self.focus = None;
         self.sync_native_view_focus();
-        self.refresh();
+        // KarUI: redraw, keeping cached views (see `redraw_keeping_cached_views`).
+        self.redraw_keeping_cached_views();
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -6729,7 +6741,8 @@ impl Window {
             _ => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            // KarUI: redraw, keeping cached views (see `redraw_keeping_cached_views`).
+            self.redraw_keeping_cached_views();
         }
 
         // Handlers may set this to false by calling `stop_propagation`.

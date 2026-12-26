@@ -40,6 +40,12 @@ pub struct FrameProfile {
     pub paint: f64,
     /// The platform draw call (zero where the platform does not present, as in tests).
     pub present: f64,
+    /// Placing and reusing the pieces (included in build and layout): the start of the frame's
+    /// piece bookkeeping, handing each piece root to its piece, keeping the reused pieces' nodes,
+    /// and the layout fix-up that puts their bounds back.
+    pub pieces: f64,
+    /// Pieces whose render ran (each cached-view miss or measure counts once).
+    pub pieces_rendered: u32,
     /// Nodes (elements and text) turned into GPUI elements.
     pub nodes_built: u32,
     /// `styled_decl` computations.
@@ -65,6 +71,8 @@ pub(crate) struct BuildCounters {
     pub(crate) styles_computed: u32,
     pub(crate) divider_parent_lookups: u32,
     pub(crate) nodes_built: u32,
+    /// See [`FrameProfile::pieces`].
+    pub(crate) pieces: Duration,
 }
 
 /// The view's frames: a ring of the last [`PROFILE_RING`], the newest possibly still waiting for
@@ -83,10 +91,12 @@ pub(crate) struct Profiles {
 impl Profiles {
     /// Attaches GPUI's numbers for the newest frame, if it waits for them. `timing` is the last
     /// frame GPUI drew, which is that frame as long as no other was drawn since.
-    pub(crate) fn close(&mut self, timing: FrameTiming) {
+    /// `fixup` is how long the frame's piece layout fix-up took.
+    pub(crate) fn close(&mut self, timing: FrameTiming, fixup: Duration) {
         let Some(render) = self.open_render.take() else { return };
         let pieces = std::mem::take(&mut self.open_pieces);
         let Some(p) = self.ring.back_mut() else { return };
+        p.pieces += ms(fixup);
         // The render runs inside the root's request-layout; the pieces render inside the
         // request-layout (measured) or the prepaint (cached).
         p.layout = ms((timing.request_layout.saturating_sub(render) + timing.prepaint).saturating_sub(pieces));
@@ -106,6 +116,7 @@ impl Profiles {
             nodes_built: build.nodes_built,
             styles_computed: build.styles_computed,
             divider_parent_lookups: build.divider_parent_lookups,
+            pieces: ms(build.pieces),
             whole_tree_passes: passes,
             elements: elements.try_into().unwrap_or(u32::MAX),
             phase: self.phase,
@@ -128,6 +139,8 @@ impl Profiles {
         p.nodes_built += build.nodes_built;
         p.styles_computed += build.styles_computed;
         p.divider_parent_lookups += build.divider_parent_lookups;
+        p.pieces += ms(build.pieces);
+        p.pieces_rendered += 1;
         p.phase = p.phase.or(self.phase);
         self.open_pieces += render;
     }

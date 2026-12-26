@@ -59,6 +59,9 @@ pub struct FrameProfile {
     pub layout: f64,
     pub paint: f64,
     pub present: f64,
+    /// Placing and reusing cached pieces (within build and layout).
+    pub pieces: f64,
+    pub pieces_rendered: u32,
     pub nodes_built: u32,
     pub styles_computed: u32,
     pub whole_tree_passes: u32,

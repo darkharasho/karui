@@ -1196,6 +1196,8 @@ pub(crate) struct MarkdownState {
     open: HashMap<(u64, usize), bool>,
     drawn: HashMap<u64, Rc<RefCell<Drawn>>>,
     seen: HashSet<u64>,
+    /// The reused pieces' nodes, which count as drawn (see `piece`).
+    kept: crate::piece::Kept,
 }
 
 impl MarkdownState {
@@ -1204,16 +1206,17 @@ impl MarkdownState {
     }
 
     /// These nodes count as drawn this frame (a reused piece's, see `piece`).
-    pub(crate) fn keep(&mut self, ids: &HashSet<u64>) {
-        self.seen.extend(ids);
+    pub(crate) fn keep(&mut self, ids: &crate::piece::Kept) {
+        self.kept = ids.clone();
     }
 
     /// Forgets the elements the frame did not draw.
     pub(crate) fn end_frame(&mut self) {
-        let seen = &self.seen;
-        self.docs.retain(|id, _| seen.contains(id));
-        self.drawn.retain(|id, _| seen.contains(id));
-        self.open.retain(|(id, _), _| seen.contains(id));
+        let kept = std::mem::take(&mut self.kept);
+        let seen = |id: &u64| self.seen.contains(id) || kept.contains(id);
+        self.docs.retain(|id, _| seen(id));
+        self.drawn.retain(|id, _| seen(id));
+        self.open.retain(|(id, _), _| seen(id));
     }
 
     /// Element `id`'s document for `source`, parsed once per source.

@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -351,9 +351,9 @@ impl WindowView {
 
     /// End of a frame's images: releases what nothing shows, starts the fetches the frame asked
     /// for (the core is free again here) and sends the `load` and `error` events.
-    fn finish_images(&mut self, frame: FrameImages, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_images(&mut self, frame: FrameImages, kept: &HashSet<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let FrameImages { seen_images, seen_svgs, wanted, events } = frame;
-        self.images.prune(&seen_images, &seen_svgs, window);
+        self.images.prune(&seen_images, &seen_svgs, kept, window);
         self.start_images(wanted, events, window, cx);
     }
 
@@ -483,7 +483,7 @@ impl WindowView {
     /// Attaches GPUI's phases for the last frame built, as the next frame would. Call it outside
     /// a draw, after the frame was presented (a next-frame callback, say).
     pub fn close_frame_profile(&mut self, window: &Window) {
-        self.profiles.close(window.last_frame_timing());
+        self.profiles.close(window.last_frame_timing(), self.pieces.fixup_time.take());
     }
 
     /// Stamps the frames built from now on with the bench drive's phase.
@@ -541,6 +541,7 @@ impl WindowView {
             sink: &self.sink,
             seen_inputs: HashSet::new(),
             seen_focus: HashSet::new(),
+            kept: Default::default(),
             pointer_none: false,
             inert: false,
             region: None,
@@ -597,7 +598,7 @@ impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_start = Instant::now();
         // GPUI's numbers for the frame before are complete now.
-        self.profiles.close(window.last_frame_timing());
+        self.profiles.close(window.last_frame_timing(), self.pieces.fixup_time.take());
         let fonts = self
             .fonts
             .take()
@@ -638,10 +639,32 @@ impl Render for WindowView {
         let last_inputs = self.frame_cache.inputs.replace(inputs);
         let tree_changed = last_inputs.is_none_or(|l| l.tree_generation != inputs.tree_generation);
         let pieces = self.pieces.active();
+        let mut begin_time = Duration::ZERO;
         if pieces {
             // Before `drawn` is cleared: the pieces read what they drew last frame.
             let band = styles.width_band(viewport_width);
-            self.pieces.begin_frame(page_key, tree, inputs.viewport, band, inputs.keyboard, &self.last_bounds, &self.drawn);
+            let start = Instant::now();
+            // Focus and the input modality reach a piece's drawing through GPUI's state styles,
+            // which a cached piece replays as drawn: `focus:` and `focus-visible:` on the focused
+            // node, and hover styles under the pointer, which GPUI drops under keyboard input.
+            // The pieces that hold those nodes are drawn again (with the pieces around them),
+            // not every piece (the node states' diff covers `group-`/`has-` focus variants).
+            let mut restyled = Vec::new();
+            if let Some(last) = last_inputs {
+                if last.focused != inputs.focused {
+                    restyled.extend(last.focused.into_iter().chain(inputs.focused));
+                }
+                if last.keyboard != inputs.keyboard {
+                    restyled.extend(inputs.focused);
+                    let mut at = self.topmost_at(window.mouse_position());
+                    while let Some(id) = at {
+                        restyled.push(id);
+                        at = tree.parent(id);
+                    }
+                }
+            }
+            self.pieces.begin_frame(page_key, tree, inputs.viewport, band, &restyled, &self.last_bounds, &self.drawn);
+            begin_time = start.elapsed();
         }
         if tree_changed {
             // Forget what is kept about nodes that are gone.
@@ -727,7 +750,9 @@ impl Render for WindowView {
         let page = builder.container(ROOT, &root_decl);
         let body = builder.container(BODY, &root_decl);
         if pieces {
+            let start = Instant::now();
             builder.keep_pieces();
+            builder.counters.pieces += start.elapsed();
         }
         let overlay = builder.overlay();
         // An open select's list is over everything, raised boxes too.
@@ -736,19 +761,20 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let BuildOut { memo, fonts, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
+        let BuildOut { memo, fonts, seen_scroll, seen_inputs, seen_focus, frame_images, mut counters, placed, kept, .. } = builder.finish();
+        counters.pieces += begin_time;
         drop(core);
         self.memo = memo;
         self.hits = hits;
         let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), view_id));
-        self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id));
+        self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id) || kept.contains(id));
         self.interact.markdown.end_frame();
-        self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id));
-        self.finish_images(frame_images, window, cx);
-        self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
+        self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id) || kept.contains(id));
+        self.finish_images(frame_images, &kept, window, cx);
+        self.interact.inputs.retain(|id, _| seen_inputs.contains(id) || kept.contains(id));
         self.interact.controls.prune();
         self.interact.selects.prune(&self.shared);
-        self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
+        self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id) || kept.contains(id));
         self.fonts = Some(fonts);
         self.selection_after_frame(window, cx);
         // A control met its new prop, or one was dropped, while the frame was built (after the
@@ -899,6 +925,27 @@ pub(crate) struct Inherited {
     stack: crate::stacking::Stack,
 }
 
+impl Inherited {
+    /// Equal in everything but the text style (see [`Inherited::text_style`]).
+    pub(crate) fn same_but_text(&self, other: &Inherited) -> bool {
+        self.pointer_none == other.pointer_none
+            && self.inert == other.inert
+            && self.region == other.region
+            && self.groups == other.groups
+            && self.move_handler == other.move_handler
+            && self.wheel_handler == other.wheel_handler
+            && self.layer == other.layer
+            && self.hit_parent == other.hit_parent
+            && self.invisible == other.invisible
+            && self.text == other.text
+            && self.stack == other.stack
+    }
+
+    pub(crate) fn text_style(&self) -> &Rc<gpui::TextStyleRefinement> {
+        &self.text_style
+    }
+}
+
 pub(crate) struct Builder<'a, 'c> {
     pub(crate) tree: &'a Tree,
     pub(crate) styles: &'a mut StyleTable,
@@ -921,6 +968,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) sink: &'a EventSink,
     pub(crate) seen_inputs: HashSet<u64>,
     pub(crate) seen_focus: HashSet<u64>,
+    /// The reused pieces' nodes, which count as built for the prunes (see `keep_pieces`).
+    pub(crate) kept: crate::piece::Kept,
     /// `pointer-events: none` is inherited.
     pub(crate) pointer_none: bool,
     /// Inside an `inert` node: no pointer or keyboard input, whatever `pointer-events` says.
@@ -1001,6 +1050,8 @@ pub(crate) struct BuildOut {
     pub(crate) seen_scroll: HashSet<u64>,
     pub(crate) seen_inputs: HashSet<u64>,
     pub(crate) seen_focus: HashSet<u64>,
+    /// The reused pieces' nodes, which count as built for the prunes (see `keep_pieces`).
+    pub(crate) kept: crate::piece::Kept,
     pub(crate) frame_images: FrameImages,
     pub(crate) counters: BuildCounters,
     pub(crate) fixed: Vec<(u64, i32, Inherited)>,
@@ -1022,6 +1073,7 @@ impl Builder<'_, '_> {
             seen_scroll: self.seen_scroll,
             seen_inputs: self.seen_inputs,
             seen_focus: self.seen_focus,
+            kept: self.kept,
             frame_images: self.frame_images,
             counters: self.counters,
             fixed: self.fixed,
@@ -1045,11 +1097,8 @@ impl Builder<'_, '_> {
         self.interact.selects.keep(&kept);
         self.interact.markdown.keep(&kept);
         self.animator.keep(&kept);
-        self.seen_inputs.extend(&kept);
-        self.seen_focus.extend(&kept);
-        self.seen_scroll.extend(&kept);
-        self.frame_images.seen_images.extend(&kept);
-        self.frame_images.seen_svgs.extend(&kept);
+        // The view's own prunes (inputs, focus handles, scroll handles, images) read it too.
+        self.kept = kept;
     }
 
     /// Whether element `id` roots a piece (see [`crate::piece::is_piece_root`]). Its style is
@@ -1328,7 +1377,10 @@ impl Builder<'_, '_> {
             && !self.dialog_closed(tag, id)
             && self.flow(id) != Flow::Skip
         {
-            return Some(self.place_piece(id, pad));
+            let start = Instant::now();
+            let placed = self.place_piece(id, pad);
+            self.counters.pieces += start.elapsed();
+            return Some(placed);
         }
         let (tag, props) = match kind {
             NodeKind::Text(source) => {

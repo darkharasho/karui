@@ -67,7 +67,11 @@ fn styles() -> StyleTable {
             "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}},
             "scroller":{"variant":"base","order":56,"decl":{"height":{"px":100},"overflowY":"scroll"}},
             "aspect-[3/4]":{"variant":"base","order":57,"decl":{"aspectRatio":0.75}},
-            "w-300":{"variant":"base","order":58,"decl":{"width":{"px":300}}}
+            "w-300":{"variant":"base","order":58,"decl":{"width":{"px":300}}},
+            "has-[:focus-visible]:wide":{"variant":"has-focus-visible","order":60,"decl":{"width":{"px":50}}},
+            "group-focus-visible:wide":{"variant":"group-focus-visible","order":61,"decl":{"width":{"px":50}}},
+            "focus:wide":{"variant":"focus","order":62,"decl":{"width":{"px":50}}},
+            "focus-visible:wide":{"variant":"focus-visible","order":63,"decl":{"width":{"px":50}}}
         },"root":{"fontSize":14}}"##,
     )
     .unwrap()
@@ -1129,4 +1133,123 @@ fn list_that_falls_under_24_items_builds_them_in_place(cx: &mut TestAppContext) 
     assert!(roots_of(&mut rig).is_empty(), "no pieces are left: {:?}", roots_of(&mut rig));
     assert_eq!(f32::from(rig.bounds(101).origin.y), f32::from(rig.bounds(4).origin.y), "the new first item is at the top");
     assert_eq!(f32::from(rig.bounds(123).origin.y) - f32::from(rig.bounds(4).origin.y), 22.0 * 30.0, "and the last 22 rows below it");
+}
+
+
+#[gpui::test]
+fn focusing_a_field_and_the_first_key_render_no_list_item(cx: &mut TestAppContext) {
+    // A controlled text field (5) and a 30-item list (6). The window starts under mouse input;
+    // the field takes focus, then the first key switches the input modality to the keyboard.
+    // Neither redraws every piece: the vendored GPUI keeps cached views on focus and modality
+    // changes, and the host redraws only the pieces those reach (none here).
+    let mut batch = String::from(r#"[["c",5,"input",{"className":"box","value":"","onChange":true}],["a",0,5],["c",6,"ul",{}],["a",0,6]"#);
+    batch += &items(6, 300, 30, "row");
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    let renders = |rig: &mut Rig| (300..330).map(|r| rig.renders(r)).sum::<u64>();
+    let before = renders(&mut rig);
+    rig.profiles();
+    let view = rig.view.clone();
+    rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(5), window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_input("a");
+    rig.cx.run_until_parked();
+    rig.batch(r#"[["p",5,{"className":"box","value":"a","onChange":true},[]]]"#);
+    rig.cx.run_until_parked();
+    let profiles = rig.profiles();
+    assert!(!profiles.is_empty(), "the focus, key and answer frames were profiled");
+    assert_eq!(renders(&mut rig), before, "no list item rendered");
+    for p in &profiles {
+        assert!(p.nodes_built <= 2, "a frame built only the field and the list: {profiles:?}");
+        assert_eq!(p.pieces_rendered, 0, "{profiles:?}");
+    }
+    assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(5, cx)).as_deref(), Some("a"));
+}
+
+#[gpui::test]
+fn focus_style_inside_a_cached_piece_follows_focus(cx: &mut TestAppContext) {
+    // Piece 10 holds button 11 (`focus:`); piece 20 holds button 21; piece 30 is elsewhere.
+    let batch = r#"[["c",10,"div",{}],["c",11,"button",{"className":"box focus:wide"}],["a",10,11],["a",0,10],
+        ["c",20,"div",{}],["c",21,"button",{"className":"box"}],["a",20,21],["a",0,20],["c",30,"div",{"className":"box"}],["a",0,30]]"#;
+    let mut rig = open(cx, batch, &[10, 20, 30]);
+    for root in [10, 20, 30] {
+        assert_cached(&mut rig, root);
+    }
+    let other = rig.renders(30);
+    let view = rig.view.clone();
+    let focus = |rig: &mut Rig, id| {
+        rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(id), window, cx)));
+        rig.cx.run_until_parked();
+    };
+    focus(&mut rig, 11);
+    assert_eq!(width(rig.bounds(11)), 50.0, "the focused button in the cached piece drew its focus style");
+    focus(&mut rig, 21);
+    assert_eq!(width(rig.bounds(11)), 100.0, "and dropped it when focus moved away");
+    assert_eq!(rig.renders(30), other, "a piece focus never reached was reused");
+}
+
+#[gpui::test]
+fn keyboard_modality_redraws_only_the_pieces_it_reaches(cx: &mut TestAppContext) {
+    // Piece 10 (`has-[:focus-visible]:`) holds the focused button 11 (`focus-visible:`, a
+    // `group`), which holds piece 20 (`group-focus-visible:`). Piece 30 is elsewhere.
+    let batch = r#"[["c",10,"div",{"className":"box has-[:focus-visible]:wide"}],["c",11,"button",{"className":"group box focus-visible:wide"}],
+        ["c",20,"div",{"className":"box group-focus-visible:wide"}],["a",11,20],["a",10,11],["a",0,10],
+        ["c",30,"div",{"className":"box"}],["a",0,30]]"#;
+    let mut rig = open(cx, batch, &[10, 20, 30]);
+    let view = rig.view.clone();
+    rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(11), window, cx)));
+    rig.settle();
+    for root in [10, 20, 30] {
+        assert_cached(&mut rig, root);
+    }
+    let widths = |rig: &mut Rig| (width(rig.bounds(10)), width(rig.bounds(11)), width(rig.bounds(20)));
+    assert_eq!(widths(&mut rig), (100.0, 100.0, 100.0), "focused, but not from the keyboard");
+    let other = rig.renders(30);
+    rig.cx.simulate_keystrokes("shift");
+    rig.cx.run_until_parked();
+    assert_eq!(widths(&mut rig), (50.0, 50.0, 50.0), "the last input was the keyboard: focus-visible shows in the pieces");
+    rig.cx.simulate_mouse_move(gpui::point(gpui::px(900.), gpui::px(600.)), None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert_eq!(widths(&mut rig), (100.0, 100.0, 100.0), "the mouse moved");
+    assert_eq!(rig.renders(30), other, "a piece the modality never reached was reused");
+}
+
+#[gpui::test]
+fn keyboard_input_redraws_the_hovered_piece(cx: &mut TestAppContext) {
+    // GPUI drops hover styles under keyboard input: the piece under the pointer draws again.
+    let batch = r#"[["c",10,"div",{}],["c",11,"div",{"className":"box hover:bg-on"}],["a",10,11],["a",0,10],
+        ["c",30,"div",{"className":"box"}],["a",0,30]]"#;
+    let mut rig = open(cx, batch, &[10, 30]);
+    let over = rig.bounds(11).center();
+    rig.cx.simulate_mouse_move(over, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    let (hovered, other) = (assert_cached(&mut rig, 10), rig.renders(30));
+    rig.cx.simulate_keystrokes("shift");
+    rig.cx.run_until_parked();
+    assert!(rig.renders(10) > hovered, "the hovered piece drew again");
+    assert_eq!(rig.renders(30), other, "the other piece was reused");
+}
+
+#[gpui::test]
+fn card_stretched_by_its_row_does_not_remeasure_the_grid_again(cx: &mut TestAppContext) {
+    // A two-column grid (5): a text field (9, built in place) first, then 29 cards, each holding
+    // a 30 px row. The field grows from 40 to 80 px. The grid's cards are measured in that frame (a touched node in
+    // a grid); card 100, beside the box, comes out taller only because its row stretches it, so
+    // its own height did not change and its siblings are not measured again for it.
+    let mut batch = String::from(r#"[["c",5,"ul",{"className":"grid grid-cols-2 w-200"}],["a",0,5],["c",9,"input",{"className":"box","value":"","onChange":true}],["a",5,9]"#);
+    for i in 0..29u64 {
+        let (id, inner) = (100 + i, 200 + i);
+        batch += &format!(r#",["c",{id},"li",{{}}],["c",{inner},"div",{{"className":"row"}}],["a",{id},{inner}],["a",5,{id}]"#);
+    }
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    assert_eq!(roots_of(&mut rig).len(), 29);
+    assert_eq!(height(rig.bounds(100)), 40.0, "card 100 stretches to the box's row");
+    let before: Vec<u64> = (100..129).map(|r| rig.renders(r)).collect();
+    rig.batch(r#"[["p",9,{"className":"box h-80","value":"","onChange":true},[]]]"#);
+    rig.settle();
+    assert_eq!(height(rig.bounds(100)), 80.0);
+    assert_eq!(height(rig.bounds(101)), 30.0, "the next row keeps its height");
+    let renders: Vec<u64> = (100..129).zip(&before).map(|(r, b)| rig.renders(r) - b).collect();
+    assert!(renders.iter().all(|n| *n <= 2), "no card measured again after the box's frame (renders per card): {renders:?}");
 }

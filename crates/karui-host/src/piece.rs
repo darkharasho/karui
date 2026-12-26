@@ -55,6 +55,10 @@ use crate::commands::PageKey;
 use crate::stacking::HitSlot;
 use crate::view::{Inherited, WindowView};
 
+/// The nodes of the frame's reused pieces, shared with the per-frame prunes (which count them as
+/// built) instead of copied into each one's set.
+pub(crate) type Kept = Rc<HashSet<u64>>;
+
 /// Which nodes root a piece.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum PiecePolicy {
@@ -112,14 +116,51 @@ pub(crate) struct PieceInput {
     pub(crate) inherited: Inherited,
     /// Bumped when the page's colour variables change.
     pub(crate) vars_gen: u64,
-    /// Bumped when the window width crosses a breakpoint some class uses, or the input
-    /// modality, the root attributes or the page listeners change (see [`PageState`]).
+    /// Bumped when the window width crosses a breakpoint some class uses, or the root attributes
+    /// or the page listeners change (see [`PageState`]).
     pub(crate) page_state_gen: u64,
     /// The ancestors' horizontal padding, as the builder passes it down.
     pub(crate) pad: f32,
     pub(crate) parent_flex: Option<gpui::FlexDirection>,
     /// The top border its parent's `divide-y` gives the root (none for the first child).
     pub(crate) divider: Option<(f32, Option<karui_tree::Color>)>,
+}
+
+/// Compares piece inputs. The inherited text style is compared deeply only once per pair of
+/// styles: a list's items share their parent's style (one `Rc`), and their records share last
+/// frame's, so the other items of the list compare two pointers. The pair is held, so neither
+/// address can be reused by another style while it is remembered.
+#[derive(Default)]
+pub(crate) struct TextMemo {
+    last: RefCell<Option<(Rc<gpui::TextStyleRefinement>, Rc<gpui::TextStyleRefinement>, bool)>>,
+}
+
+impl TextMemo {
+    fn same_input(&self, old: &PieceInput, new: &PieceInput) -> bool {
+        old.vars_gen == new.vars_gen
+            && old.page_state_gen == new.page_state_gen
+            && old.pad == new.pad
+            && old.parent_flex == new.parent_flex
+            && old.divider == new.divider
+            && old.inherited.same_but_text(&new.inherited)
+            && self.same_text(old.inherited.text_style(), new.inherited.text_style())
+    }
+
+    fn same_text(&self, a: &Rc<gpui::TextStyleRefinement>, b: &Rc<gpui::TextStyleRefinement>) -> bool {
+        if Rc::ptr_eq(a, b) {
+            return true;
+        }
+        let mut last = self.last.borrow_mut();
+        if let Some((x, y, same)) = &*last
+            && Rc::ptr_eq(x, a)
+            && Rc::ptr_eq(y, b)
+        {
+            return *same;
+        }
+        let same = **a == **b;
+        *last = Some((a.clone(), b.clone(), same));
+        same
+    }
 }
 
 /// How a piece is drawn this frame.
@@ -183,6 +224,10 @@ pub(crate) struct Record {
     pub(crate) animating: bool,
     /// Built inline from now on (see the module docs).
     pub(crate) inline: bool,
+    /// The root's intrinsic height at its last probe (see [`Probe`]), unsnapped.
+    pub(crate) own: Option<f32>,
+    /// The origin its nodes' bounds were last put back at by [`Fixup`], and its render count then.
+    pub(crate) restored: Option<(gpui::Point<Pixels>, u64)>,
     /// How many times it rendered (tests), and how many of those were measured.
     pub(crate) renders: u64,
     pub(crate) measures: u64,
@@ -201,15 +246,14 @@ impl Render for Piece {
     }
 }
 
-/// What the page-state generation follows: what the style variants and the input modality read
-/// from the page. The window width counts only through the band between the breakpoints the
+/// What the page-state generation follows: what the style variants read from the page (focus
+/// and the input modality are not page-wide: see `restyled` in [`Pieces::begin_frame`]). The window width counts only through the band between the breakpoints the
 /// classes use ([`StyleTable::width_band`](karui_tree::StyleTable::width_band)): a resize inside
 /// a band restyles nothing, and measures again only the pieces whose size follows the window
 /// (see [`Pieces::begin_frame`]).
 #[derive(Clone, PartialEq)]
 struct PageState {
     band: usize,
-    keyboard: bool,
     root_attrs: BTreeMap<String, String>,
     listeners: EventMask,
 }
@@ -238,6 +282,14 @@ pub(crate) struct Pieces {
     viewport: Option<(f32, f32)>,
     /// Each probed piece root's intrinsic height, written by its [`Probe`] in prepaint.
     pub(crate) intrinsic: Rc<RefCell<HashMap<u64, f32>>>,
+    /// The last two inherited text styles found equal or not (see [`TextMemo`]).
+    text_memo: TextMemo,
+    /// Bumped whenever a record's nodes may have changed (a piece rendered, or pieces dropped).
+    records_gen: u64,
+    /// The last [`Pieces::kept`]: its `records_gen`, live roots and ids.
+    kept_cache: RefCell<Option<(u64, Vec<u64>, Kept)>>,
+    /// How long the last layout fix-up took (the frame profile's `pieces`).
+    pub(crate) fixup_time: Rc<std::cell::Cell<std::time::Duration>>,
 }
 
 impl Pieces {
@@ -304,7 +356,8 @@ impl Pieces {
 
     /// The start of a root render: a new page drops every piece; the touched nodes go to their
     /// pieces; pieces whose root is gone are dropped; what the pieces rendered last frame is read
-    /// back from its layout; the page-wide generations follow their inputs.
+    /// back from its layout; the page-wide generations follow their inputs. `restyled`: nodes
+    /// whose GPUI state styles changed (focus, the input modality).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_frame(
         &mut self,
@@ -312,13 +365,14 @@ impl Pieces {
         tree: &Tree,
         viewport: (f32, f32),
         band: usize,
-        keyboard: bool,
+        restyled: &[u64],
         bounds: &RefCell<HashMap<u64, Bounds<Pixels>>>,
         drawn: &RefCell<HashSet<u64>>,
     ) {
         self.frame += 1;
         if self.page != page {
             self.page = page;
+            self.records_gen += 1;
             self.by_root.clear();
             self.records.borrow_mut().clear();
             self.owner.clear();
@@ -351,7 +405,15 @@ impl Pieces {
             self.vars = vars;
             self.vars_gen += 1;
         }
-        let state = PageState { band, keyboard, root_attrs: tree.root_attrs().clone(), listeners: tree.listeners() };
+        // Nodes whose GPUI state styles changed (focus, the input modality): their pieces, and
+        // the pieces whose `group-hover:` follows one of them, are drawn again.
+        for &id in restyled {
+            if let Some(piece) = self.owner.get(&id).copied() {
+                self.mark(piece);
+            }
+            self.marker().mark_group_users(id);
+        }
+        let state = PageState { band, root_attrs: tree.root_attrs().clone(), listeners: tree.listeners() };
         if self.page_state.as_ref() != Some(&state) {
             self.page_state = Some(state);
             self.page_state_gen += 1;
@@ -395,7 +457,20 @@ impl Pieces {
                 rec.content = measured
                     .filter(|_| rec.watch_height && rec.free)
                     .map(|own| if height - own < 1. { height } else { own.min(height) });
-                if old.is_some_and(|old| old != origin.size) && rec.watch_height {
+                // Its size snaps to whole pixels at its position, so a piece that moved can come
+                // out a pixel taller or shorter with nothing in it changed: with a probe, only a
+                // change in its unsnapped height counts (its siblings' boxes follow the row's
+                // stretch either way); without one, more than a pixel.
+                let prev_own = std::mem::replace(&mut rec.own, measured.filter(|_| rec.watch_height));
+                let resized = match (old, prev_own, rec.own) {
+                    (None, _, _) => false,
+                    (Some(_), Some(a), Some(b)) => a != b,
+                    (Some(old), _, _) => {
+                        old != origin.size
+                            && ((old.width - origin.size.width).abs() > px(1.) || (old.height - origin.size.height).abs() > px(1.))
+                    }
+                };
+                if resized && rec.watch_height {
                     resized_parents.extend(rec.parent_node.map(|p| (p, *root)));
                 }
             }
@@ -489,6 +564,7 @@ impl Pieces {
         if gone.is_empty() {
             return;
         }
+        self.records_gen += 1;
         let mut records = self.records.borrow_mut();
         for root in &gone {
             self.by_root.remove(root);
@@ -525,7 +601,7 @@ impl Pieces {
         let dirty = self.dirty.borrow_mut().remove(&root);
         let mut records = self.records.borrow_mut();
         let rec = records.entry(root).or_default();
-        let changed = rec.input.as_ref() != Some(&input);
+        let changed = rec.input.as_ref().is_none_or(|old| !self.text_memo.same_input(old, &input));
         let was_placed = rec.placed.is_some_and(|p| p + 1 >= frame);
         let resized = !rec.sized && parent_size.zip(rec.parent_size).is_some_and(|(now, then)| parent_changed(now, then));
         let measure = dirty || changed || !was_placed || resized || rec.animating || rec.size.is_none() || rec.outer.is_none();
@@ -572,8 +648,16 @@ impl Pieces {
         out
     }
 
-    /// Every id the `live` pieces keep state for.
-    pub(crate) fn kept(&self, live: &[u64]) -> HashSet<u64> {
+    /// Every id the `live` pieces keep state for. Built again only when the live pieces or what
+    /// one of them recorded changed: on a frame that reuses every piece it is the last frame's.
+    pub(crate) fn kept(&self, live: &[u64]) -> Kept {
+        let mut cache = self.kept_cache.borrow_mut();
+        if let Some((generation, roots, kept)) = &*cache
+            && *generation == self.records_gen
+            && roots.as_slice() == live
+        {
+            return kept.clone();
+        }
         let records = self.records.borrow();
         let mut kept = HashSet::new();
         for root in live {
@@ -582,6 +666,8 @@ impl Pieces {
                 kept.extend(rec.extra.iter().copied());
             }
         }
+        let kept = Rc::new(kept);
+        *cache = Some((self.records_gen, live.to_vec(), kept.clone()));
         kept
     }
 
@@ -593,6 +679,7 @@ impl Pieces {
 
     /// Records what piece `root`'s render built (the owner map follows).
     pub(crate) fn record(&mut self, root: u64, built: Built) -> RecordOutcome {
+        self.records_gen += 1;
         let mut records = self.records.borrow_mut();
         let Some(rec) = records.get_mut(&root) else { return RecordOutcome::default() };
         for id in &rec.nodes {
@@ -668,7 +755,7 @@ impl Pieces {
         drawn: Rc<RefCell<HashSet<u64>>>,
         view: EntityId,
     ) -> Fixup {
-        Fixup { records: self.records.clone(), marker: self.marker(), placed, frame: self.frame, bounds, drawn, view }
+        Fixup { records: self.records.clone(), marker: self.marker(), placed, frame: self.frame, bounds, drawn, view, time: self.fixup_time.clone() }
     }
 }
 
@@ -862,11 +949,18 @@ pub(crate) struct Fixup {
     frame: u64,
     bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     drawn: Rc<RefCell<HashSet<u64>>>,
+    time: Rc<std::cell::Cell<std::time::Duration>>,
 }
 
 impl Fixup {
     pub(crate) fn run(&self, window: &mut Window) {
-        let records = self.records.borrow();
+        let start = Instant::now();
+        self.fix(window);
+        self.time.set(self.time.get() + start.elapsed());
+    }
+
+    fn fix(&self, window: &mut Window) {
+        let mut records = self.records.borrow_mut();
         let mut stale = Vec::new();
         let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
         // Parents first: a reused piece puts its children pieces' roots in place.
@@ -876,7 +970,7 @@ impl Fixup {
             if !seen.insert(root) {
                 continue;
             }
-            let Some(rec) = records.get(&root) else { continue };
+            let Some(rec) = records.get_mut(&root) else { continue };
             queue.extend(rec.children.iter().copied());
             if rec.mode == Mode::Cached && !rec.sized {
                 // A cached piece keeps the width it was measured at: when its parent's width
@@ -896,10 +990,16 @@ impl Fixup {
                 continue;
             }
             let Some(origin) = bounds.get(&root).filter(|_| drawn.contains(&root)).map(|b| b.origin) else { continue };
+            // Put back at this origin by the last frame, with no render since: the bounds are
+            // still there; only `drawn` (cleared each frame) needs its nodes.
+            let restored = rec.restored == Some((origin, rec.renders));
             for (id, b) in &rec.bounds {
-                bounds.insert(*id, Bounds { origin: origin + b.origin, size: b.size });
+                if !restored {
+                    bounds.insert(*id, Bounds { origin: origin + b.origin, size: b.size });
+                }
                 drawn.insert(*id);
             }
+            rec.restored = Some((origin, rec.renders));
         }
         drop(records);
         if !stale.is_empty() {

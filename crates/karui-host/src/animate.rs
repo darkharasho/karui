@@ -144,6 +144,8 @@ pub struct Animator {
     animations: HashMap<u64, Started>,
     /// Nodes asked about this frame; the others are forgotten at [`Animator::finish`].
     seen: HashSet<u64>,
+    /// The reused pieces' nodes, which count as drawn (see `piece`).
+    kept: crate::piece::Kept,
     running: bool,
 }
 
@@ -224,8 +226,8 @@ impl Animator {
     }
 
     /// These nodes count as drawn this frame (a reused piece's, which keeps its runs).
-    pub(crate) fn keep(&mut self, ids: &std::collections::HashSet<u64>) {
-        self.seen.extend(ids);
+    pub(crate) fn keep(&mut self, ids: &crate::piece::Kept) {
+        self.kept = ids.clone();
     }
 
     /// Ends a cached piece's render, after the frame's [`Animator::finish`]: whether something in
@@ -238,10 +240,11 @@ impl Animator {
     /// Ends the frame: forgets nodes that were not drawn, and says whether anything is still
     /// running (then the view asks for another frame).
     pub fn finish(&mut self) -> bool {
-        let seen = std::mem::take(&mut self.seen);
-        self.values.retain(|(id, _), _| seen.contains(id));
-        self.runs.retain(|(id, _), _| seen.contains(id));
-        self.animations.retain(|id, _| seen.contains(id));
+        let (seen, kept) = (std::mem::take(&mut self.seen), std::mem::take(&mut self.kept));
+        let met = |id: &u64| seen.contains(id) || kept.contains(id);
+        self.values.retain(|(id, _), _| met(id));
+        self.runs.retain(|(id, _), _| met(id));
+        self.animations.retain(|id, _| met(id));
         std::mem::take(&mut self.running)
     }
 }

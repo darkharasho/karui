@@ -734,10 +734,11 @@ impl ImageState {
     }
 
     /// Forgets nodes that are gone and releases decoded images nothing shows or wants.
-    pub(crate) fn prune(&mut self, seen_images: &HashSet<u64>, seen_svgs: &HashSet<u64>, window: &mut Window) {
-        self.nodes.retain(|id, _| seen_images.contains(id));
-        self.watch.borrow_mut().retain(|id, _| seen_images.contains(id) || seen_svgs.contains(id));
-        self.svgs.retain(|id, _| seen_svgs.contains(id));
+    /// `kept`: the reused pieces' nodes, which count as seen.
+    pub(crate) fn prune(&mut self, seen_images: &HashSet<u64>, seen_svgs: &HashSet<u64>, kept: &HashSet<u64>, window: &mut Window) {
+        self.nodes.retain(|id, _| seen_images.contains(id) || kept.contains(id));
+        self.watch.borrow_mut().retain(|id, _| seen_images.contains(id) || seen_svgs.contains(id) || kept.contains(id));
+        self.svgs.retain(|id, _| seen_svgs.contains(id) || kept.contains(id));
         if let Some(loader) = &self.loader {
             loader.set_wanted(self.wanted_keys());
         }

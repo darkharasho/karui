@@ -523,13 +523,15 @@ pub fn profile_table(runs: &[RunResult]) -> String {
         scroll.len(),
         typing.len()
     );
-    let parts: [(&str, fn(&FrameProfile) -> f64, usize); 10] = [
+    let parts: [(&str, fn(&FrameProfile) -> f64, usize); 12] = [
         ("walk (ms)", |f| f.walk, 2),
         ("style (ms)", |f| f.style, 2),
         ("build (ms)", |f| f.build, 2),
         ("layout (ms)", |f| f.layout, 2),
         ("paint (ms)", |f| f.paint, 2),
         ("present (ms)", |f| f.present, 2),
+        ("of which pieces (ms)", |f| f.pieces, 2),
+        ("pieces rendered", |f| f64::from(f.pieces_rendered), 0),
         ("nodes built", |f| f64::from(f.nodes_built), 0),
         ("styles computed", |f| f64::from(f.styles_computed), 0),
         ("whole-tree passes", |f| f64::from(f.whole_tree_passes), 0),

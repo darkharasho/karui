@@ -39,6 +39,14 @@ outside the piece reaches the screen.
   (`Record::content`). A row that grows or shrinks because of a sibling therefore resizes the
   piece in the same layout, and GPUI's cache key (its bounds) redraws it at the new size. This also
   covers changes inside a sibling piece, which do not re-measure the pieces beside it.
+- **A sibling's own height, not its box.** A measured piece whose size changed re-measures the
+  pieces beside it in the next frame (`begin_frame`, `resized_parents`) only when its own height
+  changed: the probe's unsnapped intrinsic height (`Record::own`), or, for a piece without a
+  probe, its box by more than a pixel. A box that changed only because the row stretched it, or
+  because it snapped to whole pixels at a new place, does not. Before Task 11's review, it did:
+  in HML's search, filtered cards that moved between rows came out a pixel taller or shorter,
+  each such card re-measured every card in the grid, and they flipped back and forth for
+  hundreds of re-renders per key.
 - **The intrinsic height is measured, not guessed.** When such a piece is measured, a `Probe`
   wraps its root. After the root's subtree is prepainted, the probe lays the subtree out again on
   its own: the root keeps the width it was drawn at (also a flex or grid root, which Taffy would

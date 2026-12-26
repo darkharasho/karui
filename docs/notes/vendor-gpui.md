@@ -27,3 +27,10 @@ A fourth change, marked `KarUI`, in `src/taffy.rs` and `src/window.rs`: `Window:
 ## Auto-fill grid columns (M3 Task 10)
 
 A fifth change, marked `KarUI`, in `src/style.rs` and `src/taffy.rs`: `Style::grid_cols_auto_fill: Option<Pixels>`. When set, the grid's columns are `repeat(auto-fill, minmax(<min>, 1fr))` (Taffy's `RepetitionCount::AutoFill`), replacing `grid_cols`. Taffy works out the column count from the grid's width in the same layout, so a resize reflows an auto-fill grid in its own frame. The host used to pick the count from the grid's width in the frame before and correct it one frame late.
+
+## Focus and input modality keep cached views (M3 Task 11)
+
+A sixth change, marked `KarUI`, in `src/window.rs`: `Window::focus`, `Window::blur` and the input-modality switch in `dispatch_event` call the new `Window::redraw_keeping_cached_views`, not `refresh`. It schedules a draw (`invalidator.set_dirty(true)`) without setting `refreshing`, so cached views that aren't dirty are reused (`view.rs`'s reuse check needs `!window.refreshing`). Stock GPUI drew every cached view again on each of these, and KarUI's 369 grid-card pieces were all rebuilt when a field took focus and again on the first key typed after mouse input.
+- **What has to follow:** these events change only GPUI's state styles. Those are `focus`, `focus_visible` and `in_focus` refinements, and hover styles, which GPUI drops under keyboard input (`Hitbox::is_hovered`). A cached view replays them as drawn. The host draws the affected pieces again itself (`WindowView::render`, `restyled`): the pieces of the old and new focused nodes on a focus change, and on a modality switch the piece of the focused node and those on the pointer's chain of nodes (with the pieces around them, and the pieces whose `group-hover:` follows one of them). Its node states cover `group-focus-*` and `has-[:focus-visible]`.
+- **Other GPUI users** would need the same care; the only cached views in KarUI are its pieces.
+

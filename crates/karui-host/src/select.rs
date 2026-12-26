@@ -158,13 +158,19 @@ pub(crate) struct Selects {
     states: HashMap<u64, SelectState>,
     /// The selects the frame being built met.
     seen: HashSet<u64>,
+    /// The reused pieces' nodes, which count as met (see `piece`).
+    kept: crate::piece::Kept,
     open: Option<Open>,
 }
 
 impl Selects {
     /// These nodes count as met this frame (a reused piece's, see `piece`).
-    pub(crate) fn keep(&mut self, ids: &HashSet<u64>) {
-        self.seen.extend(ids);
+    pub(crate) fn keep(&mut self, ids: &crate::piece::Kept) {
+        self.kept = ids.clone();
+    }
+
+    fn met(&self, id: u64) -> bool {
+        self.seen.contains(&id) || self.kept.contains(&id)
     }
 
     /// Drops what a piece render marked (the frame's prune has run; the piece's record counts).
@@ -175,8 +181,9 @@ impl Selects {
     /// End of a frame: forgets the selects it did not meet (closing the popup of one that went).
     pub(crate) fn prune(&mut self, shared: &Shared) {
         let seen = std::mem::take(&mut self.seen);
-        self.states.retain(|id, _| seen.contains(id));
-        if self.open.as_ref().is_some_and(|o| !seen.contains(&o.id)) {
+        let kept = std::mem::take(&mut self.kept);
+        self.states.retain(|id, _| seen.contains(id) || kept.contains(id));
+        if self.open.as_ref().is_some_and(|o| !seen.contains(&o.id) && !kept.contains(&o.id)) {
             self.open = None;
             shared.select_open.set(None);
         }
@@ -256,7 +263,7 @@ impl Builder<'_, '_> {
             Some(NodeKind::Element { tag: Tag::Select, props }) => {
                 !props.hidden
                     && !crate::tags::blocked(tree, open_id)
-                    && self.interact.selects.seen.contains(&open_id)
+                    && self.interact.selects.met(open_id)
                     && self.shared.focused.get() == Some(open_id)
                     && self.last_bounds.borrow().contains_key(&open_id)
             }
