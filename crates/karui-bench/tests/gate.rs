@@ -731,3 +731,15 @@ fn speed_gate_is_incomplete_on_partial_samples() {
     assert!(md.contains("**Verdict (warm, gating): INCOMPLETE (rerun)**"), "{md}");
     assert_eq!(verdict(GateKind::Spike, &k, &e, 0.05), Verdict::Go);
 }
+
+#[test]
+fn summary_json_missing_a_field_still_loads() {
+    // A committed baseline from before a field was added.
+    let text = r#"{"karui":{"runs":6,"completed":6,"frame_median_ms":33.4},"electron":{"runs":6,"completed":6}}"#;
+    let both: BenchSummary = serde_json::from_str(text).unwrap();
+    assert_eq!((both.karui.runs, both.karui.frame_median_ms), (6, Some(33.4)));
+    assert_eq!((both.karui.long_frames, both.karui.errors, both.karui.partial_runs), (0, 0, 0));
+    assert_eq!(both.electron.type_p95_ms, None);
+    // Both engines are still required: anything else is not a summary.json.
+    assert!(serde_json::from_str::<BenchSummary>("{}").is_err());
+}

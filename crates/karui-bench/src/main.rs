@@ -161,6 +161,19 @@ fn parse_idle_args(args: Vec<String>) -> Result<IdleArgs> {
     })
 }
 
+/// The idle bar is for a page with something animating: without the dot an idle app reads 0% and
+/// would pass. `stage-hml.mjs --pulse-dot` marks its stage in `stage.json`.
+#[cfg(any(target_os = "linux", test))]
+fn check_pulse_stage(karui_app: &Path) -> Result<()> {
+    let path = karui_app.join("stage.json");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let stage: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if stage["pulseDot"] != true {
+        bail!("{} has no pulse dot: stage it with `node scripts/stage-hml.mjs … --pulse-dot --out target/stage-pulse`", karui_app.display());
+    }
+    Ok(())
+}
+
 /// One idle launch: the CPU KarUI's process tree uses over the window, as percent of one core.
 /// Anything that could make an app that is not idling on its first screen read as 0% fails the run.
 #[cfg(target_os = "linux")]
@@ -207,7 +220,8 @@ fn idle_run(args: &IdleArgs, session: &Session) -> Result<f64> {
     Ok(karui_bench::proc_tree::cpu_percent(&before, &after, ticks_per_s, seconds))
 }
 
-/// `--idle-cpu`: KarUI's CPU while it sits on the first screen of `--karui-app`, headless.
+/// `--idle-cpu`: KarUI's CPU while it sits on the first screen of `--karui-app` (a `--pulse-dot`
+/// stage), headless.
 #[cfg(target_os = "linux")]
 fn idle_cpu(argv: &[String]) -> Result<()> {
     use karui_bench::gate::{speed_outcome, IDLE_CPU_BAR_PCT};
@@ -215,6 +229,7 @@ fn idle_cpu(argv: &[String]) -> Result<()> {
         eprintln!("{USAGE}\n{e}");
         std::process::exit(2);
     });
+    check_pulse_stage(&args.karui_app)?;
     let watch = RealCacheWatch::start();
     let mut session = Session::start(false)?;
     let result = (|| -> Result<Vec<f64>> {
@@ -861,5 +876,27 @@ mod tests {
         let mut args = argv("results/gate");
         args.extend(words(&["--gate", "parity"]));
         assert!(parse_args(args).is_err());
+    }
+
+    #[test]
+    fn idle_cpu_needs_the_pulse_dot_stage() {
+        let stage = tempfile::tempdir().unwrap();
+        let says = |want: &str| {
+            let err = check_pulse_stage(stage.path()).unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{err:#}");
+        };
+        says("stage.json");
+        // What stage-hml.mjs writes without --pulse-dot.
+        std::fs::write(stage.path().join("stage.json"), r#"{"hmlCommit":"c6b247d","builtAt":"x"}"#).unwrap();
+        says("--pulse-dot");
+        // The whole mode refuses it, before anything is launched.
+        #[cfg(target_os = "linux")]
+        {
+            let dir = stage.path().display().to_string();
+            let err = idle_cpu(&words(&["--karui", "k", "--karui-app", &dir, "--profile", "p"])).unwrap_err();
+            assert!(err.to_string().contains("--pulse-dot"), "{err:#}");
+        }
+        std::fs::write(stage.path().join("stage.json"), r#"{"hmlCommit":"c6b247d","builtAt":"x","pulseDot":true}"#).unwrap();
+        check_pulse_stage(stage.path()).unwrap();
     }
 }

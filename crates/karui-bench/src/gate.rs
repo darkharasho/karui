@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+// Committed baselines must still load after a field is added.
+#[serde(default)]
 pub struct Summary {
     pub runs: usize,
     pub completed: usize,
