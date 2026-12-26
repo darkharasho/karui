@@ -6,8 +6,13 @@ outside the piece reaches the screen.
 
 ## Same frame
 
-- **Window resize.** The window size is part of every piece's input (`page_state_gen`), so every
-  piece is measured in the resize frame.
+- **Window resize.** A resize measures in its own frame every piece whose size can follow the
+  window: one whose root's size is not its own (`piece::fixed_size`: a px width, a px or content
+  height, no percentage minimum, maximum or padding, not flexed, not sized by its insets), and one
+  where a length read the window size (`vw`, `vh`). A piece whose root has its own size keeps its
+  measured size; GPUI's refresh on resize draws it again at that size. A width that crosses a
+  breakpoint some class uses (`max-w:`, `min-w:`, see `StyleTable::width_band`) changes every
+  piece's input (`page_state_gen`), so every piece is measured then.
 - **Predicted by the page update.** Before the frame is laid out, the touched nodes of each batch
   are checked (`Pieces::mark_predicted`). A touched node that is a piece root's tree parent
   re-measures that piece. A touched node, or an ancestor of it up to the piece it is in, that sits
@@ -32,10 +37,33 @@ outside the piece reaches the screen.
   width. `Fixup` then compares each cached piece's parent with its last measured size, marks the
   stale pieces and asks for the next frame, which measures them. No other input is needed.
 
-No other case takes a correction frame. A piece whose root has an explicit height (or a percentage
+No other case takes a correction frame. A piece whose root has its own size is never re-laid for
+its parent's width, in either case. A piece whose root has an explicit height (or a percentage
 minimum height) keeps its measured height in the cached box. That height belongs to the piece, not
 the row.
 
 Tests: `crates/karui-host/tests/pieces.rs`. The same-frame tests assert on the frame drawn by the
 batch itself; `ancestor_width_change_not_from_the_window_relays_cached_piece_next_frame` covers the
 correction frame.
+
+## Style inputs from outside a piece
+
+Every style input that comes from outside a piece draws it again when it changes (Task 10):
+
+- **Theme variables, root attributes, page listeners:** a batch's `Cascade` marks every piece, and
+  `vars_gen` / `page_state_gen` are in each piece's input.
+- **Breakpoints:** see "Window resize" above.
+- **Node states** (`has-*`, `peer-*`, `group-focus-*`, `last`, open, disabled):
+  `variants::state_changes` diffs the frame's states with the last ones and marks the pieces that
+  built the changed nodes. A control's shown state follows its props before the state pass, so a
+  page that checks a box restyles `has-[:checked]` in the same frame.
+- **Inherited text style** (colour, font, line height): GPUI's view cache already redraws a piece
+  whose inherited text style changed, but at its cached size. The builder tracks the text style
+  each node inherits (`Inherited::text_style`, only while pieces are in use), so it is part of the
+  piece's input and a larger inherited font measures the piece again.
+- **`group-hover:` with the group outside the piece:** a replayed piece's listener follows the
+  group's hitbox of the frame it was drawn in, which is gone once the group draws again. A piece
+  records the outside groups its `group-hover:` styles follow (`Record::groups`); each `group`
+  node, while pieces are in use, has a hover listener that marks those pieces and draws the view.
+- **`hover:`, `active:`, `focus:` inside a piece:** GPUI notifies the piece's own view; focus moves
+  refresh the whole window.

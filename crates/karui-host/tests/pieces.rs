@@ -49,7 +49,20 @@ fn styles() -> StyleTable {
             "relative":{"variant":"base","order":26,"decl":{"position":"relative"}},
             "absolute":{"variant":"base","order":27,"decl":{"position":"absolute"}},
             "inset-0":{"variant":"base","order":28,"decl":{"top":{"px":0},"right":{"px":0},"bottom":{"px":0},"left":{"px":0}}},
-            "has-[:checked]:bg-on":{"variant":"has-checked","order":40,"decl":{"background":{"color":[0,1,0,1]}}}
+            "has-[:checked]:bg-on":{"variant":"has-checked","order":40,"decl":{"background":{"color":[0,1,0,1]}}},
+            "bg-ember":{"variant":"base","order":41,"decl":{"background":{"color":{"var":"--color-ember","fallback":"#ff0000ff"}}}},
+            "group":{"variant":"base","order":42,"decl":{},"group":true},
+            "group-hover:bg-on":{"variant":"group-hover","order":43,"decl":{"background":{"color":[0,1,0,1]}}},
+            "hover:bg-on":{"variant":"hover","order":44,"decl":{"background":{"color":[0,1,0,1]}}},
+            "[[data-mode]_&]:bg-on":{"variant":"root-attr:data-mode","order":45,"decl":{"background":{"color":[0,1,0,1]}}},
+            "text-red":{"variant":"base","order":46,"decl":{"color":[1,0,0,1]}},
+            "text-green":{"variant":"base","order":47,"decl":{"color":[0,1,0,1]}},
+            "group-focus-within:bg-on":{"variant":"group-focus-within","order":48,"decl":{"background":{"color":[0,1,0,1]}}},
+            "max-[1000px]:bg-on":{"variant":"max-w:1000","order":49,"decl":{"background":{"color":[0,1,0,1]}}},
+            "w-vw":{"variant":"base","order":50,"decl":{"width":{"vw":50}}},
+            "h-vw":{"variant":"base","order":53,"decl":{"height":{"vw":5}}},
+            "text-12":{"variant":"base","order":51,"decl":{"fontSize":12}},
+            "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}}
         },"root":{"fontSize":14}}"##,
     )
     .unwrap()
@@ -664,3 +677,212 @@ fn last_child_margin_counts_so_a_shrinking_row_never_cuts_it(cx: &mut TestAppCon
     let gap = f32::from(rig.bounds(10).bottom()) - f32::from(rig.bounds(14).bottom());
     assert_eq!(gap, 16.0);
 }
+
+// Task 10: every style input from outside a piece reaches the cached pieces that read it.
+
+/// Frames until piece `root` is cached and its render count holds.
+fn assert_cached(rig: &mut Rig, root: u64) -> u64 {
+    rig.settle();
+    let renders = rig.renders(root);
+    rig.frame();
+    assert_eq!(rig.renders(root), renders, "piece {root} is reused before the change");
+    renders
+}
+
+#[gpui::test]
+fn theme_var_change_repaints_cached_descendant(cx: &mut TestAppContext) {
+    // The piece sits two levels under the body; its grandchild reads the theme colour.
+    let batch = r#"[["c",4,"div",{}],["c",5,"div",{}],["c",10,"div",{}],["c",11,"div",{}],["c",12,"div",{"className":"box bg-ember"}],
+        ["a",11,12],["a",10,11],["a",5,10],["a",4,5],["a",0,4]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_cached(&mut rig, 10);
+    assert!(green_of(&mut rig, 12) < 0.01, "the fallback colour first");
+    rig.batch(r##"[["v","--color-ember","#00ff00"]]"##);
+    assert!(green_of(&mut rig, 12) > 0.99, "the batch's own frame drew the new theme colour");
+}
+
+#[gpui::test]
+fn accent_colour_change_repaints_every_cached_piece(cx: &mut TestAppContext) {
+    let mut batch = String::from("[");
+    for root in [10u64, 20, 30] {
+        batch += &format!(r#"["c",{root},"div",{{}}],["c",{},"div",{{"className":"box bg-ember"}}],["a",{root},{}],["a",0,{root}],"#, root + 1, root + 1);
+    }
+    batch.pop();
+    batch.push(']');
+    let mut rig = open(cx, &batch, &[10, 20, 30]);
+    for root in [10, 20, 30] {
+        assert_cached(&mut rig, root);
+        assert!(green_of(&mut rig, root + 1) < 0.01);
+    }
+    rig.batch(r##"[["v","--color-ember","#00ff00"]]"##);
+    for root in [10, 20, 30] {
+        assert!(green_of(&mut rig, root + 1) > 0.99, "piece {root} drew the new accent");
+    }
+}
+
+#[gpui::test]
+fn root_attr_change_repaints_cached_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"div",{"className":"box [[data-mode]_&]:bg-on"}],["a",10,11],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_cached(&mut rig, 10);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(11)), None);
+    rig.batch(r#"[["rattr","data-mode","dark"]]"#);
+    assert!(green_of(&mut rig, 11) > 0.99, "the root attribute's variant applies in the cached piece");
+    rig.batch(r#"[["rattr","data-mode",null]]"#);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(11)), None, "and goes when the attribute does");
+}
+
+#[gpui::test]
+fn group_hover_on_ancestor_restyles_cached_descendant(cx: &mut TestAppContext) {
+    // 30: a spacer above. 5: the `group`, outside the piece: a box 6 and piece 10, whose child
+    // 11 has `group-hover:`. The pointer goes over 6 (the group, not the piece) and back out.
+    let batch = r#"[["c",30,"div",{"className":"box"}],["c",5,"div",{"className":"group"}],["c",6,"div",{"className":"box"}],
+        ["c",10,"div",{}],["c",11,"div",{"className":"box group-hover:bg-on"}],["a",10,11],["a",5,6],["a",5,10],["a",0,30],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let outside = rig.bounds(30).center();
+    rig.cx.simulate_mouse_move(outside, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    let renders = assert_cached(&mut rig, 10);
+    let measures = rig.view.read_with(rig.cx, |v, _| v.piece_measures(10));
+    let over = rig.bounds(6).center();
+    rig.cx.simulate_mouse_move(over, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert!(rig.renders(10) > renders, "entering the group drew the piece again");
+    assert!(rig.view.read_with(rig.cx, |v, _| v.piece_measures(10)) > measures, "uncached, so it paints with the group's hover");
+    let renders = assert_cached(&mut rig, 10);
+    rig.cx.simulate_mouse_move(outside, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert!(rig.renders(10) > renders, "leaving the group drew it again");
+}
+
+#[gpui::test]
+fn inherited_text_colour_change_reaches_cached_descendant(cx: &mut TestAppContext) {
+    // The colour is set two levels above the piece: no touched node is the piece's parent.
+    let batch = r#"[["c",4,"div",{"className":"text-red"}],["c",5,"div",{}],["c",10,"div",{}],["c",11,"span",{}],["t",12,"x"],
+        ["a",11,12],["a",10,11],["a",5,10],["a",4,5],["a",0,4]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_cached(&mut rig, 10);
+    let text = |rig: &mut Rig| rig.view.read_with(rig.cx, |v, _| v.text_color_of(11)).expect("a text colour").to_rgb();
+    assert!(text(&mut rig).r > 0.99);
+    rig.batch(r#"[["p",4,{"className":"text-green"},[]]]"#);
+    let now = text(&mut rig);
+    assert!(now.g > 0.99 && now.r < 0.01, "the cached descendant inherits the new colour: {now:?}");
+}
+
+#[gpui::test]
+fn inherited_font_size_change_remeasures_cached_piece_in_the_same_frame(cx: &mut TestAppContext) {
+    // GPUI's view cache follows the inherited text style, but a cached piece keeps its measured
+    // size: a larger inherited font must measure it again, in the batch's frame.
+    let batch = r#"[["c",4,"div",{"className":"text-12"}],["c",5,"div",{}],["c",10,"div",{}],["c",11,"span",{}],["t",12,"x"],
+        ["a",11,12],["a",10,11],["a",5,10],["a",4,5],["a",0,4]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_cached(&mut rig, 10);
+    let before = height(rig.bounds(10));
+    rig.batch(r#"[["p",4,{"className":"text-40"},[]]]"#);
+    let after = height(rig.bounds(10));
+    assert!(after > before * 2.0, "the piece grew with the inherited font: {before} -> {after}");
+}
+
+#[gpui::test]
+fn focus_within_state_change_repaints_cached_piece(cx: &mut TestAppContext) {
+    // A `group` outside the piece holds a text field and the piece; focusing the field makes the
+    // group focus-within.
+    let batch = r#"[["c",5,"div",{"className":"group"}],["c",6,"input",{"type":"text","value":""}],
+        ["c",10,"div",{}],["c",11,"div",{"className":"box group-focus-within:bg-on"}],["a",10,11],["a",5,6],["a",5,10],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_cached(&mut rig, 10);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(11)), None);
+    let view = rig.view.clone();
+    rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(6), window, cx)));
+    rig.cx.run_until_parked();
+    let focused = rig.cx.update(|window, app| view.read(app).focused(window, app));
+    assert_eq!(focused, Some(6));
+    assert!(green_of(&mut rig, 11) > 0.99, "the cached piece drew group-focus-within");
+}
+
+#[gpui::test]
+fn has_checked_change_repaints_ancestor_piece(cx: &mut TestAppContext) {
+    // Outer piece 10 has `has-[:checked]:`; the checkbox is in inner piece 20; the page checks it.
+    let batch = r#"[["c",10,"div",{"className":"box has-[:checked]:bg-on"}],["c",20,"div",{}],["c",21,"input",{"type":"checkbox","checked":false}],
+        ["a",20,21],["a",10,20],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10, 20]);
+    assert_cached(&mut rig, 10);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(10)), None);
+    rig.batch(r#"[["p",21,{"checked":true},[]]]"#);
+    assert!(green_of(&mut rig, 10) > 0.99, "the outer piece drew has-[:checked]");
+}
+
+#[gpui::test]
+fn hover_inside_cached_piece_repaints(cx: &mut TestAppContext) {
+    let batch = r#"[["c",30,"div",{"className":"box"}],["c",10,"div",{}],["c",11,"div",{"className":"box hover:bg-on"}],["a",10,11],["a",0,30],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let outside = rig.bounds(30).center();
+    rig.cx.simulate_mouse_move(outside, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    let renders = assert_cached(&mut rig, 10);
+    let over = rig.bounds(11).center();
+    rig.cx.simulate_mouse_move(over, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert!(rig.view.read_with(rig.cx, |v, _| v.is_hovered(11)));
+    assert!(rig.renders(10) > renders, "the hover drew the piece again");
+    let hover = rig.view.read_with(rig.cx, |v, _| v.hover_background(11)).expect("its hover refinement").to_rgb();
+    assert!(hover.g > 0.99);
+    let renders = assert_cached(&mut rig, 10);
+    rig.cx.simulate_mouse_move(outside, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert!(!rig.view.read_with(rig.cx, |v, _| v.is_hovered(11)));
+    assert!(rig.renders(10) > renders, "and leaving it");
+}
+
+fn resize(rig: &mut Rig, width: f32) {
+    rig.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
+    rig.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn width_variant_restyles_cached_piece_on_resize(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{"className":"box"}],["c",11,"div",{"className":"box max-[1000px]:bg-on"}],["a",10,11],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    resize(&mut rig, 1200.);
+    assert_cached(&mut rig, 10);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(11)), None);
+    resize(&mut rig, 900.);
+    assert!(green_of(&mut rig, 11) > 0.99, "the resize frame applied the width variant");
+    resize(&mut rig, 1100.);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(11)), None, "and dropped it when wider again");
+}
+
+#[gpui::test]
+fn resize_within_a_breakpoint_band_keeps_fixed_width_piece_cached(cx: &mut TestAppContext) {
+    // A fixed-width piece whose classes use no width variant the resize crosses keeps its cached
+    // layout: the resize frame does not measure it again.
+    let batch = r#"[["c",10,"div",{"className":"box"}],["c",11,"div",{"className":"box max-[1000px]:bg-on"}],["a",10,11],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    resize(&mut rig, 1200.);
+    assert_cached(&mut rig, 10);
+    let measures = rig.view.read_with(rig.cx, |v, _| v.piece_measures(10));
+    resize(&mut rig, 1100.);
+    rig.frame();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.piece_measures(10)), measures, "not measured again");
+    assert_eq!(width(rig.bounds(10)), 100.0);
+}
+
+#[gpui::test]
+fn resize_relays_fluid_piece_in_the_same_frame(cx: &mut TestAppContext) {
+    // A piece as wide as the window, and one sized in viewport units, follow a resize in its own
+    // frame, with no correction frame.
+    let batch = r#"[["c",10,"div",{}],["t",11,"x"],["a",10,11],["c",20,"div",{"className":"w-100"}],["c",21,"div",{"className":"w-vw h-vw"}],["a",20,21],
+        ["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10, 20]);
+    resize(&mut rig, 1200.);
+    assert_cached(&mut rig, 10);
+    assert_eq!(width(rig.bounds(10)), 1200.0);
+    assert_eq!(width(rig.bounds(21)), 600.0);
+    assert_eq!(height(rig.bounds(20)), 60.0);
+    resize(&mut rig, 1100.);
+    assert_eq!(width(rig.bounds(10)), 1100.0, "the resize frame laid the fluid piece out at the new width");
+    assert_eq!(width(rig.bounds(21)), 550.0, "and the viewport-sized one");
+    assert_eq!(height(rig.bounds(20)), 55.0, "whose fixed-width root takes its new height");
+    assert_eq!(next_frame(&mut rig), 0, "no correction frame");
+}
+

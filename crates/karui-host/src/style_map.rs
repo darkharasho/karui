@@ -8,13 +8,14 @@
 //! ([`StyleCtx::vars`]), so a var or mix colour follows `documentElement.style.setProperty` on the
 //! next frame (the style table's cache holds the unresolved forms).
 
+use std::cell::Cell;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
     AbsoluteLength, AlignContent, AlignItems, BorderStyle, BoxShadow, CursorStyle, DefiniteLength,
     FlexDirection, FlexWrap, Fill, FontFeatures, GridLocation, GridPlacement, GridTemplate,
     GridTemplateMinSize, Hsla, Length, Overflow, Position, Rgba, StyleRefinement, TextAlign,
-    TextOverflow, UnderlineStyle, Visibility, WhiteSpace, FontWeight, point, px, relative,
+    TextOverflow, TextStyleRefinement, UnderlineStyle, Visibility, WhiteSpace, FontWeight, point, px, relative,
 };
 use karui_tree as kt;
 use karui_tree::{Decl, Len};
@@ -30,6 +31,8 @@ pub struct StyleCtx {
     pub autofill_cols: u16,
     /// The window's inner size (CSS px), for `vw` / `vh` lengths.
     pub viewport: (f32, f32),
+    /// Set when a length read `viewport` (a piece built with it follows window resizes).
+    pub viewport_read: Cell<bool>,
     /// The parent's last laid-out size, for a `calc()` that adds a percentage to px.
     pub parent_size: Option<(f32, f32)>,
     /// The page's colour variables (`["v", ...]` ops), for var and mix colours.
@@ -43,6 +46,7 @@ impl Default for StyleCtx {
             font_fallback: Vec::new(),
             autofill_cols: 1,
             viewport: (0.0, 0.0),
+            viewport_read: Cell::new(false),
             parent_size: None,
             vars: Arc::default(),
         }
@@ -114,9 +118,18 @@ fn definite(l: Len, ctx: &StyleCtx, axis: Axis) -> DefiniteLength {
     match l {
         Len::Px(v) => px(v).into(),
         Len::Pct(p) => relative(p / 100.0),
-        Len::Vw(v) => px(vw * v / 100.0).into(),
-        Len::Vh(v) => px(vh * v / 100.0).into(),
+        Len::Vw(v) => {
+            ctx.viewport_read.set(true);
+            px(vw * v / 100.0).into()
+        }
+        Len::Vh(v) => {
+            ctx.viewport_read.set(true);
+            px(vh * v / 100.0).into()
+        }
         Len::Calc(c) => {
+            if c.vw != 0.0 || c.vh != 0.0 {
+                ctx.viewport_read.set(true);
+            }
             let abs = c.px + vw * c.vw / 100.0 + vh * c.vh / 100.0;
             match ctx.parent_size {
                 _ if c.pct == 0.0 => px(abs).into(),
@@ -379,8 +392,21 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         kt::Cursor::Text => CursorStyle::IBeam,
     });
 
-    // Text.
-    let t = &mut s.text;
+    s.text = text_refinement(decl, ctx);
+
+    // Overflow goes last: `truncate` and `line-clamp` imply `overflow: hidden` unless the decl
+    // says otherwise, and the view applies `overflow_*_scroll` after this (it writes base_style).
+    let implied = (decl.truncate == Some(true) || decl.line_clamp.is_some()).then_some(Overflow::Hidden);
+    s.overflow.x = decl.overflow_x.map(overflow).or(implied);
+    s.overflow.y = decl.overflow_y.map(overflow).or(implied);
+    s
+}
+
+/// The text part of a node's style: what GPUI's text style passes on to its children.
+pub(crate) fn text_refinement(decl: &Decl, ctx: &StyleCtx) -> TextStyleRefinement {
+    let y = Axis::Y;
+    let mut text = TextStyleRefinement::default();
+    let t = &mut text;
     t.color = decl.color.as_ref().map(|c| paint(c, ctx));
     if let Some(families) = &decl.font_family {
         t.font_family = Some(pick_family(families, &ctx.font_fallback).into());
@@ -420,13 +446,7 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     if decl.underline == Some(true) {
         t.underline = Some(UnderlineStyle { thickness: px(1.), ..Default::default() });
     }
-
-    // Overflow goes last: `truncate` and `line-clamp` imply `overflow: hidden` unless the decl
-    // says otherwise, and the view applies `overflow_*_scroll` after this (it writes base_style).
-    let implied = (decl.truncate == Some(true) || decl.line_clamp.is_some()).then_some(Overflow::Hidden);
-    s.overflow.x = decl.overflow_x.map(overflow).or(implied);
-    s.overflow.y = decl.overflow_y.map(overflow).or(implied);
-    s
+    text
 }
 
 /// The first family the text system has; generic names and no match use the system font.

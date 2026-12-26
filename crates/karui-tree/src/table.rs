@@ -375,12 +375,25 @@ pub struct StyleTable {
     cache: HashMap<String, Cached>,
     seen_unknown: HashSet<String>,
     new_unknown: Vec<String>,
+    /// Every width a `max-w:` or `min-w:` variant tests, sorted and deduplicated.
+    breakpoints: Vec<f32>,
 }
 
 impl StyleTable {
     pub fn from_json(json: &str) -> Result<StyleTable, TreeError> {
         let t: TableJson = serde_json::from_str(json).map_err(|e| TreeError::Table(e.to_string()))?;
+        let mut breakpoints: Vec<f32> = t
+            .classes
+            .values()
+            .filter_map(|e| match e.variant {
+                Variant::State(VariantKey::MaxWidth(px) | VariantKey::MinWidth(px)) => Some(px),
+                _ => None,
+            })
+            .collect();
+        breakpoints.sort_by(f32::total_cmp);
+        breakpoints.dedup();
         Ok(StyleTable {
+            breakpoints,
             classes: t.classes,
             root: t.root,
             focus_visible: t.focus_visible,
@@ -479,6 +492,13 @@ impl StyleTable {
     /// The frames of `@keyframes name`, sorted by `at`.
     pub fn keyframes(&self, name: &str) -> Option<&[Keyframe]> {
         self.keyframes.get(name).map(Vec::as_slice)
+    }
+
+    /// Which band between the table's width breakpoints `width` falls in: every `max-w:` and
+    /// `min-w:` variant matches the same way at two widths with the same band, so a resize that
+    /// keeps it restyles nothing.
+    pub fn width_band(&self, width: f32) -> usize {
+        self.breakpoints.partition_point(|bp| width >= *bp)
     }
 
     pub fn root(&self) -> &Decl {

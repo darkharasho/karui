@@ -18,8 +18,11 @@
 //! A piece is dirty when a node it built is touched by a batch (or, for a new node, its nearest
 //! piece ancestor), when its node states change, when view state of a node in it changes (a
 //! control, a select, a finished image, a scroll), and when a page-wide input cascades (theme
-//! variables, root attributes, page listeners). Marking a piece dirty marks the pieces around it
-//! too: a reused outer piece would replay the inner one's old drawing.
+//! variables, root attributes, page listeners), when a resize crosses a breakpoint or changes
+//! the size of a piece that follows the window, and when the hover of a `group` outside it that
+//! its `group-hover:` styles follow changes (docs/notes/pieces.md lists every input). Marking a
+//! piece dirty marks the pieces around it too: a reused outer piece would replay the inner one's
+//! old drawing.
 //!
 //! In a frame where a piece is reused, its recorders and builder do not run. So the per-frame
 //! state that forgets what a frame did not build (text fields, focus handles, controls, selects,
@@ -70,8 +73,8 @@ pub(crate) struct PieceInput {
     pub(crate) inherited: Inherited,
     /// Bumped when the page's colour variables change.
     pub(crate) vars_gen: u64,
-    /// Bumped when the window size, the input modality, the root attributes or the page
-    /// listeners change.
+    /// Bumped when the window width crosses a breakpoint some class uses, or the input
+    /// modality, the root attributes or the page listeners change (see [`PageState`]).
     pub(crate) page_state_gen: u64,
     /// The ancestors' horizontal padding (an auto-fill grid's first-frame width).
     pub(crate) pad: f32,
@@ -123,6 +126,13 @@ pub(crate) struct Record {
     pub(crate) content: Option<f32>,
     /// The root's own style leaves its height to its content (see [`height_free`]).
     pub(crate) free: bool,
+    /// The root's size does not follow its parent's (see [`fixed_size`]): a parent that changes
+    /// width leaves it as measured.
+    pub(crate) sized: bool,
+    /// A length in it read the window size (`vw`, `vh`): a resize measures it again.
+    pub(crate) viewport: bool,
+    /// The `group` nodes outside it whose hover its `group-hover:` styles follow.
+    pub(crate) groups: HashSet<u64>,
     pub(crate) hits: Vec<HitSlot>,
     /// Its `position: fixed` boxes, for the root's overlay.
     pub(crate) fixed: Vec<(u64, i32, Inherited)>,
@@ -135,8 +145,9 @@ pub(crate) struct Record {
     pub(crate) animating: bool,
     /// Built inline from now on (see the module docs).
     pub(crate) inline: bool,
-    /// How many times it rendered (tests).
+    /// How many times it rendered (tests), and how many of those were measured.
     pub(crate) renders: u64,
+    pub(crate) measures: u64,
 }
 
 /// One piece's GPUI entity: its render builds the subtree through the window's view.
@@ -152,10 +163,14 @@ impl Render for Piece {
     }
 }
 
-/// What the page-state generation follows.
+/// What the page-state generation follows: what the style variants and the input modality read
+/// from the page. The window width counts only through the band between the breakpoints the
+/// classes use ([`StyleTable::width_band`](karui_tree::StyleTable::width_band)): a resize inside
+/// a band restyles nothing, and measures again only the pieces whose size follows the window
+/// (see [`Pieces::begin_frame`]).
 #[derive(Clone, PartialEq)]
 struct PageState {
-    viewport: (f32, f32),
+    band: usize,
     keyboard: bool,
     root_attrs: BTreeMap<String, String>,
     listeners: EventMask,
@@ -182,6 +197,7 @@ pub(crate) struct Pieces {
     pub(crate) vars_gen: u64,
     page_state: Option<PageState>,
     pub(crate) page_state_gen: u64,
+    viewport: Option<(f32, f32)>,
     /// Each probed piece root's intrinsic height, written by its [`Probe`] in prepaint.
     pub(crate) intrinsic: Rc<RefCell<HashMap<u64, f32>>>,
 }
@@ -251,6 +267,7 @@ impl Pieces {
         page: Option<PageKey>,
         tree: &Tree,
         viewport: (f32, f32),
+        band: usize,
         keyboard: bool,
         bounds: &RefCell<HashMap<u64, Bounds<Pixels>>>,
         drawn: &RefCell<HashSet<u64>>,
@@ -290,10 +307,18 @@ impl Pieces {
             self.vars = vars;
             self.vars_gen += 1;
         }
-        let state = PageState { viewport, keyboard, root_attrs: tree.root_attrs().clone(), listeners: tree.listeners() };
+        let state = PageState { band, keyboard, root_attrs: tree.root_attrs().clone(), listeners: tree.listeners() };
         if self.page_state.as_ref() != Some(&state) {
             self.page_state = Some(state);
             self.page_state_gen += 1;
+        }
+        // A resize: the pieces whose size follows the window are measured in its frame (the
+        // others keep their size; GPUI's refresh draws them again at it).
+        if self.viewport.replace(viewport).is_some_and(|old| old != viewport) {
+            let follow: Vec<u64> = self.records.borrow().iter().filter(|(_, r)| !r.sized || r.viewport).map(|(root, _)| *root).collect();
+            for root in follow {
+                self.mark(root);
+            }
         }
         if !cascade.is_empty() {
             self.dirty.borrow_mut().extend(self.by_root.keys().copied());
@@ -448,7 +473,7 @@ impl Pieces {
         let rec = records.entry(root).or_default();
         let changed = rec.input.as_ref() != Some(&input);
         let was_placed = rec.placed.is_some_and(|p| p + 1 >= frame);
-        let resized = parent_size.zip(rec.parent_size).is_some_and(|(now, then)| parent_changed(now, then));
+        let resized = !rec.sized && parent_size.zip(rec.parent_size).is_some_and(|(now, then)| parent_changed(now, then));
         let measure = dirty || changed || !was_placed || resized || rec.animating || rec.size.is_none() || rec.outer.is_none();
         rec.input = Some(input);
         rec.parent_piece = parent;
@@ -538,11 +563,17 @@ impl Pieces {
         rec.rendered = Some(self.frame);
         rec.finalize = true;
         rec.renders += 1;
+        if rec.mode == Mode::Measure {
+            rec.measures += 1;
+        }
         rec.animating = built.animating;
         if rec.mode == Mode::Measure {
             rec.outer = built.root_style.as_ref().map(outer_of);
             rec.free = built.free;
+            rec.sized = built.sized;
         }
+        rec.viewport = built.viewport;
+        rec.groups = built.groups.into_iter().filter(|g| !rec.nodes.contains(g)).collect();
         RecordOutcome { root_again: fixed_changed || built.inline }
     }
 
@@ -556,6 +587,11 @@ impl Pieces {
     /// How many times piece `root` rendered (tests).
     pub(crate) fn renders(&self, root: u64) -> u64 {
         self.records.borrow().get(&root).map_or(0, |r| r.renders)
+    }
+
+    /// How many of piece `root`'s renders were measured (tests).
+    pub(crate) fn measures(&self, root: u64) -> u64 {
+        self.records.borrow().get(&root).map_or(0, |r| r.measures)
     }
 
     /// The nodes piece `root` built last, sorted (tests).
@@ -590,6 +626,16 @@ pub(crate) struct Marker {
 }
 
 impl Marker {
+    /// The hover of `group` changed: the pieces whose `group-hover:` styles follow it from
+    /// outside are drawn again. Whether there were any.
+    pub(crate) fn mark_group_users(&self, group: u64) -> bool {
+        let users: Vec<u64> = self.records.borrow().iter().filter(|(_, r)| r.groups.contains(&group)).map(|(root, _)| *root).collect();
+        for root in &users {
+            self.mark(*root);
+        }
+        !users.is_empty()
+    }
+
     pub(crate) fn mark(&self, root: u64) {
         let records = self.records.borrow();
         let mut dirty = self.dirty.borrow_mut();
@@ -614,8 +660,12 @@ pub(crate) struct Built {
     pub(crate) root_style: Option<StyleRefinement>,
     pub(crate) animating: bool,
     pub(crate) inline: bool,
-    /// See [`Record::free`].
+    /// See [`Record::free`], [`Record::sized`], [`Record::viewport`].
     pub(crate) free: bool,
+    pub(crate) sized: bool,
+    pub(crate) viewport: bool,
+    /// The `group` nodes its `group-hover:` styles follow (those it built itself are left out).
+    pub(crate) groups: HashSet<u64>,
 }
 
 /// What the view must do after recording a piece render.
@@ -655,6 +705,27 @@ pub(crate) fn fill_cached_box(style: &mut StyleRefinement) {
     style.flex_basis = None;
     style.align_self = None;
     style.grid_location = None;
+}
+
+/// Whether a piece root's size is its own, whatever its parent's: a px width and a height that is
+/// px or its content's, no percentage minimum, maximum or padding, not flexed by a flex parent, and (when
+/// absolutely placed) no size from its insets. Its content then lays out the same in a parent of
+/// any size (a viewport-unit length is tracked apart, see [`Record::viewport`]).
+pub(crate) fn fixed_size(decl: &karui_tree::Decl, parent_flex: Option<gpui::FlexDirection>) -> bool {
+    use karui_tree::{Len, Position};
+    let px = |l: Option<Len>| matches!(l, None | Some(Len::Px(_)));
+    let content = |l: Option<Len>| matches!(l, None | Some(Len::Auto | Len::Fit | Len::Px(_)));
+    let width = matches!(decl.width, Some(Len::Px(_))) && px(decl.min_width) && px(decl.max_width);
+    let height = content(decl.height) && px(decl.min_height) && px(decl.max_height);
+    // A percentage padding is of the parent's width, and takes from the root's content box.
+    let padding = [decl.padding_top, decl.padding_right, decl.padding_bottom, decl.padding_left].into_iter().all(px);
+    let unflexed = parent_flex.is_none()
+        || (decl.flex_grow.is_none_or(|g| g == 0.0) && decl.flex_shrink == Some(0.0) && content(decl.flex_basis));
+    let placed = match decl.position {
+        Some(Position::Absolute | Position::Fixed) => matches!(decl.height, Some(Len::Px(_))),
+        _ => true,
+    };
+    width && height && padding && unflexed && placed
 }
 
 /// Whether a piece root's own style leaves its height to its content and its parent (auto
@@ -753,7 +824,7 @@ impl Fixup {
             }
             let Some(rec) = records.get(&root) else { continue };
             queue.extend(rec.children.iter().copied());
-            if rec.mode == Mode::Cached {
+            if rec.mode == Mode::Cached && !rec.sized {
                 // A cached piece keeps the width it was measured at: when its parent's width
                 // changed in a way the page update could not predict (an ancestor's), it is
                 // measured again next frame.
@@ -806,6 +877,12 @@ impl WindowView {
         self.pieces.renders(root)
     }
 
+    /// How many of piece `root`'s renders were measured, not cached (tests).
+    #[doc(hidden)]
+    pub fn piece_measures(&self, root: u64) -> u64 {
+        self.pieces.measures(root)
+    }
+
     /// The nodes piece `root` built in its last render, sorted (tests).
     #[doc(hidden)]
     pub fn piece_nodes(&self, root: u64) -> Vec<u64> {
@@ -839,6 +916,7 @@ impl WindowView {
         // The diagnostics of what it built last time are rebuilt below.
         for id in &old_nodes {
             self.shared.built_background.borrow_mut().remove(id);
+            self.shared.built_text_color.borrow_mut().remove(id);
             self.shared.built_opacity.borrow_mut().remove(id);
             self.shared.built_blur.borrow_mut().remove(id);
             self.shared.rotations.borrow_mut().remove(id);
@@ -873,6 +951,9 @@ impl WindowView {
         let free = out.root_style.as_ref().is_some_and(height_free);
         let built = Built {
             free,
+            sized: out.root_fixed,
+            viewport: out.viewport_read,
+            groups: out.group_uses,
             nodes: out.built,
             extra,
             children: out.placed,

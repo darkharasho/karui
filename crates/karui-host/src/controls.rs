@@ -423,6 +423,20 @@ impl Controls {
         }
     }
 
+    /// Brings each control's shown state in step with its props before the frame's state pass
+    /// reads it (a page that checks a box draws `has-[:checked]` and `peer-checked` in the same
+    /// frame, not after the control is next built). Building the control syncs it again, a no-op.
+    pub(crate) fn sync_props(&mut self, tree: &karui_tree::Tree) {
+        for (id, state) in self.states.iter_mut() {
+            if let Some((tag, props)) = element(tree, *id)
+                && let Some(kind) = Kind::of(tag, props)
+                && state.sync(props, kind)
+            {
+                self.checked_gen += 1;
+            }
+        }
+    }
+
     /// Changes whenever [`WindowView::shown_checked`] may have.
     pub(crate) fn checked_gen(&self) -> u64 {
         self.checked_gen

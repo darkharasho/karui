@@ -29,6 +29,16 @@ pub(crate) fn focused_node(interact: &Interact, window: &Window, cx: &App) -> Op
         })
 }
 
+/// The nodes whose state differs between two passes (in either, or only one): what they draw
+/// changed, so the pieces that built them render again.
+pub(crate) fn state_changes(old: &HashMap<u64, NodeState>, new: &HashMap<u64, NodeState>) -> Vec<u64> {
+    new.iter()
+        .filter(|(id, s)| old.get(id) != Some(s))
+        .map(|(id, _)| *id)
+        .chain(old.keys().filter(|id| !new.contains_key(id)).copied())
+        .collect()
+}
+
 /// What a subtree holds, for the `has-*` variants of its ancestors.
 #[derive(Default, Clone, Copy)]
 struct Holds {

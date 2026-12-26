@@ -124,6 +124,8 @@ pub(crate) struct Shared {
     pub(crate) gradients: crate::gradient::Painted,
     /// Each node's own GPUI background as last built (for tests).
     pub(crate) built_background: Rc<RefCell<HashMap<u64, gpui::Fill>>>,
+    /// Each element's text colour as built (own or inherited), while pieces are in use (tests).
+    pub(crate) built_text_color: Rc<RefCell<HashMap<u64, gpui::Hsla>>>,
     /// Each node's own opacity as last built, when it has one (for tests).
     pub(crate) built_opacity: Rc<RefCell<HashMap<u64, f32>>>,
     /// Each node's own (backdrop blur, layer blur) sigmas as last built, when it has one (for tests).

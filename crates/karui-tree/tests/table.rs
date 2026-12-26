@@ -341,3 +341,14 @@ fn transition_merges_part_by_part() {
     assert_eq!(t.keyframes("spin").unwrap()[0].rotate, Some(360.0));
     assert!(t.keyframes("pulse").is_none());
 }
+
+#[test]
+fn width_band_changes_only_where_a_width_variant_flips() {
+    // Breakpoints 768 (`min-w`) and 1000 (`max-w`): a band per side of each.
+    let t = state_table();
+    assert_eq!(t.width_band(700.0), t.width_band(767.9));
+    assert_ne!(t.width_band(767.9), t.width_band(768.0), "min-w:768 matches from 768");
+    assert_eq!(t.width_band(768.0), t.width_band(999.9));
+    assert_ne!(t.width_band(999.9), t.width_band(1000.0), "max-w:1000 stops matching at 1000");
+    assert_eq!(t.width_band(1000.0), t.width_band(1920.0));
+}

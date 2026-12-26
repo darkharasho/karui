@@ -288,8 +288,10 @@ fn summary_click_restyles_its_details_without_a_tree_change(cx: &mut TestAppCont
     assert_eq!(rig.width(3), 10.0, "and closed it");
 }
 
-/// A control syncs to its new prop while the frame is built, after the node states were worked
-/// out: the view asks for the next frame, so the peer does not wait for some unrelated one.
+/// A control's shown state follows its new prop before the frame's node states are worked out
+/// (`Controls::sync_props`), so the peer restyles in that frame, not a later one. (A control in a
+/// cached piece syncs only when the piece renders, after the root render's check that asks for
+/// another frame.)
 #[gpui::test]
 fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext) {
     let batch = r#"[["c",3,"input",{"type":"checkbox","className":"peer"}],["c",4,"div",{"className":"small peer-checked:wide"}],["a",0,3],["a",0,4]]"#;
@@ -300,6 +302,7 @@ fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext
         .borrow_mut()
         .on_renderer_output(karui_host::commands::PageKey::static_page(1), karui_renderer::RendererOutput::Batch(r#"[["p",3,{"checked":true},[]]]"#.into()), &mut NoWindows);
     rig.frame();
-    assert!(rig.next_frame() > 0, "the view asked for another frame");
+    assert_eq!(rig.width(4), 50.0, "in the frame that drew the batch");
+    assert_eq!(rig.next_frame(), 0, "with no frame after it");
     assert_eq!(rig.width(4), 50.0);
 }

@@ -292,6 +292,13 @@ impl WindowView {
         self.shared.rotations.borrow().get(&id).copied()
     }
 
+    /// The text colour element `id` was last built with: its own, else what it inherits (tests;
+    /// recorded only while pieces are in use).
+    #[doc(hidden)]
+    pub fn text_color_of(&self, id: u64) -> Option<Hsla> {
+        self.shared.built_text_color.borrow().get(&id).copied()
+    }
+
     /// The background of the `hover` refinement last built for node `id`.
     pub fn hover_background(&self, id: u64) -> Option<Hsla> {
         let built = self.shared.hover_built.borrow();
@@ -514,6 +521,7 @@ impl WindowView {
                 font_fallback: fonts,
                 autofill_cols: 1,
                 viewport: (viewport_width, f32::from(viewport.height)),
+                viewport_read: std::cell::Cell::new(false),
                 parent_size: None,
                 vars: tree.vars().clone(),
             },
@@ -538,6 +546,8 @@ impl WindowView {
             inert: false,
             region: None,
             groups: Vec::new(),
+            text_style: Rc::default(),
+            group_uses: HashSet::new(),
             page: tree.listeners(),
             move_handler: false,
             wheel_handler: false,
@@ -562,6 +572,7 @@ impl WindowView {
             built: Vec::new(),
             placed: Vec::new(),
             root_style: None,
+            root_fixed: false,
             volatile: false,
         }
     }
@@ -614,6 +625,9 @@ impl Render for WindowView {
         let view_id = cx.entity_id();
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
+        if self.frame_cache.inputs.is_none_or(|l| l.tree_generation != tree.generation()) {
+            self.interact.controls.sync_props(tree);
+        }
         let inputs = FrameInputs {
             tree_generation: tree.generation(),
             focused: crate::variants::focused_node(&self.interact, window, cx),
@@ -627,7 +641,8 @@ impl Render for WindowView {
         let pieces = self.pieces.active();
         if pieces {
             // Before `drawn` is cleared: the pieces read what they drew last frame.
-            self.pieces.begin_frame(page_key, tree, inputs.viewport, inputs.keyboard, &self.last_bounds, &self.drawn);
+            let band = styles.width_band(viewport_width);
+            self.pieces.begin_frame(page_key, tree, inputs.viewport, band, inputs.keyboard, &self.last_bounds, &self.drawn);
         }
         if tree_changed {
             // Forget what is kept about nodes that are gone.
@@ -642,12 +657,14 @@ impl Render for WindowView {
             let owned = |id: &u64| self.pieces.owns(*id);
             self.shared.gradients.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_background.borrow_mut().retain(|id, _| owned(id));
+            self.shared.built_text_color.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_opacity.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_blur.borrow_mut().retain(|id, _| owned(id));
             self.shared.rotations.borrow_mut().retain(|id, _| owned(id));
         } else {
             self.shared.gradients.borrow_mut().clear();
             self.shared.built_background.borrow_mut().clear();
+            self.shared.built_text_color.borrow_mut().clear();
             self.shared.built_opacity.borrow_mut().clear();
             self.shared.built_blur.borrow_mut().clear();
             self.shared.rotations.borrow_mut().clear();
@@ -681,14 +698,7 @@ impl Render for WindowView {
             }));
             if pieces {
                 // A node whose state changed draws differently: its piece renders again.
-                let old = &cache.states;
-                let changed: Vec<u64> = states
-                    .iter()
-                    .filter(|(id, s)| old.get(id) != Some(s))
-                    .map(|(id, _)| *id)
-                    .chain(old.keys().filter(|id| !states.contains_key(id)).copied())
-                    .collect();
-                self.pieces.mark_nodes(&changed);
+                self.pieces.mark_nodes(&crate::variants::state_changes(&cache.states, &states));
             }
             cache.states = states;
         }
@@ -876,7 +886,7 @@ pub(crate) struct Inherited {
     pointer_none: bool,
     inert: bool,
     region: Option<AppRegion>,
-    groups: Vec<SharedString>,
+    groups: Vec<(u64, SharedString)>,
     move_handler: bool,
     wheel_handler: bool,
     layer: Layer,
@@ -884,6 +894,9 @@ pub(crate) struct Inherited {
     hit_parent: Option<u64>,
     invisible: bool,
     text: TextFlow,
+    /// GPUI's text style its ancestors pass on (colour, font, line height ...), tracked while
+    /// pieces are in use: a cached piece replays the text style it was drawn with.
+    text_style: Rc<gpui::TextStyleRefinement>,
     stack: crate::stacking::Stack,
 }
 
@@ -917,8 +930,12 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) inert: bool,
     /// `-webkit-app-region` is inherited.
     pub(crate) region: Option<AppRegion>,
-    /// The `group` ancestors' names, nearest last.
-    pub(crate) groups: Vec<SharedString>,
+    /// The `group` ancestors (node and name), nearest last.
+    pub(crate) groups: Vec<(u64, SharedString)>,
+    /// See [`Inherited::text_style`].
+    pub(crate) text_style: Rc<gpui::TextStyleRefinement>,
+    /// The `group` nodes whose hover a `group-hover:` style built here follows.
+    pub(crate) group_uses: HashSet<u64>,
     /// The events `document` and `window` listen for.
     pub(crate) page: EventMask,
     /// Some ancestor (or this node) has `onMouseMove`.
@@ -963,6 +980,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) placed: Vec<u64>,
     /// The piece root's own style, as built.
     pub(crate) root_style: Option<gpui::StyleRefinement>,
+    /// The piece root's size does not depend on its parent's (see `piece::fixed_size`).
+    pub(crate) root_fixed: bool,
     /// The piece opened a selection block or holds a Markdown document (see `piece`).
     pub(crate) volatile: bool,
 }
@@ -980,6 +999,10 @@ pub(crate) struct BuildOut {
     pub(crate) built: Vec<u64>,
     pub(crate) placed: Vec<u64>,
     pub(crate) root_style: Option<gpui::StyleRefinement>,
+    pub(crate) root_fixed: bool,
+    pub(crate) group_uses: HashSet<u64>,
+    /// A length read the window size (see [`StyleCtx::viewport_read`]).
+    pub(crate) viewport_read: bool,
     pub(crate) volatile: bool,
 }
 
@@ -997,6 +1020,9 @@ impl Builder<'_, '_> {
             built: self.built,
             placed: self.placed,
             root_style: self.root_style,
+            root_fixed: self.root_fixed,
+            group_uses: self.group_uses,
+            viewport_read: self.ctx.viewport_read.get(),
             volatile: self.volatile,
         }
     }
@@ -1056,6 +1082,7 @@ impl Builder<'_, '_> {
             hit_parent: self.hit_parent,
             invisible: self.invisible,
             text: self.text,
+            text_style: self.text_style.clone(),
             stack: self.stack,
         }
     }
@@ -1071,6 +1098,7 @@ impl Builder<'_, '_> {
         self.hit_parent = from.hit_parent;
         self.invisible = from.invisible;
         self.text = from.text;
+        self.text_style = from.text_style;
         self.stack = from.stack;
     }
 
@@ -1380,6 +1408,12 @@ impl Builder<'_, '_> {
             self.stack = stack;
         }
         let nearest_group = saved.groups.last().cloned();
+        if computed.group_hover.is_some()
+            && self.piece.is_some()
+            && let Some((group, _)) = &nearest_group
+        {
+            self.group_uses.insert(*group);
+        }
         let own_group = computed.resolved.is_group.then(|| SharedString::from(format!("karui-group-{id}")));
         let inert = props.inert || self.inert;
         self.inert = inert;
@@ -1409,7 +1443,7 @@ impl Builder<'_, '_> {
         }));
         self.hit_parent = Some(id);
         if let Some(group) = &own_group {
-            self.groups.push(group.clone());
+            self.groups.push((id, group.clone()));
         }
 
         // Children: a text field for a text input, the picture of a replaced element.
@@ -1424,6 +1458,17 @@ impl Builder<'_, '_> {
         let flow = self.text.for_element(tag, decl);
         let justify = flow.justify();
         self.text = flow;
+        if self.pieces.active() {
+            let own = crate::style_map::text_refinement(decl, &self.ctx);
+            if own != gpui::TextStyleRefinement::default() {
+                let mut merged = (*self.text_style).clone();
+                merged.refine(&own);
+                self.text_style = Rc::new(merged);
+            }
+            if RECORD_DIAGNOSTICS && let Some(color) = self.text_style.color {
+                self.shared.built_text_color.borrow_mut().insert(id, color);
+            }
+        }
         let (mut as_row, mut wrap) = (false, None);
         // A button without a `display` lines its content up in the middle, as a browser's does:
         // centred both ways (its own `text-align: center`, unless `text-align` says otherwise).
@@ -1618,6 +1663,7 @@ impl Builder<'_, '_> {
         *el.style() = style;
         if let Some(piece) = self.piece.filter(|p| p.root == id) {
             self.root_style = Some(el.style().clone());
+            self.root_fixed = crate::piece::fixed_size(decl, parent_flex);
             if piece.mode == Mode::Cached {
                 crate::piece::fill_cached_box(el.style());
             }
@@ -1662,14 +1708,23 @@ impl Builder<'_, '_> {
                 let refinement = state_refinement(decl, active, &self.ctx);
                 el = el.active(move |_| refinement);
             }
-            if let (Some(group_hover), Some(group)) = (&computed.group_hover, nearest_group) {
+            if let (Some(group_hover), Some((_, group))) = (&computed.group_hover, nearest_group) {
                 let refinement = state_refinement(decl, group_hover, &self.ctx);
                 el = el.group_hover(group, move |_| refinement);
             }
         }
-        if !pointer_none && (styled_hover || enter || leave) {
+        // A cached piece replays the `group-hover:` listener it was drawn with, which follows
+        // the group's hitbox of that frame: when the group is outside the piece, its hover
+        // change draws the pieces that use it again (see `piece::Marker::mark_group_users`).
+        let group_watch = (own_group.is_some() && self.pieces.active()).then(|| (self.pieces.marker(), self.view_id));
+        if !pointer_none && (styled_hover || enter || leave || group_watch.is_some()) {
             let (hovered, sink) = (self.shared.hovered.clone(), self.sink.clone());
-            el = el.on_hover(move |on, window, _| {
+            el = el.on_hover(move |on, window, cx| {
+                if let Some((marker, view)) = &group_watch
+                    && marker.mark_group_users(id)
+                {
+                    cx.notify(*view);
+                }
                 if styled_hover {
                     if *on {
                         hovered.borrow_mut().insert(id);
