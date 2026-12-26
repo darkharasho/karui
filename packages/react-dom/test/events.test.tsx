@@ -262,6 +262,24 @@ describe('host events', () => {
     expect(batches).toEqual([[['p', 2, { value: 'AB', __answer: 2 }, []]]]);
   });
 
+  it('two commits in one input event both carry __answer', async () => {
+    const Twice = () => {
+      const [v, setV] = React.useState('');
+      React.useLayoutEffect(() => {
+        if (v === 'X') setV('Xy');
+      }, [v]);
+      return <textarea value={v} onChange={(e) => setV(e.target.value.toUpperCase())} />;
+    };
+    await mount(<Twice />);
+    batches.length = 0;
+    send({ type: 'input', target: 2, value: 'x', seq: 5 });
+    await tick();
+    expect(batches.flat()).toEqual([
+      ['p', 2, { value: 'X', __answer: 5 }, []],
+      ['p', 2, { value: 'Xy', __answer: 5 }, []],
+    ]);
+  });
+
   it('numbered_input_events_on_a_single_line_input_are_answered', async () => {
     const Upper = () => {
       const [v, setV] = React.useState('');

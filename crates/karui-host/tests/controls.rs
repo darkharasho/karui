@@ -55,9 +55,8 @@ impl Rig {
     fn batch(&self, view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, json: &str) {
         let mut backend = NoWindows::default();
         self.core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
-        for op in backend.0 {
-            cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
-        }
+        // In one update, as the backend's `drain`: nothing is drawn between two requests.
+        cx.update(|window, app| view.update(app, |view, cx| backend.0.into_iter().for_each(|op| view.node_focus(op, window, cx))));
         redraw(cx);
     }
 }
@@ -604,6 +603,35 @@ fn textarea_vertical_moves_and_clicks_keep_to_short_wrapped_rows(cx: &mut TestAp
     // (The first row's end is the wrap the short row starts at.)
     assert!(short_start == first_end && short_start < clicked, "Home stays on the short row: {short_start}");
     assert!(field.read_with(cx, |f, _| f.selection_utf16()).is_empty());
+}
+
+#[gpui::test]
+fn textarea_second_sync_commit_answer_shows_while_typing_ahead(cx: &mut TestAppContext) {
+    // One `input` event, two synchronous commits (the handler's, then a layout effect's): both
+    // answer the same number, and two more keys are in flight.
+    let batch = r#"[["c",3,"textarea",{"className":"ta","value":"","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("x");
+    cx.simulate_input("a");
+    cx.simulate_input("b");
+    let seq = rig.events("input")[0]["seq"].as_u64().unwrap();
+    rig.batch(
+        &view,
+        cx,
+        &format!(r#"[["p",3,{{"value":"X","__answer":{seq}}},[]],["p",3,{{"value":"Xy","__answer":{seq}}},[]]]"#),
+    );
+    redraw(cx);
+    assert_eq!(text_of(&view, cx, 3), "Xyab");
+    assert_eq!(caret_of(&view, cx, 3), 4);
+    // With nothing typed ahead the caret ends up after what the second answer appended.
+    let answer = |value: &str, seq: u64| format!(r#"["p",3,{{"value":"{value}","__answer":{seq}}},[]]"#);
+    let seqs: Vec<u64> = rig.events("input").iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    rig.batch(&view, cx, &format!("[{},{}]", answer("Xya", seqs[1]), answer("Xyab", seqs[2])));
+    cx.simulate_input("c");
+    let seq = rig.events("input").last().unwrap()["seq"].as_u64().unwrap();
+    rig.batch(&view, cx, &format!("[{},{}]", answer("XyabC", seq), answer("XyabC!", seq)));
+    assert_eq!(text_of(&view, cx, 3), "XyabC!");
+    assert_eq!(caret_of(&view, cx, 3), 6);
 }
 
 #[gpui::test]

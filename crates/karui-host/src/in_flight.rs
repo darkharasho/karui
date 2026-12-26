@@ -8,6 +8,11 @@
 //! Every edit is kept as a [`Change`] in the frame of the text the field showed before it. An
 //! answer replaces the text up to its edit, and the later edits are moved onto the answer (each
 //! change is mapped through the difference between the old text and the answer).
+//!
+//! One `input` event can be answered more than once (a handler's `setState`, then a layout
+//! effect's, each a commit of its own). The newest answered edit is remembered, and another answer
+//! for it moves the later edits from the previous answer onto the new one. What that one appends
+//! goes before what was typed there since: it is part of the answer the typing follows.
 
 use std::collections::VecDeque;
 
@@ -52,6 +57,16 @@ impl Change {
         }
     }
 
+    /// [`Change::map`], except that an offset where the change only inserts goes past what was
+    /// inserted (for a second answer: see the module's notes).
+    pub(crate) fn map_past(&self, at: usize) -> usize {
+        if self.removed == 0 && at == self.at {
+            at + self.inserted.len()
+        } else {
+            self.map(at)
+        }
+    }
+
     /// `text` with the change made.
     fn apply(&self, text: &str) -> String {
         let at = self.at.min(text.len());
@@ -63,10 +78,12 @@ impl Change {
         out
     }
 
-    /// The change moved through `by` (a change made before it in the same text).
-    fn rebase(&self, by: &Change) -> Change {
-        let at = by.map(self.at);
-        let end = by.map(self.at + self.removed).max(at);
+    /// The change moved through `by` (a change made before it in the same text), its offsets
+    /// mapped by `map`: [`Change::map`] or [`Change::map_past`].
+    fn rebase(&self, by: &Change, map: fn(&Change, usize) -> usize) -> Change {
+        let at = map(by, self.at);
+        // A deletion that ends where `by` inserts does not reach into the insertion.
+        let end = if self.removed == 0 { at } else { by.map(self.at + self.removed).max(at) };
         Change { at, removed: end - at, inserted: self.inserted.clone() }
     }
 }
@@ -83,6 +100,9 @@ struct Edit {
 pub(crate) struct InFlight {
     next: u64,
     edits: VecDeque<Edit>,
+    /// The newest answered edit and the value it was answered with: what the waiting edits are
+    /// on top of. `None` when another answer for it could not be applied.
+    last: Option<(u64, SharedString)>,
 }
 
 impl InFlight {
@@ -94,6 +114,8 @@ impl InFlight {
         self.edits.push_back(Edit { seq: self.next, change, after });
         if self.edits.len() > MAX {
             self.edits.pop_front();
+            // The waiting edits no longer start at the last answer.
+            self.last = None;
         }
         self.next
     }
@@ -101,6 +123,7 @@ impl InFlight {
     /// The page set the value on its own: no edit is waiting any more.
     pub(crate) fn clear(&mut self) {
         self.edits.clear();
+        self.last = None;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -113,17 +136,30 @@ impl InFlight {
         self.edits.iter().rev().find(|e| e.after.as_ref() == value).map(|e| e.seq)
     }
 
+    /// Whether `seq` is the newest answered edit, so that an answer for it now is another one.
+    pub(crate) fn answered(&self, seq: u64) -> bool {
+        self.last.as_ref().is_some_and(|(last, _)| *last == seq)
+    }
+
     /// The page kept `value` for edit `seq`: returns what the field shows now (`value` with the
-    /// later edits on top), or `None` when that edit is not waiting (answered already, or
-    /// dropped).
+    /// later edits on top). `seq` may be the newest answered edit again: `value` then replaces
+    /// the earlier answer. `None` for any other edit that is not waiting (answered before that
+    /// one, or dropped).
     pub(crate) fn answer(&mut self, seq: u64, value: &str) -> Option<SharedString> {
-        let i = self.edits.iter().position(|e| e.seq == seq)?;
-        let answered = self.edits.drain(..=i).last().expect("position is in range");
-        let mut old: SharedString = answered.after;
+        // The text the waiting edits were made on top of, which `value` replaces.
+        let map = if self.answered(seq) { Change::map_past } else { Change::map };
+        let mut old: SharedString = match &self.last {
+            Some((last, previous)) if *last == seq => previous.clone(),
+            _ => {
+                let i = self.edits.iter().position(|e| e.seq == seq)?;
+                self.edits.drain(..=i).last().expect("position is in range").after
+            }
+        };
         let mut new: SharedString = SharedString::from(value.to_owned());
+        self.last = Some((seq, new.clone()));
         for edit in self.edits.iter_mut() {
             let by = Change::between(&old, &new);
-            let change = edit.change.rebase(&by);
+            let change = edit.change.rebase(&by, map);
             let text = SharedString::from(change.apply(&new));
             old = std::mem::replace(&mut edit.after, text.clone());
             edit.change = change;
@@ -165,7 +201,44 @@ mod tests {
         assert_eq!(f.answer(seqs[2], "ABC").as_deref(), Some("ABCd"));
         assert_eq!(f.answer(d, "ABCD").as_deref(), Some("ABCD"));
         assert!(f.is_empty());
-        assert_eq!(f.answer(d, "ABCD"), None, "answered already");
+        assert_eq!(f.answer(seqs[2], "ABC"), None, "a later edit has been answered since");
+    }
+
+    #[test]
+    fn second_answer_for_the_same_edit_replaces_the_first_keeping_later_typing() {
+        let mut f = InFlight::default();
+        let one = f.push("", "a".into());
+        f.push("a", "ab".into());
+        f.push("ab", "abc".into());
+        assert_eq!(f.answer(one, "A").as_deref(), Some("Abc"));
+        assert_eq!(f.answer(one, "a!").as_deref(), Some("a!bc"));
+        // A value the page sets on its own ends that edit's answers.
+        f.clear();
+        assert_eq!(f.answer(one, "a"), None);
+    }
+
+    #[test]
+    fn what_a_second_answer_appends_goes_before_later_typing() {
+        let mut f = InFlight::default();
+        let one = f.push("", "x".into());
+        f.push("x", "xa".into());
+        f.push("xa", "xab".into());
+        assert_eq!(f.answer(one, "X").as_deref(), Some("Xab"));
+        assert_eq!(f.answer(one, "Xy").as_deref(), Some("Xyab"));
+    }
+
+    #[test]
+    fn a_second_answer_keeps_a_later_backspace() {
+        let mut f = InFlight::default();
+        let one = f.push("", "x".into());
+        f.push("x", "".into());
+        assert_eq!(f.answer(one, "x").as_deref(), Some(""));
+        // What it appends stays; the backspace removes only what it removed before.
+        let mut f = InFlight::default();
+        let one = f.push("a", "ax".into());
+        f.push("ax", "a".into());
+        assert_eq!(f.answer(one, "aX").as_deref(), Some("a"));
+        assert_eq!(f.answer(one, "aXy").as_deref(), Some("ay"));
     }
 
     #[test]
