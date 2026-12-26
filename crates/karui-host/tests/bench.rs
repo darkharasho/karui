@@ -227,6 +227,20 @@ mod drive {
         assert_eq!(v["windowActive"], true, "the drive asks for the window to be active");
     }
 
+    /// Frames keep running through the whole typing phase, between keys too, as the Electron
+    /// probe's `requestAnimationFrame` loop keeps Chromium's: an idle GPUI window answers a frame
+    /// request with an immediate frame off the compositor's clock, which could be a key's drawing
+    /// frame. Typing 7 keys 120 ms apart spans about 6 x 120 / 16 = 45 frames on this platform;
+    /// the drive's own waits alone see about 3 a key.
+    #[gpui::test]
+    fn bench_drive_keeps_frames_running_while_typing(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 3, ..DriveSpec::default() };
+        let Drove { result, .. } = drive(cx, true, spec);
+        assert_eq!(result.fail, None);
+        assert_eq!(result.type_ms.len(), 7, "{result:?}");
+        assert!(result.typing_frames >= 45, "frames seen through typing: {}", result.typing_frames);
+    }
+
     /// The drive's frames are profiled, each tagged with the phase it was drawn in, and the
     /// interactive report carries them (camelCase keys).
     #[gpui::test]

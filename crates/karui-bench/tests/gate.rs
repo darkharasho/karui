@@ -744,13 +744,13 @@ fn summary_json_missing_a_field_still_loads() {
     assert!(serde_json::from_str::<BenchSummary>("{}").is_err());
 }
 
-/// The note says how Electron's typing endpoint stays two vsync frames: the probe keeps frames
-/// running, so no catch-up frame ends the sample early.
+/// The note says how both engines' typing endpoints stay two frames of a running clock: each keeps
+/// its frames running, so no idle catch-up frame ends a sample early.
 #[test]
-fn interactive_note_says_electron_frames_stay_on_the_vsync_clock() {
+fn interactive_note_says_both_engines_keep_frames_running_while_typing() {
     let note = gate::INTERACTIVE_NOTE;
     let typing = note.lines().find(|l| l.starts_with("- Typing")).expect("a typing line");
-    for want in ["catch-up frame", "requestAnimationFrame` loop", "Event Timing"] {
+    for want in ["catch-up frame", "requestAnimationFrame` loop", "Event Timing", "Both engines keep their frames running", "next-frame callback that asks for the next one"] {
         assert!(typing.contains(want), "{want} in {typing}");
     }
 }

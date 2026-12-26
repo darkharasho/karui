@@ -129,3 +129,29 @@ Frame-profile medians (KarUI, scroll / typing): walk 0.52 / 0.50, style 1.31 / 1
 
 The A0 baselines (Linux, and Titan's once taken) hold the old Electron typing numbers and need
 re-recording with this probe.
+
+## 2026-12-26 Linux typingfix2 (both engines keep frames running while typing, 2 runs, warm, no baseline)
+
+Commit: the "KarUI's drive keeps its frames running through typing too" commit (on 39a5e8c).
+Load average at start: 1.65, 1.62, 1.36. Out: `results/m3-linux-typingfix2` (2 runs: INCOMPLETE by
+the stopping rule; this run checks the typing endpoints).
+
+KarUI's drive now keeps GPUI's frames running through the typing phase (a self-renewing
+next-frame callback), as the probe's `requestAnimationFrame` loop does for Chromium, so neither
+engine gets an idle catch-up frame. Both start their loop two frames before the first key.
+
+| Measure | KarUI | Electron |
+|---|---|---|
+| scroll frame median (ms) | 16.0 | 16.7 |
+| long frames | 1 | 0 |
+| typing median (ms) | 33.1 | 27.2 |
+| typing p95 (ms) | 56.5 | 33.0 |
+| typing min / under 16.7 ms | 20.8 / 0 of 14 | 17.3 / 0 of 14 |
+
+KarUI typing over 28 samples (this run plus a 2-run KarUI-only run): without the loop min 20.3,
+median 30.4, p95 39.7; with it min 19.7, median 30.9, p95 54.8 (two samples at 54.8 and 56.5 in
+this run; A0 without the loop had a 58.0). Typing frames drawn: 61 (62 before), so the loop's
+idle ticks draw nothing.
+
+Frame-profile medians (KarUI, scroll / typing): walk 0.49 / 0.47, style 1.31 / 1.29, build 3.35 /
+3.31, layout 2.74 / 2.72, paint 1.49 / 1.45, present 1.15 / 1.12 ms.

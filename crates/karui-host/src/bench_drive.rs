@@ -9,10 +9,12 @@
 //! - Typing: `type_text` into the `type_target` input, one key every `key_interval_ms`. Each sample
 //!   runs from the keystroke to the start of the frame after the first frame that draws the page's
 //!   new `value` (the page has answered, through React on the renderer thread, and that frame was
-//!   presented).
+//!   presented). Frames keep running for the whole typing phase ([`KeepFrames`]), as the Electron
+//!   probe keeps Chromium's with a `requestAnimationFrame` loop.
 
 use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -83,6 +85,9 @@ pub struct DriveResult {
     pub fail: Option<String>,
     /// The frames built while scrolling and typing, oldest first, each tagged with its phase.
     pub profile: Vec<FrameProfile>,
+    /// Frames that started during the typing phase, between keys too ([`KeepFrames`]); not
+    /// posted.
+    pub typing_frames: u32,
 }
 
 impl WindowView {
@@ -145,9 +150,21 @@ pub fn start(
             fails.push(format!("scroll: {e}"));
         }
         let mut frames = profile_phase(window, &view, cx, Some(DrivePhase::Typing)).unwrap_or_default();
-        if let Err(e) = typing(window, &view, &spec, cx, &stayed, &mut result.type_ms).await {
-            fails.push(format!("typing: {e}"));
+        let kept = KeepFrames::start(window, cx);
+        // The first key also lands on running frames, not on the first frame of the loop.
+        let settled = match kept {
+            Ok(_) => next_frame(window, cx, &stayed).await.and(next_frame(window, cx, &stayed).await),
+            Err(ref e) => Err(e.clone()),
+        };
+        match settled {
+            Ok(_) => {
+                if let Err(e) = typing(window, &view, &spec, cx, &stayed, &mut result.type_ms).await {
+                    fails.push(format!("typing: {e}"));
+                }
+            }
+            Err(e) => fails.push(format!("typing: {e}")),
         }
+        result.typing_frames = kept.map_or(0, |k| k.stop());
         frames.extend(profile_phase(window, &view, cx, None).unwrap_or_default());
         result.profile = frames.into_iter().filter(|p| p.phase.is_some()).collect();
         result.window_active = Some(stayed.get());
@@ -190,6 +207,48 @@ fn profile_phase(
             })
         })
         .map_err(|_| CLOSED.to_string())
+}
+
+/// Keeps the window's frames running until stopped (or dropped): a next-frame callback that asks
+/// for the next one. An idle GPUI window parks its frame loop, and on Wayland the next frame
+/// request then runs a frame at once, off the compositor's clock (`FrameRequestSource::
+/// LocalSchedule`); with frames running there is no such frame, so a keystroke's drawing frame is
+/// a frame of the running loop, as the Electron probe's `requestAnimationFrame` loop makes
+/// Chromium's. Frames with nothing to draw are not drawn; they only tick.
+pub struct KeepFrames {
+    on: Rc<Cell<bool>>,
+    ticks: Rc<Cell<u32>>,
+}
+
+impl KeepFrames {
+    pub fn start(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<KeepFrames, String> {
+        let on = Rc::new(Cell::new(true));
+        let ticks = Rc::new(Cell::new(0));
+        let (o, t) = (on.clone(), ticks.clone());
+        window.update(cx, move |_, window, _| keep_ticking(window, o, t)).map_err(|_| CLOSED.to_string())?;
+        Ok(KeepFrames { on, ticks })
+    }
+
+    /// Stops the loop (its last callback does not ask again) and returns how many frames it saw.
+    pub fn stop(self) -> u32 {
+        self.on.set(false);
+        self.ticks.get()
+    }
+}
+
+impl Drop for KeepFrames {
+    fn drop(&mut self) {
+        self.on.set(false);
+    }
+}
+
+fn keep_ticking(window: &mut gpui::Window, on: Rc<Cell<bool>>, ticks: Rc<Cell<u32>>) {
+    window.on_next_frame(move |window, _| {
+        if on.get() {
+            ticks.set(ticks.get() + 1);
+            keep_ticking(window, on, ticks);
+        }
+    });
 }
 
 /// Waits for the start of the window's next frame and returns when it was and whether the window
