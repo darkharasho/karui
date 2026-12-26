@@ -332,3 +332,50 @@ mod imp {
 
     pub(super) fn cleanup(_: &str) {}
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::imp;
+
+    /// A lock file path in a fresh directory.
+    fn endpoint(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("karui-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("KaruiSingleton").to_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn dead_holder_lock_is_taken_without_connecting() {
+        let endpoint = endpoint("dead");
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(&endpoint, format!("{port} deadbeef 4294967 1")).unwrap();
+        let start = Instant::now();
+        let listener = imp::acquire(&endpoint, "{}").unwrap();
+        let elapsed = start.elapsed();
+        assert!(listener.is_some());
+        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+        imp::cleanup(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn live_holder_still_gets_the_message() {
+        let endpoint = endpoint("live");
+        let mut listener = imp::acquire(&endpoint, "first").unwrap().expect("the lock");
+        let second = endpoint.clone();
+        let client = std::thread::spawn(move || imp::acquire(&second, "second").map(|l| l.is_none()));
+        let message = tokio::time::timeout(Duration::from_secs(10), imp::next_message(&mut listener))
+            .await
+            .expect("a message from the second instance")
+            .unwrap();
+        assert_eq!(message.as_deref(), Some("second"));
+        assert_eq!(client.join().unwrap(), Ok(true));
+        imp::cleanup(&endpoint);
+    }
+}
