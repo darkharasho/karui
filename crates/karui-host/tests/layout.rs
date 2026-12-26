@@ -319,3 +319,21 @@ fn scrolled_frames_publish_current_layout(cx: &mut TestAppContext) {
     assert!(rig.store().read(20, 2, READ).is_some_and(|l| near(l.h, 100.0)));
     assert!(rig.store().read(10, 2, READ).is_some());
 }
+
+/// A node that stops being drawn with no tree change (a summary click closes its details) must
+/// read back not visible: the delta publish re-measures what was visible last frame.
+#[gpui::test]
+fn node_hidden_by_summary_click_reads_not_visible(cx: &mut TestAppContext) {
+    let (cx, rig) = open(
+        cx,
+        r#"[["c",3,"details",{"open":true}],["c",4,"summary",{"className":"row"}],["c",5,"div",{"className":"row"}],["a",3,4],["a",3,5],["a",0,3]]"#,
+    );
+    assert!(rig.store().read(5, 0, READ).is_some_and(|l| l.visible), "the open details' body is drawn");
+    let at = rig.view.read_with(cx, |v, _| v.bounds_of(4)).expect("summary laid out").center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    redraw(cx);
+    assert_eq!(rig.view.read_with(cx, |v, _| v.disclosure_open(3)), Some(false), "the click closed it");
+    let body = rig.store().read(5, 0, READ).expect("still an element of the page");
+    assert!(!body.visible, "{body:?}");
+    assert!(rig.store().read(4, 0, READ).is_some_and(|l| l.visible));
+}
