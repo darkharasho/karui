@@ -325,6 +325,11 @@ struct ViewElementState {
     /// moved (no deferred draws), at `cache_key.bounds`.
     hitboxes: Option<Bounds<Pixels>>,
     prepaint_movable: bool,
+    /// KarUI (M3 Task 12, review): where the pointer was relative to its origin when it was last
+    /// rendered, if it was inside its hitboxes' union. Its paint baked in the hover styles of
+    /// that moment (`hover:`, `group-hover:` and the hover listeners all read this frame's hit
+    /// test), so a moved replay is only right when the pointer is where it was relative to it.
+    pointer: Option<Point<Pixels>>,
     /// KarUI (M3 Task 12): set when this frame's prepaint replayed it at a new origin, for its
     /// paint to replay at the same.
     moved: Option<ReplayOffset>,
@@ -400,13 +405,18 @@ impl ViewElementState {
     ///   [`PaintExtent`]) and its hitboxes. Each primitive is then clipped the same after the
     ///   move, and nothing it moved shows outside the new mask;
     /// - nothing in it holds an absolute position that the move can't update: an input handler,
-    ///   a deferred draw, or a primitive that isn't [`PaintExtent::movable`].
+    ///   a deferred draw, or a primitive that isn't [`PaintExtent::movable`];
+    /// - the pointer is outside its hitboxes both when it was rendered and now, or at the same
+    ///   place relative to it: otherwise what is hovered in it changed, and a fresh paint (which
+    ///   reads this frame's hit test) draws its new hover styles. Stock GPUI renders every moved
+    ///   view, so a card that scrolls under a still pointer gets its hover style in that frame.
     fn replay_offset(
         &self,
         bounds: Bounds<Pixels>,
         content_mask: &ContentMask<Pixels>,
         paint_movable: bool,
         scale_factor: f32,
+        mouse: Point<Pixels>,
     ) -> Option<Option<ReplayOffset>> {
         let key = &self.cache_key;
         if key.bounds == bounds && key.content_mask == *content_mask {
@@ -452,6 +462,17 @@ impl ViewElementState {
             if !same_bounds(before, after) {
                 return None;
             }
+        }
+        let pointer = self
+            .hitboxes
+            .filter(|hitboxes| (*hitboxes + logical).contains(&mouse))
+            .map(|_| mouse - bounds.origin);
+        match (self.pointer, pointer) {
+            (None, None) => {}
+            (Some(then), Some(now))
+                if near(f32::from(then.x), f32::from(now.x))
+                    && near(f32::from(then.y), f32::from(now.y)) => {}
+            _ => return None,
         }
         Some(Some(ReplayOffset {
             logical,
@@ -686,6 +707,7 @@ fn prepaint_view(
                         &content_mask,
                         window.paint_range_movable(&element_state.paint_range),
                         scale_factor,
+                        window.mouse_position(),
                     )
                 {
                     let prepaint_start = window.prepaint_index();
@@ -721,6 +743,10 @@ fn prepaint_view(
                 window.refreshing = refreshing;
                 let prepaint_range = prepaint_start..prepaint_end;
                 let (prepaint_movable, hitboxes) = window.prepaint_range_extent(&prepaint_range);
+                let mouse = window.mouse_position();
+                let pointer = hitboxes
+                    .filter(|hitboxes| hitboxes.contains(&mouse))
+                    .map(|_| mouse - bounds.origin);
 
                 (
                     Some(element),
@@ -738,6 +764,7 @@ fn prepaint_view(
                         extent: PaintExtent::default(),
                         hitboxes,
                         prepaint_movable,
+                        pointer,
                         moved: None,
                     },
                 )
@@ -847,6 +874,8 @@ mod tests {
 
     struct Child {
         renders: usize,
+        /// Has a line of text 150 px below its origin, outside its 100 px box.
+        ghost: bool,
     }
 
     impl Render for Child {
@@ -854,6 +883,11 @@ mod tests {
             self.renders += 1;
             let mut frosted = div().size(px(20.));
             frosted.style().backdrop_blur = Some(px(4.));
+            // Text 150 px below its origin. While the clip cuts it away its glyphs aren't
+            // painted (`ShapedLine` paint culls them), but they still count towards its extent.
+            let ghost = self
+                .ghost
+                .then(|| div().absolute().top(px(150.)).left(px(0.)).child("ghost text"));
             div()
                 .id("child")
                 .size_full()
@@ -861,6 +895,7 @@ mod tests {
                 .on_click(|_, _, _| {})
                 .child(div().size(px(10.)).bg(crate::rgb(0x00ff00)))
                 .child(frosted)
+                .children(ghost)
         }
     }
 
@@ -887,7 +922,17 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext, top: f32, clip: f32) -> (WindowHandle<Root>, Entity<Child>) {
-        let child = cx.new(|_| Child { renders: 0 });
+        open_with(cx, top, clip, false)
+    }
+
+    /// Opens the root with the pointer at its right edge, never over the child.
+    fn open_with(
+        cx: &mut TestAppContext,
+        top: f32,
+        clip: f32,
+        ghost: bool,
+    ) -> (WindowHandle<Root>, Entity<Child>) {
+        let child = cx.new(|_| Child { renders: 0, ghost });
         let window = cx.add_window({
             let child = child.clone();
             move |_, _| Root {
@@ -896,8 +941,20 @@ mod tests {
                 child,
             }
         });
+        // The first frame (drawn when the window opened) had the pointer at 0, 0, over the
+        // child. Render it again with the pointer away, and count from that render.
+        point_at(window, cx, point(px(299.), px(1.)));
+        child.update(cx, |_, cx| cx.notify());
         draw(window, cx, |_| {});
+        child.update(cx, |child, _| child.renders = 1);
         (window, child)
+    }
+
+    /// Puts the pointer at `position` without an event (as when content scrolls under it).
+    fn point_at(window: WindowHandle<Root>, cx: &mut TestAppContext, position: crate::Point<Pixels>) {
+        window
+            .update(cx, |_, window, _| window.mouse_position = position)
+            .expect("pointer");
     }
 
     /// Updates the root, draws, and returns how many times the child has rendered.
@@ -1015,5 +1072,34 @@ mod tests {
         // Back in view: rendered, though nothing of it was painted while it was out.
         assert_eq!(draw(window, cx, |root| root.top = px(20.)), 4);
         assert_eq!(drawn_quads(window, cx).len(), 2, "both quads are drawn again");
+    }
+
+    #[gpui::test]
+    fn cached_view_rerendered_when_culled_text_comes_into_view(cx: &mut TestAppContext) {
+        // 40 px down in a 180 px clip: the child (40..140) shows whole, and its line of text
+        // (from 190) is below the clip, so its glyphs are culled, not painted. Without them in
+        // its extent, the move below shows the same of it before and after, and it would be
+        // replayed with the text missing.
+        let (window, _) = open_with(cx, 40., 180., true);
+        assert_eq!(draw(window, cx, |_| {}), 1);
+        // Moved to the top: the text (from 150) comes into view. What was culled there was
+        // never painted, so it is rendered.
+        assert_eq!(draw(window, cx, |root| root.top = px(0.)), 2, "rendered");
+    }
+
+    #[gpui::test]
+    fn cached_view_rerendered_when_pointer_moves_relative_to_it(cx: &mut TestAppContext) {
+        let (window, _) = open(cx, 0., 600.);
+        // A still pointer 50 px down: over the child at 0, which then moves under it.
+        point_at(window, cx, point(px(50.), px(50.)));
+        assert_eq!(draw(window, cx, |_| {}), 1, "not moved: replayed in place, as in stock GPUI");
+        assert_eq!(draw(window, cx, |root| root.top = px(20.)), 2, "over another spot: rendered");
+        assert_eq!(draw(window, cx, |root| root.top = px(400.)), 3, "out from under it: rendered");
+        assert_eq!(draw(window, cx, |root| root.top = px(420.)), 3, "away from it: replayed");
+        // Under the pointer at the same spot relative to it: what is hovered is the same.
+        point_at(window, cx, point(px(50.), px(470.)));
+        assert_eq!(draw(window, cx, |root| root.top = px(400.)), 4, "came under it: rendered");
+        point_at(window, cx, point(px(50.), px(450.)));
+        assert_eq!(draw(window, cx, |root| root.top = px(380.)), 4, "same spot: replayed");
     }
 }

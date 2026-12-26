@@ -1316,11 +1316,16 @@ fn measured_card_cached_again_moves_no_card_after_it(cx: &mut TestAppContext) {
 /// item is a clickable 30 px `row` li with a background, holding a span (`2000 + i`) and its text
 /// (`3000 + i`): 3 nodes an item, 2 nodes outside the items.
 fn scrolled_grid(n: u64) -> String {
+    scrolled_grid_with(n, "row bg-accent", "")
+}
+
+/// [`scrolled_grid`] with these classes on each item and on its span.
+fn scrolled_grid_with(n: u64, item: &str, span: &str) -> String {
     let mut batch = String::from(r#"[["c",3,"div",{"className":"scroller"}],["a",0,3],["c",4,"ul",{"className":"grid grid-cols-3 w-300"}],["a",3,4]"#);
     for i in 0..n {
-        let (id, span, text) = (100 + i, 2000 + i, 3000 + i);
+        let (id, span_id, text) = (100 + i, 2000 + i, 3000 + i);
         batch += &format!(
-            r#",["c",{id},"li",{{"className":"row bg-accent","onClick":true}}],["c",{span},"span",{{}}],["t",{text},"item {i}"],["a",{span},{text}],["a",{id},{span}],["a",4,{id}]"#
+            r#",["c",{id},"li",{{"className":"{item}","onClick":true}}],["c",{span_id},"span",{{"className":"{span}"}}],["t",{text},"item {i}"],["a",{span_id},{text}],["a",{id},{span_id}],["a",4,{id}]"#
         );
     }
     batch.push(']');
@@ -1330,6 +1335,11 @@ fn scrolled_grid(n: u64) -> String {
 /// One wheel step of `dy` px over the scroller.
 fn wheel(rig: &mut Rig, dy: f32) {
     let at = rig.bounds(3).center();
+    wheel_at(rig, at, dy);
+}
+
+/// One wheel step of `dy` px at `at`.
+fn wheel_at(rig: &mut Rig, at: gpui::Point<Pixels>, dy: f32) {
     rig.cx.update(|window, app| {
         let event = gpui::ScrollEvent {
             source: Default::default(),
@@ -1473,6 +1483,65 @@ fn replayed_list_items_draw_what_a_fresh_render_draws(cx: &mut TestAppContext) {
     let fresh = drawn_in(&mut rig, clip);
     assert_eq!(replayed.0, fresh.0, "the replayed quads are the fresh render's");
     assert_eq!(replayed.1, fresh.1, "the replayed glyphs are the fresh render's");
+}
+
+/// The middle of the grid's part of the scroller: column 2 (100..200), 50 px down.
+fn grid_centre(rig: &mut Rig) -> gpui::Point<Pixels> {
+    let b = rig.bounds(3);
+    gpui::point(b.left() + gpui::px(150.), b.top() + gpui::px(50.))
+}
+
+/// Whether the frame painted a green (`bg-on`) quad over all of node `id`.
+fn painted_green(rig: &mut Rig, id: u64) -> bool {
+    let b = rig.bounds(id);
+    rig.cx.update(|window, _| {
+        let s = window.scale_factor();
+        window.painted_quads().iter().any(|q| {
+            let same = |a: gpui::ScaledPixels, b: Pixels| (a.0 - f32::from(b) * s).abs() < 0.01;
+            same(q.bounds.origin.x, b.origin.x)
+                && same(q.bounds.origin.y, b.origin.y)
+                && same(q.bounds.size.width, b.size.width)
+                && same(q.bounds.size.height, b.size.height)
+                && q.background.as_solid().is_some_and(|c| c.to_rgb().g > 0.99)
+        })
+    })
+}
+
+#[gpui::test]
+fn hover_follows_cards_scrolled_under_a_still_pointer(cx: &mut TestAppContext) {
+    // A still pointer over the grid's centre (column 2, row 2 at first: item 104), then a
+    // 30 px wheel step there (a wheel event is where the pointer is): item 107 is now under the
+    // pointer, 104 above it. Both are fully in view before and after, so both could be replayed.
+    let mut rig = open_auto(cx, &scrolled_grid_with(369, "row bg-accent hover:bg-on", ""));
+    let at = grid_centre(&mut rig);
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.topmost_at(at)), Some(2004), "item 104 (its span) is under the pointer");
+    assert!(painted_green(&mut rig, 104), "and painted hovered");
+    wheel_at(&mut rig, at, -30.0);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.topmost_at(at)), Some(2007), "item 107 (its span) is under the pointer now");
+    assert!(painted_green(&mut rig, 107), "the card now under the pointer is painted hovered in the scroll frame");
+    assert!(!painted_green(&mut rig, 104), "the card that left the pointer is not");
+    assert!(rig.view.read_with(rig.cx, |v, _| v.is_hovered(107) && !v.is_hovered(104)), "the host's hover state follows");
+    rig.frame();
+    assert!(painted_green(&mut rig, 107) && !painted_green(&mut rig, 104), "and the next frame draws the same");
+}
+
+#[gpui::test]
+fn group_hover_follows_cards_scrolled_under_a_still_pointer(cx: &mut TestAppContext) {
+    // As above, with each card a `group` and its span (as big as it) green on `group-hover:`.
+    let mut rig = open_auto(cx, &scrolled_grid_with(369, "row group", "row w-100 group-hover:bg-on"));
+    let at = grid_centre(&mut rig);
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert!(painted_green(&mut rig, 2004), "item 104's span is painted with its group's hover");
+    wheel_at(&mut rig, at, -30.0);
+    assert!(painted_green(&mut rig, 2007), "the card now under the pointer is painted with its group's hover in the scroll frame");
+    assert!(!painted_green(&mut rig, 2004), "the card that left the pointer is not");
+    // The groups' hover listeners ran in that frame's fresh paints (marking their users), so a
+    // later frame, which replays both cards, draws the same.
+    rig.frame();
+    assert!(painted_green(&mut rig, 2007) && !painted_green(&mut rig, 2004), "and the next frame too");
 }
 
 #[gpui::test]

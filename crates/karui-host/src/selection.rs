@@ -213,16 +213,29 @@ fn index_at(layout: &TextLayout, bounds: Bounds<Pixels>, pos: Point<Pixels>) -> 
 
 /// Paints the selection under the rows of `range` (offsets into the layout's text) that are in
 /// view, and says how many. A selected line break shows as a little space past its line's end.
+///
+/// Selected lines the clip hides are skipped, and noted as unpainted (`note_unpainted`), so a
+/// cached view holding them isn't replayed at a new origin that would show them (M3 Task 12).
+/// A piece that opens a selection block is built inline from its next frame, so this is only a
+/// guard.
 fn paint_highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usize>, color: Hsla, window: &mut Window) -> usize {
     let mut painted = 0;
     let clip = window.content_mask().bounds;
     let line_height = layout.line_height();
     let (mut top, mut line_start) = (bounds.top(), 0);
+    let mut culled = false;
     for line in layout.line_layouts() {
         let height = line.size(line_height).height;
         let line_end = line_start + line.len();
-        if line_start > range.end || top > clip.bottom() {
+        if line_start > range.end {
             break;
+        }
+        if top > clip.bottom() {
+            culled = true;
+            break;
+        }
+        if range.start <= line_end && top + height < clip.top() {
+            culled = true;
         }
         if range.start <= line_end && top + height >= clip.top() {
             let unwrapped = &line.unwrapped_layout;
@@ -253,6 +266,11 @@ fn paint_highlight(layout: &TextLayout, bounds: Bounds<Pixels>, range: Range<usi
         }
         top += height;
         line_start = line_end + 1;
+    }
+    if culled {
+        // All of the text's box, and the line-break space past it: no need to be exact.
+        let right = bounds.right() + line_height / 4.;
+        window.note_unpainted(Bounds::from_corners(bounds.origin, point(right, bounds.bottom())));
     }
     painted
 }

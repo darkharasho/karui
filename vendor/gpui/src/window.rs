@@ -1575,7 +1575,7 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
-    mouse_position: Point<Pixels>,
+    pub(crate) mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -4964,8 +4964,9 @@ impl Window {
     /// KarUI (M3 Task 12): counts `bounds`, which a paint skipped because the content mask hides
     /// it, towards what the cached view being painted covers ([`crate::scene::PaintExtent`]).
     /// Text skips glyphs outside the mask; without this, a view whose hidden lines come into
-    /// view would compare as unchanged.
-    pub(crate) fn note_unpainted(&mut self, bounds: Bounds<Pixels>) {
+    /// view would compare as unchanged. Elements outside GPUI that skip what the mask hides
+    /// (KarUI's selection highlight) call it too.
+    pub fn note_unpainted(&mut self, bounds: Bounds<Pixels>) {
         let scaled = bounds.scale(self.scale_factor());
         self.next_frame.scene.note_unpainted(scaled);
     }
