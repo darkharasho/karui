@@ -40,7 +40,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Entity, Pixels, Size, StyleRefinement, WeakEntity, Window, div, relative};
+use gpui::{AnyElement, Bounds, Context, Entity, EntityId, Pixels, Size, StyleRefinement, WeakEntity, Window, div, relative};
 use karui_tree::{Cascade, EventMask, Tree};
 
 use crate::commands::PageKey;
@@ -74,6 +74,8 @@ pub(crate) struct PieceInput {
     pub(crate) pad: f32,
     pub(crate) parent_flex: Option<gpui::FlexDirection>,
     pub(crate) autofill_cols: u16,
+    /// The top border its parent's `divide-y` gives the root (none for the first child).
+    pub(crate) divider: Option<(f32, Option<karui_tree::Color>)>,
 }
 
 /// How a piece is drawn this frame.
@@ -105,8 +107,12 @@ pub(crate) struct Record {
     pub(crate) size: Option<Size<Pixels>>,
     /// The root's part in its parent's layout (margins, position, flex), for the cached box.
     pub(crate) outer: Option<StyleRefinement>,
-    /// The root's parent's width when the piece was last measured.
-    pub(crate) parent_width: Option<Pixels>,
+    /// The root's tree parent, and its size when the piece was last measured.
+    pub(crate) parent_node: Option<u64>,
+    pub(crate) parent_size: Option<Size<Pixels>>,
+    /// The parent can stretch the root on its cross axis (a flex row or a grid): its height
+    /// counts too, and siblings that change size re-measure it.
+    pub(crate) watch_height: bool,
     pub(crate) hits: Vec<HitSlot>,
     /// Its `position: fixed` boxes, for the root's overlay.
     pub(crate) fixed: Vec<(u64, i32, Inherited)>,
@@ -281,6 +287,7 @@ impl Pieces {
         }
         // What the pieces that rendered last frame drew, relative to their origins.
         let (bounds, drawn) = (bounds.borrow(), drawn.borrow());
+        let mut resized_parents = Vec::new();
         for (root, rec) in self.records.borrow_mut().iter_mut() {
             if !std::mem::take(&mut rec.finalize) {
                 continue;
@@ -297,8 +304,24 @@ impl Pieces {
                 .filter_map(|id| bounds.get(id).map(|b| (*id, Bounds { origin: b.origin - origin.origin, size: b.size })))
                 .collect();
             if rec.mode == Mode::Measure {
-                rec.size = Some(origin.size);
-                rec.parent_width = tree.parent(*root).and_then(|p| bounds.get(&p)).map(|b| b.size.width);
+                let old = rec.size.replace(origin.size);
+                rec.parent_size = tree.parent(*root).and_then(|p| bounds.get(&p)).map(|b| b.size);
+                if old.is_some_and(|old| old != origin.size) && rec.watch_height {
+                    resized_parents.extend(rec.parent_node.map(|p| (p, *root)));
+                }
+            }
+        }
+        // A piece that changed size in a flex row or grid may change its siblings' stretched size.
+        if !resized_parents.is_empty() {
+            let siblings: Vec<u64> = self
+                .records
+                .borrow()
+                .iter()
+                .filter(|(root, rec)| rec.watch_height && resized_parents.iter().any(|(p, r)| rec.parent_node == Some(*p) && r != *root))
+                .map(|(root, _)| *root)
+                .collect();
+            for root in siblings {
+                self.mark(root);
             }
         }
     }
@@ -319,13 +342,17 @@ impl Pieces {
     }
 
     /// Piece `root` as an element of its parent: uncached when it must be measured, else cached at
-    /// its size. `parent` is the piece placing it; `parent_width` its tree parent's width last frame.
+    /// its size. `parent` is the piece placing it; `parent_node` the root's tree parent, which was
+    /// `parent_size` last frame; `watch_height`: see [`Record::watch_height`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn element(
         &mut self,
         root: u64,
         input: PieceInput,
         parent: Option<u64>,
-        parent_width: Option<Pixels>,
+        parent_node: Option<u64>,
+        parent_size: Option<Size<Pixels>>,
+        watch_height: bool,
         cx: &mut Context<WindowView>,
     ) -> AnyElement {
         let entity = match self.by_root.get(&root) {
@@ -343,10 +370,12 @@ impl Pieces {
         let rec = records.entry(root).or_default();
         let changed = rec.input.as_ref() != Some(&input);
         let was_placed = rec.placed.is_some_and(|p| p + 1 >= frame);
-        let resized = parent_width.is_some() && rec.parent_width.is_some() && parent_width != rec.parent_width;
+        let resized = parent_size.zip(rec.parent_size).is_some_and(|(now, then)| parent_changed(now, then, watch_height));
         let measure = dirty || changed || !was_placed || resized || rec.animating || rec.size.is_none() || rec.outer.is_none();
         rec.input = Some(input);
         rec.parent_piece = parent;
+        rec.parent_node = parent_node;
+        rec.watch_height = watch_height;
         rec.placed = Some(frame);
         match (measure, rec.size, rec.outer.clone()) {
             (false, Some(size), Some(mut style)) => {
@@ -459,8 +488,14 @@ impl Pieces {
     }
 
     /// What the frame's layout fix-up needs (see [`Fixup`]).
-    pub(crate) fn fixup(&self, placed: Vec<u64>, bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>, drawn: Rc<RefCell<HashSet<u64>>>) -> Fixup {
-        Fixup { records: self.records.clone(), placed, frame: self.frame, bounds, drawn }
+    pub(crate) fn fixup(
+        &self,
+        placed: Vec<u64>,
+        bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+        drawn: Rc<RefCell<HashSet<u64>>>,
+        view: EntityId,
+    ) -> Fixup {
+        Fixup { records: self.records.clone(), marker: self.marker(), placed, frame: self.frame, bounds, drawn, view }
     }
 }
 
@@ -515,6 +550,7 @@ fn outer_of(root: &StyleRefinement) -> StyleRefinement {
         flex_shrink: root.flex_shrink,
         flex_basis: root.flex_basis,
         align_self: root.align_self,
+        grid_location: root.grid_location.clone(),
         ..StyleRefinement::default()
     }
 }
@@ -533,6 +569,14 @@ pub(crate) fn fill_cached_box(style: &mut StyleRefinement) {
     style.flex_shrink = None;
     style.flex_basis = None;
     style.align_self = None;
+    style.grid_location = None;
+}
+
+/// Whether the parent a cached piece was measured in is a different size now (its height only
+/// counts where it can stretch the piece).
+fn parent_changed(now: Size<Pixels>, then: Size<Pixels>, height: bool) -> bool {
+    let differs = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() > 0.01;
+    differs(now.width, then.width) || (height && differs(now.height, then.height))
 }
 
 /// Once a frame is laid out: the nodes of the pieces it reused are drawn where their records say,
@@ -540,6 +584,9 @@ pub(crate) fn fill_cached_box(style: &mut StyleRefinement) {
 /// store, `topmost_at` and the next frame).
 pub(crate) struct Fixup {
     records: Rc<RefCell<HashMap<u64, Record>>>,
+    marker: Marker,
+    /// The root view, drawn again when a cached piece is found stale.
+    view: EntityId,
     placed: Vec<u64>,
     frame: u64,
     bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
@@ -547,8 +594,9 @@ pub(crate) struct Fixup {
 }
 
 impl Fixup {
-    pub(crate) fn run(&self) {
+    pub(crate) fn run(&self, window: &mut Window) {
         let records = self.records.borrow();
+        let mut stale = Vec::new();
         let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
         // Parents first: a reused piece puts its children pieces' roots in place.
         let mut queue: std::collections::VecDeque<u64> = self.placed.iter().copied().collect();
@@ -559,6 +607,14 @@ impl Fixup {
             }
             let Some(rec) = records.get(&root) else { continue };
             queue.extend(rec.children.iter().copied());
+            // A cached piece keeps the size it was measured at: when its parent is a different
+            // size now (a change that touched no node of the piece), it is measured again.
+            if rec.mode == Mode::Cached
+                && let Some(now) = rec.parent_node.filter(|p| drawn.contains(p)).and_then(|p| bounds.get(&p)).map(|b| b.size)
+                && rec.parent_size.is_some_and(|then| parent_changed(now, then, rec.watch_height))
+            {
+                stale.push(root);
+            }
             // Rendered this frame: its own recorders have run.
             if rec.rendered == Some(self.frame) {
                 continue;
@@ -568,6 +624,15 @@ impl Fixup {
                 bounds.insert(*id, Bounds { origin: origin + b.origin, size: b.size });
                 drawn.insert(*id);
             }
+        }
+        drop(records);
+        if !stale.is_empty() {
+            for root in stale {
+                self.marker.mark(root);
+            }
+            // Mid-draw a notify schedules nothing; the next-frame callback draws again.
+            let view = self.view;
+            window.on_next_frame(move |_, cx| cx.notify(view));
         }
     }
 }

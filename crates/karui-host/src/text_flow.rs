@@ -192,7 +192,7 @@ impl Builder<'_, '_> {
 
     /// `divide-y` on `id`'s parent: the top border `id` gets, unless it is the parent's first
     /// shown element child.
-    fn divider_for(&mut self, id: u64) -> Option<(f32, Option<Color>)> {
+    pub(crate) fn divider_for(&mut self, id: u64) -> Option<(f32, Option<Color>)> {
         let parent = self.tree.parent(id)?;
         let (width, color, first) = self.divide_of(parent)?;
         (first != Some(id)).then_some((width, color))

@@ -20,7 +20,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 fn styles() -> StyleTable {
     StyleTable::from_json(
-        r#"{"classes":{
+        r##"{"classes":{
             "box":{"variant":"base","order":1,"decl":{"width":{"px":100},"height":{"px":40}}},
             "row":{"variant":"base","order":2,"decl":{"height":{"px":30}}},
             "w-100":{"variant":"base","order":3,"decl":{"width":{"px":100}}},
@@ -35,8 +35,15 @@ fn styles() -> StyleTable {
             "z-20":{"variant":"base","order":12,"decl":{"zIndex":20}},
             "transition-opacity":{"variant":"base","order":13,"decl":{"transition":{"props":["opacity"],"ms":150,"ease":"linear"}}},
             "opacity-0":{"variant":"base","order":14,"decl":{"opacity":0}},
-            "cover":{"variant":"base","order":15,"decl":{"width":{"px":100},"height":{"px":150},"objectFitCover":true}}
-        },"root":{"fontSize":14}}"#,
+            "cover":{"variant":"base","order":15,"decl":{"width":{"px":100},"height":{"px":150},"objectFitCover":true}},
+            "flex":{"variant":"base","order":16,"decl":{"display":"flex"}},
+            "grid":{"variant":"base","order":17,"decl":{"display":"grid"}},
+            "grid-cols-2":{"variant":"base","order":18,"decl":{"gridCols":{"repeat":2}}},
+            "col-start-2":{"variant":"base","order":19,"decl":{"gridColumn":2}},
+            "divide-y":{"variant":"base","order":20,"decl":{"divideY":1}},
+            "bg-accent":{"variant":"base","order":21,"decl":{"background":{"color":{"var":"--accent","fallback":"#000000ff"}}}},
+            "has-[:checked]:bg-on":{"variant":"has-checked","order":40,"decl":{"background":{"color":[0,1,0,1]}}}
+        },"root":{"fontSize":14}}"##,
     )
     .unwrap()
 }
@@ -418,4 +425,110 @@ fn no_pieces_by_default(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.piece_roots()).is_empty());
     assert!(view.read_with(cx, |v, _| v.bounds_of(10)).is_some());
+}
+
+/// Delivers the frame the view asked for (the test platform has no frame loop); how many
+/// next-frame callbacks were waiting.
+fn next_frame(rig: &mut Rig) -> usize {
+    let n = rig.cx.update(|window, cx| window.simulate_next_frame(cx));
+    rig.cx.run_until_parked();
+    n
+}
+
+#[gpui::test]
+fn parent_width_change_not_from_the_window_relays_cached_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"w-200"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],["a",5,10],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_eq!(width(rig.bounds(10)), 200.0);
+    // The parent narrows: no node of the piece is touched, the window keeps its size.
+    rig.batch(r#"[["p",5,{"className":"w-100"},[]]]"#);
+    rig.frame();
+    assert!(next_frame(&mut rig) >= 1, "the stale piece asked for the frame that corrects it");
+    assert_eq!(width(rig.bounds(10)), 100.0, "the piece fills its narrower parent");
+}
+
+#[gpui::test]
+fn sibling_that_grows_a_flex_row_stretches_cached_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"flex w-200"}],["c",10,"div",{"className":"w-100"}],["t",11,"x"],["a",10,11],
+        ["c",20,"div",{"className":"w-100 h-40"}],["a",5,10],["a",5,20],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_eq!(height(rig.bounds(10)), 40.0, "stretched to the row");
+    rig.batch(r#"[["p",20,{"className":"w-100 h-200"},[]]]"#);
+    rig.frame();
+    assert!(next_frame(&mut rig) >= 1, "the stale piece asked for the frame that corrects it");
+    assert_eq!(height(rig.bounds(10)), 200.0, "stretched to the taller row");
+}
+
+#[gpui::test]
+fn sibling_piece_that_grows_a_grid_row_stretches_cached_piece(cx: &mut TestAppContext) {
+    // Two pieces in one grid row; the second one's text wraps to many lines.
+    let batch = r#"[["c",5,"div",{"className":"grid grid-cols-2 w-200"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],
+        ["c",20,"div",{}],["t",21,"y"],["a",20,21],["a",5,10],["a",5,20],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10, 20]);
+    let before = height(rig.bounds(10));
+    rig.batch(r#"[["x",21,"one two three four five six seven eight nine ten eleven twelve"]]"#);
+    rig.settle();
+    let row = height(rig.bounds(20));
+    assert!(row > before * 2.0, "the second piece wraps: {before} -> {row}");
+    assert_eq!(height(rig.bounds(10)), row, "the first piece stretches to the row");
+}
+
+#[gpui::test]
+fn new_first_child_gives_cached_piece_its_divider(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"divide-y"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],["a",5,10],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let before = height(rig.bounds(10));
+    // A new first child: 10 is no longer first, so `divide-y` gives it a 1px top border.
+    rig.batch(r#"[["c",9,"div",{"className":"box"}],["i",5,9,10]]"#);
+    rig.settle();
+    assert_eq!(height(rig.bounds(10)), before + 1.0, "the piece draws its top border");
+}
+
+#[gpui::test]
+fn grid_placed_piece_keeps_its_column_when_cached(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"grid grid-cols-2 w-200"}],["c",10,"div",{"className":"col-start-2 h-40"}],["a",5,10],["a",0,5],
+        ["c",30,"span",{}],["t",31,"x"],["a",30,31],["a",0,30]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let left = f32::from(rig.bounds(5).origin.x);
+    let renders = rig.renders(10);
+    rig.batch(r#"[["x",31,"y"]]"#);
+    rig.frame();
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was reused");
+    assert_eq!(f32::from(rig.bounds(10).origin.x), left + 100.0, "still in the second column");
+}
+
+fn green_of(rig: &mut Rig, id: u64) -> f32 {
+    match rig.view.read_with(rig.cx, |v, _| v.background_of(id)) {
+        Some(gpui::Fill::Color(b)) => b.as_solid().map(|c| c.to_rgb().g).expect("solid"),
+        other => panic!("node {id} has no background: {other:?}"),
+    }
+}
+
+#[gpui::test]
+fn variable_cascade_recolours_cached_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"div",{"className":"box bg-accent"}],["a",10,11],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert!(green_of(&mut rig, 11) < 0.01);
+    rig.batch(r##"[["v","--accent","#00ff00"]]"##);
+    rig.frame();
+    assert!(green_of(&mut rig, 11) > 0.99, "the cached piece drew the new accent");
+}
+
+#[gpui::test]
+fn checkbox_toggled_in_reused_piece_repaints(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"label",{"className":"box has-[:checked]:bg-on"}],["c",11,"input",{"type":"checkbox","checked":false,"onChange":true}],["a",10,11],
+        ["c",30,"span",{}],["t",31,"x"],["a",30,31],["a",0,10],["a",0,30]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let renders = rig.renders(10);
+    rig.batch(r#"[["x",31,"y"]]"#);
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was reused");
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.background_of(10)), None);
+    let at = rig.bounds(11).center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.frame();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.checked_of(11)), Some(true));
+    assert!(rig.renders(10) > renders, "the piece drew the checked box");
+    assert!(green_of(&mut rig, 10) > 0.99, "and its has-[:checked] background");
 }

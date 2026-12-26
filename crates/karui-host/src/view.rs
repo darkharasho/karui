@@ -730,7 +730,7 @@ impl Render for WindowView {
         let BuildOut { fonts, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
         drop(core);
         self.hits = hits;
-        let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone()));
+        let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), view_id));
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id));
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id));
@@ -821,10 +821,10 @@ impl Render for WindowView {
         let mut root = div()
             .on_key_up(cx.listener(Self::key_up))
             .on_key_down(cx.listener(|this, ev, window, cx| this.control_key(ev, window, cx)))
-            .on_children_prepainted(move |_, _, _| {
+            .on_children_prepainted(move |_, window, _| {
                 // A reused piece's nodes are drawn where its record says, then the frame goes out.
                 if let Some(fixup) = &fixup {
-                    fixup.run();
+                    fixup.run(window);
                 }
                 publish.run();
             })
@@ -1028,12 +1028,20 @@ impl Builder<'_, '_> {
             pad,
             parent_flex: self.parent_flex,
             autofill_cols: self.ctx.autofill_cols,
+            divider: self.divider_for(id),
         };
         self.hits.push(HitSlot::Piece(id));
         self.placed.push(id);
         let parent = self.piece.map(|p| p.root);
-        let parent_width = self.tree.parent(id).and_then(|p| self.last_bounds.borrow().get(&p).map(|b| b.size.width));
-        self.pieces.element(id, input, parent, parent_width, self.cx)
+        let parent_node = self.tree.parent(id);
+        let parent_size = parent_node.and_then(|p| self.last_bounds.borrow().get(&p).map(|b| b.size));
+        // A flex row or a grid stretches its children on the cross axis.
+        let row = matches!(self.parent_flex, Some(gpui::FlexDirection::Row | gpui::FlexDirection::RowReverse));
+        let grid = parent_node.is_some_and(|p| match self.tree.node(p).map(|n| &n.kind) {
+            Some(NodeKind::Element { props, .. }) => self.styled_decl(p, props).decl().display == Some(Display::Grid),
+            _ => false,
+        });
+        self.pieces.element(id, input, parent, parent_node, parent_size, row || grid, self.cx)
     }
 
     fn inherited(&self) -> Inherited {
