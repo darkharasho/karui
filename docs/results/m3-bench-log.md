@@ -366,3 +366,33 @@ repeat): a grid scroll moves almost every element, so the delta is nearly the wh
 nothing there. The deltas pay off on frames where little moves.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 6 on Titan
+
+`BENCH_TITAN t6` at dd26327, which includes Task 6's ddfacb7. It made 6 warm runs per engine with the
+A0 Titan baseline. All runs completed, with 0 re-takes.
+
+| Measure | KarUI | Electron | Result | Task 5 KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 692.5 | 695.0 | PASS (0.996) | 687.5 |
+| memory (MB) | 145.7 | 351.7 | PASS (0.414) | 146.6 |
+| scroll frame median (ms) | 37.4 | 16.7 | FAIL (half-gap line 27.9) | 38.2 |
+| long frames (of 360) | 354 | 0 | FAIL (half-gap line 179.5) | 354 |
+| typing median (ms) | 58.8 | 29.0 | FAIL (half-gap line 43.7) | 60.1 |
+| typing p95 (ms) | 102.1 | 33.1 | FAIL (half-gap line 77.5) | 109.3 |
+
+Frame profile (median per scroll frame):
+
+| | Task 6 | Task 5 |
+|---|---|---|
+| walk (ms) | 0.00 | 1.29 |
+| whole-tree passes | 0 | 5 |
+| style (ms) | 1.36 | |
+| build (ms) | 9.66 | |
+| layout (ms) | 10.33 | |
+| paint (ms) | 6.41 | |
+| present (ms) | 0.64 | |
+
+On Titan, Task 6 removes the walk, about 1.3 ms a frame. The typing-median gain seen on Linux
+(30.9 → 22.4 ms) doesn't show up here: 60.1 → 58.8 ms is within noise. Titan's typing is still
+bounded by the ~27 ms per-frame rebuild (build + layout + paint), which Phase B targets.
