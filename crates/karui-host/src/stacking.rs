@@ -54,12 +54,13 @@ impl Stack {
 }
 
 /// What [`topmost`] needs to know of one element node built this frame, in paint order.
+#[derive(Clone)]
 pub(crate) struct HitNode {
     pub(crate) id: u64,
     pub(crate) layer: Layer,
-    /// The entry of the element around it (`None` for a `position: fixed` box, which its DOM
-    /// ancestors do not clip).
-    pub(crate) parent: Option<usize>,
+    /// The element around it (`None` for a `position: fixed` box, which its DOM ancestors do not
+    /// clip).
+    pub(crate) parent: Option<u64>,
     /// Takes the pointer: not `pointer-events: none` and not invisible.
     pub(crate) takes: bool,
     /// Clips what is inside it (any `overflow` but visible).
@@ -74,13 +75,36 @@ pub(crate) struct Layer {
     pub(crate) priority: usize,
 }
 
+/// One entry of a render's hit list: a node it built, or the place of a cached piece (whose own
+/// list, kept from the render that last built it, goes there; see `piece`).
+#[derive(Clone)]
+pub(crate) enum HitSlot {
+    Node(HitNode),
+    Piece(u64),
+}
+
+/// `slots` with each piece's list in its place, recursively (`piece` gives a piece's list).
+pub(crate) fn flatten(slots: &[HitSlot], piece: &dyn Fn(u64) -> Option<Vec<HitSlot>>, out: &mut Vec<HitNode>) {
+    for slot in slots {
+        match slot {
+            HitSlot::Node(node) => out.push(node.clone()),
+            HitSlot::Piece(root) => {
+                if let Some(inner) = piece(*root) {
+                    flatten(&inner, piece, out);
+                }
+            }
+        }
+    }
+}
+
 /// The node a click at `at` would hit: of those that take the pointer, contain `at` and are not
 /// clipped away there, the one drawn last. `bounds` gives a node's bounds if it was drawn.
 pub(crate) fn topmost(nodes: &[HitNode], at: Point<Pixels>, bounds: impl Fn(u64) -> Option<Bounds<Pixels>>) -> Option<u64> {
     let contains = |id| bounds(id).is_some_and(|b| b.contains(&at));
+    let by_id: std::collections::HashMap<u64, &HitNode> = nodes.iter().map(|n| (n.id, n)).collect();
     let shown = |node: &HitNode| {
         let mut above = node.parent;
-        while let Some(parent) = above.map(|i| &nodes[i]) {
+        while let Some(parent) = above.and_then(|id| by_id.get(&id)) {
             if parent.clips && !contains(parent.id) {
                 return false;
             }

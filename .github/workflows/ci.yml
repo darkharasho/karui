@@ -203,14 +203,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test headless_hml
 
-      # The GPUI view on GPUI's test platform (no GPU needed), and the layout store it publishes.
+      # The GPUI view on GPUI's test platform (no GPU needed), the layout store it publishes, and
+      # the cached pieces it draws page subtrees as.
       - name: Test karui-host view (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --release -p karui-host --test style_map --test view --test layout
+        run: cargo test --release -p karui-host --test style_map --test view --test layout --test pieces
 
       - name: Test karui-host view (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --release -p karui-host --test style_map --test view --test layout
+        run: cargo test --release -p karui-host --test style_map --test view --test layout --test pieces
 
       # Blur drawn by the real renderer and read back offscreen (Task 24): wgpu on Linux,
       # Direct3D 11 (WARP on the hosted runner) on Windows.

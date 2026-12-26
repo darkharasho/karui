@@ -1,0 +1,682 @@
+//! Cached pieces: page subtrees drawn as GPUI cached views (`Entity::cached`), so a frame reuses
+//! what an untouched subtree drew instead of building it again.
+//!
+//! Which nodes root a piece is the [`PiecePolicy`]'s call (`None` until Task 11). The builder
+//! hands such a node to [`Pieces::element`] instead of building it, with what the node inherits
+//! from its ancestors ([`PieceInput`]). A piece is drawn:
+//! - uncached (measured in its parent's layout, R11) when it is dirty, has no size yet, its input
+//!   changed, its parent's width changed, it was not drawn in the last frame, or it animates;
+//! - otherwise cached at its last measured size, in a box that takes the root's place in its
+//!   parent (its margins, position and flex part); inside it the root fills the box.
+//!
+//! GPUI renders the window's root view on every draw; a piece renders later in the same draw (in
+//! the layout, uncached, or the prepaint, cached, when GPUI misses its cache) with a [`Builder`]
+//! of its own that borrows the host core again (`WindowView::render_piece`). What a piece built is
+//! kept in its [`Record`]: its nodes, their bounds relative to the piece's origin, its hit list,
+//! its fixed boxes (which the root's overlay draws) and its children pieces.
+//!
+//! A piece is dirty when a node it built is touched by a batch (or, for a new node, its nearest
+//! piece ancestor), when its node states change, when view state of a node in it changes (a
+//! control, a select, a finished image, a scroll), and when a page-wide input cascades (theme
+//! variables, root attributes, page listeners). Marking a piece dirty marks the pieces around it
+//! too: a reused outer piece would replay the inner one's old drawing.
+//!
+//! In a frame where a piece is reused, its recorders and builder do not run. So the per-frame
+//! state that forgets what a frame did not build (text fields, focus handles, controls, selects,
+//! animations, scroll handles, auto-fill grids, images) counts every node of the frame's pieces as
+//! built, and once the frame is laid out a reused piece's nodes are put back into `drawn` and
+//! `last_bounds` from its record (`Fixup`), before the layout store is published.
+//!
+//! Task 12 note: stock GPUI reuses a cached view only at the same absolute bounds and content mask
+//! (vendor/gpui/src/view.rs, the cache key check), so a piece that moved is rendered again.
+//!
+//! Left out: a piece that opens a selection block or holds a Markdown document is built inline
+//! from then on (their per-frame state is rebuilt by every frame); a piece root met inside a
+//! selection block, or by a `list-disc` item waiting for its marker, is built inline too.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Bounds, Context, Entity, Pixels, Size, StyleRefinement, WeakEntity, Window, div, relative};
+use karui_tree::{Cascade, EventMask, Tree};
+
+use crate::commands::PageKey;
+use crate::stacking::HitSlot;
+use crate::view::{Inherited, WindowView};
+
+/// Which nodes root a piece.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum PiecePolicy {
+    /// None: the whole page is built every frame.
+    #[default]
+    None,
+    /// These nodes (tests).
+    Roots(HashSet<u64>),
+    /// Chosen by the view (Task 11). Nothing yet.
+    #[allow(dead_code)]
+    Auto,
+}
+
+/// What a piece's render reads from outside its subtree: when it differs from the last render's,
+/// the piece is drawn again.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PieceInput {
+    pub(crate) inherited: Inherited,
+    /// Bumped when the page's colour variables change.
+    pub(crate) vars_gen: u64,
+    /// Bumped when the window size, the input modality, the root attributes or the page
+    /// listeners change.
+    pub(crate) page_state_gen: u64,
+    /// The ancestors' horizontal padding (an auto-fill grid's first-frame width).
+    pub(crate) pad: f32,
+    pub(crate) parent_flex: Option<gpui::FlexDirection>,
+    pub(crate) autofill_cols: u16,
+}
+
+/// How a piece is drawn this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// In its parent's layout, so its size is measured.
+    #[default]
+    Measure,
+    /// GPUI's cached view at the last measured size.
+    Cached,
+}
+
+/// What the view keeps about one piece.
+#[derive(Default)]
+pub(crate) struct Record {
+    pub(crate) input: Option<PieceInput>,
+    pub(crate) mode: Mode,
+    /// The piece whose render placed this one (`None`: the root's).
+    pub(crate) parent_piece: Option<u64>,
+    /// The nodes its last render built (its children pieces' are theirs).
+    pub(crate) nodes: HashSet<u64>,
+    /// Other ids its last render kept state for (a Markdown document's images).
+    pub(crate) extra: HashSet<u64>,
+    /// The pieces its last render placed.
+    pub(crate) children: Vec<u64>,
+    /// Where its nodes and children pieces were drawn, relative to its origin.
+    pub(crate) bounds: HashMap<u64, Bounds<Pixels>>,
+    /// Its root's size when last measured.
+    pub(crate) size: Option<Size<Pixels>>,
+    /// The root's part in its parent's layout (margins, position, flex), for the cached box.
+    pub(crate) outer: Option<StyleRefinement>,
+    /// The root's parent's width when the piece was last measured.
+    pub(crate) parent_width: Option<Pixels>,
+    pub(crate) hits: Vec<HitSlot>,
+    /// Its `position: fixed` boxes, for the root's overlay.
+    pub(crate) fixed: Vec<(u64, i32, Inherited)>,
+    /// The frame it last rendered in, and the last it was placed in.
+    pub(crate) rendered: Option<u64>,
+    pub(crate) placed: Option<u64>,
+    /// Rendered since the last frame began: its bounds are read at the next one.
+    pub(crate) finalize: bool,
+    /// A transition or animation runs in it.
+    pub(crate) animating: bool,
+    /// Built inline from now on (see the module docs).
+    pub(crate) inline: bool,
+    /// How many times it rendered (tests).
+    pub(crate) renders: u64,
+}
+
+/// One piece's GPUI entity: its render builds the subtree through the window's view.
+pub(crate) struct Piece {
+    root: u64,
+    view: WeakEntity<WindowView>,
+}
+
+impl Render for Piece {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = self.root;
+        self.view.update(cx, |view, cx| view.render_piece(root, window, cx)).unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+/// What the page-state generation follows.
+#[derive(Clone, PartialEq)]
+struct PageState {
+    viewport: (f32, f32),
+    keyboard: bool,
+    root_attrs: BTreeMap<String, String>,
+    listeners: EventMask,
+}
+
+/// The window's pieces.
+#[derive(Default)]
+pub(crate) struct Pieces {
+    pub(crate) policy: PiecePolicy,
+    by_root: HashMap<u64, Entity<Piece>>,
+    /// Shared with the frame's layout fix-up (see [`Fixup`]).
+    pub(crate) records: Rc<RefCell<HashMap<u64, Record>>>,
+    /// The piece that built each node.
+    owner: HashMap<u64, u64>,
+    /// Pieces to draw uncached next (shared with the recorders).
+    pub(crate) dirty: Rc<RefCell<HashSet<u64>>>,
+    /// Touched nodes not yet mapped to their pieces (that needs the tree).
+    pending: Vec<u64>,
+    pending_cascade: Cascade,
+    /// The frame being built (bumped by each root render).
+    pub(crate) frame: u64,
+    page: Option<PageKey>,
+    vars: usize,
+    pub(crate) vars_gen: u64,
+    page_state: Option<PageState>,
+    pub(crate) page_state_gen: u64,
+}
+
+impl Pieces {
+    /// Whether pieces are in use at all (with none, the view builds as it always did).
+    pub(crate) fn active(&self) -> bool {
+        !matches!(self.policy, PiecePolicy::None) || !self.by_root.is_empty()
+    }
+
+    /// Whether node `id` roots a piece (built inline when its last render asked to be).
+    pub(crate) fn is_root(&self, id: u64) -> bool {
+        let chosen = match &self.policy {
+            PiecePolicy::None | PiecePolicy::Auto => false,
+            PiecePolicy::Roots(roots) => roots.contains(&id),
+        };
+        chosen && !self.records.borrow().get(&id).is_some_and(|r| r.inline)
+    }
+
+    /// The roots that have a piece, sorted.
+    pub(crate) fn roots(&self) -> Vec<u64> {
+        let mut roots: Vec<u64> = self.by_root.keys().copied().collect();
+        roots.sort_unstable();
+        roots
+    }
+
+    /// Whether a piece built node `id`.
+    pub(crate) fn owns(&self, id: u64) -> bool {
+        self.owner.contains_key(&id)
+    }
+
+    /// A batch touched these nodes and page-wide inputs: their pieces are drawn again.
+    pub(crate) fn invalidate(&mut self, touched: &[u64], cascade: Cascade) {
+        if !self.active() {
+            return;
+        }
+        self.pending.extend_from_slice(touched);
+        self.pending_cascade.insert(cascade);
+    }
+
+    /// View state of these nodes changed (a control, a select, an image, a scroll): the pieces
+    /// that built them are drawn again.
+    pub(crate) fn mark_nodes(&mut self, ids: &[u64]) {
+        for id in ids {
+            if let Some(piece) = self.owner.get(id).copied() {
+                self.mark(piece);
+            }
+        }
+    }
+
+    /// Piece `root` and every piece around it are drawn again.
+    fn mark(&self, root: u64) {
+        self.marker().mark(root);
+    }
+
+    /// Marks pieces dirty from outside the view (a recorder that finds a piece stale).
+    pub(crate) fn marker(&self) -> Marker {
+        Marker { records: self.records.clone(), dirty: self.dirty.clone() }
+    }
+
+    /// The start of a root render: a new page drops every piece; the touched nodes go to their
+    /// pieces; pieces whose root is gone are dropped; what the pieces rendered last frame is read
+    /// back from its layout; the page-wide generations follow their inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_frame(
+        &mut self,
+        page: Option<PageKey>,
+        tree: &Tree,
+        viewport: (f32, f32),
+        keyboard: bool,
+        bounds: &RefCell<HashMap<u64, Bounds<Pixels>>>,
+        drawn: &RefCell<HashSet<u64>>,
+    ) {
+        self.frame += 1;
+        if self.page != page {
+            self.page = page;
+            self.by_root.clear();
+            self.records.borrow_mut().clear();
+            self.owner.clear();
+            self.dirty.borrow_mut().clear();
+            self.pending.clear();
+            self.pending_cascade = Cascade::default();
+        }
+        self.prune(tree);
+        // Touched nodes: the piece that built each, else (a new node) its nearest piece ancestor.
+        let pending = std::mem::take(&mut self.pending);
+        for id in pending {
+            let piece = self.owner.get(&id).copied().or_else(|| {
+                let mut at = Some(id);
+                while let Some(node) = at {
+                    if self.by_root.contains_key(&node) {
+                        return Some(node);
+                    }
+                    at = tree.parent(node);
+                }
+                None
+            });
+            if let Some(piece) = piece {
+                self.mark(piece);
+            }
+        }
+        let cascade = std::mem::take(&mut self.pending_cascade);
+        let vars = std::sync::Arc::as_ptr(tree.vars()) as usize;
+        if vars != self.vars {
+            self.vars = vars;
+            self.vars_gen += 1;
+        }
+        let state = PageState { viewport, keyboard, root_attrs: tree.root_attrs().clone(), listeners: tree.listeners() };
+        if self.page_state.as_ref() != Some(&state) {
+            self.page_state = Some(state);
+            self.page_state_gen += 1;
+        }
+        if !cascade.is_empty() {
+            self.dirty.borrow_mut().extend(self.by_root.keys().copied());
+        }
+        // What the pieces that rendered last frame drew, relative to their origins.
+        let (bounds, drawn) = (bounds.borrow(), drawn.borrow());
+        for (root, rec) in self.records.borrow_mut().iter_mut() {
+            if !std::mem::take(&mut rec.finalize) {
+                continue;
+            }
+            let Some(origin) = bounds.get(root).filter(|_| drawn.contains(root)).copied() else {
+                rec.size = None;
+                continue;
+            };
+            rec.bounds = rec
+                .nodes
+                .iter()
+                .chain(&rec.children)
+                .filter(|id| drawn.contains(id))
+                .filter_map(|id| bounds.get(id).map(|b| (*id, Bounds { origin: b.origin - origin.origin, size: b.size })))
+                .collect();
+            if rec.mode == Mode::Measure {
+                rec.size = Some(origin.size);
+                rec.parent_width = tree.parent(*root).and_then(|p| bounds.get(&p)).map(|b| b.size.width);
+            }
+        }
+    }
+
+    /// Drops the pieces whose root is gone from `tree`.
+    pub(crate) fn prune(&mut self, tree: &Tree) {
+        let gone: Vec<u64> = self.by_root.keys().copied().filter(|id| tree.node(*id).is_none()).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut records = self.records.borrow_mut();
+        for root in &gone {
+            self.by_root.remove(root);
+            records.remove(root);
+            self.dirty.borrow_mut().remove(root);
+        }
+        self.owner.retain(|_, piece| records.contains_key(piece));
+    }
+
+    /// Piece `root` as an element of its parent: uncached when it must be measured, else cached at
+    /// its size. `parent` is the piece placing it; `parent_width` its tree parent's width last frame.
+    pub(crate) fn element(
+        &mut self,
+        root: u64,
+        input: PieceInput,
+        parent: Option<u64>,
+        parent_width: Option<Pixels>,
+        cx: &mut Context<WindowView>,
+    ) -> AnyElement {
+        let entity = match self.by_root.get(&root) {
+            Some(entity) => entity.clone(),
+            None => {
+                let view = cx.entity().downgrade();
+                let entity = cx.new(|_| Piece { root, view });
+                self.by_root.insert(root, entity.clone());
+                entity
+            }
+        };
+        let frame = self.frame;
+        let dirty = self.dirty.borrow_mut().remove(&root);
+        let mut records = self.records.borrow_mut();
+        let rec = records.entry(root).or_default();
+        let changed = rec.input.as_ref() != Some(&input);
+        let was_placed = rec.placed.is_some_and(|p| p + 1 >= frame);
+        let resized = parent_width.is_some() && rec.parent_width.is_some() && parent_width != rec.parent_width;
+        let measure = dirty || changed || !was_placed || resized || rec.animating || rec.size.is_none() || rec.outer.is_none();
+        rec.input = Some(input);
+        rec.parent_piece = parent;
+        rec.placed = Some(frame);
+        match (measure, rec.size, rec.outer.clone()) {
+            (false, Some(size), Some(mut style)) => {
+                rec.mode = Mode::Cached;
+                style.size.width = Some(size.width.into());
+                style.size.height = Some(size.height.into());
+                entity.cached(style).into_any_element()
+            }
+            _ => {
+                rec.mode = Mode::Measure;
+                entity.into_any_element()
+            }
+        }
+    }
+
+    /// The frame's pieces: those the root placed and, through the records, every piece inside
+    /// them (a reused piece's children are reused with it). Each is marked placed this frame.
+    pub(crate) fn live(&self, placed: &[u64]) -> Vec<u64> {
+        let mut records = self.records.borrow_mut();
+        let mut out = Vec::new();
+        let mut queue: Vec<u64> = placed.to_vec();
+        let mut seen = HashSet::new();
+        while let Some(root) = queue.pop() {
+            if !seen.insert(root) {
+                continue;
+            }
+            out.push(root);
+            if let Some(rec) = records.get_mut(&root) {
+                rec.placed = Some(self.frame);
+                queue.extend(rec.children.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Every id the `live` pieces keep state for.
+    pub(crate) fn kept(&self, live: &[u64]) -> HashSet<u64> {
+        let records = self.records.borrow();
+        let mut kept = HashSet::new();
+        for root in live {
+            if let Some(rec) = records.get(root) {
+                kept.extend(rec.nodes.iter().copied());
+                kept.extend(rec.extra.iter().copied());
+            }
+        }
+        kept
+    }
+
+    /// The fixed boxes of the `live` pieces, for the root's overlay.
+    pub(crate) fn fixed_of(&self, live: &[u64]) -> Vec<(u64, i32, Inherited)> {
+        let records = self.records.borrow();
+        live.iter().filter_map(|root| records.get(root)).flat_map(|rec| rec.fixed.iter().cloned()).collect()
+    }
+
+    /// Records what piece `root`'s render built (the owner map follows).
+    pub(crate) fn record(&mut self, root: u64, built: Built) -> RecordOutcome {
+        let mut records = self.records.borrow_mut();
+        let Some(rec) = records.get_mut(&root) else { return RecordOutcome::default() };
+        for id in &rec.nodes {
+            if self.owner.get(id) == Some(&root) {
+                self.owner.remove(id);
+            }
+        }
+        let fixed_changed = rec.fixed != built.fixed;
+        rec.nodes = built.nodes.into_iter().collect();
+        if built.inline {
+            // Built inline by its parent from the next frame on: its nodes are the parent's.
+            rec.inline = true;
+            rec.nodes.clear();
+        }
+        for id in &rec.nodes {
+            self.owner.insert(*id, root);
+        }
+        rec.extra = built.extra;
+        rec.children = built.children;
+        rec.hits = built.hits;
+        rec.fixed = built.fixed;
+        rec.rendered = Some(self.frame);
+        rec.finalize = true;
+        rec.renders += 1;
+        rec.animating = built.animating;
+        if rec.mode == Mode::Measure {
+            rec.outer = built.root_style.as_ref().map(outer_of);
+        }
+        RecordOutcome { root_again: fixed_changed || built.inline }
+    }
+
+    /// Piece `root`'s mode and input this frame, if it has one.
+    pub(crate) fn current(&self, root: u64) -> Option<(Mode, PieceInput, Vec<u64>)> {
+        let records = self.records.borrow();
+        let rec = records.get(&root)?;
+        Some((rec.mode, rec.input.clone()?, rec.nodes.iter().copied().collect()))
+    }
+
+    /// How many times piece `root` rendered (tests).
+    pub(crate) fn renders(&self, root: u64) -> u64 {
+        self.records.borrow().get(&root).map_or(0, |r| r.renders)
+    }
+
+    /// The nodes piece `root` built last, sorted (tests).
+    pub(crate) fn nodes(&self, root: u64) -> Vec<u64> {
+        let mut nodes: Vec<u64> = self.records.borrow().get(&root).map(|r| r.nodes.iter().copied().collect()).unwrap_or_default();
+        nodes.sort_unstable();
+        nodes
+    }
+
+    /// Piece `root`'s hit list as last built.
+    pub(crate) fn hits(&self, root: u64) -> Option<Vec<HitSlot>> {
+        self.records.borrow().get(&root).map(|r| r.hits.clone())
+    }
+
+    /// What the frame's layout fix-up needs (see [`Fixup`]).
+    pub(crate) fn fixup(&self, placed: Vec<u64>, bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>, drawn: Rc<RefCell<HashSet<u64>>>) -> Fixup {
+        Fixup { records: self.records.clone(), placed, frame: self.frame, bounds, drawn }
+    }
+}
+
+/// Marks pieces dirty: the piece and every piece around it.
+#[derive(Clone)]
+pub(crate) struct Marker {
+    records: Rc<RefCell<HashMap<u64, Record>>>,
+    dirty: Rc<RefCell<HashSet<u64>>>,
+}
+
+impl Marker {
+    pub(crate) fn mark(&self, root: u64) {
+        let records = self.records.borrow();
+        let mut dirty = self.dirty.borrow_mut();
+        let mut at = Some(root);
+        while let Some(piece) = at {
+            if !dirty.insert(piece) {
+                break;
+            }
+            at = records.get(&piece).and_then(|r| r.parent_piece);
+        }
+    }
+}
+
+/// What one piece render built.
+#[derive(Default)]
+pub(crate) struct Built {
+    pub(crate) nodes: Vec<u64>,
+    pub(crate) extra: HashSet<u64>,
+    pub(crate) children: Vec<u64>,
+    pub(crate) hits: Vec<HitSlot>,
+    pub(crate) fixed: Vec<(u64, i32, Inherited)>,
+    pub(crate) root_style: Option<StyleRefinement>,
+    pub(crate) animating: bool,
+    pub(crate) inline: bool,
+}
+
+/// What the view must do after recording a piece render.
+#[derive(Default)]
+pub(crate) struct RecordOutcome {
+    /// The root must render again (its overlay or its inline subtree changed).
+    pub(crate) root_again: bool,
+}
+
+/// The cached box's style: the root's part in its parent's layout (its size is set per frame).
+fn outer_of(root: &StyleRefinement) -> StyleRefinement {
+    StyleRefinement {
+        margin: root.margin.clone(),
+        position: root.position,
+        inset: root.inset.clone(),
+        flex_grow: root.flex_grow,
+        flex_shrink: root.flex_shrink,
+        flex_basis: root.flex_basis,
+        align_self: root.align_self,
+        ..StyleRefinement::default()
+    }
+}
+
+/// A cached piece's root: it fills its box (the box takes its margins, position and flex part).
+pub(crate) fn fill_cached_box(style: &mut StyleRefinement) {
+    style.margin = Default::default();
+    style.inset = Default::default();
+    style.position = Some(gpui::Position::Relative);
+    style.size.width = Some(relative(1.).into());
+    style.size.height = Some(relative(1.).into());
+    style.min_size = Default::default();
+    style.max_size = Default::default();
+    style.aspect_ratio = None;
+    style.flex_grow = None;
+    style.flex_shrink = None;
+    style.flex_basis = None;
+    style.align_self = None;
+}
+
+/// Once a frame is laid out: the nodes of the pieces it reused are drawn where their records say,
+/// relative to where each piece is now (so `drawn` and `last_bounds` are whole for the layout
+/// store, `topmost_at` and the next frame).
+pub(crate) struct Fixup {
+    records: Rc<RefCell<HashMap<u64, Record>>>,
+    placed: Vec<u64>,
+    frame: u64,
+    bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    drawn: Rc<RefCell<HashSet<u64>>>,
+}
+
+impl Fixup {
+    pub(crate) fn run(&self) {
+        let records = self.records.borrow();
+        let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
+        // Parents first: a reused piece puts its children pieces' roots in place.
+        let mut queue: std::collections::VecDeque<u64> = self.placed.iter().copied().collect();
+        let mut seen = HashSet::new();
+        while let Some(root) = queue.pop_front() {
+            if !seen.insert(root) {
+                continue;
+            }
+            let Some(rec) = records.get(&root) else { continue };
+            queue.extend(rec.children.iter().copied());
+            // Rendered this frame: its own recorders have run.
+            if rec.rendered == Some(self.frame) {
+                continue;
+            }
+            let Some(origin) = bounds.get(&root).filter(|_| drawn.contains(&root)).map(|b| b.origin) else { continue };
+            for (id, b) in &rec.bounds {
+                bounds.insert(*id, Bounds { origin: origin + b.origin, size: b.size });
+                drawn.insert(*id);
+            }
+        }
+    }
+}
+
+impl WindowView {
+    /// Draws pieces at these roots (tests; the default policy draws none).
+    pub fn with_piece_roots(mut self, ids: impl IntoIterator<Item = u64>) -> WindowView {
+        self.pieces.policy = PiecePolicy::Roots(ids.into_iter().collect());
+        self
+    }
+
+    /// The nodes that root a piece, sorted.
+    pub fn piece_roots(&self) -> Vec<u64> {
+        self.pieces.roots()
+    }
+
+    /// How many times piece `root` rendered (tests).
+    #[doc(hidden)]
+    pub fn piece_renders(&self, root: u64) -> u64 {
+        self.pieces.renders(root)
+    }
+
+    /// The nodes piece `root` built in its last render, sorted (tests).
+    #[doc(hidden)]
+    pub fn piece_nodes(&self, root: u64) -> Vec<u64> {
+        self.pieces.nodes(root)
+    }
+
+    /// A batch of the page changed the `touched` nodes and the `cascade` inputs: the pieces that
+    /// draw them render again, and the view draws.
+    pub fn batch_applied(&mut self, touched: &[u64], cascade: Cascade, cx: &mut Context<Self>) {
+        self.pieces.invalidate(touched, cascade);
+        cx.notify();
+    }
+
+    /// Builds piece `root`'s subtree (its entity's render calls this; see the module docs).
+    pub(crate) fn render_piece(&mut self, root: u64, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let start = Instant::now();
+        let Some((mode, input, old_nodes)) = self.pieces.current(root) else {
+            return div().into_any_element();
+        };
+        let core_rc = self.core.clone();
+        let Ok(mut core) = core_rc.try_borrow_mut() else {
+            // The core is busy (it never is while GPUI draws): try again next frame.
+            self.pieces.dirty.borrow_mut().insert(root);
+            let view_id = cx.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(view_id));
+            return div().into_any_element();
+        };
+        let Some((tree, styles)) = core.page_mut(self.wc) else {
+            return div().into_any_element();
+        };
+        // The diagnostics of what it built last time are rebuilt below.
+        for id in &old_nodes {
+            self.shared.built_background.borrow_mut().remove(id);
+            self.shared.built_opacity.borrow_mut().remove(id);
+            self.shared.built_blur.borrow_mut().remove(id);
+            self.shared.rotations.borrow_mut().remove(id);
+            self.shared.gradients.borrow_mut().remove(id);
+        }
+        let fonts = self.fonts.take().unwrap_or_else(|| window.text_system().all_font_names());
+        let mut hits = Vec::new();
+        let (el, out) = {
+            let mut builder = self.builder(tree, styles, fonts, window, cx, &mut hits, Some(PieceBuild { root, mode }));
+            builder.inherit(input.inherited.clone());
+            builder.ctx.autofill_cols = input.autofill_cols;
+            builder.parent_flex = input.parent_flex;
+            let el = builder.node(root, input.pad, false);
+            for class in builder.styles.take_unknown() {
+                crate::view::warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
+            }
+            (el, builder.finish())
+        };
+        drop(core);
+        self.fonts = Some(out.fonts);
+        self.start_images(out.frame_images.wanted, out.frame_images.events, window, cx);
+        // The per-frame prunes ran in the root render; they count this piece's nodes through its
+        // record, so its marks in their sets are not needed.
+        self.interact.controls.forget_seen();
+        self.interact.selects.forget_seen();
+        let animating = self.animator.end_piece();
+        if animating {
+            // Draws this piece again next frame (and the root, which places it).
+            window.request_animation_frame();
+        }
+        let extra: HashSet<u64> = out.frame_images.seen_images.into_iter().chain(out.frame_images.seen_svgs).collect();
+        let built = Built {
+            nodes: out.built,
+            extra,
+            children: out.placed,
+            hits,
+            fixed: out.fixed,
+            root_style: out.root_style,
+            animating,
+            inline: out.volatile,
+        };
+        let outcome = self.pieces.record(root, built);
+        if outcome.root_again {
+            let view_id = cx.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(view_id));
+        }
+        self.profiles.add_piece(start.elapsed(), out.counters);
+        el.unwrap_or_else(|| div().into_any_element())
+    }
+}
+
+/// The piece a builder builds.
+#[derive(Clone, Copy)]
+pub(crate) struct PieceBuild {
+    pub(crate) root: u64,
+    pub(crate) mode: Mode,
+}

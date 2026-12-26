@@ -141,6 +141,11 @@ impl WindowView {
     /// Runs a focus request from the page (`el.focus()`, `el.blur()`, `el.select()`). A node that
     /// is gone is ignored; one that has no handle yet waits for the next frame.
     pub fn node_focus(&mut self, op: NodeFocus, window: &mut Window, cx: &mut Context<Self>) {
+        // A value, checked or open state the view holds draws in the node's piece (focus moves
+        // redraw the whole window; a text field's answer redraws the field).
+        if let NodeFocus::Restore(id, _) | NodeFocus::RestoreChecked(id, _) | NodeFocus::SetOpen(id, ..) = op {
+            self.pieces.mark_nodes(&[id]);
+        }
         match op.clone() {
             NodeFocus::Focus(id) => match self.handle_for(id, window, cx) {
                 Some(handle) => {

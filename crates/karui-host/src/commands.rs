@@ -71,8 +71,12 @@ pub trait WindowBackend {
     /// A window was created (`options` are the `BrowserWindow` options).
     fn create(&mut self, id: u32, wc: u32, options: &Value);
     fn op(&mut self, id: u32, op: WindowOp);
-    /// The tree of web contents `wc` changed.
-    fn batch_applied(&mut self, wc: u32);
+    /// The tree of web contents `wc` changed: the nodes in `touched` (see [`Applied::touched`])
+    /// and the page-wide inputs in `cascade` (see [`Applied::cascade`]).
+    ///
+    /// [`Applied::touched`]: karui_tree::Applied::touched
+    /// [`Applied::cascade`]: karui_tree::Applied::cascade
+    fn batch_applied(&mut self, wc: u32, touched: &[u64], cascade: karui_tree::Cascade);
     fn quit(&mut self, code: i32);
     /// The page of `wc` asked to focus, blur or select a node. The node may be gone by now.
     fn node_focus(&mut self, _wc: u32, _op: NodeFocus) {}
@@ -960,7 +964,7 @@ impl HostCore {
                                 format!("karui: {name}: {value:?} is not a colour karui can draw (styles using it keep their build-time colour)"),
                             );
                         }
-                        ui.batch_applied(wc);
+                        ui.batch_applied(wc, &applied.touched, applied.cascade);
                         // Before the focus requests: `dialog.show(); input.focus()` in one commit.
                         for (id, open, close) in applied.open {
                             ui.node_focus(wc, NodeFocus::SetOpen(id, open, close));
@@ -1183,7 +1187,7 @@ mod tests {
     impl WindowBackend for Plain {
         fn create(&mut self, _: u32, _: u32, _: &Value) {}
         fn op(&mut self, _: u32, _: WindowOp) {}
-        fn batch_applied(&mut self, _: u32) {}
+        fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
         fn quit(&mut self, _: i32) {}
     }
 
@@ -1194,7 +1198,7 @@ mod tests {
     impl WindowBackend for Shows {
         fn create(&mut self, _: u32, _: u32, _: &Value) {}
         fn op(&mut self, _: u32, _: WindowOp) {}
-        fn batch_applied(&mut self, _: u32) {}
+        fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
         fn quit(&mut self, _: i32) {}
         fn dialog(&mut self, request: DialogRequest) -> Option<UiEvent> {
             self.0.push(request);

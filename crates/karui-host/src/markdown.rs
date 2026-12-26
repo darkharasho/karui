@@ -1203,6 +1203,11 @@ impl MarkdownState {
         self.seen.clear();
     }
 
+    /// These nodes count as drawn this frame (a reused piece's, see `piece`).
+    pub(crate) fn keep(&mut self, ids: &HashSet<u64>) {
+        self.seen.extend(ids);
+    }
+
     /// Forgets the elements the frame did not draw.
     pub(crate) fn end_frame(&mut self) {
         let seen = &self.seen;

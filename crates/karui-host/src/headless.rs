@@ -46,7 +46,7 @@ struct Backend {
 impl WindowBackend for Backend {
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, wc: u32) {
+    fn batch_applied(&mut self, wc: u32, _: &[u64], _: karui_tree::Cascade) {
         self.batches.push(wc);
     }
     fn quit(&mut self, code: i32) {

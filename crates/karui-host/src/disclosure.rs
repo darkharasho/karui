@@ -144,8 +144,10 @@ impl WindowView {
         let Some(entry) = details.and_then(|id| self.interact.disclosure.entries.get_mut(&id).map(|e| (id, e))) else { return };
         entry.1.shown = !entry.1.shown;
         let event = toggle_json(entry.0, entry.1.shown);
+        let entry_id = entry.0;
         self.interact.disclosure.queued.push(event);
         self.interact.disclosure.shown_gen += 1;
+        self.pieces.mark_nodes(&[entry_id]);
         cx.notify();
     }
 
@@ -162,6 +164,7 @@ impl WindowView {
             };
             self.interact.disclosure.queued.extend(event);
             self.interact.disclosure.shown_gen += 1;
+            self.pieces.mark_nodes(&[id]);
             cx.notify();
         }
         true

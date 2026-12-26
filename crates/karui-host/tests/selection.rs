@@ -35,7 +35,7 @@ impl WindowBackend for NoWindows {
     fn node_focus(&mut self, _: u32, _: NodeFocus) {}
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
     fn edit(&mut self, web_contents_id: u32, command: EditCommand) {
         self.0.push((web_contents_id, command));

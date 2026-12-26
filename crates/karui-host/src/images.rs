@@ -649,7 +649,22 @@ pub(crate) struct ImageState {
 }
 
 impl ImageState {
-    pub(crate) fn apply(&mut self, done: ImageDone) {
+    /// Takes in what a worker finished. Returns the image and SVG nodes that use its decode or
+    /// its URL: they draw differently now (see `piece`).
+    pub(crate) fn apply(&mut self, done: ImageDone) -> Vec<u64> {
+        let (key, by_url) = match &done {
+            ImageDone::Ready(key, _) => (key.clone(), true),
+            ImageDone::Failed(key, _) => (key.clone(), true),
+            ImageDone::Cancelled(key) => (key.clone(), false),
+        };
+        let mut affected: Vec<u64> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.key.as_ref() == Some(&key) || n.shown.as_ref() == Some(&key) || (by_url && n.src == key.url))
+            .map(|(id, _)| *id)
+            .chain(self.svgs.iter().filter(|(_, e)| e.key.as_ref() == Some(&key)).map(|(id, _)| *id))
+            .collect();
+        affected.sort_unstable();
         match done {
             ImageDone::Ready(key, image) => {
                 self.inflight.remove(&key);
@@ -668,6 +683,7 @@ impl ImageState {
                 self.inflight.remove(&key);
             }
         }
+        affected
     }
 
     /// A request that could not be started (the frame retries it).
@@ -685,10 +701,18 @@ impl ImageState {
     }
 
     /// Applies what the workers finished (polled mode).
-    pub(crate) fn drain(&mut self) {
+    /// Returns the nodes the finished images were for (see [`ImageState::apply`]).
+    pub(crate) fn drain(&mut self) -> Vec<u64> {
+        let mut affected = Vec::new();
         while let Some(done) = self.finished.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.apply(done);
+            affected.extend(self.apply(done));
         }
+        affected
+    }
+
+    /// The decode image node `id` wants now (tests).
+    pub(crate) fn wanted_key(&self, id: u64) -> Option<ImageKey> {
+        self.nodes.get(&id)?.key.clone()
     }
 
     pub(crate) fn status(&self, id: u64) -> ImageStatus {

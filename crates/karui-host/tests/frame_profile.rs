@@ -193,7 +193,7 @@ impl karui_host::commands::WindowBackend for NoWindows {
     fn node_focus(&mut self, _: u32, _: karui_host::commands::NodeFocus) {}
     fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}
     fn op(&mut self, _: u32, _: karui_electron::WindowOp) {}
-    fn batch_applied(&mut self, _: u32) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
 }
 

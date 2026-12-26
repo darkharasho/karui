@@ -1,10 +1,11 @@
 //! The per-frame profile: what each frame the view built cost, by part, and how much it built.
 //!
-//! `WindowView::render` measures its own parts (the whole-tree passes, style resolution and the
-//! rest of the build) and counts what it did. GPUI's phases for that frame
-//! (`Window::last_frame_timing`) are only known after its draw and present, so they are attached
-//! at the start of the next frame (or when a reader closes the frame, see
-//! `WindowView::close_frame_profile`).
+//! A frame's entry is an accumulator. `WindowView::render` opens it (GPUI renders the window's
+//! root view on every draw) with what it measured (the whole-tree passes, style resolution and the
+//! rest of the build) and counted; each cached piece that renders later in the same draw (see
+//! `piece`) adds its own build to it. GPUI's phases for that frame (`Window::last_frame_timing`)
+//! are only known after its draw and present, so they close the entry at the start of the next
+//! frame (or when a reader closes the frame, see `WindowView::close_frame_profile`).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -71,8 +72,10 @@ pub(crate) struct BuildCounters {
 #[derive(Debug, Default)]
 pub(crate) struct Profiles {
     ring: VecDeque<FrameProfile>,
-    /// The newest entry's render time, while GPUI's numbers for it are still to come.
+    /// The newest entry's render time (the root's), while GPUI's numbers for it are still to come.
     open_render: Option<Duration>,
+    /// The pieces' render time in the newest entry, still open.
+    open_pieces: Duration,
     /// Stamped on each frame built from now on.
     pub(crate) phase: Option<DrivePhase>,
 }
@@ -82,9 +85,11 @@ impl Profiles {
     /// frame GPUI drew, which is that frame as long as no other was drawn since.
     pub(crate) fn close(&mut self, timing: FrameTiming) {
         let Some(render) = self.open_render.take() else { return };
+        let pieces = std::mem::take(&mut self.open_pieces);
         let Some(p) = self.ring.back_mut() else { return };
-        // The render runs inside the root's request-layout.
-        p.layout = ms(timing.request_layout.saturating_sub(render) + timing.prepaint);
+        // The render runs inside the root's request-layout; the pieces render inside the
+        // request-layout (measured) or the prepaint (cached).
+        p.layout = ms((timing.request_layout.saturating_sub(render) + timing.prepaint).saturating_sub(pieces));
         p.paint = ms(timing.paint);
         p.present = ms(timing.present);
     }
@@ -107,6 +112,24 @@ impl Profiles {
             ..FrameProfile::default()
         });
         self.open_render = Some(render);
+        self.open_pieces = Duration::ZERO;
+    }
+
+    /// Adds a cached piece's render, `render` long, to the frame being drawn. A piece renders
+    /// during the draw whose root render opened the newest entry; should none be open, the piece
+    /// gets an entry of its own.
+    pub(crate) fn add_piece(&mut self, render: Duration, build: BuildCounters) {
+        if self.open_render.is_none() {
+            self.push(Duration::ZERO, Duration::ZERO, 0, 0, BuildCounters::default());
+        }
+        let Some(p) = self.ring.back_mut() else { return };
+        p.style += ms(build.style);
+        p.build += ms(render.saturating_sub(build.style));
+        p.nodes_built += build.nodes_built;
+        p.styles_computed += build.styles_computed;
+        p.divider_parent_lookups += build.divider_parent_lookups;
+        p.phase = p.phase.or(self.phase);
+        self.open_pieces += render;
     }
 
     pub(crate) fn last(&self) -> Option<FrameProfile> {
@@ -116,6 +139,7 @@ impl Profiles {
     /// Every frame kept, oldest first; the ring is left empty.
     pub(crate) fn take(&mut self) -> Vec<FrameProfile> {
         self.open_render = None;
+        self.open_pieces = Duration::ZERO;
         self.ring.drain(..).collect()
     }
 }

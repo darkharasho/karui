@@ -162,6 +162,16 @@ pub(crate) struct Selects {
 }
 
 impl Selects {
+    /// These nodes count as met this frame (a reused piece's, see `piece`).
+    pub(crate) fn keep(&mut self, ids: &HashSet<u64>) {
+        self.seen.extend(ids);
+    }
+
+    /// Drops what a piece render marked (the frame's prune has run; the piece's record counts).
+    pub(crate) fn forget_seen(&mut self) {
+        self.seen.clear();
+    }
+
     /// End of a frame: forgets the selects it did not meet (closing the popup of one that went).
     pub(crate) fn prune(&mut self, shared: &Shared) {
         let seen = std::mem::take(&mut self.seen);
@@ -456,12 +466,14 @@ impl WindowView {
         if let Some(i) = active {
             scroll.scroll_to_item(i);
         }
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
     }
 
     pub(crate) fn close_select(&mut self, cx: &mut Context<Self>) {
-        if self.interact.selects.open.take().is_some() {
+        if let Some(open) = self.interact.selects.open.take() {
             self.shared.select_open.set(None);
+            self.pieces.mark_nodes(&[open.id]);
             cx.notify();
         }
     }
@@ -492,6 +504,7 @@ impl WindowView {
             state.in_flight.remove(0);
         }
         (self.sink)(change_json(id, &value));
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
     }
 
@@ -501,6 +514,7 @@ impl WindowView {
         state.in_flight.clear();
         state.prop = Some(value.to_owned());
         state.shown = Some(value.to_owned());
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
         true
     }

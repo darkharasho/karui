@@ -30,7 +30,7 @@ struct Backend;
 impl WindowBackend for Backend {
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
 }
 
@@ -536,7 +536,7 @@ struct ClipboardBackend(String);
 impl WindowBackend for ClipboardBackend {
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
     fn clipboard(&mut self, _: u32, _: u32, request: ClipboardRequest) -> ClipboardAnswer {
         ClipboardAnswer::Now(match request {

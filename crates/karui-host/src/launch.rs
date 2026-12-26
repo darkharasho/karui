@@ -15,6 +15,7 @@ use gpui::{Bounds, QuitMode, WindowBounds};
 use karui_electron::{AppSpec, EditCommand, UiEvent, WindowOp, channel, run_main_process};
 use karui_js::{MainEntry, Runtime, RuntimeOptions};
 use karui_renderer::RendererOutput;
+use karui_tree::Cascade;
 use serde_json::Value;
 
 use crate::bench::{self, BenchOptions};
@@ -228,6 +229,8 @@ struct Effects {
     create: Vec<(u32, u32, Value)>,
     ops: Vec<(u32, WindowOp)>,
     dirty: HashSet<u32>,
+    /// What the batches applied this turn touched, by web contents (for the cached pieces).
+    touched: HashMap<u32, (Vec<u64>, Cascade)>,
     focus: Vec<(u32, NodeFocus)>,
     edits: Vec<(u32, EditCommand)>,
     clipboard: Vec<(u32, u32, ClipboardRequest)>,
@@ -242,8 +245,11 @@ impl WindowBackend for Effects {
     fn op(&mut self, id: u32, op: WindowOp) {
         self.ops.push((id, op));
     }
-    fn batch_applied(&mut self, wc: u32) {
+    fn batch_applied(&mut self, wc: u32, touched: &[u64], cascade: Cascade) {
         self.dirty.insert(wc);
+        let entry = self.touched.entry(wc).or_default();
+        entry.0.extend_from_slice(touched);
+        entry.1.insert(cascade);
     }
     fn quit(&mut self, code: i32) {
         self.quit = Some(code);
@@ -395,9 +401,11 @@ impl Ui {
         }
         {
             let shown = self.shown.borrow();
+            let mut touched_by_wc = std::mem::take(&mut effects.touched);
             for wc in &effects.dirty {
                 if let Some(s) = shown.get(wc) {
-                    cx.notify(s.view.entity_id());
+                    let (touched, cascade) = touched_by_wc.remove(wc).unwrap_or_default();
+                    s.view.update(cx, |view, cx| view.batch_applied(&touched, cascade, cx));
                 }
             }
         }

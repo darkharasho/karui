@@ -223,6 +223,18 @@ impl Animator {
         Some(Sample { opacity, offset, rotate: track(&|k| k.rotate, 0.0) })
     }
 
+    /// These nodes count as drawn this frame (a reused piece's, which keeps its runs).
+    pub(crate) fn keep(&mut self, ids: &std::collections::HashSet<u64>) {
+        self.seen.extend(ids);
+    }
+
+    /// Ends a cached piece's render, after the frame's [`Animator::finish`]: whether something in
+    /// the piece runs (the piece's record keeps its nodes, so its marks are dropped).
+    pub(crate) fn end_piece(&mut self) -> bool {
+        self.seen.clear();
+        std::mem::take(&mut self.running)
+    }
+
     /// Ends the frame: forgets nodes that were not drawn, and says whether anything is still
     /// running (then the view asks for another frame).
     pub fn finish(&mut self) -> bool {

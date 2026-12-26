@@ -403,6 +403,16 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
+    /// These nodes count as met this frame (a reused piece's, see `piece`).
+    pub(crate) fn keep(&mut self, ids: &HashSet<u64>) {
+        self.seen.extend(ids);
+    }
+
+    /// Drops what a piece render marked (the frame's prune has run; the piece's record counts).
+    pub(crate) fn forget_seen(&mut self) {
+        self.seen.clear();
+    }
+
     /// End of a frame: forgets the controls it did not meet.
     pub(crate) fn prune(&mut self) {
         let seen = std::mem::take(&mut self.seen);
@@ -568,6 +578,7 @@ impl WindowView {
         push_capped(&mut state.checked_in_flight, checked);
         self.interact.controls.checked_gen += 1;
         (self.sink)(change_json(id, checked));
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
     }
 
@@ -597,6 +608,7 @@ impl WindowView {
             state.prop_checked = checked;
             state.checked = checked;
             self.interact.controls.checked_gen += 1;
+            self.pieces.mark_nodes(&[id]);
             cx.notify();
         }
     }
@@ -611,6 +623,7 @@ impl WindowView {
         state.value_in_flight.clear();
         state.prop_value = Some(value.to_owned());
         state.value = number(Some(value)).map_or(state.value, |v| spec.snap(v));
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
         true
     }
@@ -644,6 +657,7 @@ impl WindowView {
         } else {
             (self.sink)(json);
         }
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
     }
 

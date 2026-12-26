@@ -41,7 +41,8 @@ use karui_tree::{
 use crate::interact::RECORD_DIAGNOSTICS;
 use crate::commands::{HostCore, NodeFocus};
 use crate::images::{FrameImages, ImageState, ImageStatus};
-use crate::stacking::{HitNode, Layer};
+use crate::piece::{Mode, PieceBuild, PieceInput, Pieces};
+use crate::stacking::{HitNode, HitSlot, Layer};
 use crate::interact::{Interact, Shared};
 use crate::events;
 use crate::frame_profile::{BuildCounters, DrivePhase, FrameProfile, Profiles, Walk};
@@ -136,8 +137,11 @@ pub struct WindowView {
     pub(crate) interact: Interact,
     pub(crate) images: ImageState,
     pub(crate) animator: crate::animate::Animator,
-    /// The element nodes of the last frame built, for [`WindowView::topmost_at`].
-    pub(crate) hits: Vec<HitNode>,
+    /// The element nodes of the last frame built (and where its pieces go), for
+    /// [`WindowView::topmost_at`].
+    pub(crate) hits: Vec<HitSlot>,
+    /// Page subtrees drawn as cached views (see [`crate::piece`]).
+    pub(crate) pieces: Pieces,
     /// File-drag listeners the last frame put up (see [`crate::drag`]).
     drag_listeners: usize,
     /// The last frames' profiles (see [`crate::frame_profile`]).
@@ -174,6 +178,7 @@ impl WindowView {
             images: ImageState::default(),
             animator: Default::default(),
             hits: Vec::new(),
+            pieces: Pieces::default(),
             drag_listeners: 0,
             profiles: Profiles::default(),
             frame_cache: FrameCache::default(),
@@ -213,7 +218,9 @@ impl WindowView {
     /// click there would hit. `None` over the bare page.
     pub fn topmost_at(&self, at: gpui::Point<Pixels>) -> Option<u64> {
         let (bounds, drawn) = (self.last_bounds.borrow(), self.drawn.borrow());
-        crate::stacking::topmost(&self.hits, at, |id| drawn.contains(&id).then(|| bounds.get(&id).copied()).flatten())
+        let mut hits = Vec::new();
+        crate::stacking::flatten(&self.hits, &|root| self.pieces.hits(root), &mut hits);
+        crate::stacking::topmost(&hits, at, |id| drawn.contains(&id).then(|| bounds.get(&id).copied()).flatten())
     }
 
     /// How many file-drag listeners the last frame put up (tests).
@@ -344,8 +351,13 @@ impl WindowView {
     /// End of a frame's images: releases what nothing shows, starts the fetches the frame asked
     /// for (the core is free again here) and sends the `load` and `error` events.
     fn finish_images(&mut self, frame: FrameImages, window: &mut Window, cx: &mut Context<Self>) {
-        let FrameImages { seen_images, seen_svgs, mut wanted, events } = frame;
+        let FrameImages { seen_images, seen_svgs, wanted, events } = frame;
         self.images.prune(&seen_images, &seen_svgs, window);
+        self.start_images(wanted, events, window, cx);
+    }
+
+    /// Starts the fetches a build asked for and sends its `load` and `error` events.
+    pub(crate) fn start_images(&mut self, mut wanted: Vec<(crate::images::ImageKey, f32)>, events: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if !wanted.is_empty() {
             if self.images.loader.is_none() && !self.start_image_loader(cx) {
                 // The core was busy: forget the requests and try again next frame.
@@ -389,7 +401,8 @@ impl WindowView {
             self.images.pump = Some(cx.spawn(async move |this, cx| {
                 while let Ok(done) = finished.recv().await {
                     let alive = this.update(cx, |this, cx| {
-                        this.images.apply(done);
+                        let affected = this.images.apply(done);
+                        this.pieces.mark_nodes(&affected);
                         cx.notify();
                     });
                     if alive.is_err() {
@@ -404,7 +417,14 @@ impl WindowView {
     /// Tests: pretends the image workers reported `done`.
     #[doc(hidden)]
     pub fn feed_image_done(&mut self, done: crate::images::ImageDone) {
-        self.images.apply(done);
+        let affected = self.images.apply(done);
+        self.pieces.mark_nodes(&affected);
+    }
+
+    /// The decode image node `id` wants now (tests).
+    #[doc(hidden)]
+    pub fn image_wanted_key(&self, id: u64) -> Option<crate::images::ImageKey> {
+        self.images.wanted_key(id)
     }
 
     /// Scrolls container `id` to `top` (CSS px from its top; the next frame clamps it). False when
@@ -413,6 +433,8 @@ impl WindowView {
         let Some(handle) = self.scroll.borrow().get(&id).cloned() else { return false };
         let offset = handle.offset();
         handle.set_offset(point(offset.x, px(-top.max(0.0))));
+        // A scroller in a cached piece is moved by the piece's prepaint.
+        self.pieces.mark_nodes(&[id]);
         cx.notify();
         true
     }
@@ -425,6 +447,7 @@ impl WindowView {
         let Ok(core) = core.try_borrow() else { return false };
         let Some(tree) = core.tree(self.wc) else { return false };
         let scroll = self.scroll.borrow();
+        let mut moved = Vec::new();
         let mut top = f32::from(target.top());
         let mut at = tree.parent(id);
         while let Some(parent) = at {
@@ -433,10 +456,14 @@ impl WindowView {
                 let old = -f32::from(offset.y);
                 let new = (old + top - f32::from(handle.bounds().top())).clamp(0.0, max);
                 handle.set_offset(point(offset.x, px(-new)));
+                moved.push(parent);
                 top -= new - old;
             }
             at = tree.parent(parent);
         }
+        drop(scroll);
+        drop(core);
+        self.pieces.mark_nodes(&moved);
         cx.notify();
         true
     }
@@ -461,6 +488,82 @@ impl WindowView {
     /// Stamps the frames built from now on with the bench drive's phase.
     pub fn set_profile_phase(&mut self, phase: Option<DrivePhase>) {
         self.profiles.phase = phase;
+    }
+
+    /// A builder for this frame, of the whole page (`piece` none) or of one piece.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn builder<'a, 'c>(
+        &'a mut self,
+        tree: &'a Tree,
+        styles: &'a mut StyleTable,
+        fonts: Vec<String>,
+        window: &'a mut Window,
+        cx: &'a mut Context<'c, WindowView>,
+        hits: &'a mut Vec<HitSlot>,
+        piece: Option<PieceBuild>,
+    ) -> Builder<'a, 'c> {
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let view_id = cx.entity_id();
+        let marker = piece.map(|p| (p.root, self.pieces.marker()));
+        Builder {
+            tree,
+            styles,
+            ctx: StyleCtx {
+                rem_px: 16.0,
+                font_fallback: fonts,
+                autofill_cols: 1,
+                viewport: (viewport_width, f32::from(viewport.height)),
+                parent_size: None,
+                vars: tree.vars().clone(),
+            },
+            last_bounds: self.last_bounds.clone(),
+            drawn: self.drawn.clone(),
+            scroll: self.scroll.clone(),
+            seen_scroll: HashSet::new(),
+            autofill: self.autofill.clone(),
+            seen_autofill: HashSet::new(),
+            viewport_width,
+            states: self.frame_cache.states.clone(),
+            view_id,
+            fixed: Vec::new(),
+            window,
+            cx,
+            interact: &mut self.interact,
+            shared: &self.shared,
+            sink: &self.sink,
+            seen_inputs: HashSet::new(),
+            seen_focus: HashSet::new(),
+            pointer_none: false,
+            inert: false,
+            region: None,
+            groups: Vec::new(),
+            page: tree.listeners(),
+            move_handler: false,
+            wheel_handler: false,
+            layer: Default::default(),
+            hit_parent: None,
+            invisible: false,
+            hits,
+            images: &mut self.images,
+            animator: &mut self.animator,
+            frame_images: FrameImages::default(),
+            text: TextFlow::default(),
+            pending_marker: false,
+            parent_flex: None,
+            select: None,
+            stack: Default::default(),
+            styled: HashMap::new(),
+            divides: HashMap::new(),
+            counters: BuildCounters::default(),
+            pieces: &mut self.pieces,
+            piece,
+            marker,
+            built: Vec::new(),
+            placed: Vec::new(),
+            root_style: None,
+            volatile: false,
+        }
     }
 
     /// Tells the host core what the window looks like now.
@@ -489,7 +592,8 @@ impl Render for WindowView {
             .fonts
             .take()
             .unwrap_or_else(|| window.text_system().all_font_names());
-        self.images.drain();
+        let finished = self.images.drain();
+        self.pieces.mark_nodes(&finished);
         let core_rc = self.core.clone();
         let mut core = core_rc.borrow_mut();
         if self.images.loader.is_none() {
@@ -498,6 +602,7 @@ impl Render for WindowView {
         self.images.app_dir = core.page_dir(self.wc);
         let core_layout_store = core.layout_store(self.wc);
         let core_generation = core.layout_generation(self.wc).unwrap_or(0);
+        let page_key = core.page_key(self.wc);
         let Some((tree, styles)) = core.page_mut(self.wc) else {
             self.fonts = Some(fonts);
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
@@ -519,6 +624,11 @@ impl Render for WindowView {
         };
         let last_inputs = self.frame_cache.inputs.replace(inputs);
         let tree_changed = last_inputs.is_none_or(|l| l.tree_generation != inputs.tree_generation);
+        let pieces = self.pieces.active();
+        if pieces {
+            // Before `drawn` is cleared: the pieces read what they drew last frame.
+            self.pieces.begin_frame(page_key, tree, inputs.viewport, inputs.keyboard, &self.last_bounds, &self.drawn);
+        }
         if tree_changed {
             // Forget what is kept about nodes that are gone.
             self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
@@ -527,14 +637,23 @@ impl Render for WindowView {
         }
         self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();
-        self.shared.gradients.borrow_mut().clear();
-        self.shared.built_background.borrow_mut().clear();
-        self.shared.built_opacity.borrow_mut().clear();
-        self.shared.built_blur.borrow_mut().clear();
-        self.shared.rotations.borrow_mut().clear();
+        if pieces {
+            // A reused piece keeps what it built.
+            let owned = |id: &u64| self.pieces.owns(*id);
+            self.shared.gradients.borrow_mut().retain(|id, _| owned(id));
+            self.shared.built_background.borrow_mut().retain(|id, _| owned(id));
+            self.shared.built_opacity.borrow_mut().retain(|id, _| owned(id));
+            self.shared.built_blur.borrow_mut().retain(|id, _| owned(id));
+            self.shared.rotations.borrow_mut().retain(|id, _| owned(id));
+        } else {
+            self.shared.gradients.borrow_mut().clear();
+            self.shared.built_background.borrow_mut().clear();
+            self.shared.built_opacity.borrow_mut().clear();
+            self.shared.built_blur.borrow_mut().clear();
+            self.shared.rotations.borrow_mut().clear();
+        }
         self.shared.selection.borrow_mut().begin_frame();
         self.animator.begin(cx.background_executor().now());
-        self.hits.clear();
         // The whole-tree passes, each walking every element (see `frame_profile`), run only when
         // what they read changed (see `FrameInputs`).
         let mut walk = Walk::default();
@@ -557,12 +676,23 @@ impl Render for WindowView {
             cache.shown_open = self.interact.disclosure.shown();
         }
         if let Some(shown_checked) = shown_checked {
-            cache.states = Rc::new(walk.pass(|| {
+            let states = Rc::new(walk.pass(|| {
                 crate::variants::node_states(tree, styles, inputs.focused, inputs.keyboard, &shown_checked, &cache.shown_open)
             }));
+            if pieces {
+                // A node whose state changed draws differently: its piece renders again.
+                let old = &cache.states;
+                let changed: Vec<u64> = states
+                    .iter()
+                    .filter(|(id, s)| old.get(id) != Some(s))
+                    .map(|(id, _)| *id)
+                    .chain(old.keys().filter(|id| !states.contains_key(id)).copied())
+                    .collect();
+                self.pieces.mark_nodes(&changed);
+            }
+            cache.states = states;
         }
         let element_count = cache.elements.len();
-        let page = tree.listeners();
         self.shared.mask.set(tree.mask_union());
         let publish = Publish {
             store: core_layout_store,
@@ -577,58 +707,9 @@ impl Render for WindowView {
             after: self.interact.disclosure.take_queued(),
             last: self.published.clone(),
         };
-        let states = cache.states.clone();
-        let mut builder = Builder {
-            tree,
-            styles,
-            ctx: StyleCtx {
-                rem_px: 16.0,
-                font_fallback: fonts,
-                autofill_cols: 1,
-                viewport: (viewport_width, f32::from(viewport.height)),
-                parent_size: None,
-                vars: tree.vars().clone(),
-            },
-            last_bounds: self.last_bounds.clone(),
-            drawn: self.drawn.clone(),
-            scroll: self.scroll.clone(),
-            seen_scroll: HashSet::new(),
-            autofill: self.autofill.clone(),
-            seen_autofill: HashSet::new(),
-            viewport_width,
-            states,
-            view_id,
-            fixed: Vec::new(),
-            window,
-            cx,
-            interact: &mut self.interact,
-            shared: &self.shared,
-            sink: &self.sink,
-            seen_inputs: HashSet::new(),
-            seen_focus: HashSet::new(),
-            pointer_none: false,
-            inert: false,
-            region: None,
-            groups: Vec::new(),
-            page,
-            move_handler: false,
-            wheel_handler: false,
-            layer: Default::default(),
-            hit_parent: None,
-            invisible: false,
-            hits: &mut self.hits,
-            images: &mut self.images,
-            animator: &mut self.animator,
-            frame_images: FrameImages::default(),
-            text: TextFlow::default(),
-            pending_marker: false,
-            parent_flex: None,
-            select: None,
-            stack: Default::default(),
-            styled: HashMap::with_capacity(element_count),
-            divides: HashMap::new(),
-            counters: BuildCounters::default(),
-        };
+        let mut hits = Vec::with_capacity(self.hits.len());
+        let mut builder = self.builder(tree, styles, fonts, window, cx, &mut hits, None);
+        builder.styled.reserve(element_count);
 
         let root_decl = builder.styles.root().clone();
         builder.text = TextFlow::default().child(&root_decl);
@@ -636,6 +717,9 @@ impl Render for WindowView {
 
         let page = builder.container(ROOT, &root_decl);
         let body = builder.container(BODY, &root_decl);
+        if pieces {
+            builder.keep_pieces();
+        }
         let overlay = builder.overlay();
         // An open select's list is over everything, raised boxes too.
         let select_popup = builder.select_popup().map(|popup| crate::stacking::raise(popup, usize::MAX));
@@ -643,8 +727,10 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let Builder { ctx, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, counters, .. } = builder;
+        let BuildOut { fonts, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
         drop(core);
+        self.hits = hits;
+        let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone()));
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id));
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id));
@@ -654,7 +740,7 @@ impl Render for WindowView {
         self.interact.controls.prune();
         self.interact.selects.prune(&self.shared);
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id));
-        self.fonts = Some(ctx.font_fallback);
+        self.fonts = Some(fonts);
         self.selection_after_frame(window, cx);
         // A control met its new prop, or one was dropped, while the frame was built (after the
         // node states were worked out from the old state): draw again with the new state.
@@ -735,7 +821,13 @@ impl Render for WindowView {
         let mut root = div()
             .on_key_up(cx.listener(Self::key_up))
             .on_key_down(cx.listener(|this, ev, window, cx| this.control_key(ev, window, cx)))
-            .on_children_prepainted(move |_, _, _| publish.run())
+            .on_children_prepainted(move |_, _, _| {
+                // A reused piece's nodes are drawn where its record says, then the frame goes out.
+                if let Some(fixup) = &fixup {
+                    fixup.run();
+                }
+                publish.run();
+            })
             .id(ElementId::Name("karui-window".into()))
             .relative()
             .size_full()
@@ -779,7 +871,7 @@ enum Flow {
 }
 
 /// What a node inherits from its ancestors besides text style.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Inherited {
     pointer_none: bool,
     inert: bool,
@@ -788,7 +880,8 @@ pub(crate) struct Inherited {
     move_handler: bool,
     wheel_handler: bool,
     layer: Layer,
-    hit_parent: Option<usize>,
+    /// The element around it that takes part in hit tests (by node id: stable from frame to frame).
+    hit_parent: Option<u64>,
     invisible: bool,
     text: TextFlow,
     stack: crate::stacking::Stack,
@@ -834,11 +927,11 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) wheel_handler: bool,
     /// Where the nodes being built are drawn (see [`Layer`]).
     pub(crate) layer: Layer,
-    /// The hit entry of the element around the one being built.
-    pub(crate) hit_parent: Option<usize>,
+    /// The element around the one being built (see [`HitNode::parent`]).
+    pub(crate) hit_parent: Option<u64>,
     /// `visibility: hidden` is inherited.
     pub(crate) invisible: bool,
-    pub(crate) hits: &'a mut Vec<HitNode>,
+    pub(crate) hits: &'a mut Vec<HitSlot>,
     pub(crate) images: &'a mut ImageState,
     pub(crate) animator: &'a mut crate::animate::Animator,
     pub(crate) frame_images: FrameImages,
@@ -858,9 +951,91 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) divides: HashMap<u64, Divide>,
     /// What this render built and styled (see `frame_profile`).
     pub(crate) counters: BuildCounters,
+    /// The window's cached pieces (see `piece`).
+    pub(crate) pieces: &'a mut Pieces,
+    /// The piece being built, when this builder builds one.
+    pub(crate) piece: Option<PieceBuild>,
+    /// Marks that piece dirty (a recorder that finds it stale).
+    pub(crate) marker: Option<(u64, crate::piece::Marker)>,
+    /// The nodes a piece's builder built.
+    pub(crate) built: Vec<u64>,
+    /// The pieces this builder placed.
+    pub(crate) placed: Vec<u64>,
+    /// The piece root's own style, as built.
+    pub(crate) root_style: Option<gpui::StyleRefinement>,
+    /// The piece opened a selection block or holds a Markdown document (see `piece`).
+    pub(crate) volatile: bool,
+}
+
+/// What a builder leaves when it is done.
+pub(crate) struct BuildOut {
+    pub(crate) fonts: Vec<String>,
+    pub(crate) seen_autofill: HashSet<u64>,
+    pub(crate) seen_scroll: HashSet<u64>,
+    pub(crate) seen_inputs: HashSet<u64>,
+    pub(crate) seen_focus: HashSet<u64>,
+    pub(crate) frame_images: FrameImages,
+    pub(crate) counters: BuildCounters,
+    pub(crate) fixed: Vec<(u64, i32, Inherited)>,
+    pub(crate) built: Vec<u64>,
+    pub(crate) placed: Vec<u64>,
+    pub(crate) root_style: Option<gpui::StyleRefinement>,
+    pub(crate) volatile: bool,
 }
 
 impl Builder<'_, '_> {
+    pub(crate) fn finish(self) -> BuildOut {
+        BuildOut {
+            fonts: self.ctx.font_fallback,
+            seen_autofill: self.seen_autofill,
+            seen_scroll: self.seen_scroll,
+            seen_inputs: self.seen_inputs,
+            seen_focus: self.seen_focus,
+            frame_images: self.frame_images,
+            counters: self.counters,
+            fixed: self.fixed,
+            built: self.built,
+            placed: self.placed,
+            root_style: self.root_style,
+            volatile: self.volatile,
+        }
+    }
+
+    /// After the containers are built: the frame's pieces (placed now, or inside one placed now)
+    /// count as built for the per-frame prunes, and their fixed boxes go to the overlay.
+    fn keep_pieces(&mut self) {
+        let live = self.pieces.live(&self.placed);
+        let kept = self.pieces.kept(&live);
+        self.fixed.extend(self.pieces.fixed_of(&live));
+        self.interact.controls.keep(&kept);
+        self.interact.selects.keep(&kept);
+        self.interact.markdown.keep(&kept);
+        self.animator.keep(&kept);
+        self.seen_inputs.extend(&kept);
+        self.seen_focus.extend(&kept);
+        self.seen_scroll.extend(&kept);
+        self.seen_autofill.extend(&kept);
+        self.frame_images.seen_images.extend(&kept);
+        self.frame_images.seen_svgs.extend(&kept);
+    }
+
+    /// Hands node `id` to its piece (see `piece`): the element that draws it, cached or not.
+    fn place_piece(&mut self, id: u64, pad: f32) -> AnyElement {
+        let input = PieceInput {
+            inherited: self.inherited(),
+            vars_gen: self.pieces.vars_gen,
+            page_state_gen: self.pieces.page_state_gen,
+            pad,
+            parent_flex: self.parent_flex,
+            autofill_cols: self.ctx.autofill_cols,
+        };
+        self.hits.push(HitSlot::Piece(id));
+        self.placed.push(id);
+        let parent = self.piece.map(|p| p.root);
+        let parent_width = self.tree.parent(id).and_then(|p| self.last_bounds.borrow().get(&p).map(|b| b.size.width));
+        self.pieces.element(id, input, parent, parent_width, self.cx)
+    }
+
     fn inherited(&self) -> Inherited {
         Inherited {
             pointer_none: self.pointer_none,
@@ -877,7 +1052,7 @@ impl Builder<'_, '_> {
         }
     }
 
-    fn inherit(&mut self, from: Inherited) {
+    pub(crate) fn inherit(&mut self, from: Inherited) {
         self.pointer_none = from.pointer_none;
         self.inert = from.inert;
         self.region = from.region;
@@ -1005,6 +1180,7 @@ impl Builder<'_, '_> {
         let autofill = self.autofill.clone();
         let watch = self.images.watch.clone();
         let view_id = self.view_id;
+        let marker = self.marker.clone();
         move |bounds, window, _| {
             // GPUI hands a scroll container's children's bounds to its handle instead, unscrolled.
             let bounds = match &scroll {
@@ -1040,6 +1216,10 @@ impl Builder<'_, '_> {
                 }
             }
             if changed {
+                // In a piece, the piece is drawn again too (the root alone would reuse it).
+                if let Some((root, marker)) = &marker {
+                    marker.mark(*root);
+                }
                 // Mid-draw, `notify` only marks the view dirty and schedules no frame; the
                 // next-frame callback does both.
                 window.on_next_frame(move |_, cx| cx.notify(view_id));
@@ -1091,9 +1271,20 @@ impl Builder<'_, '_> {
 
     /// One node as an element, or `None` when it draws nothing here (hidden, missing, or fixed
     /// and so drawn by the overlay).
-    fn node(&mut self, id: u64, pad: f32, in_overlay: bool) -> Option<AnyElement> {
+    pub(crate) fn node(&mut self, id: u64, pad: f32, in_overlay: bool) -> Option<AnyElement> {
         let tree = self.tree;
         let Node { kind, .. } = tree.node(id)?;
+        if !in_overlay
+            && self.pieces.is_root(id)
+            && self.piece.is_none_or(|p| p.root != id)
+            && !self.pending_marker
+            && self.select.is_none()
+            && let NodeKind::Element { tag, .. } = kind
+            && !self.dialog_closed(tag, id)
+            && self.flow(id) != Flow::Skip
+        {
+            return Some(self.place_piece(id, pad));
+        }
         let (tag, props) = match kind {
             NodeKind::Text(source) => {
                 let shaped = shape_text(source, self.text.white_space, self.text.transform);
@@ -1102,6 +1293,9 @@ impl Builder<'_, '_> {
                     false => shaped.into_owned(),
                 };
                 self.counters.nodes_built += 1;
+                if self.piece.is_some() {
+                    self.built.push(id);
+                }
                 return Some(self.text_element(id, source, SharedString::from(text)));
             }
             NodeKind::Element { tag, props } => (tag, props),
@@ -1132,6 +1326,12 @@ impl Builder<'_, '_> {
             return None;
         }
         self.counters.nodes_built += 1;
+        if self.piece.is_some() {
+            self.built.push(id);
+            if *tag == Tag::Markdown {
+                self.volatile = true;
+            }
+        }
         if let Tag::Unknown(name) = tag {
             warn_once(format!("tag {name}"), format!("karui: unknown tag {name}"));
         }
@@ -1192,14 +1392,14 @@ impl Builder<'_, '_> {
         }
         self.invisible = decl.visibility_hidden.unwrap_or(self.invisible);
         let hit = self.hits.len();
-        self.hits.push(HitNode {
+        self.hits.push(HitSlot::Node(HitNode {
             id,
             layer: self.layer,
             parent: self.hit_parent,
             takes: !pointer_none && !self.invisible,
             clips: false,
-        });
-        self.hit_parent = Some(hit);
+        }));
+        self.hit_parent = Some(id);
         if let Some(group) = &own_group {
             self.groups.push(group.clone());
         }
@@ -1254,6 +1454,9 @@ impl Builder<'_, '_> {
         };
         let parent_flex = std::mem::replace(&mut self.parent_flex, own_flex);
         let block = self.open_block(id, tag, decl);
+        if self.piece.is_some() && block == crate::selection::BlockScope::Opened {
+            self.volatile = true;
+        }
         let excluded = matches!(block, crate::selection::BlockScope::Nested { excluded: true, .. });
         let marker = matches!(tag, Tag::Li) && flow.list == Some(karui_tree::ListStyle::Disc);
         if marker {
@@ -1373,7 +1576,9 @@ impl Builder<'_, '_> {
             style.overflow.y == Some(gpui::Overflow::Scroll),
         );
 
-        self.hits[hit].clips = [style.overflow.x, style.overflow.y].iter().any(|o| o.is_some_and(|o| o != gpui::Overflow::Visible));
+        if let HitSlot::Node(node) = &mut self.hits[hit] {
+            node.clips = [style.overflow.x, style.overflow.y].iter().any(|o| o.is_some_and(|o| o != gpui::Overflow::Visible));
+        }
 
         let handle = (scroll_x || scroll_y).then(|| {
             self.seen_scroll.insert(id);
@@ -1403,6 +1608,12 @@ impl Builder<'_, '_> {
         let mut tip_probe = None;
         let mut el = self.element(id, &kids, handle.as_ref());
         *el.style() = style;
+        if let Some(piece) = self.piece.filter(|p| p.root == id) {
+            self.root_style = Some(el.style().clone());
+            if piece.mode == Mode::Cached {
+                crate::piece::fill_cached_box(el.style());
+            }
+        }
         // Overflow last: `overflow_*_scroll` writes the same base style.
         if scroll_x {
             el = el.overflow_x_scroll();

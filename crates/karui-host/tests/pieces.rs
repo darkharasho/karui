@@ -1,0 +1,421 @@
+//! Cached pieces: page subtrees drawn as GPUI cached views, re-rendered only when a node they
+//! draw changed (see `piece`). Each test makes node 10 (and sometimes 20) a piece root with
+//! `WindowView::with_piece_roots`, and draws frames by notifying the view, not by refreshing the
+//! window (a refresh re-renders every cached view).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use karui_electron::WindowOp;
+use karui_host::commands::{HostCore, NodeFocus, PageKey, WindowBackend};
+use karui_host::frame_profile::FrameProfile;
+use karui_host::view::{EventSink, WindowView};
+use karui_renderer::RendererOutput;
+use karui_tree::{Cascade, StyleTable, Tree, decode_batch};
+use serde_json::Value;
+use tokio::sync::mpsc::unbounded_channel;
+
+fn styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "box":{"variant":"base","order":1,"decl":{"width":{"px":100},"height":{"px":40}}},
+            "row":{"variant":"base","order":2,"decl":{"height":{"px":30}}},
+            "w-100":{"variant":"base","order":3,"decl":{"width":{"px":100}}},
+            "w-200":{"variant":"base","order":4,"decl":{"width":{"px":200}}},
+            "h-40":{"variant":"base","order":5,"decl":{"height":{"px":40}}},
+            "h-200":{"variant":"base","order":6,"decl":{"height":{"px":200}}},
+            "h-80":{"variant":"base","order":7,"decl":{"height":{"px":80}}},
+            "relative":{"variant":"base","order":8,"decl":{"position":"relative"}},
+            "absolute":{"variant":"base","order":9,"decl":{"position":"absolute"}},
+            "top-0":{"variant":"base","order":10,"decl":{"top":{"px":0}}},
+            "left-0":{"variant":"base","order":11,"decl":{"left":{"px":0}}},
+            "z-20":{"variant":"base","order":12,"decl":{"zIndex":20}},
+            "transition-opacity":{"variant":"base","order":13,"decl":{"transition":{"props":["opacity"],"ms":150,"ease":"linear"}}},
+            "opacity-0":{"variant":"base","order":14,"decl":{"opacity":0}},
+            "cover":{"variant":"base","order":15,"decl":{"width":{"px":100},"height":{"px":150},"objectFitCover":true}}
+        },"root":{"fontSize":14}}"#,
+    )
+    .unwrap()
+}
+
+/// What the real backend hands the view: the nodes a batch touched, and its focus requests.
+#[derive(Default)]
+struct Backend {
+    touched: Vec<(Vec<u64>, Cascade)>,
+    focus: Vec<NodeFocus>,
+}
+
+impl WindowBackend for Backend {
+    fn create(&mut self, _: u32, _: u32, _: &Value) {}
+    fn op(&mut self, _: u32, _: WindowOp) {}
+    fn batch_applied(&mut self, _: u32, touched: &[u64], cascade: Cascade) {
+        self.touched.push((touched.to_vec(), cascade));
+    }
+    fn quit(&mut self, _: i32) {}
+    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+        self.focus.push(op);
+    }
+}
+
+struct Rig<'a> {
+    view: gpui::Entity<WindowView>,
+    cx: &'a mut VisualTestContext,
+    core: Rc<RefCell<HostCore>>,
+    sent: Rc<RefCell<Vec<Value>>>,
+}
+
+fn open<'a>(cx: &'a mut TestAppContext, batch: &str, roots: &[u64]) -> Rig<'a> {
+    open_with(cx, batch, roots, |core| core)
+}
+
+fn open_with<'a>(cx: &'a mut TestAppContext, batch: &str, roots: &[u64], setup: impl FnOnce(HostCore) -> HostCore) -> Rig<'a> {
+    let (events, _rx) = unbounded_channel();
+    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+    let mut tree = Tree::new();
+    tree.apply(decode_batch(batch).unwrap()).unwrap();
+    core.attach_static_page(1, 1, tree, styles());
+    let core = Rc::new(RefCell::new(setup(core)));
+    let page = core.clone();
+    let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let sink: EventSink = {
+        let sent = sent.clone();
+        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
+    };
+    cx.update(karui_host::text_input::bind_keys);
+    let roots = roots.to_vec();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = WindowView::new(core, 1).with_sink(sink).with_polled_images().with_piece_roots(roots);
+        view.attach(window, cx);
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let mut rig = Rig { view, cx, core: page, sent };
+    rig.settle();
+    rig
+}
+
+impl Rig<'_> {
+    /// One frame, as a notify draws it (cached pieces stay cached).
+    fn frame(&mut self) {
+        self.view.update(self.cx, |_, cx| cx.notify());
+        self.cx.run_until_parked();
+    }
+
+    /// Frames until one renders no piece (a new or changed piece is measured, then cached).
+    fn settle(&mut self) {
+        for _ in 0..10 {
+            let before = self.total_renders();
+            self.frame();
+            if self.total_renders() == before {
+                return;
+            }
+        }
+        panic!("pieces never settled");
+    }
+
+    fn total_renders(&mut self) -> u64 {
+        self.view.read_with(self.cx, |v, _| v.piece_roots().iter().map(|r| v.piece_renders(*r)).sum())
+    }
+
+    fn renders(&mut self, root: u64) -> u64 {
+        self.view.read_with(self.cx, |v, _| v.piece_renders(root))
+    }
+
+    /// The page commits `json`; the view hears what it touched, as from the real backend.
+    fn batch(&mut self, json: &str) {
+        let mut backend = Backend::default();
+        self.core.borrow_mut().on_renderer_output(PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
+        for (touched, cascade) in backend.touched {
+            self.view.update(self.cx, |v, cx| v.batch_applied(&touched, cascade, cx));
+        }
+        for op in backend.focus {
+            let view = self.view.clone();
+            self.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+        }
+    }
+
+    fn bounds(&mut self, id: u64) -> Bounds<Pixels> {
+        self.view.read_with(self.cx, |v, _| v.bounds_of(id)).unwrap_or_else(|| panic!("node {id} not laid out"))
+    }
+
+    fn profiles(&mut self) -> Vec<FrameProfile> {
+        self.view.update(self.cx, |v, _| v.take_frame_profiles())
+    }
+
+    fn events(&self, kind: &str) -> Vec<Value> {
+        self.sent.borrow().iter().filter(|e| e["type"] == kind).cloned().collect()
+    }
+}
+
+fn width(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.size.width)
+}
+
+fn height(b: Bounds<Pixels>) -> f32 {
+    f32::from(b.size.height)
+}
+
+#[gpui::test]
+fn text_change_inside_piece_repaints(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"span",{}],["t",12,"ab"],["a",11,12],["a",10,11],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()), vec![10]);
+    let before = width(rig.bounds(12));
+    let renders = rig.renders(10);
+    rig.batch(r#"[["x",12,"ab WWWWWWWWWWWW"]]"#);
+    rig.frame();
+    assert!(rig.renders(10) > renders, "the piece drew the new text");
+    let after = width(rig.bounds(12));
+    assert!(after > before + 20.0, "the text is drawn at its new length: {before} -> {after}");
+    assert!(width(rig.bounds(11)) >= after, "and its span holds it");
+    // It stays that way once the piece is cached again.
+    rig.settle();
+    rig.frame();
+    assert_eq!(width(rig.bounds(12)), after);
+}
+
+#[gpui::test]
+fn untouched_piece_is_not_rebuilt(cx: &mut TestAppContext) {
+    // Piece 10: a span and its text. Piece 20: thirty rows.
+    let mut batch = String::from(r#"[["c",10,"div",{}],["c",11,"span",{}],["t",12,"a"],["a",11,12],["a",10,11],["c",20,"div",{}]"#);
+    for n in 0..30 {
+        let id = 100 + n;
+        batch.push_str(&format!(r#",["c",{id},"div",{{"className":"row"}}],["a",20,{id}]"#));
+    }
+    batch.push_str(r#",["a",0,10],["a",0,20]]"#);
+    let mut rig = open(cx, &batch, &[10, 20]);
+    let second = rig.renders(20);
+    rig.profiles();
+    rig.batch(r#"[["x",12,"b"]]"#);
+    rig.frame();
+    let profiles = rig.profiles();
+    assert!(!profiles.is_empty(), "the frame was profiled");
+    assert_eq!(rig.renders(20), second, "piece 20 was reused");
+    let built: u32 = profiles.iter().map(|p| p.nodes_built).sum();
+    assert!(built >= 3, "piece 10's three nodes were built again: {built}");
+    assert!(built < 30, "none of piece 20's 31 nodes were: {built}");
+}
+
+#[gpui::test]
+fn node_moved_between_pieces_draws_once_in_new_place(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{"className":"w-200 h-80"}],["c",13,"div",{"className":"box"}],["a",10,13],
+        ["c",20,"div",{"className":"w-200 h-80"}],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10, 20]);
+    let old = rig.bounds(13);
+    assert!(rig.view.read_with(rig.cx, |v, _| v.piece_nodes(10).contains(&13)));
+    rig.batch(r#"[["a",20,13]]"#);
+    rig.settle();
+    let new = rig.bounds(13);
+    let second = rig.bounds(20);
+    assert!(second.contains(&new.center()), "13 is drawn in piece 20 now: {new:?} in {second:?}");
+    let (in_first, in_second) = rig.view.read_with(rig.cx, |v, _| (v.piece_nodes(10).contains(&13), v.piece_nodes(20).contains(&13)));
+    assert!(!in_first && in_second, "drawn by one piece only");
+    let (at_new, at_old) = rig.view.read_with(rig.cx, |v, _| (v.topmost_at(new.center()), v.topmost_at(old.center())));
+    assert_eq!(at_new, Some(13));
+    assert_ne!(at_old, Some(13), "nothing of 13 is left where it was");
+}
+
+#[gpui::test]
+fn piece_root_removed_drops_piece_entity(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{}],["c",10,"div",{"className":"box"}],["c",11,"span",{}],["a",10,11],["a",5,10],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()), vec![10]);
+    rig.batch(r#"[["r",5,10]]"#);
+    rig.frame();
+    rig.frame();
+    assert!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()).is_empty());
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.bounds_of(10)), None);
+}
+
+#[gpui::test]
+fn content_sized_piece_grows_when_its_text_grows(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{"className":"w-100"}],["t",11,"one"],["a",10,11],["c",20,"div",{"className":"box"}],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let before = height(rig.bounds(10));
+    let below = f32::from(rig.bounds(20).origin.y);
+    rig.batch(r#"[["x",11,"one two three four five six seven eight nine ten eleven twelve"]]"#);
+    rig.settle();
+    let after = height(rig.bounds(10));
+    assert!(after > before * 2.0, "the wrapped text makes the piece taller: {before} -> {after}");
+    assert!(f32::from(rig.bounds(20).origin.y) >= below + after - before - 0.5, "and pushes the next box down");
+    // Cached at its new size.
+    rig.frame();
+    assert_eq!(height(rig.bounds(10)), after);
+}
+
+#[gpui::test]
+fn layout_read_of_node_in_reused_piece_is_current(cx: &mut TestAppContext) {
+    // The piece sits above node 20; 20 grows, which does not move the piece (GPUI reuses a cached
+    // view only at the same place, see the task 12 note in `piece`).
+    let batch = r#"[["c",5,"div",{"className":"h-40"}],["c",10,"div",{"className":"w-200"}],["c",11,"div",{"className":"box"}],["a",10,11],
+        ["c",20,"div",{"className":"box"}],["a",0,5],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let store = rig.core.borrow().layout_store(1).unwrap();
+    let y = f32::from(rig.bounds(11).origin.y);
+    assert!((y - 40.0).abs() < 0.5, "{y}");
+    let renders = rig.renders(10);
+    rig.batch(r#"[["p",20,{"className":"w-200 h-200"},[]]]"#);
+    rig.frame();
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was reused");
+    let generation = rig.core.borrow().layout_generation(1).unwrap();
+    let read = store.read(11, generation, Duration::from_millis(500)).expect("node 11 is published");
+    assert!(read.visible, "a reused piece's node is still visible: {read:?}");
+    assert!((read.y - y).abs() < 0.5 && (read.h - 40.0).abs() < 0.5, "{read:?}");
+    let grown = store.read(20, generation, Duration::from_millis(500)).expect("node 20");
+    assert!((grown.h - 200.0).abs() < 0.5, "{grown:?}");
+}
+
+#[gpui::test]
+fn raised_menu_inside_cached_piece_draws_above_and_takes_click(cx: &mut TestAppContext) {
+    // The menu (z-20) hangs out of piece 10 over node 20, which is not in the piece.
+    let batch = r#"[["c",10,"div",{"className":"relative w-200 h-40"}],
+        ["c",12,"div",{"className":"absolute top-0 left-0 w-200 h-200 z-20","onClick":true}],["a",10,12],
+        ["c",20,"div",{"className":"w-200 h-200","onClick":true}],["c",30,"span",{}],["t",31,"x"],["a",30,31],
+        ["a",0,10],["a",0,20],["a",0,30]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let renders = rig.renders(10);
+    rig.batch(r#"[["x",31,"y"]]"#);
+    rig.frame();
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was reused");
+    let (menu, under) = (rig.bounds(12), rig.bounds(20));
+    let at = gpui::point(menu.center().x, (under.top() + menu.bottom()) / 2.0);
+    assert!(menu.contains(&at) && under.contains(&at), "{at:?} is over both");
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.topmost_at(at)), Some(12));
+    rig.cx.simulate_click(at, Modifiers::none());
+    let clicks = rig.events("click");
+    assert_eq!(clicks.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(clicks[0]["target"], 12);
+}
+
+#[gpui::test]
+fn image_ready_inside_cached_piece_repaints(cx: &mut TestAppContext) {
+    use karui_host::images::{ImageDone, ImageStatus, decode_for_key};
+    // A protocol image: the page's handler never answers, so it loads until the test says so.
+    let register = |mut core: HostCore| {
+        let scheme = karui_electron::Scheme {
+            scheme: "hml-art".into(),
+            standard: true,
+            secure: true,
+            support_fetch_api: true,
+            cors_enabled: true,
+        };
+        core.handle(karui_electron::UiCommand::RegisterSchemes { schemes: vec![scheme] }, &mut Backend::default());
+        core
+    };
+    let batch = r#"[["c",10,"div",{}],["c",11,"img",{"src":"hml-art://steam/1","className":"cover"}],["a",10,11],["a",0,10]]"#;
+    let mut rig = open_with(cx, batch, &[10], register);
+    rig.settle();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.image_status(11)), ImageStatus::Loading);
+    let key = rig.view.read_with(rig.cx, |v, _| v.image_wanted_key(11)).expect("the image wants a decode");
+    let png = {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 12, image::Rgb([200, 30, 30])))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    let picture = Arc::new(decode_for_key(&png, &key).unwrap());
+    let renders = rig.renders(10);
+    rig.profiles();
+    rig.view.update(rig.cx, |v, cx| {
+        v.feed_image_done(ImageDone::Ready(key, picture));
+        cx.notify();
+    });
+    rig.cx.run_until_parked();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.image_status(11)), ImageStatus::Ready);
+    assert!(rig.renders(10) > renders, "the piece drew the picture");
+    let profiles = rig.profiles();
+    assert!(!profiles.is_empty(), "the frame was profiled");
+    assert!(profiles.iter().map(|p| p.nodes_built).sum::<u32>() >= 2, "the piece's nodes were built: {profiles:?}");
+}
+
+#[gpui::test]
+fn input_in_reused_piece_keeps_text_and_focus(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"input",{"className":"box","value":"","onChange":true,"autoFocus":true}],["a",10,11],
+        ["c",20,"span",{}],["t",21,"x"],["a",20,21],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    for _ in 0..2 {
+        rig.frame();
+    }
+    let focused = |rig: &mut Rig| {
+        let view = rig.view.clone();
+        rig.cx.update(|window, app| view.read(app).focused(window, app))
+    };
+    assert_eq!(focused(&mut rig), Some(11), "autoFocus put focus in the field");
+    rig.cx.simulate_input("ab");
+    rig.settle();
+    let field = rig.view.read_with(rig.cx, |v, _| v.input_field(11)).expect("a text field");
+    // Frames where the piece is reused: a change elsewhere.
+    let renders = rig.renders(10);
+    rig.batch(r#"[["x",21,"y"]]"#);
+    rig.frame();
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was reused");
+    assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(11, cx)).as_deref(), Some("ab"));
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.input_field(11)), Some(field), "the same field");
+    assert_eq!(focused(&mut rig), Some(11), "focus stayed");
+    rig.cx.simulate_input("c");
+    rig.frame();
+    assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(11, cx)).as_deref(), Some("abc"), "typing still lands");
+}
+
+#[gpui::test]
+fn transition_in_reused_piece_keeps_running(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"div",{"className":"box transition-opacity"}],["a",10,11],
+        ["c",20,"div",{}],["c",21,"div",{"className":"box"}],["a",20,21],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10, 20]);
+    let next = |rig: &mut Rig, ms: u64| {
+        rig.cx.executor().advance_clock(Duration::from_millis(ms));
+        let n = rig.cx.update(|window, cx| window.simulate_next_frame(cx));
+        rig.cx.run_until_parked();
+        n
+    };
+    rig.batch(r#"[["p",11,{"className":"box transition-opacity opacity-0"},[]]]"#);
+    rig.frame();
+    let opacity = |rig: &mut Rig| rig.view.read_with(rig.cx, |v, _| v.opacity_of(11));
+    assert_eq!(opacity(&mut rig), Some(1.0), "the fade starts from fully opaque");
+    let other = rig.renders(20);
+    assert!(next(&mut rig, 75) >= 1, "the running fade asked for a frame");
+    let mid = opacity(&mut rig).expect("an opacity mid-fade");
+    assert!((mid - 0.5).abs() < 0.1, "halfway through 150 ms: {mid}");
+    assert_eq!(rig.renders(20), other, "the other piece stays cached while 10 animates");
+    let mut frames = 0;
+    while next(&mut rig, 16) > 0 {
+        frames += 1;
+        assert!(frames < 30, "the fade never ended");
+    }
+    assert_eq!(opacity(&mut rig), Some(0.0), "it ends transparent");
+}
+
+#[gpui::test]
+fn topmost_at_finds_node_in_reused_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"div",{"className":"box"}],["a",10,11],["c",20,"span",{}],["t",21,"x"],["a",20,21],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let renders = rig.renders(10);
+    rig.batch(r#"[["x",21,"y"]]"#);
+    rig.frame();
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was reused");
+    let at = rig.bounds(11).center();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.topmost_at(at)), Some(11));
+}
+
+#[gpui::test]
+fn no_pieces_by_default(cx: &mut TestAppContext) {
+    let (events, _rx) = unbounded_channel();
+    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+    let mut tree = Tree::new();
+    tree.apply(decode_batch(r#"[["c",10,"div",{"className":"box"}],["a",0,10]]"#).unwrap()).unwrap();
+    core.attach_static_page(1, 1, tree, styles());
+    let core = Rc::new(RefCell::new(core));
+    let (view, cx) = cx.add_window_view(move |_, _| WindowView::new(core, 1));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.piece_roots()).is_empty());
+    assert!(view.read_with(cx, |v, _| v.bounds_of(10)).is_some());
+}

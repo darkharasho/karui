@@ -59,7 +59,7 @@ impl WindowBackend for NoWindows {
     }
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
 }
 
@@ -781,7 +781,7 @@ struct Recorder {
 impl WindowBackend for Recorder {
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
     fn open_external(&mut self, url: &str) {
         self.opened.push(url.to_owned());
