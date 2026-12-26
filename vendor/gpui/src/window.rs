@@ -6483,6 +6483,16 @@ impl Window {
         size
     }
 
+    /// KarUI (M3 Task 12b): snaps `layout_id`'s bounds, and its siblings', relative to their
+    /// parent's snapped origin this frame, rather than in window coordinates: their snapped sizes
+    /// and places relative to the parent are the same at any fraction of a device pixel the
+    /// parent sits at. Call it after requesting the layout. Cached views do it for their box. See
+    /// `docs/notes/vendor-gpui.md`.
+    pub fn snap_layout_to_parent(&mut self, layout_id: LayoutId) {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine.as_mut().unwrap().snap_to_parent(layout_id);
+    }
+
     /// KarUI: `layout_id`'s size as this frame laid it out, before it was snapped to device
     /// pixels (its bounds are snapped). Read it before `measure_subtree`, which lays the subtree
     /// out again.

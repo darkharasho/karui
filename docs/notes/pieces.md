@@ -15,7 +15,10 @@ same draw share it (`view::StyleMemo`).
 A piece whose bounds moved is replayed at its new origin when what of it shows is the same relative
 to it (Task 12, vendored GPUI: `vendor-gpui.md`). A wheel step renders only the items cut by the
 scroller's edge or coming into or leaving view, and a grid moved up by a search renders no card
-that stays fully in view. The nodes of a replayed piece are put at its new origin by `Fixup`, which
+that stays fully in view. That holds when the grid moves by a fraction of a device pixel too: a
+cached box, and a measured piece's root, is snapped to device pixels from its parent's snapped
+origin, so its snapped size doesn't change with the fraction (Task 12b,
+`Window::snap_layout_to_parent`). The nodes of a replayed piece are put at its new origin by `Fixup`, which
 also asks for a frame when a lazy image in it came into or left its range (its own recorder did not
 run). The first key typed after mouse input re-renders every piece once: the input modality is a
 page-wide input (`:focus-visible`).

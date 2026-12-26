@@ -1575,3 +1575,93 @@ fn lazy_image_in_replayed_piece_loads_when_moved_near_the_viewport(cx: &mut Test
     assert_eq!(f32::from(rig.bounds(11).origin.y), 1200.0);
     assert_eq!(rig.view.read_with(rig.cx, |v, _| v.image_status(11)), ImageStatus::Loading, "the image near the viewport is requested");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 12b: a container of cached pieces that moves by a fraction of a device pixel replays its
+// cards (HML's first search key hides two sections above the game grid).
+// ---------------------------------------------------------------------------------------------
+
+/// A page with, if `sibling`, a 100 px wide 3:4 box (6, 133.33 px tall: 266.67 device pixels at
+/// the test window's scale factor 2) above a 3-column grid (5, 200 px wide: 66.67 px tracks) of
+/// 24 cards `100..124` (8 rows, all in the test window). Each card has a background, a 3:4 cover (`200 + i`) and a word, so the
+/// card and row heights are fractions of a device pixel. Removing the box moves the grid up by a
+/// fraction of a device pixel.
+fn subpixel_page(sibling: bool) -> String {
+    let mut batch = String::from("[");
+    if sibling {
+        batch += r#"["c",6,"div",{"className":"w-100"}],["c",7,"div",{"className":"aspect-[3/4]"}],["a",6,7],["a",0,6],"#;
+    }
+    batch += r#"["c",5,"ul",{"className":"grid grid-cols-3 w-200"}],["a",0,5]"#;
+    for i in 0..24u64 {
+        let (id, cover, text) = (100 + i, 200 + i, 300 + i);
+        batch += &format!(r#",["c",{id},"li",{{"className":"bg-accent"}}],["c",{cover},"div",{{"className":"aspect-[3/4]"}}],["a",{id},{cover}],["t",{text},"card"],["a",{id},{text}],["a",5,{id}]"#);
+    }
+    batch.push(']');
+    batch
+}
+
+fn card_bounds(rig: &mut Rig) -> Vec<Bounds<Pixels>> {
+    (100..124).chain(200..224).map(|id| rig.bounds(id)).collect()
+}
+
+/// Opens [`subpixel_page`] with the box, the pointer resting right of the grid (a card that came
+/// under it would render for its hover styles, see `hover_follows_cards_scrolled_under_a_still_pointer`).
+fn open_subpixel_page(cx: &mut TestAppContext) -> Rig<'_> {
+    let mut rig = open_auto(cx, &subpixel_page(true));
+    rig.cx.simulate_mouse_move(gpui::point(gpui::px(600.), gpui::px(300.)), None, Modifiers::none());
+    rig.cx.run_until_parked();
+    rig.settle();
+    rig
+}
+
+/// Removes the box above the grid (see [`subpixel_page`]) and checks the grid moved by a fraction
+/// of a device pixel.
+fn remove_box_above_grid(rig: &mut Rig) {
+    let s = rig.cx.update(|window, _| window.scale_factor());
+    let before = f32::from(rig.bounds(5).origin.y);
+    rig.batch(r#"[["r",0,6]]"#);
+    let moved = (before - f32::from(rig.bounds(5).origin.y)) * s;
+    assert!(moved > 0.0, "the grid moved up: {moved} device pixels");
+    // The box was 266.67 device pixels tall, so the grid's unsnapped origin moved by a fraction.
+    assert!((moved - 266.67).abs() < 1.0, "it moved by the box's height: {moved} device pixels");
+}
+
+#[gpui::test]
+fn subpixel_container_move_replays_every_card(cx: &mut TestAppContext, reference: &mut TestAppContext) {
+    let want = {
+        let mut rig = open_auto(reference, &subpixel_page(false));
+        card_bounds(&mut rig)
+    };
+    let mut rig = open_subpixel_page(cx);
+    assert_eq!(roots_of(&mut rig).len(), 24);
+    let before: Vec<u64> = (100..124).map(|r| rig.renders(r)).collect();
+    rig.profiles();
+    remove_box_above_grid(&mut rig);
+    let profiles = rig.profiles();
+    assert!(!profiles.is_empty(), "the batch drew a frame");
+    let rendered: Vec<u64> = (100..124).zip(&before).filter(|(r, b)| rig.renders(*r) != **b).map(|(r, _)| r).collect();
+    assert!(rendered.is_empty(), "no card rendered on the move ({} of 24 did: {rendered:?})", rendered.len());
+    let pieces: Vec<u32> = profiles.iter().map(|p| p.pieces_rendered).collect();
+    assert!(pieces.iter().all(|n| *n == 0), "the move's frame rendered no piece: {pieces:?}");
+    assert_eq!(card_bounds(&mut rig), want, "every card is where a fresh build puts it");
+    rig.settle();
+    assert_eq!(card_bounds(&mut rig), want, "and stays there");
+}
+
+#[gpui::test]
+fn replayed_card_after_subpixel_move_matches_fresh_render(cx: &mut TestAppContext) {
+    let mut rig = open_subpixel_page(cx);
+    let renders = rig.total_renders();
+    remove_box_above_grid(&mut rig);
+    assert_eq!(rig.total_renders(), renders, "the cards were replayed at their new place");
+    let all = rig.cx.update(|window, _| Bounds::new(gpui::point(gpui::px(0.), gpui::px(0.)), window.viewport_size()));
+    let replayed = drawn_in(&mut rig, all);
+    assert!(replayed.0.len() >= 24, "the cards' backgrounds are drawn: {}", replayed.0.len());
+    let before = rig.total_renders();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.total_renders() >= before + 24, "every card rendered again");
+    let fresh = drawn_in(&mut rig, all);
+    assert_eq!(replayed.0, fresh.0, "the replayed quads are a fresh render's");
+    assert_eq!(replayed.1, fresh.1, "the replayed glyphs are a fresh render's");
+}

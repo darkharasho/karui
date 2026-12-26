@@ -643,6 +643,11 @@ fn request_layout_view(
                 let mut root_style = Style::default();
                 root_style.refine(style);
                 let layout_id = window.request_layout(root_style, None, cx);
+                // KarUI (M3 Task 12b): its contents are laid out as their own root and snapped
+                // from its origin, so with its box snapped from its parent's origin a move of the
+                // parent by a fraction of a device pixel moves it by whole device pixels, at the
+                // same size: it can be replayed moved (`replay_offset`).
+                window.snap_layout_to_parent(layout_id);
                 (layout_id, None)
             }
             _ => {
@@ -1085,6 +1090,96 @@ mod tests {
         // Moved to the top: the text (from 150) comes into view. What was culled there was
         // never painted, so it is rendered.
         assert_eq!(draw(window, cx, |root| root.top = px(0.)), 2, "rendered");
+    }
+
+    // KarUI (M3 Task 12b): a cached view whose parent moves by a fraction of a device pixel.
+
+    /// A 300 x 400 px column: a spacer `top` of its height tall, then a wrapper holding the child,
+    /// cached in a 100 px wide box 111.25 px (222.5 device pixels) tall.
+    struct Shifted {
+        top: f32,
+        child: Entity<Child>,
+    }
+
+    impl Render for Shifted {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut style = crate::StyleRefinement::default().w(px(100.));
+            style.exact_height = Some(px(111.25));
+            div()
+                .w(px(300.))
+                .h(px(400.))
+                .flex()
+                .flex_col()
+                .child(div().w(px(300.)).h(crate::relative(self.top)).flex_shrink_0())
+                .child(div().flex_shrink_0().child(self.child.clone().cached(style)))
+        }
+    }
+
+    fn draw_shifted(window: WindowHandle<Shifted>, cx: &mut TestAppContext, top: f32) -> usize {
+        let child = window
+            .update(cx, |root, _, cx| {
+                root.top = top;
+                cx.notify();
+                root.child.clone()
+            })
+            .expect("update root");
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("draw");
+        child.read_with(cx, |child, _| child.renders)
+    }
+
+    fn shifted_quads(window: WindowHandle<Shifted>, cx: &mut TestAppContext) -> Vec<Quad> {
+        window
+            .update(cx, |_, window, _| {
+                let mut quads = window.painted_quads();
+                quads.sort_by_key(|quad| quad.order);
+                quads
+                    .into_iter()
+                    .map(|mut quad| {
+                        quad.content_mask.bounds = quad.bounds.intersect(&quad.content_mask.bounds);
+                        quad.order = 0;
+                        quad
+                    })
+                    .collect()
+            })
+            .expect("quads")
+    }
+
+    #[gpui::test]
+    fn cached_view_replayed_after_parent_moves_by_a_fraction_of_a_pixel(cx: &mut TestAppContext) {
+        // The spacer is 20 device pixels tall, then 40.25 (5.03125% of 800). Snapped in window
+        // coordinates, the child's box would be 20..242.5 → 20..242 (222 tall), then
+        // 40.25..262.75 → 40..263 (223 tall): a different size, so it would render again.
+        // Snapped from its parent's snapped origin, it is 222 tall at both places and moves by
+        // the 20 device pixels its parent's snapped origin moved.
+        let child = cx.new(|_| Child { renders: 0, ghost: false });
+        let window = cx.add_window({
+            let child = child.clone();
+            move |_, _| Shifted { top: 0.025, child }
+        });
+        window
+            .update(cx, |_, window, _| window.mouse_position = point(px(299.), px(399.)))
+            .expect("pointer");
+        child.update(cx, |_, cx| cx.notify());
+        draw_shifted(window, cx, 0.025);
+        child.update(cx, |child, _| child.renders = 1);
+        let first = shifted_quads(window, cx);
+        assert_eq!(first[0].bounds.origin.y.0, 20.);
+        let height = first[0].bounds.size.height.0;
+
+        assert_eq!(draw_shifted(window, cx, 0.050_312_5), 1, "replayed, not rendered");
+        let replayed = shifted_quads(window, cx);
+        assert_eq!(replayed[0].bounds.origin.y.0, 40., "moved by whole device pixels: {replayed:?}");
+        assert_eq!(replayed[0].bounds.size.height.0, height, "at the same size");
+
+        // A fresh render at the same place paints the same.
+        child.update(cx, |_, cx| cx.notify());
+        assert_eq!(draw_shifted(window, cx, 0.050_312_5), 2);
+        assert_eq!(
+            format!("{:?}", shifted_quads(window, cx)),
+            format!("{replayed:?}"),
+            "the replay draws what a render would"
+        );
     }
 
     #[gpui::test]

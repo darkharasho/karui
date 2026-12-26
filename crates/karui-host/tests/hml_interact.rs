@@ -21,6 +21,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta,
     ScrollEvent, point, px,
 };
+use karui_host::images::{KEEP_MARGIN, LAZY_MARGIN};
 use karui_host::launch::{AppOptions, Host};
 use karui_host::view::WindowView;
 use karui_tree::{NodeKind, Tag, Tree};
@@ -557,6 +558,16 @@ impl Rig {
             .unwrap()
     }
 
+    fn take_profiles(&mut self) -> Vec<karui_host::frame_profile::FrameProfile> {
+        let window = self.window;
+        self.cx
+            .update_window(window, |root, _, app| {
+                let view = root.downcast::<WindowView>().ok().expect("the window view");
+                view.update(app, |v, _| v.take_frame_profiles())
+            })
+            .unwrap()
+    }
+
     fn bounds(&mut self, id: u64) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.view(|v, _, _| v.bounds_of(id))
     }
@@ -610,6 +621,10 @@ impl Rig {
     fn ctrl(&mut self, key: &str) {
         let modifiers = if cfg!(target_os = "macos") { Modifiers::command() } else { Modifiers::control() };
         self.keystroke(Keystroke { modifiers, key: key.into(), key_char: None });
+    }
+
+    fn key_char(&mut self, c: &str) {
+        self.keystroke(Keystroke { modifiers: Modifiers::none(), key: c.into(), key_char: Some(c.into()) });
     }
 
     fn type_text(&mut self, text: &str) {
@@ -773,7 +788,57 @@ fn ctrl_f_body(rig: &mut Rig) {
     assert!(missing.is_empty(), "cards that are not pieces: {missing:?}");
     rig.ctrl("f");
     rig.wait_until("Ctrl+F to focus the game search", |rig| rig.focused() == Some(search));
-    rig.type_text("lethal");
+    // The first key hides Favorites and Your games, which moves the grid up by a fraction of a
+    // pixel (their cards' heights are fractional). Each card that is fully in the scroller's view
+    // on both frames, or out of it on both, and not under the pointer, is replayed at its new
+    // place, not rendered (Task 12b); before, the move changed most cards' snapped heights and
+    // over 200 rendered. The cards that come into view or leave it render, and so do those the
+    // host draws again for their covers.
+    rig.settle(300);
+    let scroller = rig.find("the grid's scroller", |t| ancestor(t, cards[0], |_, p| p.class_name.as_deref().is_some_and(|c| c.contains("overflow-y-auto"))));
+    let state = |rig: &mut Rig| -> Vec<(gpui::Bounds<gpui::Pixels>, u64)> {
+        let at = cards.clone();
+        rig.view(|v, _, _| at.iter().map(|c| (v.bounds_of(*c).expect("the card is laid out"), v.piece_renders(*c))).collect())
+    };
+    let view_before = rig.bounds(scroller).expect("the scroller is drawn");
+    let before_cards = state(rig);
+    let mouse = rig.view(|_, w, _| w.mouse_position());
+    rig.take_profiles();
+    rig.key_char("l");
+    rig.wait_for("the first key to hide Favorites", |t| find_exact(t, "Favorites").is_none());
+    let profiles = rig.take_profiles();
+    assert_eq!(rig.tree(games_count), Some(before), "the grid is not filtered yet");
+    let view_after = rig.bounds(scroller).expect("the scroller is drawn");
+    let after_cards = state(rig);
+    let shows = |view: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| {
+        let fully_in = b.top() >= view.top() && b.bottom() <= view.bottom() && b.left() >= view.left() && b.right() <= view.right();
+        let out = b.bottom() <= view.top() || b.top() >= view.bottom();
+        if fully_in { Some(true) } else if out { Some(false) } else { None }
+    };
+    let (mut kept, mut rendered, mut changed) = (0, Vec::new(), 0);
+    for (i, ((b0, r0), (b1, r1))) in before_cards.iter().zip(&after_cards).enumerate() {
+        // The host draws a card again when it comes into the lazy-image range or leaves the keep
+        // range (its cover is requested or released), not for the move.
+        let zones = |view: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| {
+            [LAZY_MARGIN, KEEP_MARGIN].map(|m| view.dilate(gpui::px(m)).intersects(&b))
+        };
+        let same = shows(view_before, *b0).is_some()
+            && shows(view_before, *b0) == shows(view_after, *b1)
+            && zones(view_before, *b0) == zones(view_after, *b1);
+        if !same || b0.contains(&mouse) || b1.contains(&mouse) {
+            changed += 1;
+            continue;
+        }
+        kept += 1;
+        if r1 != r0 {
+            rendered.push((cards[i], *b0, *b1));
+        }
+    }
+    let pieces: Vec<u32> = profiles.iter().map(|p| p.pieces_rendered).collect();
+    println!("first key: {kept} cards kept their visible part and image range, {changed} did not or are under the pointer; pieces rendered per frame {pieces:?}");
+    assert!(kept > cards.len() / 2, "most cards kept what of them shows: {kept} of {}", cards.len());
+    assert!(rendered.is_empty(), "{} cards whose visible part did not change rendered on the first key: {:?}", rendered.len(), &rendered[..rendered.len().min(5)]);
+    rig.type_text("ethal");
     rig.wait_for("the grid to filter", |t| games_count(t).is_some_and(|n| n < before) && find_exact(t, "R.E.P.O.").is_none());
     let after = rig.tree(games_count).unwrap();
     assert!(rig.tree(|t| find_exact(t, "Lethal Company").is_some()), "Lethal Company was filtered out");

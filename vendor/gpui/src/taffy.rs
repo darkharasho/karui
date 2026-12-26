@@ -144,6 +144,11 @@ pub struct TaffyLayoutEngine {
     absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// KarUI (M3 Task 12b): the nodes requested this frame whose bounds are snapped relative to
+    /// their parent's snapped origin (`snap_to_parent`), and, memoised per frame, whether a
+    /// parent has such a child (then all its children are).
+    snap_to_parent: FxHashSet<LayoutId>,
+    snaps_children: FxHashMap<LayoutId, bool>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -198,6 +203,8 @@ impl TaffyLayoutEngine {
             absolute_outer_origins: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            snap_to_parent: FxHashSet::default(),
+            snaps_children: FxHashMap::default(),
         }
     }
 
@@ -210,6 +217,8 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
+        self.snap_to_parent.clear();
+        self.snaps_children.clear();
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -238,6 +247,16 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
+        self.snap_to_parent.clear();
+        self.snaps_children.clear();
+    }
+
+    /// KarUI (M3 Task 12b): snaps `id`'s bounds, and those of its siblings, relative to their
+    /// parent's snapped origin for the rest of this frame, instead of in the layout root's
+    /// coordinates. Their snapped sizes and their places relative to the parent then don't
+    /// change when the parent moves by a fraction of a device pixel. See `layout_bounds`.
+    pub(crate) fn snap_to_parent(&mut self, id: LayoutId) {
+        self.snap_to_parent.insert(id);
     }
 
     pub fn request_layout(
@@ -487,6 +506,7 @@ impl TaffyLayoutEngine {
             while let Some(id) = stack.pop() {
                 self.absolute_layout_bounds.remove(&id);
                 self.absolute_outer_origins.remove(&id);
+                self.snaps_children.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -705,6 +725,13 @@ impl TaffyLayoutEngine {
     // edges will still close globally, and painted border widths are still
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
+    //
+    // KarUI (M3 Task 12b): the children of a parent with a child marked
+    // `snap_to_parent` (a cached view's box) use parent-relative edge
+    // rounding instead, against the parent's snapped origin, so a cached
+    // view keeps its snapped size when its parent moves by a fraction of a
+    // device pixel. Siblings still close; a child's far edge can be 1dp off
+    // its parent's far edge.
 
     /// KarUI: `id`'s border-box size as laid out, before snapping to device pixels.
     pub(crate) fn unsnapped_size(&self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
@@ -725,7 +752,9 @@ impl TaffyLayoutEngine {
         let layout_size = layout.size;
         let parent = self.taffy.parent(id.0);
 
-        let absolute_outer_origin = match parent {
+        let location = Point::from(layout_location);
+        let far = location + Point::from(Size::from(layout_size));
+        let (absolute_outer_origin, snapped_bounds) = match parent {
             Some(parent_id) => {
                 let parent_id = LayoutId::from(parent_id);
                 self.layout_bounds(parent_id, scale_factor);
@@ -733,22 +762,57 @@ impl TaffyLayoutEngine {
                     .absolute_outer_origins
                     .get(&parent_id)
                     .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                if self.snaps_children(parent_id) {
+                    // KarUI (M3 Task 12b): relative to the parent's snapped origin (see
+                    // `snap_to_parent`). The origin descendants snap from is the snapped one, so
+                    // they too are placed as they would be at any other fraction of a pixel.
+                    let base = parent_origin.map(round_half_toward_zero);
+                    let near = base + location.map(round_half_toward_zero);
+                    let far = base + far.map(round_half_toward_zero);
+                    (near, Bounds::from_corners(near, far))
+                } else {
+                    let origin = parent_origin + location;
+                    let absolute_far = parent_origin + far;
+                    let snapped = Bounds::from_corners(
+                        origin.map(round_half_toward_zero),
+                        absolute_far.map(round_half_toward_zero),
+                    );
+                    (origin, snapped)
+                }
             }
-            None => Point::from(layout_location),
+            None => (
+                location,
+                Bounds::from_corners(
+                    location.map(round_half_toward_zero),
+                    far.map(round_half_toward_zero),
+                ),
+            ),
         };
         self.absolute_outer_origins
             .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
-        let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
-        );
-
         let bounds = (snapped_bounds / scale_factor).map(Pixels);
         self.absolute_layout_bounds.insert(id, bounds);
         bounds
+    }
+
+    /// KarUI (M3 Task 12b): whether `parent`'s children are snapped relative to it: one of them
+    /// was marked with `snap_to_parent` this frame.
+    fn snaps_children(&mut self, parent: LayoutId) -> bool {
+        if self.snap_to_parent.is_empty() {
+            return false;
+        }
+        if let Some(&snaps) = self.snaps_children.get(&parent) {
+            return snaps;
+        }
+        let snaps = self
+            .taffy
+            .children(parent.into())
+            .expect(EXPECT_MESSAGE)
+            .into_iter()
+            .any(|child| self.snap_to_parent.contains(&LayoutId::from(child)));
+        self.snaps_children.insert(parent, snaps);
+        snaps
     }
 }
 

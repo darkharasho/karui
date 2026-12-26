@@ -937,6 +937,10 @@ impl Element for Probe {
 
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, LayoutId) {
         let id = self.child.request_layout(window, cx);
+        // Snapped from its parent's origin, as its cached box will be (GPUI's cached views snap
+        // their box so): the frame that measures it and the frames that replay it put it on the
+        // same pixels (Task 12b).
+        window.snap_layout_to_parent(id);
         (id, id)
     }
 
