@@ -472,3 +472,162 @@ Dropping per-node drag listeners cut build by 1.3 ms and paint by 0.7 ms per fra
 Warm memory rose by 14 MB (145.7 to 159.8 MB, still 0.456 of Electron, under the 0.5 bar). Linux
 memory didn't move. The cover decode rounds up to 64 px steps, which may decode some covers larger
 than before at Titan's display scale (unverified). Watch this in Task 8.
+
+## 2026-12-26: Checkpoint (Task 8): where Phase B's pieces go
+
+This section uses only the runs logged above (A0, Tasks 5, 6 and 7 on each platform); no bench was
+run for it. The half-gap line is R1's: `A0 − (A0 − bar) / 2`, with the bar from A0's Electron
+numbers. Ruling F18 uses A0 as the gap's starting point; spec §2's text says M2. The M2 lines are
+in the A0 sections and change no decision here. "Closed" is the share of the A0 gap made up:
+`(A0 − now) / (A0 − bar)`.
+
+### Step 1: the four runs per platform
+
+**Linux** (warm, medians; a repeat run, where one was made, is shown in brackets):
+
+| Row | A0 | Task 5 | Task 6 | Task 7 | A0 bar | Half-gap line |
+|---|---|---|---|---|---|---|
+| scroll frame median (ms) | 16.0 | 16.0 (16.0) | 16.0 (16.0) | 16.0 (16.0) | 16.7 | passed at A0 |
+| long frames (of 360) | 2 | 6 (0) | 1 (0) | 0 (0) | 5 | passed at A0 |
+| typing median (ms) | 32.4 | 30.9 (30.2) | 22.4 (23.0) | 27.2 (29.4) | 28.1 | 30.2 |
+| typing p95 (ms) | 41.9 | 70.6 (53.3) | 52.6 (53.0) | 38.3 (46.9) | 41.5 | 41.7 |
+| memory (MB, PSS) | 165.9 | 166.6 | 165.7 | 166.6 | 0.5× Electron | hard row |
+| launch (ms) | 484.5 | 475.5 | 474.0 | 473.5 | 1.05× Electron | hard row |
+
+**Titan** (warm, medians):
+
+| Row | A0 | Task 5 | Task 6 | Task 7 | A0 bar | Half-gap line |
+|---|---|---|---|---|---|---|
+| scroll frame median (ms) | 39.0 | 38.2 | 37.4 | 34.0 | 16.7 | 27.9 |
+| long frames (of 360) | 354 | 354 | 354 | 348 | 5 | 179.5 |
+| typing median (ms) | 61.6 | 60.1 | 58.8 | 54.2 | 25.9 | 43.7 |
+| typing p95 (ms) | 114.5 | 109.3 | 102.1 | 98.6 | 40.5 | 77.5 |
+| memory (MB) | 147.9 | 146.6 | 145.7 | 159.8 | 0.5× Electron | hard row |
+| launch (ms) | 689.0 | 687.5 | 692.5 | 680.0 | 1.05× Electron | hard row |
+
+### Decision 1: rows that still miss
+
+| Platform | Row | Task 7 | Bar (Task 7 run) | Half-gap line | Over the half-gap line | Gap closed since A0 |
+|---|---|---|---|---|---|---|
+| Linux | typing median | 27.2 (repeat 29.4) | 27.6 (repeat 27.5) | 30.2 | passes (repeat under the line by 0.8) | 121% (repeat 70%) |
+| Linux | typing p95 | 38.3 (repeat 46.9) | 41.0 (repeat 41.4) | 41.7 | passes (repeat **5.2 over**) | 900% of a 0.4 ms gap (repeat −1250%) |
+| Titan | scroll frame median | 34.0 | 16.7 | 27.9 | **6.1 ms over** | 22% |
+| Titan | long frames | 348 | 5 | 179.5 | **168.5 over** | 2% |
+| Titan | typing median | 54.2 | 26.6 | 43.7 | **10.5 ms over** | 21% |
+| Titan | typing p95 | 98.6 | 41.4 | 77.5 | **21.1 ms over** | 21% |
+
+Linux passes scroll and long frames at every task (scroll 16.0 against 16.7). Typing is not settled:
+the median passes or is half-closed, and the p95 passes in one Task 7 run and fails in the other.
+Linux's A0 p95 gap was only 0.4 ms, so a single slow key per run decides it. On Titan every speed
+row misses, and none is within reach of its half-gap line by trimming alone. Phase A closed about
+a fifth of the scroll and typing gaps, and almost none of the long-frame gap. Memory and launch pass on both platforms.
+
+### Decision 2: where the time is now
+
+Task 7 frame profile, medians per frame. "CPU" is style + build + layout + paint; walk is 0 since
+Task 6.
+
+| Platform | Frames | CPU (ms) | of which build / layout / paint (ms) | Present (ms) | Present as a share of the frame |
+|---|---|---|---|---|---|
+| Linux | scroll | 7.91 | 3.01 / 2.90 / 1.44 | 1.19 | 7% of a 16.0 ms frame |
+| Linux | typing | 7.71 | 2.98 / 2.78 / 1.40 | 1.15 | 7% |
+| Titan | scroll | 25.44 | 8.38 / 9.93 / 5.71 | 0.64 | **1.9%** of a 34.0 ms frame |
+| Titan | typing | 22.48 | 7.58 / 8.52 / 5.09 | 0.60 | about 2% |
+
+**Decision: CPU build, layout and paint on both platforms. No renderer task is added before
+Task 11.** Titan's present (0.64 ms) is about a fortieth of its 25.4 ms of CPU, nowhere near half a
+long frame. On Titan the CPU alone is past one 16.7 ms vsync. Frames therefore land on every second
+vsync (scroll median 34.0 ms, 348 of 360 long). The scroll median can't drop to the half-gap line
+(27.9) until most frames fit one vsync. That needs about 10 ms less CPU per frame, and trims
+(Tasks 5–7 took 3.4 ms off the whole CPU figure, from 28.8 ms at A0) won't find 10 ms.
+
+### Decision 3: piece boundaries for Task 11
+
+What the frame builds: nodes built per frame are 3051 on scroll frames and 3011 on typing frames,
+on both platforms. The bench screen is HML's game picker with the 369-game grid (m2.md:199). Each
+card (`GameCard`, hml-karui `GamePicker.tsx:344-410` at c6b247d) is about 8 nodes: `li`, `button`,
+the cover `img`, the badge row, the name `span` and its text, and the "Set folder…" button and its
+text. That makes **about 2,950 of the 3,051 nodes (about 97%) belong to grid cards**. They sit in
+the `ul`s at `GamePicker.tsx:226-246`, and the catalog `ul` has far more than 24 children. Typing
+frames build 3011 nodes, 40 fewer than scroll frames, so the grid barely changes while keys are
+typed: the search debounces (`GamePicker.tsx:57-59`). GPUI re-renders the root view on every draw,
+and any notified view marks all its ancestors dirty (`vendor/gpui/src/window.rs:2880-2891`). Every
+node outside a piece is therefore rebuilt on every frame, and the gain from a boundary is the share
+of nodes it takes out of the root.
+
+| Boundary | Chosen | Why |
+|---|---|---|
+| Each item of a list with ≥ 24 element children | **Yes** | The cards are about 97% of the nodes built each frame. With them cached, a typing frame rebuilds only the root's chrome (about 100 nodes) and the touched field. On a scroll frame, cards that didn't move (stock GPUI) or moved and stay fully in view (Task 12(a)) are replayed. |
+| Animated subtrees | **Yes** (always: Task 13) | Idle CPU is 88.7% of a core at A0 (bar 5%). Task 13 owns this boundary. |
+| Scroll containers' content | No | It is never reused on a bench frame. On a scroll frame its origin moves, so the cache key misses (`vendor/gpui/src/view.rs:545`, ruling F4). Even with Task 12(a) it would miss: content larger than the viewport is clipped, and GPUI drops fully clipped primitives when they are recorded (`vendor/gpui/src/scene.rs:339-341`), so a cached copy has no pixels for the rows that scroll into view. On a frame where the page answers a search, the `ul`s inside it are touched. Every other frame reuses the item pieces anyway, which leaves only the container's few dozen non-card nodes. |
+| Text fields | No | The field is already its own entity (`TextInput`, `crates/karui-host/src/interact.rs:303`), and its node is a single element (`crates/karui-host/src/view.rs:1272-1278`). Because the root re-renders on every frame (above), making the field a piece saves about one node of the 3011 built on a typing frame. Linux's typing-frame build (2.98 ms) is the grid's, not the field's. |
+
+**F4, recorded as ruled:** stock GPUI reuses a cached view only at identical absolute bounds and
+content mask (`vendor/gpui/src/view.rs:545-546`). A piece inside scrolled content therefore helps a
+scroll frame only with Task 12(a) or (b). Until Task 12 lands, every card piece in the grid
+re-renders on each wheel step, and Task 11 alone leaves Titan's scroll row where it is.
+
+### Decision 4: Task 12's option
+
+**Option (a): origin-invariant reuse of cached views, as a patch to vendored GPUI.** Option "none"
+is out, because Titan's scroll misses its half-gap line by 6.1 ms (decision 1) and F4 rules out
+Task 11 fixing it. The owner leans towards (a), and ruling F28 takes it. Neither the numbers nor the
+GPUI code make (a) unworkable:
+
+- The reuse machinery is already in place. `reuse_prepaint` and `reuse_paint`
+  (`vendor/gpui/src/window.rs:4849-4968`) replay a view's hitboxes, tooltips, dispatch subtree,
+  deferred draws, cursor styles, mouse listeners, tab stops and scene range. Only three things in
+  them carry absolute positions: hitbox bounds and masks, scene primitive bounds and masks, and
+  deferred-draw `absolute_offset`. Each of these can be translated by the origin's delta while it
+  is copied.
+- The cache key cannot compare the content mask relative to the origin as the plan first said. A
+  card scrolling through a fixed viewport has a mask that moves relative to it on every step, so it
+  would never be reused. The key that works compares the visible part of what the view painted:
+  `(content_mask ∩ painted bounds) − origin`. The painted bounds are the union of the clipped
+  bounds of the primitives in its scene range, which `Scene` already accumulates
+  (`vendor/gpui/src/scene.rs:343-346`). A card fully in view on both frames, or out of view on both, has the same
+  key and is replayed. A card cut by the viewport's edge, or one coming into view, is re-rendered.
+  That is correct, because primitives that were clipped away were never recorded (`scene.rs:339-341`).
+- Primitives and masks are in device pixels, snapped (`vendor/gpui/src/window.rs:4089-4093`). A delta that is not a
+  whole number of device pixels is a miss, so replayed glyphs and edges land exactly where a fresh
+  paint would put them.
+- Two things can't be moved and make a moved origin a miss. One is an input handler in the paint
+  range: `ElementInputHandler` captures absolute bounds (`crates/karui-host/src/text_input.rs:1173-1175`), but the grid
+  has no text fields. The other is listener closures that captured a `Hitbox` by value: GPUI passes
+  `hitbox.bounds` to `DragMoveEvent` and to keyboard `ClickEvent` (`vendor/gpui/src/elements/div.rs:374`, `3188`).
+  Since Task 7 the only drag-move listener is the root's (`crates/karui-host/src/drag.rs:123`), and
+  no host listener reads a click's bounds. Task 12 documents that limit in `docs/notes/vendor-gpui.md`.
+- The cost estimate is an estimate, not a measurement. Per 120 px step, the rows re-rendered are
+  the two edge rows, about 2 × the grid's columns × 8 nodes, plus the root's roughly 100 chrome
+  nodes. That is under 10% of today's 3051. Titan's scroll CPU scales with nodes built
+  (25.4 ms for 3051), so it would fall well under one vsync.
+
+(b) is not taken. Placeholders break Tab order and focus scrolling (F28). The layout store would
+have to answer off-screen items from guessed positions. And (b) saves nothing that (a) doesn't,
+since a card fully out of view is already a replayed range with no visible primitives under (a).
+
+### Decision 5: typing
+
+| Platform | Typing-frame build (ms) | Typing-frame CPU (ms) | Typing median (ms) | Build as a share of the median |
+|---|---|---|---|---|
+| Linux | 2.98 | 7.71 | 27.2 (repeat 29.4) | 11% (10%) |
+| Titan | 7.58 | 22.48 | 54.2 | 14% (CPU 41%; two frames' CPU about 45 ms) |
+
+**Decision: yes. Task 15's trace must target the renderer round trip (its trims 2 and 3), and it
+confirms trim 1 (from Task 11) with its test.** On Linux the typing frame's CPU (7.7 ms) fits in
+half a 16.0 ms frame. A sample spans one full frame by construction (the drawing frame and the
+next). The remaining 11–13 ms of the median is the page's answer arriving and catching a frame.
+The p95 comes from keys whose answer misses a frame (the 21–24 ms and ≥ 29 ms groups, Task 6
+section). That is the round trip, not build. On Titan the typing frame's CPU (22.5 ms) is more than
+a frame, and two frames of it are about 45 of the 54.2 ms median. So Titan's typing closes mostly
+through Task 11 (cards reused on typing frames), and Task 15's Titan trace is read after Task 11
+has landed.
+
+### Watch item: Titan memory
+
+Titan's warm memory rose 14.1 MB at Task 7: 145.7 to 159.8 MB, 0.456 of Electron. Cold memory rose
+by the same amount (145.1 to 159.7), and Linux didn't move (165.7 to 166.6). The suspect is the
+cover decode's 64 px rounding at Titan's display scale; that hasn't been verified. The headroom
+under the 0.5× bar is now 15.6 MB (159.8 of 175.4). Phase B's cached pieces keep their scene ranges
+and element state, so Tasks 11 and 12 log warm memory on Titan. This is a watch item, not a
+decision.

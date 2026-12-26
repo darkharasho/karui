@@ -423,41 +423,55 @@ The default order is cheapest first, as listed. Reorder by Task 4's profile if i
 ### Task 11: Pieces at the checkpoint's boundaries
 
 **Files:**
-- Modify: `crates/karui-host/src/piece.rs` (`PiecePolicy::Auto`), `crates/karui-host/src/view.rs`, `crates/karui-host/src/interact.rs` (text fields drawn through `Entity::cached` when Task 8 chose them)
+- Modify: `crates/karui-host/src/piece.rs` (`PiecePolicy::Auto`), `crates/karui-host/src/view.rs`
 - Test: `crates/karui-host/tests/pieces.rs`, `crates/karui-host/tests/hml_interact.rs`
 
 **Interfaces:**
-- Consumes: Task 8's decision 3. The boundaries listed there replace this paragraph when Task 8 edits it.
-- Produces: `PiecePolicy::Auto` becomes the default in `WindowView::new`. `fn is_piece_root(tree: &Tree, id: u64, decl: &Decl) -> bool` encodes the chosen boundaries.
+- Consumes: Task 8's decision 3 (bench log, "Checkpoint"). The boundary is **each element child of an element that has ≥ 24 element children** (the cards of HML's game grid are about 97% of the 3051 nodes built per frame). Animated subtrees are pieces too, but Task 13 adds them. Scroll containers' content and text fields are not pieces.
+- Produces: `PiecePolicy::Auto` becomes the default in `WindowView::new`. `fn is_piece_root(tree: &Tree, id: u64, decl: &Decl) -> bool` encodes the boundary. The count is of the parent's element children in the tree; text children don't count. Lists nested in a piece make their own items pieces (nested cached views).
+- Produces: the `KARUI_PIECES` test-only override (ruling F19): read in `WindowView::new` under `cfg(feature = "test-support")`, `none` or `auto`.
+- Known limit (ruling F4): stock GPUI re-renders a cached view whose absolute bounds moved (`vendor/gpui/src/view.rs:545`), so list items inside a scroller are re-rendered on every wheel step until Task 12. This task's scroll test checks pieces that don't move.
 
 - [ ] **Step 1: Write the failing tests.**
-  - `auto_policy_makes_chosen_boundaries_pieces`: a scroller with 30 list items → the pieces are exactly the chosen roots.
-  - `scroll_frame_rebuilds_less`: wheel on the scroller → `nodes_built` is below 10% of `elements`, unless Task 8 deferred scroll to Task 12. In that case assert only that untouched siblings outside the scroller aren't rebuilt.
-  - `keystroke_rebuilds_only_the_field_piece` (if text fields were chosen): a keystroke's echo frame has `nodes_built <= 3`.
+  - `auto_policy_makes_chosen_boundaries_pieces`: a scroller with a 30-item list and a 23-item list → the pieces are exactly the 30 items; the 23-item list and the scroller's content are not pieces.
+  - `scroll_frame_rebuilds_less`: a scroller holding a 30-item list, beside a second 30-item list outside it. Wheel on the scroller → on those frames `nodes_built` contains no node of the outside list's items (their pieces don't move). It first asserts that at least one frame was profiled (ruling F2).
+  - `typing_frame_reuses_every_list_item`: a 30-item list and a controlled text field outside it. A keystroke whose answer touches only the field → on the answer frame `nodes_built` is at most the number of nodes outside the list's items.
 - [ ] **Step 2: Run them and confirm they fail.** `cargo test --release -p karui-host --test pieces`
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run every host suite and `hml_interact`, and confirm all pass with `Auto` on.** Then run both benches and log them, including warm memory: the memory anti-goal is ≤ 0.5× Electron.
+- [ ] **Step 4: Run every host suite and `hml_interact`, and confirm all pass with `Auto` on.** Then run both benches and log them, including warm memory. The memory anti-goal is ≤ 0.5× Electron, and Titan had 15.6 MB of headroom at Task 7 (159.8 of 175.4 MB, the Checkpoint's watch item).
 - [ ] **Step 5: Commit.** `git commit -m "host: cached pieces on by default at the measured boundaries"`
 
-### Task 12 (conditional on Task 8 decision 4): Scrolling without rebuilding piece contents
+### Task 12: Scrolling without rebuilding piece contents (Task 8 chose option (a): origin-invariant reuse in vendored GPUI)
 
 **Files:**
-- Option (a): Modify `vendor/gpui/src/view.rs` (`ViewElementCacheKey` compares size and the origin-relative content mask; replayed prepaint and paint are translated by the origin delta), `vendor/gpui/src/window.rs` (`reuse_prepaint`/`reuse_paint` with an offset), `docs/notes/vendor-gpui.md`.
-- Option (b): Modify `crates/karui-host/src/piece.rs` (off-screen list items become placeholders sized from their last bounds).
-- Test: `crates/karui-host/tests/pieces.rs`. For (a), also a unit test in `vendor/gpui/src/view.rs`'s test module, run through `cargo test --release -p gpui --lib view` (vendored crate tests don't run in CI today; this one step runs it locally and in this task's report).
+- Modify:
+  - `vendor/gpui/src/view.rs`: `ViewElementCacheKey` gets a moved-origin rule (below), and replayed prepaint and paint are translated by the origin delta.
+  - `vendor/gpui/src/window.rs`: `reuse_prepaint` and `reuse_paint` take an offset and translate what they copy.
+  - `vendor/gpui/src/scene.rs`: `replay` with an offset; the painted bounds of a range.
+  - `crates/karui-host/src/piece.rs`, `crates/karui-host/src/publish.rs`: a reused piece's nodes are recorded and published at the piece's stored relative bounds plus the root's new origin. The new origin is the piece root's bounds from its parent's recorder, which runs in the root view every frame (`view.rs` `recorder`).
+  - `docs/notes/vendor-gpui.md`: the patch and its limits.
+  - `.github/workflows/ci.yml`: a Linux step `cargo test --release -p gpui --lib view` (ruling F29).
+- Test: `crates/karui-host/tests/pieces.rs`, and a unit test in `vendor/gpui/src/view.rs`'s test module, run with `cargo test --release -p gpui --lib view`.
 
 **Interfaces:**
-- Produces (a): `ViewElement` reuse under a translated origin.
-- Produces (b): `Piece::placeholder(size) -> AnyElement`. The layout store still answers off-screen items, from their last bounds moved by the scroll delta.
+- Produces: `ViewElement` reuse under a translated origin. A cached view is replayed at a new origin when all of these hold:
+  - size, text style and opacity are equal, and the view isn't dirty or refreshing (as today);
+  - the visible part of what it painted is the same relative to its origin: `(content_mask ∩ painted_bounds) − origin`, where `painted_bounds` is the union of the clipped bounds of the primitives in its scene range, as `Scene` keeps them (`scene.rs:343-346`). A view cut by the viewport's edge, or coming into view, is re-rendered. Its clipped-away primitives were never recorded (`scene.rs:339-341`);
+  - the delta is a whole number of device pixels (the scene and masks are snapped, `window.rs:4089-4093`);
+  - its paint range has no input handler (`ElementInputHandler` captures absolute bounds).
+- Translated on replay: hitbox bounds and content masks, scene primitive bounds and content masks, and deferred draws' `absolute_offset`. Listener closures keep the `Hitbox` they captured, so `DragMoveEvent.bounds` and keyboard `ClickEvent.bounds` from a moved view are stale. `docs/notes/vendor-gpui.md` records this, and no host listener inside a piece reads them.
+- Produces (host): `LayoutStore::read` for a node in a piece that was replayed at a moved origin gives the drawn position (the moved-origin case ruling F4 took out of Task 9).
 
 - [ ] **Step 1: Write the failing tests.**
-  - Both options: `scroll_frame_rebuilds_no_list_item`. 60 wheel steps on a 369-item grid → total `nodes_built` over those frames is at most `60 × (rows newly in view × items per row + 5)`.
-  - Both options: `layout_read_after_scroll_matches_drawn_position`.
-  - (a): `cached_view_reused_after_origin_moves` (gpui unit test).
-  - (b): `offscreen_item_keeps_its_height_and_layout_read`.
-- [ ] **Step 2: Run them and confirm they fail.**
-- [ ] **Step 3: Implement the option Task 8 chose.**
-- [ ] **Step 4: Run every host suite and `hml_interact`, and confirm all pass.** `log_viewer_follows_tail_until_scrolled_up` and the scroll scenarios must pass. Then run both benches and log them.
+  - `scroll_frame_rebuilds_no_list_item`: 60 wheel steps on a 369-item grid. The total `nodes_built` over those frames is at most `60 × (rows newly in view or cut by the scroller's edge × items per row + nodes outside the grid's items)`.
+  - `layout_read_after_scroll_matches_drawn_position`.
+  - `layout_read_of_node_in_reused_piece_is_current_after_origin_moves`: a sibling above grows, the piece is replayed (its `nodes_built` is 0 that frame), and `LayoutStore::read` for a child gives the new `y`, with `visible == true`.
+  - `click_in_replayed_piece_after_scroll_hits_moved_item`: after a scroll frame that replayed a list item, a click at its new position sends `click` with its id.
+  - `cached_view_reused_after_origin_moves` (gpui unit test): a cached view drawn at origin A, then at origin B with the same size and fully inside the mask → its render isn't called the second time, and the scene's primitives and the hitbox are at B.
+  - `cached_view_rerendered_when_clipping_changes` (gpui unit test): moved so the mask cuts it → render is called.
+- [ ] **Step 2: Run them and confirm they fail.** `cargo test --release -p karui-host --test pieces` and `cargo test --release -p gpui --lib view`
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run every host suite, `hml_interact` and `cargo test --release -p gpui --lib view`, and confirm all pass.** `log_viewer_follows_tail_until_scrolled_up` and the scroll scenarios must pass. Then run both benches and log them, including Titan's warm memory.
 - [ ] **Step 5: Commit.** `git commit -m "host: scrolling reuses cached list items instead of rebuilding them"`
 
 ## Animation
