@@ -283,6 +283,32 @@ own decl. `468a8a6` boxes that decl.
 
 Titan: pending (controller).
 
+## 2026-12-26: Task 5 on Titan
+
+`BENCH_TITAN t5` at ec1836d, 6 warm runs per engine, with the A0 Titan baseline. All 6 runs completed
+on both engines, with 0 re-takes.
+
+| Measure | KarUI | Electron | Result | A0 KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 687.5 | 698.5 | PASS (0.984) | 689.0 |
+| memory (MB) | 146.6 | 352.0 | PASS (0.416) | 147.9 |
+| scroll frame median (ms) | 38.2 | 16.7 | FAIL (half-gap line 27.9) | 39.0 |
+| long frames (of 360) | 354 | 0 | FAIL (half-gap line 179.5) | 354 |
+| typing median (ms) | 60.1 | 29.3 | FAIL (half-gap line 43.7) | 61.6 |
+| typing p95 (ms) | 109.3 | 33.1 | FAIL (half-gap line 77.5) | 114.5 |
+
+Frame profile, median per scroll frame against A0:
+- style: 1.16 ms, against 1.91;
+- styles computed: 2304, against 5356;
+- walk: 1.29 ms;
+- build: 9.20 ms;
+- layout: 9.67 ms;
+- paint: 6.28 ms;
+- present: 0.63 ms.
+
+The memo removed about 0.75 ms of style time per frame. Frames still take about 28 ms of CPU. Build,
+layout and paint are untouched by this task.
+
 ## 2026-12-26: Task 6, whole-tree passes only when their inputs change; layout deltas (Linux)
 
 KarUI `ddfacb7` (on `ec1836d`): the view reuses last frame's element list, node states, scroll
