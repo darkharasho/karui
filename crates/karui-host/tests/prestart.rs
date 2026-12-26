@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use karui_electron::{UiCommand, UiEvent, WindowOp};
 use karui_renderer::RendererOutput;
@@ -458,6 +458,60 @@ fn a_failed_reload_keeps_the_page_and_the_old_one_does_not_finish_it() {
     );
     assert_eq!(rig.core.page_key(17), Some(old));
     assert_eq!(rig.core.error_count(), 1);
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+/// Feeds renderer output to the core until the page reports the size `want`; returns every size
+/// reported on the way, `want` last.
+fn sizes_until(rig: &mut Rig, want: &str) -> Vec<String> {
+    let mut sizes: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sizes.last().is_none_or(|s| s != want) {
+        assert!(Instant::now() < deadline, "no {want}: the page reported {sizes:?}");
+        if let Ok((key, out)) = rig.outputs.recv_timeout(Duration::from_millis(20)) {
+            rig.core.on_renderer_output(key, out, &mut Backend);
+        }
+        sizes.extend(std::iter::from_fn(|| rig.events.try_recv().ok()).filter_map(|e| match e {
+            UiEvent::ConsoleMessage { message, .. } => message.strip_prefix("size:").map(str::to_owned),
+            _ => None,
+        }));
+    }
+    sizes
+}
+
+#[test]
+fn a_prestarted_reload_gets_the_windows_current_size() {
+    let _guard = serial();
+    let mut rig = rig();
+    let map = Arc::clone(&rig.parts.map);
+    let mut prestarter = Prestarter::new(PrestartParts {
+        ipc_tap: rig.parts.ipc_tap.clone(),
+        deliver: Arc::clone(&rig.parts.deliver),
+        map: Arc::clone(&map),
+    });
+    prestarter.observe(&UiCommand::CreateWindow { id: 18, web_contents_id: 18, options: json!({}), preload: None });
+    create_window(&mut rig.core, 18);
+    load(&mut rig.core, 18, "a.html");
+    // The user resizes; the prestarter only knows the size the window was created with.
+    assert!(rig.core.window_changed(18, 1200, 900, false, true));
+    prestarter.observe(&UiCommand::LoadUrl { web_contents_id: 18, url: page_url("size.html") });
+    assert!(map.lock().unwrap().contains_key(&18));
+    load(&mut rig.core, 18, "size.html");
+    assert_eq!(sizes_until(&mut rig, "1200x900"), ["800x600", "1200x900"]);
+    rig.core.close_all();
+    assert!(join_retired(Duration::from_secs(3)));
+}
+
+#[test]
+fn a_resize_while_a_page_loads_reaches_it() {
+    let _guard = serial();
+    let mut rig = rig();
+    create_window(&mut rig.core, 19);
+    start_load(&mut rig.core, 19, "size.html");
+    assert!(rig.core.window_changed(19, 1024, 768, false, true));
+    rig.core.finish_loads(&mut Backend);
+    assert_eq!(sizes_until(&mut rig, "1024x768"), ["800x600", "1024x768"]);
     rig.core.close_all();
     assert!(join_retired(Duration::from_secs(3)));
 }

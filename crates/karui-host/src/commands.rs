@@ -509,7 +509,7 @@ impl HostCore {
         let (wc, state) = (window.web_contents_id, state_of(id, window));
         let _ = self.events.send(state);
         if resized {
-            self.send_event(wc, format!(r#"{{"type":"resize","width":{width},"height":{height}}}"#));
+            self.send_event(wc, resize_event(width, height));
         }
         true
     }
@@ -887,6 +887,13 @@ impl HostCore {
         }
         // The page has started loading as far as the main process knows: its held IPC follows.
         prepared.open_ipc();
+        // The window may have changed size since the renderer started.
+        if let Some(window) = self.windows.get(&c.window_id) {
+            let Bounds { width, height, .. } = window.bounds;
+            if prepared.viewport != (width as f32, height as f32) {
+                let _ = renderer.inputs.send(RendererInput::Event(resize_event(width, height)));
+            }
+        }
         let mut early = std::mem::take(&mut prepared.early);
         early.extend(held);
         let styles = std::mem::replace(&mut prepared.styles, empty_styles());
@@ -1054,6 +1061,11 @@ impl HostCore {
             }
         }
     }
+}
+
+/// The host event that gives a page its window's new size.
+fn resize_event(width: i32, height: i32) -> String {
+    format!(r#"{{"type":"resize","width":{width},"height":{height}}}"#)
 }
 
 fn state_of(id: u32, window: &Window) -> UiEvent {

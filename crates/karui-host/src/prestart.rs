@@ -28,6 +28,8 @@ pub struct PreparedPage {
     /// The load this page is for; its renderer's output carries it.
     pub key: PageKey,
     pub url: String,
+    /// The `innerWidth` and `innerHeight` its renderer started with.
+    pub viewport: (f32, f32),
     pub renderer: Option<RendererHandle>,
     pub styles: StyleTable,
     /// Renderer outputs that arrived before the page was adopted, replayed in order on adoption.
@@ -226,6 +228,7 @@ fn start_page(
     PreparedPage {
         key,
         url,
+        viewport,
         renderer: Some(renderer),
         styles,
         early: Vec::new(),
