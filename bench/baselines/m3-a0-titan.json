@@ -1,0 +1,32 @@
+{
+  "karui": {
+    "runs": 6,
+    "completed": 6,
+    "launch_ms": 689.0,
+    "json_ms": null,
+    "sort_ms": null,
+    "loop_ms": null,
+    "frame_median_ms": 39.035,
+    "long_frames": 354,
+    "type_median_ms": 61.57,
+    "type_p95_ms": 114.55,
+    "mem_mb": 147.892578125,
+    "errors": 0,
+    "partial_runs": 0
+  },
+  "electron": {
+    "runs": 6,
+    "completed": 6,
+    "launch_ms": 697.0,
+    "json_ms": null,
+    "sort_ms": null,
+    "loop_ms": null,
+    "frame_median_ms": 16.7,
+    "long_frames": 0,
+    "type_median_ms": 25.9,
+    "type_p95_ms": 32.4,
+    "mem_mb": 352.236328125,
+    "errors": 0,
+    "partial_runs": 0
+  }
+}

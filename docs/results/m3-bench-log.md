@@ -158,6 +158,52 @@ Scrolling still fits the 16 ms frame here. Typing draws about 4 frames per keyst
 (20.0-55.2 ms over 42 keys) is the wait for a frame boundary, at least one further 16 ms frame and
 the round trip through the page.
 
-### Titan (pending)
+### Titan
 
-To be added from the `BENCH_TITAN a0` run.
+`BENCH_TITAN a0` at a572841 (both typing fixes in), 6 warm runs per engine, run through an interactive
+scheduled task in Titan's signed-in desktop session. Titan is an Acemagic X3 with a Ryzen 7 H 255 and
+a Radeon 780M on Windows 11 Pro 26200. The bench ran at 2026-12-26T10:28Z with the HML commit c6b247d.
+All 6 runs completed on both engines, with 0 interactive re-takes and 0 partial runs. Every frame
+profile has present > 0.
+
+| Measure | KarUI | Electron | Result | M2 (KarUI / Electron) |
+|---|---|---|---|---|
+| launch to first screen (ms) | 689.0 | 697.0 | PASS (0.989) | 674.0 / 666.0 |
+| memory (MB) | 147.9 | 352.2 | PASS (0.420) | 143.3 / 351.9 |
+| scroll frame median (ms) | 39.0 | 16.7 | FAIL | 38.7 / 16.7 |
+| long frames (of 360) | 354 | 0 | FAIL (bar 5) | 354 / 0 |
+| typing median (ms) | 61.6 | 25.9 | FAIL | 63.8 / 17.8 (old, unfair endpoint) |
+| typing p95 (ms) | 114.5 | 32.4 | FAIL (bar 40.5) | 117.0 / 34.1 |
+
+Verdict (warm, gating): NO-GO. The cold runs, reported beside the warm ones: scroll 39.1 / 16.7 ms
+and typing median 66.7 / 29.1 ms.
+
+Two earlier Titan A0 runs aren't used:
+- the run at 60e0a2f had Electron's one-frame-early typing endpoint (Electron median 12.1 ms);
+- the run at 39a5e8c came before KarUI's drive kept its frames running.
+
+#### Frame profile (KarUI, medians per frame)
+
+| Part | Scroll frames | Typing frames |
+|---|---|---|
+| frames | 360 | 103 |
+| walk (ms) | 1.45 | 1.27 |
+| style (ms) | 1.91 | 1.76 |
+| build (ms) | 9.69 | 8.19 |
+| layout (ms) | 9.49 | 7.90 |
+| paint (ms) | 6.27 | 5.26 |
+| present (ms) | 0.64 | 0.54 |
+| nodes built | 3051 | 3011 |
+| styles computed | 5356 | 5276 |
+| whole-tree passes | 5 | 5 |
+
+#### Where the time goes
+
+It's all CPU rebuild. Walk, style, build, layout and paint add up to about 28.8 ms per scroll frame;
+present is 0.64 ms. Each frame rebuilds about 3,050 nodes and computes about 5,360 styles, which
+puts every frame past the 16.7 ms budget (354 of 360 scroll frames are long). Element build (9.7 ms)
+and GPUI layout (9.5 ms) are the biggest parts, then paint (6.3 ms). Style is only 1.9 ms, so the
+triple style computation matters less on Titan than how many elements are built and laid out every
+frame. That points at Phase B (rebuilding and laying out only what changed) more than at Phase A's
+trims. Typing frames cost about the same, so typing pays the same rebuild cost, plus the page's
+round trip.
