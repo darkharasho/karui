@@ -168,3 +168,22 @@ fn probe_types_with_real_keys() {
     assert!(probe.contains("timeStamp"), "a sample starts at the keydown's timeStamp");
     assert!(!probe.contains("new Event('input'"), "no synthetic input events");
 }
+
+/// An idle Chromium answers a keystroke with an immediate catch-up frame stamped with the vsync
+/// before the key, so "the frame drawing the value, then the next" ended at the next vsync, often
+/// under one frame after the key (A0: 34 of 42 samples under 16.7 ms). The probe keeps a
+/// `requestAnimationFrame` loop running for the whole typing phase, so Chromium's frames stay on
+/// the vsync clock and the sample spans the drawing frame and the next, as KarUI's does.
+#[test]
+fn probe_keeps_frames_on_the_vsync_clock_while_typing() {
+    let probe = include_str!("../../../bench/probe.js");
+    let start = probe.find("async function type(").expect("the probe has type()");
+    let body = &probe[start..];
+    let body = &body[..body.find("\n  }\n").expect("type() ends")];
+    assert!(body.contains("keepFrames()"), "type() starts the frame loop: {body}");
+    assert!(body.contains("finally"), "type() stops the frame loop on every path: {body}");
+    let keep = probe.find("function keepFrames(").expect("the probe has keepFrames()");
+    let keep = &probe[keep..];
+    let keep = &keep[..keep.find("\n  }\n").expect("keepFrames() ends")];
+    assert!(keep.contains("requestAnimationFrame(tick)"), "the loop requests every frame: {keep}");
+}

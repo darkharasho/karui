@@ -40,12 +40,29 @@
     }
   }
 
+  // Requests every frame until the returned stop() is called. An idle Chromium answers input with
+  // an immediate catch-up frame stamped with the vsync before the key, whose drawing is presented a
+  // vsync or two later; the next frame then starts at the next vsync, often well under a frame
+  // after the key, so "the drawing frame and the next" would not span two frames. With frames
+  // running, the frame drawing the value is a vsync frame after the key, as GPUI's are.
+  function keepFrames() {
+    let on = true
+    const tick = () => { if (on) requestAnimationFrame(tick) }
+    requestAnimationFrame(tick)
+    return () => { on = false }
+  }
+
   // One key every keyIntervalMs: a real keystroke (the main process presses it, over CDP) -> the
   // frame after the first frame drawing the new value, as KarUI's drive samples it.
   async function type(I) {
     const inp = bench(drive.typeTarget)
     if (!inp) throw new Error(`no [data-bench=${drive.typeTarget}]`)
     inp.focus()
+    const stop = keepFrames()
+    try { await typeKeys(I, inp) } finally { stop() }
+  }
+
+  async function typeKeys(I, inp) {
     const start = performance.now()
     let v = inp.value
     for (let k = 0; k < drive.typeText.length; k++) {
@@ -57,8 +74,9 @@
       let expired = false
       const sample = (async () => {
         const s = await pressed
-        // The first callback that finds the value is the start of the frame drawing it; the one
-        // after is the next frame's, after the change was presented.
+        // The first callback that finds the value is the start of the frame drawing it (a vsync
+        // frame, as keepFrames keeps them); the one after is the next frame's, by when the change
+        // was presented (Chromium's Event Timing presentation time agrees, within its 8 ms rounding).
         do { await raf() } while (inp.value !== v && !expired)
         await raf()
         return performance.now() - s

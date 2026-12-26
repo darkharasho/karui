@@ -104,3 +104,28 @@ sample can reach at 62.5 Hz. This should be settled before the typing tasks are 
 ### Titan (pending)
 
 To be added from the `BENCH_TITAN a0` run.
+
+## 2026-12-26 Linux typingfix (Electron typing endpoint check, 2 runs, warm, no baseline)
+
+Commit: the "Electron's typing sample spans the drawing frame and the next" commit (on 26b02bf).
+Load average at start: 1.61, 1.09, 1.20. Out: `results/m3-linux-typingfix` (2 runs, so the verdict
+is INCOMPLETE by the stopping rule; this run only checks the endpoint).
+
+Settles the open question above: an idle Chromium answers a key with an immediate catch-up frame
+stamped with the vsync before the key, so the old sample ended at the next vsync. The probe now
+keeps a `requestAnimationFrame` loop running while it types, and Electron's samples end where
+Chromium's Event Timing presentation time does (within its 8 ms rounding).
+
+| Measure | KarUI | Electron |
+|---|---|---|
+| scroll frame median (ms) | 16.0 | 16.7 |
+| long frames | 1 | 0 |
+| typing median (ms) | 31.6 | 27.4 (A0: 11.0) |
+| typing p95 (ms) | 39.7 | 32.9 (A0: 32.7) |
+| Electron typing min / under 16.7 ms | | 18.4 / 0 of 14 (A0: 3.6 / 34 of 42) |
+
+Frame-profile medians (KarUI, scroll / typing): walk 0.52 / 0.50, style 1.31 / 1.29, build 3.34 /
+3.32, layout 2.69 / 2.66, paint 1.51 / 1.46, present 1.04 / 1.04 ms.
+
+The A0 baselines (Linux, and Titan's once taken) hold the old Electron typing numbers and need
+re-recording with this probe.
