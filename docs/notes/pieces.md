@@ -53,6 +53,9 @@ Every style input that comes from outside a piece draws it again when it changes
 - **Theme variables, root attributes, page listeners:** a batch's `Cascade` marks every piece, and
   `vars_gen` / `page_state_gen` are in each piece's input.
 - **Breakpoints:** see "Window resize" above.
+- **Auto-fill grids:** Taffy works out an auto-fill grid's column count in the layout
+  (`Style::grid_cols_auto_fill`, `vendor-gpui.md`), so a resize reflows a grid of cached pieces
+  in its own frame; the cards, whose width follows their track, are measured in it.
 - **Node states** (`has-*`, `peer-*`, `group-focus-*`, `last`, open, disabled):
   `variants::state_changes` diffs the frame's states with the last ones and marks the pieces that
   built the changed nodes. A control's shown state follows its props before the state pass, so a

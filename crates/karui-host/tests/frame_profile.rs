@@ -289,9 +289,7 @@ fn summary_click_restyles_its_details_without_a_tree_change(cx: &mut TestAppCont
 }
 
 /// A control's shown state follows its new prop before the frame's node states are worked out
-/// (`Controls::sync_props`), so the peer restyles in that frame, not a later one. (A control in a
-/// cached piece syncs only when the piece renders, after the root render's check that asks for
-/// another frame.)
+/// (`Controls::sync_props`), so the peer restyles in the frame that draws the batch.
 #[gpui::test]
 fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext) {
     let batch = r#"[["c",3,"input",{"type":"checkbox","className":"peer"}],["c",4,"div",{"className":"small peer-checked:wide"}],["a",0,3],["a",0,4]]"#;
@@ -304,5 +302,4 @@ fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext
     rig.frame();
     assert_eq!(rig.width(4), 50.0, "in the frame that drew the batch");
     assert_eq!(rig.next_frame(), 0, "with no frame after it");
-    assert_eq!(rig.width(4), 50.0);
 }

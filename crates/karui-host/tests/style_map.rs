@@ -3,7 +3,7 @@ use karui_host::style_map::{StyleCtx, autofill_columns, base_refinement};
 use karui_tree::{Decl, Len, Rgba, Shadow};
 
 fn ctx() -> StyleCtx {
-    StyleCtx { rem_px: 16.0, font_fallback: Vec::new(), autofill_cols: 1, ..Default::default() }
+    StyleCtx { rem_px: 16.0, font_fallback: Vec::new(), ..Default::default() }
 }
 
 #[test]

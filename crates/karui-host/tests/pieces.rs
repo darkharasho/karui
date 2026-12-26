@@ -62,6 +62,8 @@ fn styles() -> StyleTable {
             "w-vw":{"variant":"base","order":50,"decl":{"width":{"vw":50}}},
             "h-vw":{"variant":"base","order":53,"decl":{"height":{"vw":5}}},
             "text-12":{"variant":"base","order":51,"decl":{"fontSize":12}},
+            "autofill-148":{"variant":"base","order":54,"decl":{"gridCols":{"autoFill":{"minPx":148}}}},
+            "gap-4":{"variant":"base","order":55,"decl":{"rowGap":{"px":16},"columnGap":{"px":16}}},
             "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}}
         },"root":{"fontSize":14}}"##,
     )
@@ -886,3 +888,65 @@ fn resize_relays_fluid_piece_in_the_same_frame(cx: &mut TestAppContext) {
     assert_eq!(next_frame(&mut rig), 0, "no correction frame");
 }
 
+
+/// An auto-fill grid (`repeat(auto-fill, minmax(148px, 1fr))`, 16px gaps) of eight cards, each a
+/// cached piece.
+fn autofill_grid(cx: &mut TestAppContext) -> Rig<'_> {
+    let mut batch = String::from(r#"[["c",5,"div",{"className":"grid autofill-148 gap-4"}],["a",0,5]"#);
+    for n in 0..8u64 {
+        let (card, text) = (10 + n, 110 + n);
+        batch += &format!(r#",["c",{card},"div",{{}}],["t",{text},"card"],["a",{card},{text}],["a",5,{card}]"#);
+    }
+    batch.push(']');
+    open(cx, &batch, &(10..18).collect::<Vec<_>>())
+}
+
+/// Every card sits in its column of a grid `width` wide, as wide as one track.
+fn assert_columns(rig: &mut Rig, width: f32, cols: usize, when: &str) {
+    let track = (width - 16.0 * (cols as f32 - 1.0)) / cols as f32;
+    let left = f32::from(rig.bounds(5).origin.x);
+    let top = f32::from(rig.bounds(10).origin.y);
+    for n in 0..8usize {
+        let b = rig.bounds(10 + n as u64);
+        let (col, row) = (n % cols, n / cols);
+        let x = f32::from(b.origin.x) - left;
+        assert!((x - col as f32 * (track + 16.0)).abs() < 0.5, "{when}: card {n} at x {x}, want column {col} of {cols} (track {track})");
+        assert!((width_of(b) - track).abs() < 0.5, "{when}: card {n} is {} wide, want {track}", width_of(b));
+        let below = f32::from(b.origin.y) > top + 0.5;
+        assert_eq!(below, row > 0, "{when}: card {n} is in row {row}");
+    }
+}
+
+fn width_of(b: Bounds<Pixels>) -> f32 {
+    width(b)
+}
+
+#[gpui::test]
+fn autofill_grid_of_cached_pieces_reflows_in_the_resize_frame(cx: &mut TestAppContext) {
+    let mut rig = autofill_grid(cx);
+    resize(&mut rig, 1200.);
+    for root in 10..18 {
+        assert_cached(&mut rig, root);
+    }
+    // (1200 + 16) / (148 + 16): 7 columns.
+    assert_columns(&mut rig, 1200., 7, "at 1200");
+    // 700: 4 columns, on the resize frame itself (no frame after it).
+    resize(&mut rig, 700.);
+    assert_columns(&mut rig, 700., 4, "the 700 resize frame");
+    assert_eq!(next_frame(&mut rig), 0, "no correction frame");
+    assert_columns(&mut rig, 700., 4, "after it");
+}
+
+#[gpui::test]
+fn autofill_grid_of_cached_pieces_reflows_when_the_window_widens(cx: &mut TestAppContext) {
+    let mut rig = autofill_grid(cx);
+    resize(&mut rig, 700.);
+    for root in 10..18 {
+        assert_cached(&mut rig, root);
+    }
+    assert_columns(&mut rig, 700., 4, "at 700");
+    resize(&mut rig, 1200.);
+    assert_columns(&mut rig, 1200., 7, "the 1200 resize frame");
+    assert_eq!(next_frame(&mut rig), 0, "no correction frame");
+    assert_columns(&mut rig, 1200., 7, "after it");
+}

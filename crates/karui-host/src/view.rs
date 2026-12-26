@@ -1,5 +1,5 @@
-//! The GPUI view of a window's node tree: elements, styles, the fixed-position overlay and the
-//! auto-fill grid. Rendering reads the tree out of [`HostCore`]; it never writes to it.
+//! The GPUI view of a window's node tree: elements, styles and the fixed-position overlay.
+//! Rendering reads the tree out of [`HostCore`]; it never writes to it.
 //!
 //! Interaction: `hover`, `active`, `focus` and `group-hover` variants go through GPUI's state
 //! APIs; `disabled`, open, last, peer, has-*, group-focus-*, width and root-attribute variants
@@ -34,7 +34,7 @@ use gpui::{
     WindowControlArea, canvas, div, point, px,
 };
 use karui_tree::{
-    AppRegion, BODY, Decl, Display, EventMask, GridCols, Node, NodeKind, NodeState, Position, ROOT, StyleTable,
+    AppRegion, BODY, Decl, Display, EventMask, Node, NodeKind, NodeState, Position, ROOT, StyleTable,
     Tag, Tree,
 };
 
@@ -49,7 +49,7 @@ use crate::frame_profile::{BuildCounters, DrivePhase, FrameProfile, Profiles, Wa
 use crate::publish::{Publish, Published};
 use crate::scroll_events::ScrollWants;
 use crate::window_events::paint_listeners;
-use crate::style_map::{StyleCtx, autofill_columns, base_refinement, paint, px_of, state_refinement};
+use crate::style_map::{StyleCtx, base_refinement, paint, px_of, state_refinement};
 use crate::text_flow::{DISC_MARKER, Divide, Styled as NodeStyle, TextFlow, fit_content, shape_text};
 
 static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -69,14 +69,6 @@ pub fn warnings() -> Vec<String> {
     WARNINGS.lock().unwrap().clone()
 }
 
-/// What a node's auto-fill grid assumed when it was last built.
-pub(crate) struct AutoFillUse {
-    min_px: f32,
-    gap_px: f32,
-    /// Horizontal padding and border: subtracted from the node's width to get the track area.
-    inset_px: f32,
-    used: u16,
-}
 
 type SharedBounds = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
 
@@ -127,7 +119,6 @@ pub struct WindowView {
     pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
     /// Scroll containers' handles, by node: their offsets, for the layout store and `scrollTop`.
     pub(crate) scroll: ScrollHandles,
-    pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
     /// The text system's family names, read once.
     pub(crate) fonts: Option<Vec<String>>,
     /// The `backgroundColor` window option: painted behind the page.
@@ -169,7 +160,6 @@ impl WindowView {
             last_bounds: Rc::default(),
             drawn: Rc::default(),
             scroll: Rc::default(),
-            autofill: Rc::default(),
             fonts: None,
             background: None,
             sink,
@@ -519,7 +509,6 @@ impl WindowView {
             ctx: StyleCtx {
                 rem_px: 16.0,
                 font_fallback: fonts,
-                autofill_cols: 1,
                 viewport: (viewport_width, f32::from(viewport.height)),
                 viewport_read: std::cell::Cell::new(false),
                 parent_size: None,
@@ -529,8 +518,6 @@ impl WindowView {
             drawn: self.drawn.clone(),
             scroll: self.scroll.clone(),
             seen_scroll: HashSet::new(),
-            autofill: self.autofill.clone(),
-            seen_autofill: HashSet::new(),
             viewport_width,
             states: self.frame_cache.states.clone(),
             view_id,
@@ -737,7 +724,7 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let BuildOut { fonts, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
+        let BuildOut { fonts, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
         drop(core);
         self.hits = hits;
         let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), view_id));
@@ -745,7 +732,6 @@ impl Render for WindowView {
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id));
         self.finish_images(frame_images, window, cx);
-        self.autofill.borrow_mut().retain(|id, _| seen_autofill.contains(id));
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id));
         self.interact.controls.prune();
         self.interact.selects.prune(&self.shared);
@@ -908,8 +894,6 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
     pub(crate) scroll: ScrollHandles,
     pub(crate) seen_scroll: HashSet<u64>,
-    pub(crate) autofill: Rc<RefCell<HashMap<u64, AutoFillUse>>>,
-    pub(crate) seen_autofill: HashSet<u64>,
     pub(crate) viewport_width: f32,
     /// Each element's state this frame, for the state variants.
     pub(crate) states: Rc<HashMap<u64, NodeState>>,
@@ -989,7 +973,6 @@ pub(crate) struct Builder<'a, 'c> {
 /// What a builder leaves when it is done.
 pub(crate) struct BuildOut {
     pub(crate) fonts: Vec<String>,
-    pub(crate) seen_autofill: HashSet<u64>,
     pub(crate) seen_scroll: HashSet<u64>,
     pub(crate) seen_inputs: HashSet<u64>,
     pub(crate) seen_focus: HashSet<u64>,
@@ -1010,7 +993,6 @@ impl Builder<'_, '_> {
     pub(crate) fn finish(self) -> BuildOut {
         BuildOut {
             fonts: self.ctx.font_fallback,
-            seen_autofill: self.seen_autofill,
             seen_scroll: self.seen_scroll,
             seen_inputs: self.seen_inputs,
             seen_focus: self.seen_focus,
@@ -1040,7 +1022,6 @@ impl Builder<'_, '_> {
         self.seen_inputs.extend(&kept);
         self.seen_focus.extend(&kept);
         self.seen_scroll.extend(&kept);
-        self.seen_autofill.extend(&kept);
         self.frame_images.seen_images.extend(&kept);
         self.frame_images.seen_svgs.extend(&kept);
     }
@@ -1053,7 +1034,6 @@ impl Builder<'_, '_> {
             page_state_gen: self.pieces.page_state_gen,
             pad,
             parent_flex: self.parent_flex,
-            autofill_cols: self.ctx.autofill_cols,
             divider: self.divider_for(id),
         };
         self.hits.push(HitSlot::Piece(id));
@@ -1207,13 +1187,12 @@ impl Builder<'_, '_> {
         row
     }
 
-    /// Records the children's bounds, and asks for another frame when an auto-fill grid among
-    /// them now fits a different number of columns than it was built with. The bounds are where
-    /// the children are drawn: in a scroll container (`scroll`), moved by its offset.
+    /// Records the children's bounds, and asks for another frame when an image among them needs
+    /// one. The bounds are where the children are drawn: in a scroll container (`scroll`), moved
+    /// by its offset.
     pub(crate) fn recorder(&self, ids: Vec<Option<u64>>, scroll: Option<ScrollHandle>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let last = self.last_bounds.clone();
         let drawn = self.drawn.clone();
-        let autofill = self.autofill.clone();
         let watch = self.images.watch.clone();
         let view_id = self.view_id;
         let marker = self.marker.clone();
@@ -1231,7 +1210,6 @@ impl Builder<'_, '_> {
             };
             let mut last = last.borrow_mut();
             let mut drawn = drawn.borrow_mut();
-            let mut fills = autofill.borrow_mut();
             let watch = watch.borrow();
             let (viewport, scale) = (window.viewport_size(), window.scale_factor());
             let mut changed = false;
@@ -1242,13 +1220,6 @@ impl Builder<'_, '_> {
                 // An image that came into range, left it or changed size needs a new frame.
                 if watch.get(id).is_some_and(|w| w.changed(b, viewport, scale)) {
                     changed = true;
-                }
-                if let Some(fill) = fills.get_mut(id) {
-                    let cols = autofill_columns(f32::from(b.size.width) - fill.inset_px, fill.min_px, fill.gap_px);
-                    if cols != fill.used {
-                        fill.used = cols;
-                        changed = true;
-                    }
                 }
             }
             if changed {
@@ -1374,25 +1345,6 @@ impl Builder<'_, '_> {
 
         let inset = |l: &Option<karui_tree::Len>| px_of(*l).unwrap_or(0.0);
         let own_pad = inset(&decl.padding_left) + inset(&decl.padding_right);
-        let own_inset = own_pad
-            + decl.border_left_width.unwrap_or(0.0)
-            + decl.border_right_width.unwrap_or(0.0);
-        let mut ctx_cols = None;
-        if decl.display == Some(Display::Grid)
-            && let Some(GridCols::AutoFill { min_px }) = decl.grid_cols
-        {
-            let gap_px = px_of(decl.column_gap).unwrap_or(0.0);
-            let width = match self.last_bounds.borrow().get(&id) {
-                Some(b) => f32::from(b.size.width) - own_inset,
-                None => self.viewport_width - pad - own_inset,
-            };
-            let cols = autofill_columns(width, min_px, gap_px);
-            self.seen_autofill.insert(id);
-            self.autofill
-                .borrow_mut()
-                .insert(id, AutoFillUse { min_px, gap_px, inset_px: own_inset, used: cols });
-            ctx_cols = Some(cols);
-        }
 
         // What the children inherit from this node.
         let saved = self.inherited();
@@ -1561,13 +1513,10 @@ impl Builder<'_, '_> {
         self.parent_flex = parent_flex;
         self.inherit(saved);
 
-        let saved_cols = self.ctx.autofill_cols;
-        self.ctx.autofill_cols = ctx_cols.unwrap_or(saved_cols);
         self.ctx.parent_size = tree
             .parent(id)
             .and_then(|p| self.last_bounds.borrow().get(&p).map(|b| (f32::from(b.size.width), f32::from(b.size.height))));
         let mut style = base_refinement(decl, &self.ctx);
-        self.ctx.autofill_cols = saved_cols;
         fit_content(&mut style, decl, parent_flex);
         if let Some(kind) = control {
             crate::controls::default_size(kind, &mut style);

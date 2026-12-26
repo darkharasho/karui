@@ -313,6 +313,11 @@ pub struct Style {
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
 
+    /// KarUI: `grid-template-columns: repeat(auto-fill, minmax(<this>, 1fr))`, the minimum
+    /// column width. When set it replaces `grid_cols`; Taffy works out the column count from the
+    /// grid's width in the same layout.
+    pub grid_cols_auto_fill: Option<Pixels>,
+
     /// The row span of this element
     /// Equivalent to the Tailwind `grid-rows-<number>`
     pub grid_rows: Option<GridTemplate>,
@@ -825,6 +830,7 @@ impl Default for Style {
             blur: None,
             grid_rows: None,
             grid_cols: None,
+            grid_cols_auto_fill: None,
             grid_location: None,
 
             #[cfg(debug_assertions)]

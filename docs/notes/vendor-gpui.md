@@ -22,3 +22,7 @@ A fourth change, marked `KarUI`, in `src/taffy.rs` and `src/window.rs`: `Window:
 - **Inputs:** call it during prepaint. `TaffyLayoutEngine::measure_subtree` first caches the frame bounds of every node in the subtree (`layout_bounds`). Anything that prepaints later, such as a deferred draw, then reads the frame's layout rather than this pass's.
 - **The pass:** it runs the same Taffy computation as `compute_layout` (factored out as `run_taffy`) with `probe = true`. Measure functions are then told it isn't the final layout, so a text keeps the lines it will paint. It doesn't touch `computed_layouts` or the absolute-bounds caches.
 - **Afterwards:** the subtree's Taffy layouts now hold the probe's results. The node is marked dirty (clearing it and its ancestors' Taffy caches), so the next frame lays them out in place again.
+
+## Auto-fill grid columns (M3 Task 10)
+
+A fifth change, marked `KarUI`, in `src/style.rs` and `src/taffy.rs`: `Style::grid_cols_auto_fill: Option<Pixels>`. When set, the grid's columns are `repeat(auto-fill, minmax(<min>, 1fr))` (Taffy's `RepetitionCount::AutoFill`), replacing `grid_cols`. Taffy works out the column count from the grid's width in the same layout, so a resize reflows an auto-fill grid in its own frame. The host used to pick the count from the grid's width in the frame before and correct it one frame late.

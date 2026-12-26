@@ -872,6 +872,7 @@ layout_style! {
     flex_shrink: f32,
     grid_rows: Option<GridTemplate>,
     grid_cols: Option<GridTemplate>,
+    grid_cols_auto_fill: Option<Pixels>,
     grid_location: Option<crate::GridLocation>,
 }
 
@@ -946,7 +947,14 @@ impl LayoutStyle {
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
             grid_template_rows: to_grid_repeat(&self.grid_rows),
-            grid_template_columns: to_grid_repeat(&self.grid_cols),
+            grid_template_columns: match self.grid_cols_auto_fill {
+                // KarUI: repeat(auto-fill, minmax(<min>, 1fr)).
+                Some(min) => vec![repeat(
+                    taffy::style::RepetitionCount::AutoFill,
+                    vec![minmax(length(f32::from(min) * scale_factor), fr(1.0_f32))],
+                )],
+                None => to_grid_repeat(&self.grid_cols),
+            },
             grid_row: self
                 .grid_location
                 .as_ref()

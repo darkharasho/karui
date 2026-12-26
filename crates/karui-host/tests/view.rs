@@ -98,16 +98,15 @@ fn autofill_grid_follows_the_window_width(cx: &mut TestAppContext) {
     assert!((got - want).abs() < 0.5, "{width}px: cell is {got}, want {want} ({cols} columns)");
 
     // Narrower: the count drops to 5 (5 x 148 + 4 x 16 = 804 <= 812).
+    // Taffy works the column count out in the layout (`grid_cols_auto_fill`), so the resize
+    // frame itself has it, with no frame after it.
     cx.simulate_resize(gpui::size(px(812.), px(600.)));
-    cx.run_until_parked();
-    // The resize frame found the column count stale and asked for another frame with
-    // `on_next_frame`; the test platform has no frame loop, so deliver that frame here.
-    let scheduled = cx.update(|window, cx| window.simulate_next_frame(cx));
-    assert_eq!(scheduled, 1, "the stale column count must schedule one next-frame callback");
     cx.run_until_parked();
     let (got, want, cols) = track(cx, 812.0);
     assert_eq!(cols, 5);
-    assert!((got - want).abs() < 0.5, "812px: cell is {got}, want {want}");
+    assert!((got - want).abs() < 0.5, "812px, the resize frame: cell is {got}, want {want}");
+    let scheduled = cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(scheduled, 0, "no correction frame");
 }
 
 fn flow_styles() -> StyleTable {

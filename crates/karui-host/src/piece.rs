@@ -26,7 +26,7 @@
 //!
 //! In a frame where a piece is reused, its recorders and builder do not run. So the per-frame
 //! state that forgets what a frame did not build (text fields, focus handles, controls, selects,
-//! animations, scroll handles, auto-fill grids, images) counts every node of the frame's pieces as
+//! animations, scroll handles, images) counts every node of the frame's pieces as
 //! built, and once the frame is laid out a reused piece's nodes are put back into `drawn` and
 //! `last_bounds` from its record (`Fixup`), before the layout store is published.
 //!
@@ -76,10 +76,9 @@ pub(crate) struct PieceInput {
     /// Bumped when the window width crosses a breakpoint some class uses, or the input
     /// modality, the root attributes or the page listeners change (see [`PageState`]).
     pub(crate) page_state_gen: u64,
-    /// The ancestors' horizontal padding (an auto-fill grid's first-frame width).
+    /// The ancestors' horizontal padding, as the builder passes it down.
     pub(crate) pad: f32,
     pub(crate) parent_flex: Option<gpui::FlexDirection>,
-    pub(crate) autofill_cols: u16,
     /// The top border its parent's `divide-y` gives the root (none for the first child).
     pub(crate) divider: Option<(f32, Option<karui_tree::Color>)>,
 }
@@ -927,7 +926,6 @@ impl WindowView {
         let (el, out) = {
             let mut builder = self.builder(tree, styles, fonts, window, cx, &mut hits, Some(PieceBuild { root, mode }));
             builder.inherit(input.inherited.clone());
-            builder.ctx.autofill_cols = input.autofill_cols;
             builder.parent_flex = input.parent_flex;
             let el = builder.node(root, input.pad, false);
             for class in builder.styles.take_unknown() {

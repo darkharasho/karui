@@ -27,8 +27,6 @@ pub struct StyleCtx {
     pub rem_px: f32,
     /// The font families the text system has; `font_family` picks the first one of these.
     pub font_fallback: Vec<String>,
-    /// The column count an `auto-fill` grid gets this frame.
-    pub autofill_cols: u16,
     /// The window's inner size (CSS px), for `vw` / `vh` lengths.
     pub viewport: (f32, f32),
     /// Set when a length read `viewport` (a piece built with it follows window resizes).
@@ -44,7 +42,6 @@ impl Default for StyleCtx {
         StyleCtx {
             rem_px: 16.0,
             font_fallback: Vec::new(),
-            autofill_cols: 1,
             viewport: (0.0, 0.0),
             viewport_read: Cell::new(false),
             parent_size: None,
@@ -61,7 +58,8 @@ enum Axis {
     Y,
 }
 
-/// The CSS rule for `repeat(auto-fill, minmax(min, 1fr))`: as many columns as fit.
+/// The CSS rule for `repeat(auto-fill, minmax(min, 1fr))`: as many columns as fit. (Taffy lays
+/// the grid out itself; tests check its layout against this.)
 pub fn autofill_columns(width_px: f32, min_px: f32, gap_px: f32) -> u16 {
     let fit = ((width_px + gap_px) / (min_px + gap_px)).floor();
     if fit.is_finite() && fit >= 1.0 { fit.min(u16::MAX as f32) as u16 } else { 1 }
@@ -313,10 +311,14 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     s.gap.height = decl.row_gap.map(|l| definite(l, ctx, y));
     s.grid_cols = decl.grid_cols.map(|g| match g {
         kt::GridCols::Repeat(n) => GridTemplate { repeat: n, min_size: GridTemplateMinSize::Zero },
-        kt::GridCols::AutoFill { .. } => {
-            GridTemplate { repeat: ctx.autofill_cols.max(1), min_size: GridTemplateMinSize::Zero }
-        }
+        // Taffy lays out the auto-fill repetition (`grid_cols_auto_fill`), so the column count
+        // follows the grid's width in the same layout.
+        kt::GridCols::AutoFill { .. } => GridTemplate { repeat: 1, min_size: GridTemplateMinSize::Zero },
     });
+    s.grid_cols_auto_fill = match decl.grid_cols {
+        Some(kt::GridCols::AutoFill { min_px }) => Some(px(min_px)),
+        _ => None,
+    };
     if decl.grid_row.is_some() || decl.grid_column.is_some() {
         let line = |l: Option<i16>| l.map_or(GridPlacement::Auto, GridPlacement::Line);
         s.grid_location = Some(GridLocation {
