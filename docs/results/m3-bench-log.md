@@ -631,3 +631,69 @@ cover decode's 64 px rounding at Titan's display scale; that hasn't been verifie
 under the 0.5× bar is now 15.6 MB (159.8 of 175.4). Phase B's cached pieces keep their scene ranges
 and element state, so Tasks 11 and 12 log warm memory on Titan. This is a watch item, not a
 decision.
+
+## 2026-12-26: Task 11, cached pieces on by default at the checkpoint's boundaries (Linux)
+
+KarUI `9575d1d` (on `355cbe1`): `PiecePolicy::Auto` is the default. Each element child of an
+element with 24 or more element children is a cached piece (HML's grid cards). A text field, a
+scroll container, a hidden node and a fixed box are built in place. The root's builder and the
+pieces rendered in the same draw share one style memo. The piece probe measures a flex or grid
+root at the width it was drawn at. HML `c6b247d`, Electron 44.8.0, same staged apps as A0.
+
+**Conditions.** As A0: headless cage session, `BENCH_LINUX t11` (6 warm runs per engine, `--baseline
+bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3. Load average at start / end: 1.73 / 0.62.
+Out: `results/m3-linux-t11`. 6 of 6 runs completed on both engines. A repeat followed (load
+0.82 / 0.46, `results/m3-linux-t11-repeat`).
+
+| Measure | Before (Task 7) | Task 11 | Task 11 repeat | Electron (Task 11 run) | Speed gate (Task 11 run) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 473.5 | 475.5 | 473.5 | 472.0 | PASS 1.007 |
+| memory (MB, PSS, warm) | 166.6 | 169.3 | 168.9 | 352.7 | PASS 0.480 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 2 | 4 | 1 | PASS (bar 5) |
+| typing median (ms) | 27.2 | 32.6 | 32.4 | 27.5 | **FAIL** (bar 27.5, half-gap line 30.2) |
+| typing p95 (ms) | 38.3 | 48.7 | 48.3 | 33.0 | **FAIL** (bar 41.2, half-gap line 41.7) |
+
+(Task 7's repeat: typing 29.4 / 46.9.)
+
+**Verdict (warm, against the A0 baseline): NO-GO** (typing median and p95, in both runs). Scroll,
+long frames, launch and memory pass. Warm memory is 2.7 MB above Task 7 (169.3 against 166.6).
+
+### Frame profile (KarUI, medians per frame, `m3-linux-t11`)
+
+| Part | Scroll before (Task 7) | Scroll | Typing before (Task 7) | Typing |
+|---|---|---|---|---|
+| frames | 360 | 360 | 176 | 184 |
+| walk (ms) | 0.00 | 0.00 | 0.00 | 0.00 |
+| style (ms) | 0.56 | 0.54 | 0.55 | 0.19 |
+| build (ms) | 3.01 | 5.23 | 2.98 | 2.09 |
+| layout (ms) | 2.90 | 4.14 | 2.78 | 1.97 |
+| paint (ms) | 1.44 | 1.50 | 1.40 | 0.53 |
+| present (ms) | 1.19 | 1.16 | 1.15 | 1.16 |
+| nodes built | 3051 | 3051 | 3011 | 695 |
+
+The repeat reads the same within 0.1 ms (scroll build 5.22, layout 4.22; typing 2.12 / 1.96, 703
+nodes).
+
+**Where it went.** Typing frames that only type now build 695 nodes, not 3011: the chrome and the
+cards of HML's short lists ("Favorites", "Your games", under 24 cards each, built in place). Their
+CPU fell from 7.7 to 4.8 ms. But the typing samples got slower, and scroll frames got more
+expensive:
+
+- **Scroll frames.** Every card piece moves on a wheel step, so stock GPUI renders it again (ruling
+  F4). As a cache miss, a piece costs more than building it in place: its own builder and record,
+  and its own Taffy layout (GPUI lays out a cached view on its own). Build went up 2.2 ms and layout
+  1.2 ms for the same 3051 nodes. Linux still makes the 16.0 ms frame. On Titan, where CPU per node
+  is about 3×, this would be worse until Task 12 lets a moved piece be replayed.
+- **Typing samples.** Each run's samples alternate 24 and 32 ms (keys every 120 ms against 16 ms
+  frames), where Task 7's were mostly 22. The first key is 48 ms, against 38. Frames that
+  re-render every card land in the typing phase: focusing the search box and the first key's switch
+  to keyboard input both make GPUI refresh the window, which replays no cached view, and the search
+  answers that filter the grid re-measure the cards left in it (each invalidated piece renders twice,
+  Task 9 M1). Those frames now take 9 to 16 ms of CPU, where a whole build took 7.7.
+- **Tried and dropped.** Leaving the input modality out of the pieces' page-wide inputs (so a
+  switch to keyboard input marks only the focused node's piece) did less work. But in an A/B in one
+  session (3 + 3 runs each) the first key got slower (57 to 65 ms against 48), so it is not in this
+  commit.
+
+Titan: pending (controller).
