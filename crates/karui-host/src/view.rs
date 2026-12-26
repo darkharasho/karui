@@ -554,6 +554,7 @@ impl WindowView {
             layer: Default::default(),
             hit_parent: None,
             invisible: false,
+            display_none: false,
             hits,
             images: &mut self.images,
             animator: &mut self.animator,
@@ -571,6 +572,7 @@ impl WindowView {
             marker,
             built: Vec::new(),
             placed: Vec::new(),
+            live: Vec::new(),
             root_style: None,
             root_fixed: false,
             volatile: false,
@@ -597,6 +599,9 @@ impl WindowView {
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_start = Instant::now();
+        // The root is drawn as a cached view: a frame whose only change is how an animated piece
+        // paints draws that piece alone (Task 13, docs/notes/vendor-gpui.md).
+        window.karui_cache_root(true);
         // GPUI's numbers for the frame before are complete now.
         self.profiles.close(window.last_frame_timing(), self.pieces.fixup_time.take());
         let fonts = self
@@ -878,7 +883,7 @@ impl Render for WindowView {
             root = crate::drag::root_listener(root, cx);
         }
         let root = root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element();
-        self.profiles.push(render_start.elapsed(), walk.time, walk.passes, element_count, counters);
+        self.profiles.push(render_start.elapsed(), walk.time, walk.passes, element_count, counters, window.karui_draws().0);
         root
     }
 }
@@ -918,6 +923,8 @@ pub(crate) struct Inherited {
     /// The element around it that takes part in hit tests (by node id: stable from frame to frame).
     hit_parent: Option<u64>,
     invisible: bool,
+    /// Inside a `display: none` element: nothing animates (Task 13).
+    display_none: bool,
     text: TextFlow,
     /// GPUI's text style its ancestors pass on (colour, font, line height ...), tracked while
     /// pieces are in use: a cached piece replays the text style it was drawn with.
@@ -937,6 +944,7 @@ impl Inherited {
             && self.layer == other.layer
             && self.hit_parent == other.hit_parent
             && self.invisible == other.invisible
+            && self.display_none == other.display_none
             && self.text == other.text
             && self.stack == other.stack
     }
@@ -994,6 +1002,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) hit_parent: Option<u64>,
     /// `visibility: hidden` is inherited.
     pub(crate) invisible: bool,
+    /// Inside a `display: none` element (see [`Inherited::display_none`]).
+    pub(crate) display_none: bool,
     pub(crate) hits: &'a mut Vec<HitSlot>,
     pub(crate) images: &'a mut ImageState,
     pub(crate) animator: &'a mut crate::animate::Animator,
@@ -1024,6 +1034,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) built: Vec<u64>,
     /// The pieces this builder placed.
     pub(crate) placed: Vec<u64>,
+    /// The pieces `keep_pieces` last found live (placed, or under a placed one).
+    pub(crate) live: Vec<u64>,
     /// The piece root's own style, as built.
     pub(crate) root_style: Option<gpui::StyleRefinement>,
     /// The piece root's size does not depend on its parent's (see `piece::fixed_size`).
@@ -1089,10 +1101,16 @@ impl Builder<'_, '_> {
 
     /// After the containers are built: the frame's pieces (placed now, or inside one placed now)
     /// count as built for the per-frame prunes, and their fixed boxes go to the overlay.
+    ///
+    /// Runs again after the overlay: a fixed box can place pieces too (an animated dialog
+    /// panel, say), and their nodes must count as built before the prunes. Only the newly live
+    /// pieces' fixed boxes are added.
     fn keep_pieces(&mut self) {
         let live = self.pieces.live(&self.placed);
         let kept = self.pieces.kept(&live);
-        self.fixed.extend(self.pieces.fixed_of(&live));
+        let new: Vec<u64> = live.iter().copied().filter(|root| !self.live.contains(root)).collect();
+        self.fixed.extend(self.pieces.fixed_of(&new));
+        self.live = live;
         self.interact.controls.keep(&kept);
         self.interact.selects.keep(&kept);
         self.interact.markdown.keep(&kept);
@@ -1110,7 +1128,19 @@ impl Builder<'_, '_> {
                 let styled = self.styled_decl(id, props);
                 crate::piece::is_piece_root(self.tree, id, styled.decl())
             };
-        self.pieces.is_root(id, || auto)
+        // A node that animates draws its frames alone (Task 13), unless it can't be a piece or
+        // is hidden by `display: none` (then it doesn't animate). Once a piece it stays one while
+        // it declares the animation or transition: going back inline would change its elements'
+        // GPUI ids, dropping their state (a click pressed but not yet released, say).
+        let animated = !auto && !matches!(self.pieces.policy, crate::piece::PiecePolicy::None) && !self.display_none && {
+            let styled = self.styled_decl(id, props);
+            let decl = styled.decl();
+            decl.display != Some(Display::None)
+                && (decl.animation.is_some() || decl.transition.is_some())
+                && crate::piece::can_root(self.tree, id, decl)
+                && (self.animator.animates(id, decl) || self.pieces.has_piece(id))
+        };
+        self.pieces.is_root(id, || auto, || animated)
     }
 
     /// Hands node `id` to its piece (see `piece`): the element that draws it, cached or not.
@@ -1148,6 +1178,7 @@ impl Builder<'_, '_> {
             layer: self.layer,
             hit_parent: self.hit_parent,
             invisible: self.invisible,
+            display_none: self.display_none,
             text: self.text,
             text_style: self.text_style.clone(),
             stack: self.stack,
@@ -1164,6 +1195,7 @@ impl Builder<'_, '_> {
         self.layer = from.layer;
         self.hit_parent = from.hit_parent;
         self.invisible = from.invisible;
+        self.display_none = from.display_none;
         self.text = from.text;
         self.text_style = from.text_style;
         self.stack = from.stack;
@@ -1200,7 +1232,17 @@ impl Builder<'_, '_> {
     fn overlay(&mut self) -> AnyElement {
         let mut built: Vec<(i32, u64, AnyElement)> = Vec::new();
         let mut next = 0;
-        while next < self.fixed.len() {
+        let mut placed_kept = self.placed.len();
+        loop {
+            if next == self.fixed.len() {
+                // Pieces the fixed boxes placed count as kept (and may bring fixed boxes).
+                if !self.pieces.active() || self.placed.len() == placed_kept {
+                    break;
+                }
+                placed_kept = self.placed.len();
+                self.keep_pieces();
+                continue;
+            }
             let (id, z, inherited) = self.fixed[next].clone();
             next += 1;
             self.inherit(inherited);
@@ -1408,14 +1450,21 @@ impl Builder<'_, '_> {
         let hover_decl = if disabled { computed.disabled_hover.as_ref() } else { computed.hover.as_ref() };
         let hovered = self.shared.hovered.borrow().contains(&id);
         let styles = &*self.styles;
-        let animated = crate::animate::animate_node(
-            self.animator,
-            id,
-            decl,
-            hover_decl.map(|h| (h, hovered)),
-            |name| styles.keyframes(name).map(<[_]>::to_vec),
-            &self.ctx.vars,
-        );
+        // A node hidden by `display: none` (its own or an ancestor's) is never sampled, so it asks
+        // for no frames (Task 13).
+        let display_none = self.display_none || decl.display == Some(Display::None);
+        let animated = (!display_none)
+            .then(|| {
+                crate::animate::animate_node(
+                    self.animator,
+                    id,
+                    decl,
+                    hover_decl.map(|h| (h, hovered)),
+                    |name| styles.keyframes(name).map(<[_]>::to_vec),
+                    &self.ctx.vars,
+                )
+            })
+            .flatten();
         let decl = animated.as_ref().map_or(decl, |a| &a.decl);
         let rotate = animated.as_ref().and_then(|a| a.rotate);
         if decl.position == Some(Position::Fixed) && !in_overlay {
@@ -1475,6 +1524,7 @@ impl Builder<'_, '_> {
             None => {}
         }
         self.invisible = decl.visibility_hidden.unwrap_or(self.invisible);
+        self.display_none = display_none;
         let hit = self.hits.len();
         self.hits.push(HitSlot::Node(HitNode {
             id,
@@ -1690,8 +1740,13 @@ impl Builder<'_, '_> {
         if RECORD_DIAGNOSTICS && let Some(fill) = &style.background {
             self.shared.built_background.borrow_mut().insert(id, fill.clone());
         }
-        if RECORD_DIAGNOSTICS && let Some(opacity) = style.opacity {
-            self.shared.built_opacity.borrow_mut().insert(id, opacity);
+        if RECORD_DIAGNOSTICS {
+            // Removed when it has none: a node a piece built (and may have animated) can be
+            // built here next, once it stops animating.
+            match style.opacity {
+                Some(opacity) => self.shared.built_opacity.borrow_mut().insert(id, opacity),
+                None => self.shared.built_opacity.borrow_mut().remove(&id),
+            };
         }
         if RECORD_DIAGNOSTICS && (style.backdrop_blur.is_some() || style.blur.is_some()) {
             let sigma = |r: Option<Pixels>| r.map(f32::from);

@@ -147,6 +147,18 @@ pub struct Animator {
     /// The reused pieces' nodes, which count as drawn (see `piece`).
     kept: crate::piece::Kept,
     running: bool,
+    /// The nodes something ran in since [`Animator::begin`], and those of them whose running
+    /// values move or size the node (a width or offset).
+    running_ids: HashSet<u64>,
+    layout_ids: HashSet<u64>,
+}
+
+/// What ran in a piece's render (see [`Animator::end_piece`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PieceRun {
+    pub(crate) running: bool,
+    /// Something running moves or sizes its node: the frame must lay the page out again.
+    pub(crate) layout: bool,
 }
 
 impl Animator {
@@ -154,6 +166,33 @@ impl Animator {
     pub fn begin(&mut self, now: Instant) {
         self.now = Some(now);
         self.running = false;
+        self.running_ids.clear();
+        self.layout_ids.clear();
+    }
+
+    fn ran(&mut self, id: u64, layout: bool) {
+        self.running = true;
+        self.running_ids.insert(id);
+        if layout {
+            self.layout_ids.insert(id);
+        }
+    }
+
+    /// Whether node `id`, whose style is `decl`, animates this frame: its animation has not
+    /// run its course (or is about to start), or one of its transitions runs.
+    pub(crate) fn animates(&self, id: u64, decl: &Decl) -> bool {
+        if let Some(anim) = &decl.animation {
+            let over = match (self.animations.get(&id), anim.iterations) {
+                (Some(s), Iterations::Count(n)) if s.name == anim.name => {
+                    self.now().saturating_duration_since(s.start).as_secs_f32() * 1000.0 >= n as f32 * anim.ms.max(1) as f32
+                }
+                _ => false,
+            };
+            if !over {
+                return true;
+            }
+        }
+        decl.transition.is_some() && self.runs.keys().any(|(node, _)| *node == id)
     }
 
     fn now(&self) -> Instant {
@@ -183,8 +222,9 @@ impl Animator {
             self.runs.remove(&key);
             return target;
         }
-        self.running = true;
-        run.value_at(now)
+        let value = run.value_at(now);
+        self.ran(id, matches!(prop, TransitionProp::Width | TransitionProp::Offset));
+        value
     }
 
     /// Stops tracking node `id`'s `prop` (it has no value to transition this frame).
@@ -215,8 +255,8 @@ impl Animator {
         {
             return None;
         }
-        self.running = true;
         let p = iteration.fract();
+        self.ran(id, frames.iter().any(|k| k.offset_x.is_some() || k.offset_y.is_some()));
         let track = |get: &dyn Fn(&Keyframe) -> Option<f32>, own: f32| sample(frames, get, own, p, anim.ease);
         let opacity = track(&|k| k.opacity, own.opacity);
         let x = track(&|k| k.offset_x, own.offset.0);
@@ -230,11 +270,20 @@ impl Animator {
         self.kept = ids.clone();
     }
 
-    /// Ends a cached piece's render, after the frame's [`Animator::finish`]: whether something in
-    /// the piece runs (the piece's record keeps its nodes, so its marks are dropped).
-    pub(crate) fn end_piece(&mut self) -> bool {
+    /// Ends a cached piece's render, after the frame's [`Animator::finish`]: what runs in the
+    /// piece (the piece's record keeps its nodes, so its marks are dropped).
+    pub(crate) fn end_piece(&mut self) -> PieceRun {
         self.seen.clear();
-        std::mem::take(&mut self.running)
+        let run = PieceRun { running: std::mem::take(&mut self.running), layout: !self.layout_ids.is_empty() };
+        self.running_ids.clear();
+        self.layout_ids.clear();
+        run
+    }
+
+    /// The nodes something ran in this frame (since [`Animator::begin`]): each asks for the next
+    /// frame (through its piece when it roots one).
+    pub fn running_nodes(&self) -> HashSet<u64> {
+        self.running_ids.clone()
     }
 
     /// Ends the frame: forgets nodes that were not drawn, and says whether anything is still

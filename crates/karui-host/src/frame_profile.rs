@@ -84,6 +84,8 @@ pub(crate) struct Profiles {
     open_render: Option<Duration>,
     /// The pieces' render time in the newest entry, still open.
     open_pieces: Duration,
+    /// The window draw the newest entry is for (`Window::karui_draws`).
+    open_draw: u64,
     /// Stamped on each frame built from now on.
     pub(crate) phase: Option<DrivePhase>,
 }
@@ -97,15 +99,16 @@ impl Profiles {
         let pieces = std::mem::take(&mut self.open_pieces);
         let Some(p) = self.ring.back_mut() else { return };
         p.pieces += ms(fixup);
-        // The render runs inside the root's request-layout; the pieces render inside the
-        // request-layout (measured) or the prepaint (cached).
-        p.layout = ms((timing.request_layout.saturating_sub(render) + timing.prepaint).saturating_sub(pieces));
+        // The render runs inside the root's request-layout, or its prepaint when the root is a
+        // cached view (Task 13); the pieces render inside the request-layout (measured) or the
+        // prepaint (cached).
+        p.layout = ms((timing.request_layout + timing.prepaint).saturating_sub(render).saturating_sub(pieces));
         p.paint = ms(timing.paint);
         p.present = ms(timing.present);
     }
 
     /// Records a frame the render just built.
-    pub(crate) fn push(&mut self, render: Duration, walk: Duration, passes: u32, elements: usize, build: BuildCounters) {
+    pub(crate) fn push(&mut self, render: Duration, walk: Duration, passes: u32, elements: usize, build: BuildCounters, draw: u64) {
         if self.ring.len() == PROFILE_RING {
             self.ring.pop_front();
         }
@@ -124,14 +127,20 @@ impl Profiles {
         });
         self.open_render = Some(render);
         self.open_pieces = Duration::ZERO;
+        self.open_draw = draw;
     }
 
-    /// Adds a cached piece's render, `render` long, to the frame being drawn. A piece renders
-    /// during the draw whose root render opened the newest entry; should none be open, the piece
-    /// gets an entry of its own.
-    pub(crate) fn add_piece(&mut self, render: Duration, build: BuildCounters) {
-        if self.open_render.is_none() {
-            self.push(Duration::ZERO, Duration::ZERO, 0, 0, BuildCounters::default());
+    /// Adds a cached piece's render, `render` long, to the frame being drawn (window draw
+    /// `draw`). A piece renders during the draw whose root render opened the newest entry. In a
+    /// draw that renders no root (a paint-only frame, Task 13), the first piece closes the last
+    /// entry (`timing` and `fixup` are that frame's) and opens one of its own, with no whole-tree
+    /// pass.
+    pub(crate) fn add_piece(&mut self, render: Duration, build: BuildCounters, draw: u64, timing: FrameTiming, fixup: &std::cell::Cell<Duration>) {
+        if self.open_render.is_none() || self.open_draw != draw {
+            if self.open_render.is_some() {
+                self.close(timing, fixup.take());
+            }
+            self.push(Duration::ZERO, Duration::ZERO, 0, 0, BuildCounters::default(), draw);
         }
         let Some(p) = self.ring.back_mut() else { return };
         p.style += ms(build.style);

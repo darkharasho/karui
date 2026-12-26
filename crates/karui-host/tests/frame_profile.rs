@@ -23,8 +23,13 @@ fn styles() -> StyleTable {
             "small":{"variant":"base","order":7,"decl":{"display":"block","width":{"px":10},"height":{"px":10}}},
             "group-focus-within:wide":{"variant":"group-focus-within","order":20,"decl":{"width":{"px":50}}},
             "peer-checked:wide":{"variant":"peer-checked","order":21,"decl":{"width":{"px":50}}},
-            "[&[open]]:wide":{"variant":"open","order":22,"decl":{"width":{"px":50}}}
-        },"root":{"fontSize":14}}"#,
+            "[&[open]]:wide":{"variant":"open","order":22,"decl":{"width":{"px":50}}},
+            "animate-pulse":{"variant":"base","order":30,"decl":{"animation":{"name":"pulse","ms":2000,"iterations":"infinite","ease":"linear"}}},
+            "transition-colors":{"variant":"base","order":31,"decl":{"transition":{"props":["color","backgroundColor","borderColor"],"ms":150,"ease":"linear"}}},
+            "bg-line":{"variant":"base","order":32,"decl":{"background":{"color":[0,0,0,1]}}},
+            "hover:bg-raised":{"variant":"hover","order":33,"decl":{"background":{"color":[1,1,1,1]}}}
+        },"root":{"fontSize":14},
+        "keyframes":{"pulse":[{"at":0.5,"opacity":0.5}]}}"#,
     )
     .unwrap()
 }
@@ -302,4 +307,85 @@ fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext
     rig.frame();
     assert_eq!(rig.width(4), 50.0, "in the frame that drew the batch");
     assert_eq!(rig.next_frame(), 0, "with no frame after it");
+}
+
+/// 300 elements with no long list (so no piece but the animated node): a wrapper (node 2) holding
+/// 15 sections of 19 children, the first 18 (sections 3..=17, children from 100 on), one of which, `special`
+/// (node 500, in the second section, so in view), has the `special` classes.
+fn busy_page(special: &str, tag: &str) -> String {
+    let mut ops = vec![r#"["c",2,"div",{}]"#.to_string()];
+    let mut child = 100;
+    for section in 3..=17u64 {
+        ops.push(format!(r#"["c",{section},"div",{{}}],["a",2,{section}]"#));
+        for i in 0..(if section == 3 { 18 } else { 19 }) {
+            if section == 4 && i == 7 {
+                ops.push(format!(r#"["c",500,"{tag}",{{"className":"{special}"}}],["a",{section},500]"#));
+                continue;
+            }
+            ops.push(format!(r#"["c",{child},"div",{{"className":"small"}}],["a",{section},{child}]"#));
+            child += 1;
+        }
+    }
+    ops.push(r#"["a",0,2]"#.to_string());
+    format!("[{}]", ops.join(","))
+}
+
+fn tick(cx: &mut VisualTestContext) -> usize {
+    cx.executor().advance_clock(std::time::Duration::from_millis(16));
+    let n = cx.update(|window, app| window.simulate_next_frame(app));
+    cx.run_until_parked();
+    n
+}
+
+#[gpui::test]
+fn pulse_frame_rebuilds_only_the_animated_node(cx: &mut TestAppContext) {
+    let (view, cx) = open_batch(cx, &busy_page("small animate-pulse", "div"));
+    let first = view.read_with(cx, |v, _| v.last_frame_profile()).expect("the first frame was profiled");
+    assert_eq!(first.elements, 300, "{first:?}");
+    // The first frame measures the dot's piece; the next places it cached at that size.
+    assert!(tick(cx) >= 1, "the pulse asked for a frame");
+    view.update(cx, |v, _| v.take_frame_profiles());
+    let opacity = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.opacity_of(500)).expect("the dot has an opacity");
+    let (_, splices_before) = cx.update(|window, _| window.karui_draws());
+    let before = opacity(cx);
+    for _ in 0..30 {
+        assert!(tick(cx) >= 1, "an infinite pulse keeps asking for frames");
+    }
+    let after = opacity(cx);
+    assert!((before - after).abs() > 0.05, "the dot pulsed: {before} then {after}");
+    let profiles = view.update(cx, |v, _| v.take_frame_profiles());
+    assert!(!profiles.is_empty(), "the animation frames were profiled");
+    assert_eq!(profiles.len(), 30, "one profile per frame: {profiles:?}");
+    for p in &profiles {
+        assert!(p.nodes_built <= 2 && p.whole_tree_passes == 0, "{p:?}");
+    }
+    let (_, splices) = cx.update(|window, _| window.karui_draws());
+    assert_eq!(splices - splices_before, 30, "every frame drew only the dot's piece");
+}
+
+#[gpui::test]
+fn transition_on_hover_repaints_only_the_hovered_node(cx: &mut TestAppContext) {
+    let (view, cx) = open_batch(cx, &busy_page("small bg-line hover:bg-raised transition-colors", "button"));
+    assert_eq!(tick(cx), 0, "nothing runs before the hover");
+    view.update(cx, |v, _| v.take_frame_profiles());
+    let at = view.read_with(cx, |v, _| v.bounds_of(500)).expect("laid out").center();
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let mut frames = 0;
+    while tick(cx) > 0 {
+        frames += 1;
+        assert!(frames < 30, "the 150 ms transition never ended");
+    }
+    let background = view.read_with(cx, |v, _| v.background_of(500));
+    let Some(gpui::Fill::Color(b)) = background else { panic!("no background: {background:?}") };
+    assert!(b.as_solid().unwrap().to_rgb().r > 0.99, "the hovered colour was reached: {b:?} after {frames} frames, hovered {}", view.read_with(cx, |v, _| v.is_hovered(500)));
+    let profiles = view.update(cx, |v, _| v.take_frame_profiles());
+    assert!(!profiles.is_empty(), "the transition's frames were profiled");
+    // The hover's frame starts the transition (the page builds the button), the next makes the
+    // button a piece and measures it, the third places it cached; every frame after builds the
+    // button alone.
+    let whole = profiles.iter().filter(|p| p.nodes_built > 2).count();
+    let own = profiles.iter().filter(|p| p.nodes_built <= 2 && p.whole_tree_passes == 0).count();
+    assert!(whole <= 3, "{profiles:?}");
+    assert!(own >= 4, "{profiles:?}");
 }

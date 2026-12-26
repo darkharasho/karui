@@ -1033,6 +1033,116 @@ impl std::ops::Deref for ElementIdStack {
     }
 }
 
+/// KarUI (M3 Task 13): animation frames that draw only what animates.
+///
+/// GPUI renders a window's root view on every draw, so a frame asked for by one small view (a
+/// pulsing dot drawn as a cached view of its own) used to build the whole root again. With
+/// [`Window::karui_cache_root`], the root is drawn as a cached view. A draw whose only
+/// notifications are paint-only frames ([`Window::request_paint_frame`]) of views drawn under the
+/// root replays the root's last output and draws again only the root's children views those
+/// views are in (the holes), at the bounds and in the context (element ids, content mask, text
+/// style, opacity, rem size, dispatch parent) they were drawn in. Any other draw renders the
+/// root, as before: a notification of the root or of anything that is not a paint-only frame, a
+/// refresh, `redraw_keeping_cached_views`, accessibility or the inspector.
+///
+/// A root that renders does not force its cached children to render (`refreshing`): their
+/// recorded ranges are valid, since the root's own output always starts at the start of the
+/// frame. A splice keeps them valid only while each hole draws as much state (hitboxes, dispatch
+/// nodes, primitives …) as it did before; when it doesn't, `root_stale` is set and the root's next
+/// render draws everything again, and no splice runs until then.
+#[derive(Default)]
+pub(crate) struct KaruiSplice {
+    pub(crate) cached_root: bool,
+    /// Views notified since the last draw, before their ancestors were marked dirty.
+    pub(crate) notified: FxHashSet<EntityId>,
+    /// Views whose notification this draw is a paint-only frame.
+    pub(crate) paint_only: FxHashSet<EntityId>,
+    /// `redraw_keeping_cached_views` was called: the root renders.
+    pub(crate) root_requested: bool,
+    pub(crate) root_stale: bool,
+    /// The root view, while it is drawn cached.
+    pub(crate) root: Option<EntityId>,
+    /// The holes this draw's splice will draw (the root's children views).
+    pub(crate) holes: Option<Vec<EntityId>>,
+    /// Inside the root's own prepaint or paint, where its children views' spans are recorded.
+    pub(crate) in_root: bool,
+    /// What the root's prepaint splice hands its paint.
+    pub(crate) paint: Option<Vec<SplicedHole>>,
+    /// A view asked for a paint-only frame since this was last reset: a child view of the
+    /// root records its span only then (the others can't be holes next draw).
+    pub(crate) paint_requested: std::cell::Cell<bool>,
+    /// How many draws spliced the root, and how many draws there were.
+    pub(crate) splices: u64,
+    pub(crate) draws: u64,
+}
+
+impl KaruiSplice {
+    fn end_draw(&mut self) {
+        self.notified.clear();
+        self.paint_only.clear();
+        self.holes = None;
+        self.in_root = false;
+        self.paint = None;
+    }
+}
+
+/// KarUI (M3 Task 13): where and how a child view of the root was drawn: its outer prepaint and
+/// paint ranges (from its dispatch node and its view state's access, which come before its own
+/// ranges) and the context to draw it again in.
+#[derive(Clone)]
+pub(crate) struct KaruiSpan {
+    pub(crate) view: AnyView,
+    pub(crate) global_id: GlobalElementId,
+    pub(crate) element_id_stack: ElementIdStack,
+    pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) rem_size: Pixels,
+    pub(crate) opacity: f32,
+    pub(crate) content_mask: ContentMask<Pixels>,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) prepaint: Range<PrepaintStateIndex>,
+    pub(crate) paint: Range<PaintIndex>,
+}
+
+/// KarUI (M3 Task 13): a hole the root's prepaint splice drew, for its paint.
+pub(crate) struct SplicedHole {
+    pub(crate) old: KaruiSpan,
+    pub(crate) span: KaruiSpan,
+    pub(crate) node: DispatchNodeId,
+    pub(crate) element: Option<AnyElement>,
+}
+
+/// KarUI (M3 Task 13): whether two prepaint ranges hold as much state.
+fn same_prepaint_len(a: &Range<PrepaintStateIndex>, b: &Range<PrepaintStateIndex>) -> bool {
+    let len = |r: &Range<PrepaintStateIndex>| {
+        (
+            r.end.hitboxes_index - r.start.hitboxes_index,
+            r.end.tooltips_index - r.start.tooltips_index,
+            r.end.deferred_draws_index - r.start.deferred_draws_index,
+            r.end.dispatch_tree_index - r.start.dispatch_tree_index,
+            r.end.accessed_element_states_index - r.start.accessed_element_states_index,
+            LineLayoutIndex::karui_len(&r.start.line_layout_index, &r.end.line_layout_index),
+        )
+    };
+    len(a) == len(b)
+}
+
+/// KarUI (M3 Task 13): whether two paint ranges hold as much state.
+fn same_paint_len(a: &Range<PaintIndex>, b: &Range<PaintIndex>) -> bool {
+    let len = |r: &Range<PaintIndex>| {
+        (
+            r.end.scene_index - r.start.scene_index,
+            r.end.mouse_listeners_index - r.start.mouse_listeners_index,
+            r.end.input_handlers_index - r.start.input_handlers_index,
+            r.end.cursor_styles_index - r.start.cursor_styles_index,
+            r.end.accessed_element_states_index - r.start.accessed_element_states_index,
+            r.end.tab_handle_index - r.start.tab_handle_index,
+            LineLayoutIndex::karui_len(&r.start.line_layout_index, &r.end.line_layout_index),
+            r.end.painted_images_index - r.start.painted_images_index,
+        )
+    };
+    len(a) == len(b)
+}
+
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
@@ -1074,6 +1184,8 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    /// KarUI (M3 Task 13): where the root view's children views were drawn (see [`KaruiSpan`]).
+    pub(crate) karui_spans: FxHashMap<EntityId, KaruiSpan>,
 }
 
 #[derive(Clone, Default)]
@@ -1135,6 +1247,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            karui_spans: FxHashMap::default(),
         }
     }
 
@@ -1152,6 +1265,7 @@ impl Frame {
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        self.karui_spans.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1510,6 +1624,7 @@ impl WindowGlyphCache {
     }
 }
 
+
 /// KarUI: one frame's time in each of GPUI's draw phases, and in presenting it (see
 /// [`Window::last_frame_timing`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1571,6 +1686,8 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    /// KarUI (M3 Task 13): the root view drawn as a cached view, spliced (see [`KaruiSplice`]).
+    pub(crate) karui: KaruiSplice,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2779,6 +2896,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            karui: KaruiSplice::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -3062,6 +3180,8 @@ impl Window {
     pub fn redraw_keeping_cached_views(&mut self) {
         if self.invalidator.not_drawing() {
             self.invalidator.set_dirty(true);
+            // KarUI (M3 Task 13): a cached root view still renders (it is not reused).
+            self.karui.root_requested = true;
         }
     }
 
@@ -4238,6 +4358,7 @@ impl Window {
             self.refresh();
         }
         self.invalidate_entities();
+        self.karui_plan_draw();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -4279,6 +4400,8 @@ impl Window {
                 self.glyph_cache.clear();
             }
             self.draw_roots(cx);
+            // KarUI (M3 Task 13): hole elements live in this draw's arena.
+            self.karui.paint = None;
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
@@ -4291,6 +4414,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.karui.end_draw();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -4418,6 +4542,8 @@ impl Window {
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
         for entity in views.drain() {
+            // KarUI (M3 Task 13): the views notified themselves, before their ancestors are marked.
+            self.karui.notified.insert(entity);
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
@@ -4542,7 +4668,15 @@ impl Window {
         let request_layout_start = Instant::now();
         // KarUI: frame timing (see `Window::last_frame_timing`).
         let karui_request_layout_start = std::time::Instant::now();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        // KarUI (M3 Task 13): see `KaruiSplice`.
+        let mut root_element = if self.karui.cached_root {
+            let mut style = crate::StyleRefinement::default();
+            style.size.width = Some(crate::relative(1.).into());
+            style.size.height = Some(crate::relative(1.).into());
+            self.root.as_ref().unwrap().clone().cached(style).into_any_element()
+        } else {
+            self.root.as_ref().unwrap().clone().into_any_element()
+        };
         let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();
@@ -5075,6 +5209,291 @@ impl Window {
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
         );
+    }
+
+    /// KarUI (M3 Task 13): draws the root view as a cached view, so that paint-only frames
+    /// splice it (see [`KaruiSplice`]). Takes effect from the next draw.
+    pub fn karui_cache_root(&mut self, on: bool) {
+        self.karui.cached_root = on;
+    }
+
+    /// KarUI (M3 Task 13): asks for the next frame for the current view, like
+    /// [`Self::request_animation_frame`], and says that the frame changes only how the view
+    /// paints: its size and place stay. A draw whose only notifications are such frames of views
+    /// under a cached root draws only the root's children views they are in (see
+    /// [`KaruiSplice`]).
+    pub fn request_paint_frame(&self) {
+        self.karui.paint_requested.set(true);
+        let entity = self.current_view();
+        self.on_next_frame(move |window, cx| {
+            window.karui.paint_only.insert(entity);
+            cx.notify(entity);
+        });
+    }
+
+    /// KarUI (M3 Task 13): how many draws this window made, and how many of them spliced the
+    /// root instead of rendering it.
+    pub fn karui_draws(&self) -> (u64, u64) {
+        (self.karui.draws, self.karui.splices)
+    }
+
+    /// KarUI (M3 Task 13): decides whether this draw splices the root or renders it.
+    fn karui_plan_draw(&mut self) {
+        self.karui.draws += 1;
+        self.karui.holes = None;
+        self.karui.root = if self.karui.cached_root {
+            self.root.as_ref().map(|root| root.entity_id())
+        } else {
+            None
+        };
+        let requested = mem::take(&mut self.karui.root_requested);
+        let Some(root) = self.karui.root else { return };
+        let holes = if requested || self.refreshing || self.karui.root_stale || self.a11y.is_active() {
+            None
+        } else {
+            self.karui_holes(root)
+        };
+        match holes {
+            Some(holes) => self.karui.holes = Some(holes),
+            None => {
+                self.karui.notified.insert(root);
+                self.mark_view_dirty(root);
+            }
+        }
+    }
+
+    /// The root's children views to draw again, when every notification is a paint-only frame
+    /// of a view drawn under one of them, and each has a span with no deferred draws.
+    fn karui_holes(&self, root: EntityId) -> Option<Vec<EntityId>> {
+        if self.karui.notified.is_empty() {
+            return None;
+        }
+        let mut holes = Vec::new();
+        for view in &self.karui.notified {
+            if *view == root || !self.karui.paint_only.contains(view) {
+                return None;
+            }
+            let path: SmallVec<[EntityId; 8]> =
+                self.rendered_frame.dispatch_tree.view_path_reversed(*view).collect();
+            if path.len() < 2 || path.last() != Some(&root) {
+                return None;
+            }
+            let child = path[path.len() - 2];
+            let span = self.rendered_frame.karui_spans.get(&child)?;
+            if span.prepaint.start.deferred_draws_index != span.prepaint.end.deferred_draws_index {
+                return None;
+            }
+            if !holes.contains(&child) {
+                holes.push(child);
+            }
+        }
+        Some(holes)
+    }
+
+    /// KarUI (M3 Task 13): the planned holes' spans (taken once per draw).
+    pub(crate) fn karui_take_holes(&mut self) -> Option<Vec<KaruiSpan>> {
+        let holes = self.karui.holes.take()?;
+        holes
+            .iter()
+            .map(|id| self.rendered_frame.karui_spans.get(id).cloned())
+            .collect()
+    }
+
+    /// KarUI (M3 Task 13): whether the view being prepainted is a child view of the cached root,
+    /// drawn in the root's own prepaint or paint: its span is recorded.
+    pub(crate) fn karui_records_span(&self) -> bool {
+        self.karui.in_root
+            && self.karui.root.is_some()
+            && self.rendered_entity_stack.last() == self.karui.root.as_ref()
+    }
+
+    /// KarUI (M3 Task 13): where a child view's outer prepaint range starts: at its dispatch node,
+    /// which its element pushed just before.
+    pub(crate) fn karui_span_start(&self) -> PrepaintStateIndex {
+        let mut start = self.prepaint_index();
+        start.dispatch_tree_index = start.dispatch_tree_index.saturating_sub(1);
+        start
+    }
+
+    /// KarUI (M3 Task 13): records a child view's prepaint span (its context is balanced again
+    /// here, as it was when the view started).
+    pub(crate) fn karui_record_prepaint(
+        &mut self,
+        view: AnyView,
+        global_id: GlobalElementId,
+        bounds: Bounds<Pixels>,
+        start: PrepaintStateIndex,
+    ) {
+        let span = KaruiSpan {
+            view: view.clone(),
+            global_id,
+            element_id_stack: self.element_id_stack.clone(),
+            text_style_stack: self.text_style_stack.clone(),
+            rem_size: self.rem_size(),
+            opacity: self.element_opacity,
+            content_mask: self.content_mask(),
+            bounds,
+            prepaint: start..self.prepaint_index(),
+            paint: PaintIndex::default()..PaintIndex::default(),
+        };
+        self.next_frame.karui_spans.insert(view.entity_id(), span);
+    }
+
+    /// KarUI (M3 Task 13): records a child view's paint span.
+    pub(crate) fn karui_record_paint(&mut self, entity: EntityId, start: PaintIndex) {
+        let end = self.paint_index();
+        if let Some(span) = self.next_frame.karui_spans.get_mut(&entity) {
+            span.paint = start..end;
+        }
+    }
+
+    /// KarUI (M3 Task 13): copies last frame's prepaint state in `range`, as
+    /// [`Self::reuse_prepaint`] does, with the dispatch nodes copied through `stack` (open
+    /// across pieces of one range) and the deferred draws' parents remapped through `segments`
+    /// (each copied old node range and where it went).
+    fn karui_copy_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        stack: &mut Vec<DispatchNodeId>,
+        segments: &mut Vec<(Range<usize>, usize)>,
+    ) {
+        self.next_frame.hitboxes.extend(
+            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
+                .iter()
+                .cloned(),
+        );
+        self.next_frame.tooltip_requests.extend(
+            self.rendered_frame.tooltip_requests
+                [range.start.tooltips_index..range.end.tooltips_index]
+                .iter_mut()
+                .map(|request| request.take()),
+        );
+        self.next_frame.accessed_element_states.extend(
+            self.rendered_frame.accessed_element_states[range.start.accessed_element_states_index
+                ..range.end.accessed_element_states_index]
+                .iter()
+                .map(|(id, type_id)| (id.clone(), *type_id)),
+        );
+        self.text_system
+            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        let old = range.start.dispatch_tree_index..range.end.dispatch_tree_index;
+        let (new_start, contains_focus) = self.next_frame.dispatch_tree.karui_reuse_nodes(
+            old.clone(),
+            &mut self.rendered_frame.dispatch_tree,
+            self.focus,
+            stack,
+        );
+        if contains_focus {
+            self.next_frame.focus = self.focus;
+        }
+        segments.push((old, new_start));
+        let remap = |node: DispatchNodeId| {
+            let index = node.karui_index();
+            segments
+                .iter()
+                .find(|(old, _)| old.contains(&index))
+                .map_or(node, |(old, new)| DispatchNodeId::karui_at(index - old.start + new))
+        };
+        let deferred: Vec<DeferredDraw> = self.rendered_frame.deferred_draws
+            [range.start.deferred_draws_index..range.end.deferred_draws_index]
+            .iter()
+            .map(|deferred_draw| DeferredDraw {
+                current_view: deferred_draw.current_view,
+                parent_node: remap(deferred_draw.parent_node),
+                element_id_stack: deferred_draw.element_id_stack.clone(),
+                text_style_stack: deferred_draw.text_style_stack.clone(),
+                content_mask: deferred_draw.content_mask,
+                rem_size: deferred_draw.rem_size,
+                priority: deferred_draw.priority,
+                element: None,
+                absolute_offset: deferred_draw.absolute_offset,
+                prepaint_range: deferred_draw.prepaint_range.clone(),
+                paint_range: deferred_draw.paint_range.clone(),
+                accessed_entities: deferred_draw.accessed_entities.clone(),
+            })
+            .collect();
+        self.next_frame.deferred_draws.extend(deferred);
+    }
+
+    /// KarUI (M3 Task 13): the root's prepaint, spliced: last frame's `range` replayed around
+    /// the holes, each drawn again where it was. Hands the holes to the root's paint.
+    pub(crate) fn karui_splice_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        mut holes: Vec<KaruiSpan>,
+        cx: &mut App,
+    ) {
+        holes.sort_by_key(|hole| hole.prepaint.start.dispatch_tree_index);
+        let mut stack = Vec::new();
+        let mut segments = Vec::new();
+        let mut cursor = range.start.clone();
+        let mut spliced = Vec::with_capacity(holes.len());
+        let mut stale = false;
+        for hole in holes {
+            self.karui_copy_prepaint(cursor.clone()..hole.prepaint.start.clone(), &mut stack, &mut segments);
+            // The hole's node goes under its old parent (none open: the root's own node).
+            let node = DispatchNodeId::karui_at(hole.prepaint.start.dispatch_tree_index);
+            let parent = self.rendered_frame.dispatch_tree.karui_parent(node);
+            self.next_frame.dispatch_tree.karui_pop_to(&mut stack, parent);
+            let start = self.prepaint_index();
+            let new_node = self.next_frame.dispatch_tree.push_node();
+            let element = crate::view::karui_prepaint_hole(&hole, self, cx);
+            self.next_frame.dispatch_tree.pop_node();
+            let end = self.prepaint_index();
+            stale |= !same_prepaint_len(&hole.prepaint, &(start.clone()..end.clone()));
+            cursor = hole.prepaint.end.clone();
+            let mut span = hole.clone();
+            span.prepaint = start..end;
+            spliced.push(SplicedHole { old: hole, span, node: new_node, element });
+        }
+        self.karui_copy_prepaint(cursor..range.end, &mut stack, &mut segments);
+        self.next_frame.dispatch_tree.karui_close(&mut stack);
+        // The other children views were replayed where they were (moved, not cloned: last
+        // frame is done with them). The holes' entries are replaced in the paint.
+        self.next_frame.karui_spans = mem::take(&mut self.rendered_frame.karui_spans);
+        self.karui.root_stale |= stale;
+        self.karui.splices += 1;
+        self.karui.paint = Some(spliced);
+    }
+
+    /// KarUI (M3 Task 13): the root's paint, spliced (see [`Self::karui_splice_prepaint`]).
+    /// False when the prepaint left nothing to splice (the caller replays the range whole).
+    pub(crate) fn karui_splice_paint(&mut self, range: Range<PaintIndex>, cx: &mut App) -> bool {
+        let Some(holes) = self.karui.paint.take() else { return false };
+        // Window control areas are painted, not replayed: last frame's, but the holes'.
+        let removed: FxHashSet<HitboxId> = holes
+            .iter()
+            .flat_map(|hole| {
+                self.rendered_frame.hitboxes[hole.old.prepaint.start.hitboxes_index
+                    ..hole.old.prepaint.end.hitboxes_index]
+                    .iter()
+                    .map(|hitbox| hitbox.id)
+            })
+            .collect();
+        let kept: Vec<(WindowControlArea, Hitbox)> = self
+            .rendered_frame
+            .window_control_hitboxes
+            .iter()
+            .filter(|(_, hitbox)| !removed.contains(&hitbox.id))
+            .cloned()
+            .collect();
+        self.next_frame.window_control_hitboxes.extend(kept);
+        let mut cursor = range.start.clone();
+        let mut stale = false;
+        for hole in holes {
+            self.reuse_paint(cursor.clone()..hole.old.paint.start.clone(), None);
+            let start = self.paint_index();
+            crate::view::karui_paint_hole(&hole.span, hole.node, hole.element, self, cx);
+            let end = self.paint_index();
+            stale |= !same_paint_len(&hole.old.paint, &(start.clone()..end.clone()));
+            cursor = hole.old.paint.end.clone();
+            let mut span = hole.span;
+            span.paint = start..end;
+            self.next_frame.karui_spans.insert(span.view.entity_id(), span);
+        }
+        self.reuse_paint(cursor..range.end, None);
+        self.karui.root_stale |= stale;
+        true
     }
 
     /// Push a text style onto the stack, and call a function with that style active.

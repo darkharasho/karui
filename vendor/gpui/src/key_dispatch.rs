@@ -68,6 +68,18 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct DispatchNodeId(usize);
 
+impl DispatchNodeId {
+    /// KarUI (M3 Task 13): the node at `index` of a tree's nodes.
+    pub(crate) fn karui_at(index: usize) -> Self {
+        DispatchNodeId(index)
+    }
+
+    /// KarUI (M3 Task 13): its index in its tree's nodes.
+    pub(crate) fn karui_index(self) -> usize {
+        self.0
+    }
+}
+
 pub(crate) struct DispatchTree {
     node_stack: Vec<DispatchNodeId>,
     pub(crate) context_stack: Vec<KeyContext>,
@@ -305,6 +317,61 @@ impl DispatchTree {
             new_range,
             contains_focus,
         }
+    }
+
+    /// KarUI (M3 Task 13): the part of [`Self::reuse_subtree`] that copies `old_range` of
+    /// `source`, for a range copied in pieces around fresh subtrees (`Window`'s splice). `stack`
+    /// holds the source nodes copied and still open: it starts empty, carries over from one
+    /// piece to the next, and is closed with [`Self::karui_close`]. Returns where the nodes went
+    /// (new id = old id − old start + new start) and whether one is `focus`.
+    pub(crate) fn karui_reuse_nodes(
+        &mut self,
+        old_range: Range<usize>,
+        source: &mut Self,
+        focus: Option<FocusId>,
+        stack: &mut Vec<DispatchNodeId>,
+    ) -> (usize, bool) {
+        let new_start = self.nodes.len();
+        let mut contains_focus = false;
+        for (source_node_id, source_node) in source
+            .nodes
+            .iter_mut()
+            .enumerate()
+            .skip(old_range.start)
+            .take(old_range.len())
+        {
+            self.karui_pop_to(stack, source_node.parent);
+            stack.push(DispatchNodeId(source_node_id));
+            if source_node.focus_id.is_some() && source_node.focus_id == focus {
+                contains_focus = true;
+            }
+            self.move_node(source_node);
+        }
+        (new_start, contains_focus)
+    }
+
+    /// KarUI (M3 Task 13): closes the copied nodes in `stack` until the innermost open one is
+    /// `parent` (or none is open), so that what is pushed next is `parent`'s child.
+    pub(crate) fn karui_pop_to(&mut self, stack: &mut Vec<DispatchNodeId>, parent: Option<DispatchNodeId>) {
+        while let Some(open) = stack.last() {
+            if parent == Some(*open) {
+                break;
+            }
+            stack.pop();
+            self.pop_node();
+        }
+    }
+
+    /// KarUI (M3 Task 13): closes every copied node still open.
+    pub(crate) fn karui_close(&mut self, stack: &mut Vec<DispatchNodeId>) {
+        while stack.pop().is_some() {
+            self.pop_node();
+        }
+    }
+
+    /// KarUI (M3 Task 13): node `id`'s parent.
+    pub(crate) fn karui_parent(&self, id: DispatchNodeId) -> Option<DispatchNodeId> {
+        self.nodes.get(id.0).and_then(|node| node.parent)
     }
 
     pub fn truncate(&mut self, index: usize) {

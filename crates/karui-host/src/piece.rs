@@ -109,6 +109,17 @@ pub(crate) fn is_piece_root(tree: &Tree, id: u64, decl: &Decl) -> bool {
     tree.children(parent).iter().filter(element).take(LIST_MIN).count() >= LIST_MIN
 }
 
+/// Whether element `id`, whose style is `decl`, can root a piece at all: not a text field, a
+/// scroll container, a hidden node or a fixed box (see [`is_piece_root`]).
+pub(crate) fn can_root(tree: &Tree, id: u64, decl: &Decl) -> bool {
+    let Some(Node { kind: NodeKind::Element { tag, props }, .. }) = tree.node(id) else { return false };
+    !props.hidden
+        && crate::controls::text_mode(tag, props).is_none()
+        && decl.position != Some(Position::Fixed)
+        && decl.overflow_x != Some(Overflow::Scroll)
+        && decl.overflow_y != Some(Overflow::Scroll)
+}
+
 /// What a piece's render reads from outside its subtree: when it differs from the last render's,
 /// the piece is drawn again.
 #[derive(Clone, PartialEq)]
@@ -220,8 +231,9 @@ pub(crate) struct Record {
     pub(crate) placed: Option<u64>,
     /// Rendered since the last frame began: its bounds are read at the next one.
     pub(crate) finalize: bool,
-    /// A transition or animation runs in it.
-    pub(crate) animating: bool,
+    /// What runs in it: a piece whose running values move or size a node is measured each
+    /// frame; one that only repaints stays cached and asks for paint-only frames (Task 13).
+    pub(crate) animating: crate::animate::PieceRun,
     /// Built inline from now on (see the module docs).
     pub(crate) inline: bool,
     /// The root's intrinsic height at its last probe (see [`Probe`]), unsnapped.
@@ -309,14 +321,21 @@ impl Pieces {
     }
 
     /// Whether node `id` roots a piece (built inline when its last render asked to be). `auto`
-    /// answers for [`PiecePolicy::Auto`].
-    pub(crate) fn is_root(&self, id: u64, auto: impl FnOnce() -> bool) -> bool {
+    /// answers for [`PiecePolicy::Auto`]; `animated`, whether the node animates (Task 13: a
+    /// running animation or transition makes its node a piece root, under any policy but
+    /// `None`, so its frames draw it alone).
+    pub(crate) fn is_root(&self, id: u64, auto: impl FnOnce() -> bool, animated: impl FnOnce() -> bool) -> bool {
         let chosen = match &self.policy {
             PiecePolicy::None => false,
-            PiecePolicy::Roots(roots) => roots.contains(&id),
-            PiecePolicy::Auto => auto(),
+            PiecePolicy::Roots(roots) => roots.contains(&id) || animated(),
+            PiecePolicy::Auto => auto() || animated(),
         };
         chosen && !self.records.borrow().get(&id).is_some_and(|r| r.inline)
+    }
+
+    /// Whether node `id` has a piece now.
+    pub(crate) fn has_piece(&self, id: u64) -> bool {
+        self.by_root.contains_key(&id)
     }
 
     /// The roots that have a piece, sorted.
@@ -613,7 +632,7 @@ impl Pieces {
         let changed = rec.input.as_ref().is_none_or(|old| !self.text_memo.same_input(old, &input));
         let was_placed = rec.placed.is_some_and(|p| p + 1 >= frame);
         let resized = !rec.sized && parent_size.zip(rec.parent_size).is_some_and(|(now, then)| parent_changed(now, then));
-        let measure = dirty || changed || !was_placed || resized || rec.animating || rec.size.is_none() || rec.outer.is_none();
+        let measure = dirty || changed || !was_placed || resized || rec.animating.layout || rec.size.is_none() || rec.outer.is_none();
         rec.input = Some(input);
         rec.parent_piece = parent;
         rec.parent_node = parent_node;
@@ -678,6 +697,9 @@ impl Pieces {
         let records = self.records.borrow();
         let mut kept = HashSet::new();
         for root in live {
+            // The root too: a piece placed for the first time builds it later in the draw, and its
+            // state (an animation's, say) must outlive the root's prunes.
+            kept.insert(*root);
             if let Some(rec) = records.get(root) {
                 kept.extend(rec.nodes.iter().copied());
                 kept.extend(rec.extra.iter().copied());
@@ -817,7 +839,7 @@ pub(crate) struct Built {
     pub(crate) hits: Vec<HitSlot>,
     pub(crate) fixed: Vec<(u64, i32, Inherited)>,
     pub(crate) root_style: Option<StyleRefinement>,
-    pub(crate) animating: bool,
+    pub(crate) animating: crate::animate::PieceRun,
     pub(crate) inline: bool,
     /// See [`Record::free`], [`Record::sized`], [`Record::viewport`].
     pub(crate) free: bool,
@@ -1116,6 +1138,9 @@ impl WindowView {
         let Some((tree, styles)) = core.page_mut(self.wc) else {
             return div().into_any_element();
         };
+        // A frame that draws this piece alone (a paint-only frame) has no root render to start
+        // the animator's frame.
+        self.animator.begin(cx.background_executor().now());
         // The diagnostics of what it built last time are rebuilt below.
         for id in &old_nodes {
             self.shared.built_background.borrow_mut().remove(id);
@@ -1146,9 +1171,16 @@ impl WindowView {
         self.interact.controls.forget_seen();
         self.interact.selects.forget_seen();
         let animating = self.animator.end_piece();
-        if animating {
-            // Draws this piece again next frame (and the root, which places it).
-            window.request_animation_frame();
+        if animating.running {
+            if animating.layout || mode == Mode::Measure {
+                // Draws this piece again next frame, and the root, which places (and measures)
+                // it: the frame is laid out again.
+                window.request_animation_frame();
+            } else {
+                // Only how the piece paints changes: the next frame draws this piece alone, in
+                // its cached box (`Window::request_paint_frame`, docs/notes/vendor-gpui.md).
+                window.request_paint_frame();
+            }
         }
         let extra: HashSet<u64> = out.frame_images.seen_images.into_iter().chain(out.frame_images.seen_svgs).collect();
         let free = out.root_style.as_ref().is_some_and(height_free);
@@ -1171,7 +1203,7 @@ impl WindowView {
             let view_id = cx.entity_id();
             window.on_next_frame(move |_, cx| cx.notify(view_id));
         }
-        self.profiles.add_piece(start.elapsed(), out.counters);
+        self.profiles.add_piece(start.elapsed(), out.counters, window.karui_draws().0, window.last_frame_timing(), &self.pieces.fixup_time);
         let el = el.unwrap_or_else(|| div().into_any_element());
         if mode == Mode::Measure {
             let measure = free && self.pieces.probes(root);

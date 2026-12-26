@@ -96,6 +96,10 @@ impl View for AnyView {
         Some(self.entity.entity_id())
     }
 
+    fn karui_any_view(&self) -> Option<AnyView> {
+        Some(self.clone())
+    }
+
     #[cfg(not(gpui_hot_reload))]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         (self.render)(&self, window, cx)
@@ -218,6 +222,13 @@ pub trait View: 'static + Sized {
 
     /// Render this view into an element tree, consuming `self`.
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement;
+
+    /// KarUI (M3 Task 13): this view as an [`AnyView`], to draw it again in a splice (see
+    /// `Window::karui_cache_root`). `None` for a view without an entity.
+    #[doc(hidden)]
+    fn karui_any_view(&self) -> Option<AnyView> {
+        None
+    }
 }
 
 /// A stateless component (`RenderOnce`) is a `View` with no identity.
@@ -236,6 +247,10 @@ impl<T: RenderOnce> View for T {
 impl<T: Render> View for Entity<T> {
     fn entity_id(&self) -> Option<EntityId> {
         Some(Entity::entity_id(self))
+    }
+
+    fn karui_any_view(&self) -> Option<AnyView> {
+        Some(AnyView::from(self.clone()))
     }
 
     #[inline]
@@ -481,6 +496,55 @@ impl ViewElementState {
     }
 }
 
+/// KarUI (M3 Task 13): prepaints a hole of the root's splice where it was drawn last frame, in
+/// the context it was drawn in. Its dispatch node is open.
+pub(crate) fn karui_prepaint_hole(
+    span: &crate::window::KaruiSpan,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let ids = mem::replace(&mut window.element_id_stack, span.element_id_stack.clone());
+    let text = mem::replace(&mut window.text_style_stack, span.text_style_stack.clone());
+    let opacity = mem::replace(&mut window.element_opacity, span.opacity);
+    let entity_id = span.view.entity_id();
+    let view = span.view.clone();
+    let element = window.with_rem_size(Some(span.rem_size), |window| {
+        window.with_content_mask(Some(span.content_mask), |window| {
+            prepaint_view(entity_id, Some(&span.global_id), span.bounds, &mut None, window, cx, &mut |window, cx| {
+                render_view(view.clone(), window, cx)
+            })
+        })
+    });
+    window.element_id_stack = ids;
+    window.text_style_stack = text;
+    window.element_opacity = opacity;
+    element
+}
+
+/// KarUI (M3 Task 13): paints a hole prepainted by [`karui_prepaint_hole`] (`node` is its new
+/// dispatch node).
+pub(crate) fn karui_paint_hole(
+    span: &crate::window::KaruiSpan,
+    node: crate::DispatchNodeId,
+    mut element: Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ids = mem::replace(&mut window.element_id_stack, span.element_id_stack.clone());
+    let text = mem::replace(&mut window.text_style_stack, span.text_style_stack.clone());
+    let opacity = mem::replace(&mut window.element_opacity, span.opacity);
+    window.next_frame.dispatch_tree.set_active_node(node);
+    let entity_id = span.view.entity_id();
+    window.with_rem_size(Some(span.rem_size), |window| {
+        window.with_content_mask(Some(span.content_mask), |window| {
+            paint_view(entity_id, true, Some(&span.global_id), &mut element, window, cx);
+        })
+    });
+    window.element_id_stack = ids;
+    window.text_style_stack = text;
+    window.element_opacity = opacity;
+}
+
 #[cfg(not(gpui_hot_reload))]
 #[inline]
 fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -562,6 +626,12 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path.
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
+            // KarUI (M3 Task 13): a cached child view of a cached root records its span.
+            let span = (self.cached_style.is_some() && window.karui_records_span())
+                .then(|| self.view.as_ref().and_then(|view| view.karui_any_view()))
+                .flatten()
+                .zip(global_id.cloned())
+                .map(|(view, id)| (view, id, window.karui_span_start(), window.karui.paint_requested.replace(false)));
             let prepainted = prepaint_view(
                 entity_id,
                 global_id,
@@ -571,6 +641,13 @@ impl<V: View> Element for ViewElement<V> {
                 cx,
                 &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
             );
+            if let Some((view, id, span_start, outer)) = span {
+                // Only a child view that asked for a paint-only frame (itself or a view in it)
+                // can be a hole next draw; the others aren't recorded.
+                if window.karui.paint_requested.replace(outer || window.karui.paint_requested.get()) {
+                    window.karui_record_prepaint(view, id, bounds, span_start);
+                }
+            }
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
                 start,
@@ -598,6 +675,9 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path.
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
+            // KarUI (M3 Task 13): see `prepaint`.
+            let span = (self.cached_style.is_some() && window.karui_records_span())
+                .then(|| window.paint_index());
             paint_view(
                 entity_id,
                 self.cached_style.is_some(),
@@ -606,6 +686,9 @@ impl<V: View> Element for ViewElement<V> {
                 window,
                 cx,
             );
+            if let Some(span_start) = span {
+                window.karui_record_paint(entity_id, span_start);
+            }
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
                 start,
@@ -700,6 +783,34 @@ fn prepaint_view(
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
                 let scale_factor = window.scale_factor();
+                // KarUI (M3 Task 13): the cached root, drawn again only in its holes.
+                let is_root = window.karui.root == Some(entity_id);
+                let element_state = match element_state {
+                    Some(mut state)
+                        if is_root
+                            && window.karui.holes.is_some()
+                            && state.cache_key.bounds == bounds
+                            && state.cache_key.content_mask == content_mask
+                            && state.cache_key.text_style == text_style
+                            && state.cache_key.opacity.to_bits() == opacity.to_bits()
+                            && state.cache_key.scale_factor.to_bits() == scale_factor.to_bits()
+                            && !window.refreshing =>
+                    {
+                        if let Some(holes) = window.karui_take_holes() {
+                            let prepaint_start = window.prepaint_index();
+                            window.karui_splice_prepaint(state.prepaint_range.clone(), holes, cx);
+                            cx.entities.extend_accessed(state.accessed_entities.iter().copied());
+                            state.prepaint_range = prepaint_start..window.prepaint_index();
+                            state.moved = None;
+                            return (None, state);
+                        }
+                        Some(state)
+                    }
+                    other => other,
+                };
+                if is_root {
+                    window.karui.holes = None;
+                }
                 // KarUI (M3 Task 12): a view that moved is replayed moved when it would draw the
                 // same (`replay_offset`).
                 if let Some(mut element_state) = element_state
@@ -735,7 +846,15 @@ fn prepaint_view(
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
+                // KarUI (M3 Task 13): the cached root does not draw its cached children again
+                // unless their recorded ranges are off (see `KaruiSplice`).
+                let force = !is_root || window.karui.root_stale;
+                let refresh = window.refreshing || force;
+                let refreshing = mem::replace(&mut window.refreshing, refresh);
+                if is_root {
+                    window.karui.root_stale = false;
+                    window.karui.in_root = true;
+                }
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
@@ -746,6 +865,9 @@ fn prepaint_view(
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
+                if is_root {
+                    window.karui.in_root = false;
+                }
                 let prepaint_range = prepaint_start..prepaint_end;
                 let (prepaint_movable, hitboxes) = window.prepaint_range_extent(&prepaint_range);
                 let mouse = window.mouse_position();
@@ -818,14 +940,28 @@ fn paint_view(
                     // redrawn on the next frame.
                     // KarUI (M3 Task 12): what it paints is collected for a moved replay.
                     let outer = window.begin_paint_extent();
+                    let is_root = window.karui.root == Some(entity_id);
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
+                        // KarUI (M3 Task 13): see `prepaint_view`.
+                        let refresh = window.refreshing || !is_root;
+                        let refreshing = mem::replace(&mut window.refreshing, refresh);
+                        if is_root {
+                            window.karui.in_root = true;
+                        }
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                        if is_root {
+                            window.karui.in_root = false;
+                        }
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                         element_state.extent = window.end_paint_extent(outer, None);
+                    } else if is_root
+                        && window.karui_splice_paint(element_state.paint_range.clone(), cx)
+                    {
+                        // KarUI (M3 Task 13): spliced around its holes.
+                        window.end_paint_extent(outer, Some(&element_state.extent));
                     } else {
                         let moved = element_state.moved.take();
                         window.reuse_paint(

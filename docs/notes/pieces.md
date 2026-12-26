@@ -23,6 +23,17 @@ also asks for a frame when a lazy image in it came into or left its range (its o
 run). The first key typed after mouse input re-renders every piece once: the input modality is a
 page-wide input (`:focus-visible`).
 
+A node with a running animation or transition is a piece root too, under any policy but `none`
+(Task 13), unless it can't be one (a text field, a scroll container, a fixed box …). Its animation
+frames render only that piece. A frame that changes only paint (opacity, colour, a transform that
+GPUI draws) asks for a paint-only frame (`Window::request_paint_frame`), so GPUI replays the rest
+of the window around it (`vendor-gpui.md`); one that changes layout (width, an offset keyframe)
+asks for an animation frame and measures the piece. Once a node is a piece it stays one while its
+style declares the animation or transition: going back inline would change its elements' GPUI
+ids and drop their state (a click pressed but not yet released). A node under `display: none`
+doesn't animate. Pieces placed by fixed boxes (an animated dialog panel) count as kept for the
+frame's prunes (`keep_pieces` runs again after the overlay).
+
 A piece is a page subtree drawn as a GPUI cached view (`crates/karui-host/src/piece.rs`). A cached
 piece keeps the width it was last measured at. This note covers when a size change that comes from
 outside the piece reaches the screen.

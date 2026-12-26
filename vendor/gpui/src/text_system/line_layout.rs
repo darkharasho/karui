@@ -703,6 +703,16 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// KarUI (M3 Task 13): how many lines and wrapped lines lie between `start` and `end`.
+    pub(crate) fn karui_len(start: &Self, end: &Self) -> (usize, usize) {
+        (
+            end.lines_index.saturating_sub(start.lines_index),
+            end.wrapped_lines_index.saturating_sub(start.wrapped_lines_index),
+        )
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,

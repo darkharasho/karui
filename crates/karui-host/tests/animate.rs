@@ -174,7 +174,8 @@ fn styles() -> StyleTable {
             "transition-colors":{"variant":"base","order":5,"decl":{"transition":{"props":["color","backgroundColor","borderColor"],"ms":150,"ease":"ease-in-out"}}},
             "linear":{"variant":"base","order":6,"decl":{"transition":{"ease":"linear"}}},
             "bg-line":{"variant":"base","order":7,"decl":{"background":{"color":[0,0,0,1]}}},
-            "hover:bg-raised":{"variant":"hover","order":8,"decl":{"background":{"color":[1,1,1,1]}}}
+            "hover:bg-raised":{"variant":"hover","order":8,"decl":{"background":{"color":[1,1,1,1]}}},
+            "hidden":{"variant":"base","order":9,"decl":{"display":"none"}}
         },
         "root":{"fontSize":14},
         "keyframes":{
@@ -278,4 +279,70 @@ fn hover_colour_transitions(cx: &mut TestAppContext) {
     assert!((mid - 0.5).abs() < 0.1, "halfway through 150 ms: {mid}");
     while next_frame(cx, ms(16)) > 0 {}
     assert!(bg(cx) > 0.99, "hovered colour reached");
+}
+
+#[test]
+fn running_nodes_lists_what_runs() {
+    let t = Transition { props: Some(vec![TransitionProp::Opacity]), ms: Some(100), ease: Some(Ease::Linear) };
+    let spin = Animation { name: "spin".into(), ms: 1000, iterations: Iterations::INFINITE, ease: Ease::Linear };
+    let frames = vec![Keyframe { at: 1.0, rotate: Some(360.0), ..Default::default() }];
+    let own = Own { opacity: 1.0, offset: (0.0, 0.0) };
+    let t0 = Instant::now();
+    let mut a = Animator::default();
+    a.begin(t0);
+    a.transition(1, TransitionProp::Opacity, Value::Number(1.0), Some(&t));
+    a.animation(2, Some(&spin), &frames, own);
+    assert!(a.finish());
+    assert_eq!(a.running_nodes(), [2].into_iter().collect(), "a first sighting starts no transition");
+    a.begin(t0 + ms(10));
+    a.transition(1, TransitionProp::Opacity, Value::Number(0.0), Some(&t));
+    a.animation(2, Some(&spin), &frames, own);
+    assert!(a.finish());
+    assert_eq!(a.running_nodes(), [1, 2].into_iter().collect());
+    a.begin(t0 + ms(500));
+    a.transition(1, TransitionProp::Opacity, Value::Number(0.0), Some(&t));
+    a.animation(2, None, &frames, own);
+    assert!(!a.finish());
+    assert!(a.running_nodes().is_empty());
+}
+
+/// Two groups of 20 boxes with `extra` after them (no long list: nothing is a piece but what
+/// animates).
+fn with_boxes(extra: &str) -> String {
+    let mut ops = vec![r#"["c",8,"div",{}],["c",9,"div",{}],["a",0,8],["a",0,9]"#.to_string()];
+    ops.extend((10..50).map(|id| format!(r#"["c",{id},"div",{{"className":"box"}}],["a",{},{id}]"#, if id < 30 { 8 } else { 9 })));
+    ops.push(extra.to_string());
+    format!("[{}]", ops.join(","))
+}
+
+#[gpui::test]
+fn display_none_subtree_does_not_animate(cx: &mut TestAppContext) {
+    let batch = with_boxes(&format!(r#"["c",3,"div",{{"className":"hidden"}}],{SVG},["a",3,4],["a",0,3]"#));
+    let (view, cx) = open(cx, &batch);
+    assert_eq!(view.read_with(cx, |v, _| v.rotation_of(4)), None, "a hidden svg is not turned");
+    assert_eq!(next_frame(cx, ms(16)), 0, "and asks for no frame");
+    cx.run_until_parked();
+    assert_eq!(next_frame(cx, ms(16)), 0);
+}
+
+#[gpui::test]
+fn spin_svg_rotates_in_its_own_piece(cx: &mut TestAppContext) {
+    let batch = with_boxes(&format!(r#"{SVG},["a",0,4]"#));
+    let (view, cx) = open(cx, &batch);
+    // The first frame measures the svg's piece; the next places it cached.
+    assert!(next_frame(cx, ms(16)) >= 1);
+    view.update(cx, |v, _| v.take_frame_profiles());
+    let mut last = view.read_with(cx, |v, _| v.rotation_of(4)).expect("the svg is rotated");
+    for _ in 0..10 {
+        assert!(next_frame(cx, ms(50)) >= 1, "the spin keeps asking for frames");
+        let r = view.read_with(cx, |v, _| v.rotation_of(4)).expect("the svg is rotated");
+        assert!((r - last).rem_euclid(360.0) > 10.0, "50 ms turns it 18 degrees: {last} then {r}");
+        last = r;
+    }
+    let profiles = view.update(cx, |v, _| v.take_frame_profiles());
+    assert!(!profiles.is_empty(), "the spin's frames were profiled");
+    for p in &profiles {
+        assert!(p.nodes_built <= 2 && p.whole_tree_passes == 0, "{p:?}");
+    }
+    assert!(view.read_with(cx, |v, _| v.piece_roots()).contains(&4), "the svg is a piece");
 }
