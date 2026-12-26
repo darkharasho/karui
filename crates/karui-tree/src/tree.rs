@@ -142,9 +142,52 @@ pub struct Applied {
     pub refocus: Option<u64>,
     /// Every node id freed by the batch (whole subtrees, parents first).
     pub removed: Vec<u64>,
+    /// Every node the batch changed that is still there, sorted: props or text set, children
+    /// added, removed or moved (so the parents of inserted and removed nodes), a new parent (a
+    /// moved node), or new. The view repaints what draws these.
+    pub touched: Vec<u64>,
+    /// The page-wide inputs the batch changed, which every node may read.
+    pub cascade: Cascade,
     /// `v` ops whose value is not a colour the styles can use, as (name, value): the styles keep
     /// their fallback, and the host warns.
     pub bad_vars: Vec<(String, String)>,
+}
+
+/// Page-wide inputs a batch changed (see [`Applied::cascade`]): any node may draw differently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cascade(u8);
+
+impl Cascade {
+    /// The CSS variables (`v` ops).
+    pub const VARS: Cascade = Cascade(1 << 0);
+    /// The document root's attributes (`rattr` ops).
+    pub const ROOT_ATTRS: Cascade = Cascade(1 << 1);
+    /// The page-wide listeners (`l` ops).
+    pub const LISTENERS: Cascade = Cascade(1 << 2);
+
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn contains(self, other: Cascade) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn insert(&mut self, other: Cascade) {
+        self.0 |= other.0;
+    }
+}
+
+impl std::ops::BitOr for Cascade {
+    type Output = Cascade;
+
+    fn bitor(self, other: Cascade) -> Cascade {
+        Cascade(self.0 | other.0)
+    }
 }
 
 /// Generations come from one counter for every tree, so two trees (a page and the page that
@@ -364,10 +407,18 @@ impl Tree {
                 return Err(e);
             }
         }
-        let changed = !journal.is_empty()
-            || self.listeners != listeners
-            || !Arc::ptr_eq(&self.vars, &vars)
-            || root_attrs.is_some_and(|before| before != self.root_attrs);
+        if self.listeners != listeners {
+            applied.cascade.insert(Cascade::LISTENERS);
+        }
+        if !Arc::ptr_eq(&self.vars, &vars) {
+            applied.cascade.insert(Cascade::VARS);
+        }
+        if root_attrs.is_some_and(|before| before != self.root_attrs) {
+            applied.cascade.insert(Cascade::ROOT_ATTRS);
+        }
+        applied.touched = journal.keys().copied().filter(|id| self.nodes.contains_key(id)).collect();
+        applied.touched.sort_unstable();
+        let changed = !journal.is_empty() || !applied.cascade.is_empty();
         if changed {
             self.generation = next_generation();
         }

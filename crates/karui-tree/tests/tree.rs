@@ -545,3 +545,39 @@ fn mask_union_and_element_count_follow_every_edit() {
     check(&t, "clear");
     assert_eq!(t.element_count(), 0);
 }
+
+#[test]
+fn applied_touched_lists_changed_nodes_and_parents_of_inserted() {
+    let mut t = Tree::new();
+    apply(&mut t, r#"[["c",10,"div",{}],["c",11,"div",{}],["c",12,"span",{}],["t",13,"a"],["c",14,"div",{}],["a",12,13],["a",10,12],["a",0,10],["a",0,11],["a",11,14]]"#);
+    let sorted = |a: &karui_tree::Applied| {
+        let mut v = a.touched.clone();
+        v.sort_unstable();
+        v
+    };
+    // A text change touches the text node; a prop change, the element.
+    let a = apply(&mut t, r#"[["x",13,"b"]]"#);
+    assert_eq!(sorted(&a), vec![13]);
+    assert!(a.cascade.is_empty());
+    let a = apply(&mut t, r#"[["p",12,{"className":"x"},[]]]"#);
+    assert_eq!(sorted(&a), vec![12]);
+    // An inserted node touches its parent (and itself: it is new); a removed one touches its parent,
+    // and its freed subtree is not listed.
+    let a = apply(&mut t, r#"[["c",15,"div",{}],["i",10,15,12]]"#);
+    assert!(a.touched.contains(&10), "{:?}", a.touched);
+    assert!(!a.touched.contains(&11) && !a.touched.contains(&0), "{:?}", a.touched);
+    let a = apply(&mut t, r#"[["r",11,14]]"#);
+    assert_eq!(sorted(&a), vec![11]);
+    // A move touches the old parent and the new one, and each id is listed once.
+    let a = apply(&mut t, r#"[["a",11,12],["p",11,{"className":"y"},[]]]"#);
+    assert_eq!(sorted(&a), vec![10, 11, 12]);
+    // Page-wide inputs cascade instead.
+    let a = apply(&mut t, r##"[["v","--accent","#ff0000"],["rattr","data-x","1"],["l","click",true]]"##);
+    assert!(a.touched.is_empty(), "{:?}", a.touched);
+    assert!(a.cascade.contains(karui_tree::Cascade::VARS));
+    assert!(a.cascade.contains(karui_tree::Cascade::ROOT_ATTRS));
+    assert!(a.cascade.contains(karui_tree::Cascade::LISTENERS));
+    // The same values again change nothing.
+    let a = apply(&mut t, r##"[["v","--accent","#ff0000"],["rattr","data-x","1"],["l","click",true]]"##);
+    assert!(a.cascade.is_empty());
+}
