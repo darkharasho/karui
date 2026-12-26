@@ -988,4 +988,31 @@ Scroll, long frames, launch and memory pass.
   holds 4 of 7 keys decides the median, and it moves between runs as before (`t11c` 28.4 / 30.4,
   `t12` 30.7 / 28.7). Typing frames themselves are unchanged (61 nodes, 2.1 ms of CPU).
 
+### Review fix: a moved card whose place under the pointer changed renders (`t12b`)
+
+KarUI `1b4bc30`. A moved replay kept the hover styles of the frame it was recorded in, so a card
+scrolled under a still pointer kept its old look until the pointer moved. Now a cached view records
+where the pointer was relative to it (when over its hitboxes) and renders instead of replaying when
+that changed: at most the card the pointer leaves and the one it comes over, per frame
+(`docs/notes/vendor-gpui.md`). One run, `BENCH_LINUX t12b` (`results/m3-linux-t12b`), same
+conditions; load average at start / end 0.87 / 0.28; 6 of 6 runs on both engines.
+
+| Measure | Task 12 (`t12`) | Task 12 repeat | Review fix (`t12b`) | Electron (`t12b`) | Speed gate (`t12b`) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 475.0 | 473.0 | 478.5 | 470.5 | PASS 1.017 |
+| memory (MB, PSS, warm) | 169.4 | 169.6 | 168.5 | 351.3 | PASS 0.480 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 1 | PASS (bar 5) |
+| typing median (ms) | 30.7 | 28.7 | 28.4 | 28.1 | HALF-GAP (bar 28.1, half-gap line 30.2) |
+| typing p95 (ms) | 43.4 | 43.4 | 43.7 | 32.9 | **FAIL** (bar 41.1, half-gap line 41.7) |
+| first key (ms, 6 runs) | 43.2 to 43.5 | 42.7 to 43.6 | 43.5 to 43.9 | 32.2 to 33.0 | |
+| scroll frame: pieces rendered / nodes built (median) | 42 / 413 | 42 / 413 | 42.5 / 419 | | |
+| scroll frame CPU (ms, median) | 3.54 | | 3.56 | | |
+| first key's frame: nodes / pieces / CPU (ms) | 2391 / 292 / 11.7 to 12.7 | 2391 / 292 / 11.4 to 11.9 | 2391 / 292 / 11.7 to 12.4 | | |
+
+**Verdict: NO-GO** on typing p95, as before; the median makes the half-gap line. The scroll path
+costs the same. The drive's wheel events sit at the grid's centre, so the card under the pointer
+renders on every step (the pointer is at a different place in it), with the one it leaves when the
+step crosses a card's edge: half a piece and 6 nodes a frame more in the median.
+
 Titan: pending (controller).
