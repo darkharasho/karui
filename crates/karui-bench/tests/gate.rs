@@ -685,11 +685,11 @@ fn frame_profile_table_splits_scroll_and_typing_frames() {
 fn typing_trace_table_splits_the_first_key_from_the_rest() {
     let key = |sent: f64, deq: Option<f64>, applied: f64, drawn: f64, presented: f64| TypingTrace {
         key_at: 0.0,
-        event_sent: sent,
+        event_sent: Some(sent),
         event_dequeued: deq,
         batch_sent: deq.map(|d| d + 2.0),
-        batch_received: deq.map_or(applied, |d| d + 2.5),
-        batch_applied: applied,
+        batch_received: Some(deq.map_or(applied, |d| d + 2.5)),
+        batch_applied: Some(applied),
         drawn,
         presented,
     };
@@ -710,6 +710,14 @@ fn typing_trace_table_splits_the_first_key_from_the_rest() {
     // Without the renderer's stamps its stages are missing, not made up.
     a.report.as_mut().unwrap().typing_trace = vec![key(0.2, None, 23.0, 30.0, 46.0)];
     assert!(typing_trace_table(&[a.clone()]).contains("| batch transfer to the UI thread | missing | missing |"));
+    // Nor are the host's, when its probe never saw the answer.
+    let mut unseen = key(0.2, Some(20.0), 23.0, 30.0, 46.0);
+    (unseen.batch_received, unseen.batch_applied) = (None, None);
+    a.report.as_mut().unwrap().typing_trace = vec![unseen];
+    let md = typing_trace_table(&[a.clone()]);
+    assert!(md.contains("| wait for the drawing frame | missing | missing |"), "{md}");
+    assert!(md.contains("| key to answer applied | missing | missing |"), "{md}");
+    assert!(md.contains("| sample | 46.0 | missing |"), "{md}");
     let mut electron = a;
     electron.engine = Engine::Electron;
     assert_eq!(typing_trace_table(&[electron]), "");

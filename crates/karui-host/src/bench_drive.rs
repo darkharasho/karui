@@ -103,18 +103,20 @@ pub struct DriveResult {
 #[serde(rename_all = "camelCase")]
 pub struct TypingTrace {
     pub key_at: f64,
-    /// The host sent the field's `input` event to the renderer.
-    pub event_sent: f64,
+    /// The host sent the field's `input` event to the renderer (`None`, "missing", if the probe
+    /// never saw it go out).
+    pub event_sent: Option<f64>,
     /// The page's dispatcher on the renderer thread took the `input` event (`None` without a
     /// renderer). The field keeps its name: the queue wait before it is everything the renderer
     /// thread ran first.
     pub event_dequeued: Option<f64>,
     /// The renderer committed the batch that answers it (`None` without a renderer).
     pub batch_sent: Option<f64>,
-    /// The UI thread took that batch in (after the page check).
-    pub batch_received: f64,
+    /// The UI thread took that batch in (after the page check). `None` ("missing") if the probe
+    /// never saw the answering batch, as for both stamps below; the drive still drew the answer.
+    pub batch_received: Option<f64>,
     /// The batch is in the tree (the view is told in the same turn).
-    pub batch_applied: f64,
+    pub batch_applied: Option<f64>,
     /// The start of the first frame that draws it.
     pub drawn: f64,
     /// The start of the frame after it: the sample's end.
@@ -521,16 +523,14 @@ fn trace_of(
     let batch_sent = answer.and_then(|(_, _, generation)| {
         stamps.iter().filter(ours).find(|s| s.stage == Stage::Committed { generation }).map(|s| after(s.at))
     });
-    // A batch applied without the probe seeing it (it should not happen) reads as applied at the
-    // drawing frame.
-    let (received, applied) = answer.map_or((drawn, drawn), |(r, a, _)| (r, a));
     TypingTrace {
         key_at: ms(pressed.saturating_duration_since(first_key)),
-        event_sent: after(event_sent.unwrap_or(pressed)),
+        // A stamp the probe never made is recorded as missing, never made up.
+        event_sent: event_sent.map(after),
         event_dequeued,
         batch_sent,
-        batch_received: after(received),
-        batch_applied: after(applied),
+        batch_received: answer.map(|(received, _, _)| after(received)),
+        batch_applied: answer.map(|(_, applied, _)| after(applied)),
         drawn: after(drawn),
         presented: after(presented),
     }
@@ -548,5 +548,16 @@ mod tests {
         assert!(drawn_by(frame, Some(frame)));
         assert!(!drawn_by(frame, Some(frame + ms(1))), "applied after the frame started");
         assert!(drawn_by(frame, None), "no probe answer: the field's text decides");
+    }
+
+    /// Stamps the probe never made are recorded as missing, not filled in from the frames.
+    #[test]
+    fn a_trace_without_the_probes_stamps_marks_them_missing() {
+        let pressed = Instant::now();
+        let ms = Duration::from_millis;
+        let t = trace_of(None, Vec::new(), pressed, pressed, pressed + ms(20), pressed + ms(36));
+        assert_eq!((t.event_sent, t.batch_received, t.batch_applied), (None, None, None), "{t:?}");
+        assert_eq!((t.event_dequeued, t.batch_sent), (None, None), "{t:?}");
+        assert_eq!((t.drawn, t.presented), (20.0, 36.0), "{t:?}");
     }
 }

@@ -57,11 +57,12 @@ pub struct ProbeReport {
 #[serde(rename_all = "camelCase", default)]
 pub struct TypingTrace {
     pub key_at: f64,
-    pub event_sent: f64,
+    /// `None` where the host's probe never made the stamp ("missing" in the table).
+    pub event_sent: Option<f64>,
     pub event_dequeued: Option<f64>,
     pub batch_sent: Option<f64>,
-    pub batch_received: f64,
-    pub batch_applied: f64,
+    pub batch_received: Option<f64>,
+    pub batch_applied: Option<f64>,
     pub drawn: f64,
     pub presented: f64,
 }

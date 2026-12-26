@@ -1217,6 +1217,48 @@ fn keyboard_modality_redraws_only_the_pieces_it_reaches(cx: &mut TestAppContext)
     assert_eq!(rig.renders(30), other, "a piece the modality never reached was reused");
 }
 
+/// A focused field (5) whose `focus-visible:` style narrows it, under mouse input.
+const VISIBLE_FIELD: &str = r#"[["c",5,"input",{"className":"box focus-visible:wide","value":"","onChange":true,"autoFocus":true}],["a",0,5]]"#;
+
+fn field_under_the_mouse(cx: &mut TestAppContext) -> Rig<'_> {
+    let mut rig = open_auto(cx, VISIBLE_FIELD);
+    rig.cx.simulate_mouse_move(gpui::point(gpui::px(900.), gpui::px(600.)), None, Modifiers::none());
+    rig.cx.run_until_parked();
+    rig.settle();
+    assert_eq!(width(rig.bounds(5)), 100.0, "focused, but the last input was the mouse");
+    rig.profiles();
+    rig
+}
+
+/// The first key after mouse input switches the input modality to the keyboard, which only
+/// changes state styles: GPUI routes the key without drawing first (it used to draw before it
+/// routed a key into a dirty window, M3 Task 15). The one draw comes after the key.
+#[gpui::test]
+fn first_key_after_mouse_input_is_not_preceded_by_a_draw(cx: &mut TestAppContext) {
+    let mut rig = field_under_the_mouse(cx);
+    let draws = |rig: &mut Rig| rig.cx.update(|window, _| window.karui_draws().0);
+    let before = draws(&mut rig);
+    // One keystroke (`simulate_input` adds empty ones around it).
+    let key = gpui::Keystroke::parse("a").unwrap();
+    rig.cx.update(|window, app| window.dispatch_keystroke(key, app));
+    assert_eq!(rig.events("input").len(), 1, "the key reached the page: {:?}", rig.sent.borrow());
+    assert_eq!(draws(&mut rig) - before, 1, "one draw, after the key: none before it was routed");
+    assert_eq!(width(rig.bounds(5)), 50.0, "and that draw shows focus-visible");
+}
+
+/// Deferred, the modality's styles still show by the frame that draws the key's answer.
+#[gpui::test]
+fn focus_visible_shows_by_the_frame_that_draws_the_first_keys_answer(cx: &mut TestAppContext) {
+    let mut rig = field_under_the_mouse(cx);
+    let key = gpui::Keystroke::parse("a").unwrap();
+    rig.cx.update(|window, app| window.dispatch_keystroke(key, app));
+    rig.batch(r#"[["p",5,{"className":"box focus-visible:wide","value":"a","onChange":true,"autoFocus":true},[]]]"#);
+    rig.cx.run_until_parked();
+    assert!(!rig.profiles().is_empty(), "the answer was drawn");
+    assert_eq!(width(rig.bounds(5)), 50.0, "focus-visible shows");
+    assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(5, cx)).as_deref(), Some("a"));
+}
+
 #[gpui::test]
 fn keyboard_input_redraws_the_hovered_piece(cx: &mut TestAppContext) {
     // GPUI drops hover styles under keyboard input: the piece under the pointer draws again.

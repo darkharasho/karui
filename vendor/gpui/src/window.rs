@@ -1705,6 +1705,10 @@ pub struct Window {
     pub(crate) karui: KaruiSplice,
     /// KarUI (M3 Task 13): the mouse buttons down now (see [`Window::karui_pointer_pressed`]).
     karui_pressed: SmallVec<[MouseButton; 2]>,
+    /// KarUI (M3 Task 15): the invalidator's update count when an input-modality switch made a
+    /// clean window dirty, while that event is dispatched. While nothing else has dirtied the
+    /// window since, `dispatch_key_event` routes the key without drawing first.
+    karui_modality_dirty: Option<usize>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2915,6 +2919,7 @@ impl Window {
             dirty_views: FxHashSet::default(),
             karui: KaruiSplice::default(),
             karui_pressed: SmallVec::new(),
+            karui_modality_dirty: None,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -7324,7 +7329,13 @@ impl Window {
         };
         if self.last_input_modality != old_modality {
             // KarUI: redraw, keeping cached views (see `redraw_keeping_cached_views`).
+            let was_dirty = self.invalidator.is_dirty();
             self.redraw_keeping_cached_views();
+            // KarUI (M3 Task 15): the switch changes only state styles, not the dispatch tree,
+            // so a key need not wait for a draw of it: the next frame draws it, after the key.
+            if !was_dirty && self.invalidator.is_dirty() {
+                self.karui_modality_dirty = Some(self.invalidator.update_count());
+            }
         }
 
         // Handlers may set this to false by calling `stop_propagation`.
@@ -7463,6 +7474,7 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        self.karui_modality_dirty = None;
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
                 crate::TouchPhase::Started if !self.default_prevented => {
@@ -7746,7 +7758,10 @@ impl Window {
     }
 
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
-        if self.invalidator.is_dirty() {
+        // KarUI (M3 Task 15): not when only this event's input-modality switch dirtied it.
+        let modality_only =
+            self.karui_modality_dirty.take().is_some_and(|count| count == self.invalidator.update_count());
+        if self.invalidator.is_dirty() && !modality_only {
             self.draw(cx).clear(cx);
         }
 

@@ -330,9 +330,11 @@ mod drive {
         assert_eq!(result.fail, None);
         assert_eq!(result.typing_trace.len(), 7, "{result:?}");
         for (k, t) in result.typing_trace.iter().enumerate() {
+            let (Some(sent), Some(received), Some(applied)) = (t.event_sent, t.batch_received, t.batch_applied) else {
+                panic!("key {k}: the host's stamps are all made: {t:?}");
+            };
             assert!(
-                0.0 <= t.event_sent && t.event_sent <= t.batch_received && t.batch_received <= t.batch_applied
-                    && t.batch_applied <= t.drawn && t.drawn < t.presented,
+                0.0 <= sent && sent <= received && received <= applied && applied <= t.drawn && t.drawn < t.presented,
                 "key {k}: {t:?}"
             );
             assert_eq!(t.presented, result.type_ms[k], "key {k} ends where its sample does: {t:?}");
@@ -358,7 +360,7 @@ mod drive {
         assert_eq!(result.fail, None);
         assert_eq!(result.typing_trace.len(), 7, "{result:?}");
         for (k, t) in result.typing_trace.iter().enumerate() {
-            assert!(t.batch_applied <= t.drawn && t.drawn < t.presented, "key {k}: {t:?}");
+            assert!(t.batch_applied.is_some_and(|a| a <= t.drawn) && t.drawn < t.presented, "key {k}: {t:?}");
             assert_eq!(t.presented, result.type_ms[k], "key {k}: {t:?}");
         }
     }

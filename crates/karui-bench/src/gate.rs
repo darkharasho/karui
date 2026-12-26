@@ -569,14 +569,14 @@ pub fn typing_trace_table(runs: &[RunResult]) -> String {
         later.len()
     );
     let stages: [(&str, fn(&TypingTrace) -> Option<f64>); 9] = [
-        ("key to `input` sent (host)", |t| Some(t.event_sent)),
-        ("queued until the page's dispatcher runs it", |t| Some(t.event_dequeued? - t.event_sent)),
+        ("key to `input` sent (host)", |t| t.event_sent),
+        ("queued until the page's dispatcher runs it", |t| Some(t.event_dequeued? - t.event_sent?)),
         ("page: handlers, React, commit", |t| Some(t.batch_sent? - t.event_dequeued?)),
-        ("batch transfer to the UI thread", |t| Some(t.batch_received - t.batch_sent?)),
-        ("batch apply", |t| Some(t.batch_applied - t.batch_received)),
-        ("wait for the drawing frame", |t| Some(t.drawn - t.batch_applied)),
+        ("batch transfer to the UI thread", |t| Some(t.batch_received? - t.batch_sent?)),
+        ("batch apply", |t| Some(t.batch_applied? - t.batch_received?)),
+        ("wait for the drawing frame", |t| Some(t.drawn - t.batch_applied?)),
         ("drawing frame to the next (sample end)", |t| Some(t.presented - t.drawn)),
-        ("key to answer applied", |t| Some(t.batch_applied)),
+        ("key to answer applied", |t| t.batch_applied),
         ("sample", |t| Some(t.presented)),
     ];
     for (name, stage) in stages {
