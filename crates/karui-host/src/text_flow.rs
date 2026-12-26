@@ -130,12 +130,13 @@ fn collapse(text: &str, keep_breaks: bool) -> Cow<'_, str> {
 /// changes it per node (inline `style`, a parent's `divide-y`).
 pub(crate) struct Styled {
     pub(crate) computed: Arc<ComputedStyle>,
-    own: Option<Decl>,
+    /// Boxed: few nodes have one, and every node's `Styled` is kept for the whole frame.
+    own: Option<Box<Decl>>,
 }
 
 impl Styled {
     pub(crate) fn decl(&self) -> &Decl {
-        self.own.as_ref().unwrap_or(&self.computed.decl)
+        self.own.as_deref().unwrap_or(&self.computed.decl)
     }
 }
 
@@ -166,18 +167,18 @@ impl Builder<'_, '_> {
             Some(NodeKind::Element { tag, .. }) => crate::tags::defaults(tag).map(|base| {
                 let mut decl = base.clone();
                 decl.merge_from(&computed.decl);
-                decl
+                Box::new(decl)
             }),
             _ => None,
         };
         if let Some((width, color)) = self.divider_for(id) {
-            let decl = own.get_or_insert_with(|| computed.decl.clone());
+            let decl = own.get_or_insert_with(|| Box::new(computed.decl.clone()));
             // The child's own border wins over the parent's divider.
             decl.border_top_width = decl.border_top_width.or(Some(width));
             decl.border_color = decl.border_color.take().or(color);
         }
         if let Some(inline) = &props.style {
-            own.get_or_insert_with(|| computed.decl.clone()).merge_from(inline);
+            own.get_or_insert_with(|| Box::new(computed.decl.clone())).merge_from(inline);
         }
         Styled { computed, own }
     }
