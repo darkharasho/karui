@@ -1121,3 +1121,67 @@ the half-gap line 41.7), and the repeat's median. Scroll, long frames, launch an
   unchanged: 61 nodes and 2.1 ms of CPU.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 13, animations repaint only their own nodes (Linux)
+
+KarUI `687f1ff` (on `ffbb1c2`). A node with a running animation or transition is a piece root, and a
+frame that changes only how it paints asks for a paint-only frame
+(`Window::request_paint_frame`). The vendored GPUI draws the root view as a cached view and, on a
+draw whose only notifications are paint-only frames, replays the root's last output around the
+holes and draws only the root's child views they are in (`docs/notes/vendor-gpui.md`). Nodes under
+`display: none` don't animate. HML `c6b247d`, same staged apps as A0.
+
+### Task 13 (Linux): idle CPU
+
+`karui-bench --idle-cpu` on `target/stage-pulse`, 3 runs, 20 s window, 15 s after launch, unpinned
+(as A0), headless cage session started by the bench (private runtime dir and D-Bus), nothing else
+building. The desktop had a game running (about 1.3 cores busy), so load was higher than A0's.
+
+| Build | CPU (% of one core), 3 runs | Median | Load average (start / end) |
+|---|---|---|---|
+| A0 (`60e0a2f`) | 88.5, 89.7, 88.7 | 88.7 | 1.3-1.6 |
+| Before Task 13 (`ffbb1c2`) | 17.5, 16.4, 16.6 | 16.6 | |
+| **Task 13 (`687f1ff`)** | 8.8, 8.8, 8.6 | **8.8** | 2.61 / 2.41 |
+
+**Result: FAIL against the 5% bar** (HALF-GAP against A0: under the half-gap line 46.9). Every
+pulse frame now splices (no root render, no whole-tree pass; 1 node built). An earlier build of
+the same change measured 9.0, 7.7, 8.0 (median 8.0) under similar load.
+
+Where the 8.8% goes (one splice frame, ~62 a second, from temporary timers not committed): about
+0.35 ms to copy the root's prepaint state around the hole (dispatch nodes 0.09, line layouts 0.13,
+element state keys 0.05, the rest), 0.14 ms to replay its paint, 0.29 ms in the frame's finish
+(moving 7,600 element states, sorting the scene) and 0.07 ms clearing the old frame; the hole itself
+takes 0.03 ms. Present is about 1 ms of wall time. GPUI rebuilds each frame from the last one, so
+these costs follow the whole page (3,800 dispatch nodes, 2,300 hitboxes, 7,600 element states), not
+the dot. Reaching 5% needs the last frame patched in place (or the pulse ticking under 60 Hz), not
+done here.
+
+### Speed rows (`BENCH_LINUX t13`)
+
+The root's change touches every frame, so the speed gate was run: 6 warm runs per engine, pinned to
+CPUs 0-3, `results/m3-linux-t13`, load average 4.90 / 2.78 (the game above; over the protocol's 4
+at start). 6 of 6 runs completed on both engines.
+
+| Measure | Task 12b (`t12c`) | Task 12b repeat | Task 13 (`t13`) | Electron (`t13`) | Speed gate (`t13`) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 482.5 | 469.5 | 488.0 | 491.5 | PASS 0.993 |
+| memory (MB, PSS, warm) | 169.4 | 169.4 | 175.0 | 364.7 | PASS 0.480 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 1 | PASS (bar 5) |
+| typing median (ms) | 28.6 | 31.0 | 31.6 | 27.2 | **FAIL** (bar 27.2, half-gap line 30.2) |
+| typing p95 (ms) | 43.7 | 43.8 | 43.6 | 33.2 | **FAIL** (bar 41.5, half-gap line 41.7) |
+
+| Part (medians per frame) | Scroll, `t12c` | Scroll, `t13` | Typing, `t12c` | Typing, `t13` |
+|---|---|---|---|---|
+| build (ms) | 1.27 | 1.32 | 0.78 | 0.76 |
+| layout (ms) | 1.73 | 1.91 | 0.99 | 1.11 |
+| paint (ms) | 0.43 | 0.48 | 0.22 | 0.26 |
+| pieces rendered | 42 | 42 | 2 | 2 |
+| nodes built | 419 | 419 | 61 | 61 |
+
+**Verdict: NO-GO, as before Task 13** (typing p95, and the median's tick class, which moved between
+runs before too). Scroll, long frames and launch are unchanged. Memory is up 5.6 MB and the root
+render frames' layout and paint are up 0.1-0.2 ms (the cached root's bookkeeping, measured under
+the higher load; a first run before a span-recording fix had layout 2.07 / 1.27 and memory 176.0).
+
+Titan: pending (controller).
