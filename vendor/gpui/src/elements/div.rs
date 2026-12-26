@@ -4201,7 +4201,30 @@ impl GroupHitboxes {
     pub fn pop(name: &SharedString, cx: &mut App) {
         cx.default_global::<Self>().0.get_mut(name).unwrap().pop();
     }
+
+    /// KarUI (M3 Task 13): the groups painted around the current element, to paint a splice
+    /// hole inside them again (see `Window::karui_cache_root`). Empty stacks are left out.
+    pub(crate) fn karui_snapshot(cx: &mut App) -> KaruiGroups {
+        let groups = &cx.default_global::<Self>().0;
+        if groups.values().all(|stack| stack.is_empty()) {
+            return KaruiGroups::default();
+        }
+        groups
+            .iter()
+            .filter(|(_, stack)| !stack.is_empty())
+            .map(|(name, stack)| (name.clone(), stack.clone()))
+            .collect()
+    }
+
+    /// KarUI (M3 Task 13): replaces the groups (a snapshot from [`Self::karui_snapshot`]),
+    /// returning the ones there were.
+    pub(crate) fn karui_replace(groups: KaruiGroups, cx: &mut App) -> KaruiGroups {
+        std::mem::replace(&mut cx.default_global::<Self>().0, groups)
+    }
 }
+
+/// KarUI (M3 Task 13): a snapshot of the group hitbox stacks.
+pub(crate) type KaruiGroups = FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>;
 
 /// A wrapper around an element that can store state, produced after assigning an ElementId.
 pub struct Stateful<E> {

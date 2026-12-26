@@ -535,11 +535,14 @@ pub(crate) fn karui_paint_hole(
     let opacity = mem::replace(&mut window.element_opacity, span.opacity);
     window.next_frame.dispatch_tree.set_active_node(node);
     let entity_id = span.view.entity_id();
+    // The groups painted around it, as they were (`group-hover:` inside it reads them).
+    let groups = crate::elements::GroupHitboxes::karui_replace(span.groups.clone(), cx);
     window.with_rem_size(Some(span.rem_size), |window| {
         window.with_content_mask(Some(span.content_mask), |window| {
             paint_view(entity_id, true, Some(&span.global_id), &mut element, window, cx);
         })
     });
+    crate::elements::GroupHitboxes::karui_replace(groups, cx);
     window.element_id_stack = ids;
     window.text_style_stack = text;
     window.element_opacity = opacity;
@@ -630,8 +633,8 @@ impl<V: View> Element for ViewElement<V> {
             let span = (self.cached_style.is_some() && window.karui_records_span())
                 .then(|| self.view.as_ref().and_then(|view| view.karui_any_view()))
                 .flatten()
-                .zip(global_id.cloned())
-                .map(|(view, id)| (view, id, window.karui_span_start(), window.karui.paint_requested.replace(false)));
+                .filter(|_| global_id.is_some())
+                .map(|view| (view, window.karui_span_start(), window.karui.paint_requested.replace(false)));
             let prepainted = prepaint_view(
                 entity_id,
                 global_id,
@@ -641,11 +644,15 @@ impl<V: View> Element for ViewElement<V> {
                 cx,
                 &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
             );
-            if let Some((view, id, span_start, outer)) = span {
+            if let Some((view, span_start, outer)) = span
+                && let Some(id) = global_id
+            {
                 // Only a child view that asked for a paint-only frame (itself or a view in it)
-                // can be a hole next draw; the others aren't recorded.
-                if window.karui.paint_requested.replace(outer || window.karui.paint_requested.get()) {
-                    window.karui_record_prepaint(view, id, bounds, span_start);
+                // can be a hole next draw; the others aren't recorded. One replayed now keeps
+                // its span if it had one (its request may still be pending).
+                let requested = window.karui.paint_requested.replace(outer || window.karui.paint_requested.get());
+                if requested || window.rendered_frame.karui_spans.contains_key(&entity_id) {
+                    window.karui_record_prepaint(view, id.clone(), bounds, span_start);
                 }
             }
             #[cfg(feature = "profiler")]
@@ -676,8 +683,10 @@ impl<V: View> Element for ViewElement<V> {
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
             // KarUI (M3 Task 13): see `prepaint`.
-            let span = (self.cached_style.is_some() && window.karui_records_span())
-                .then(|| window.paint_index());
+            let span = (self.cached_style.is_some()
+                && window.karui_records_span()
+                && window.next_frame.karui_spans.contains_key(&entity_id))
+                .then(|| (window.paint_index(), crate::elements::GroupHitboxes::karui_snapshot(cx)));
             paint_view(
                 entity_id,
                 self.cached_style.is_some(),
@@ -686,8 +695,8 @@ impl<V: View> Element for ViewElement<V> {
                 window,
                 cx,
             );
-            if let Some(span_start) = span {
-                window.karui_record_paint(entity_id, span_start);
+            if let Some((span_start, groups)) = span {
+                window.karui_record_paint(entity_id, span_start, groups);
             }
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
@@ -808,8 +817,10 @@ fn prepaint_view(
                     }
                     other => other,
                 };
-                if is_root {
-                    window.karui.holes = None;
+                // A planned splice that didn't run: the root renders (its holes' frames must
+                // draw), never the whole-root replay below.
+                if is_root && window.karui.holes.take().is_some() {
+                    window.dirty_views.insert(entity_id);
                 }
                 // KarUI (M3 Task 12): a view that moved is replayed moved when it would draw the
                 // same (`replay_offset`).
@@ -1332,5 +1343,140 @@ mod tests {
         assert_eq!(draw(window, cx, |root| root.top = px(400.)), 4, "came under it: rendered");
         point_at(window, cx, point(px(50.), px(450.)));
         assert_eq!(draw(window, cx, |root| root.top = px(380.)), 4, "same spot: replayed");
+    }
+
+    // KarUI (M3 Task 13): a paint-only frame splices the cached root.
+
+    /// A 100 px square whose red channel follows `step`, asking for a paint-only frame each
+    /// render; its inner square is green while the outer `group` is hovered.
+    struct Pulse {
+        step: u8,
+        renders: usize,
+    }
+
+    impl Render for Pulse {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            window.request_paint_frame();
+            div()
+                .id("pulse")
+                .size_full()
+                .bg(crate::rgb(0x100000 * u32::from(self.step)))
+                .on_click(|_, _, _| {})
+                .child(div().size(px(10.)).bg(crate::rgb(0x0000ff)).group_hover("outer", |s| s.bg(crate::rgb(0x00ff00))))
+        }
+    }
+
+    /// A still 100 px square with a listener and a line of text (its layout is replayed).
+    struct Still;
+
+    impl Render for Still {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("still")
+                .size_full()
+                .bg(crate::rgb(0x808080))
+                .on_click(|_, _, _| {})
+                .child(div().size(px(20.)).bg(crate::rgb(0x202020)))
+                .child("still text")
+        }
+    }
+
+    /// A hovered `group` holding the pulse, then the still square, each cached.
+    struct SpliceRoot {
+        pulse: Entity<Pulse>,
+        still: Entity<Still>,
+    }
+
+    impl Render for SpliceRoot {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            window.karui_cache_root(true);
+            div()
+                .size_full()
+                .flex()
+                .bg(crate::rgb(0x000020))
+                .child(
+                    div()
+                        .id("outer")
+                        .group("outer")
+                        .size(px(150.))
+                        .on_click(|_, _, _| {})
+                        .child(self.pulse.clone().cached(crate::StyleRefinement::default().size(px(100.)))),
+                )
+                .child(self.still.clone().cached(crate::StyleRefinement::default().size(px(100.))))
+        }
+    }
+
+    /// What the last frame drew: its quads (clipped, in paint order), its hitboxes' bounds and
+    /// masks, and how many mouse listeners and dispatch nodes it has.
+    fn frame_of(window: WindowHandle<SpliceRoot>, cx: &mut TestAppContext) -> String {
+        window
+            .update(cx, |_, window, _| {
+                let mut quads = window.painted_quads();
+                quads.sort_by_key(|quad| quad.order);
+                let quads: Vec<_> = quads
+                    .into_iter()
+                    .map(|mut quad| {
+                        quad.content_mask.bounds = quad.bounds.intersect(&quad.content_mask.bounds);
+                        quad.order = 0;
+                        quad
+                    })
+                    .collect();
+                let frame = &window.rendered_frame;
+                let hitboxes: Vec<_> = frame.hitboxes.iter().map(|h| (h.bounds, h.content_mask.bounds)).collect();
+                format!(
+                    "quads {quads:?}\nhitboxes {hitboxes:?}\nlisteners {} nodes {}",
+                    frame.mouse_listeners.len(),
+                    frame.dispatch_tree.len()
+                )
+            })
+            .expect("frame")
+    }
+
+    fn draw_splice_root(window: WindowHandle<SpliceRoot>, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).expect("draw");
+    }
+
+    #[gpui::test]
+    fn spliced_frame_draws_what_a_full_render_draws(cx: &mut TestAppContext) {
+        let pulse = cx.new(|_| Pulse { step: 0, renders: 0 });
+        let still = cx.new(|_| Still);
+        let window = cx.add_window({
+            let pulse = pulse.clone();
+            move |_, _| SpliceRoot { pulse, still }
+        });
+        // The pointer over the pulse's inner square: the group is hovered.
+        window.update(cx, |_, window, _| window.mouse_position = point(px(5.), px(5.))).expect("pointer");
+        window.update(cx, |_, window, _| window.refresh()).expect("refresh");
+        draw_splice_root(window, cx);
+        draw_splice_root(window, cx);
+        let splices = |cx: &mut TestAppContext| window.update(cx, |_, window, _| window.karui_draws().1).expect("draws");
+        let before = splices(cx);
+        for step in 1..=3u8 {
+            // The pulse's paint-only frame: the root is spliced, the pulse drawn again alone.
+            pulse.update(cx, |pulse, _| pulse.step = step);
+            let renders = pulse.read_with(cx, |pulse, _| pulse.renders);
+            // (The test platform draws the window as the callbacks' notifications flush.)
+            window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).expect("next frame");
+            draw_splice_root(window, cx);
+            assert_eq!(pulse.read_with(cx, |pulse, _| pulse.renders), renders + 1, "the pulse rendered");
+            assert_eq!(splices(cx), before + u64::from(step), "the root was spliced");
+            let spliced = frame_of(window, cx);
+            // The same state drawn by a full render.
+            window.update(cx, |_, window, _| window.refresh()).expect("refresh");
+            draw_splice_root(window, cx);
+            let full = frame_of(window, cx);
+            assert_eq!(spliced, full, "a spliced frame draws what a full render draws");
+        }
+        // The group-hover style was drawn (the comparison would miss it were both frames without).
+        let green = window
+            .update(cx, |_, window, _| {
+                window.painted_quads().iter().any(|quad| quad.background.as_solid().is_some_and(|c| {
+                    let c = c.to_rgb();
+                    c.g > 0.99 && c.r < 0.01 && c.b < 0.01
+                }))
+            })
+            .expect("quads");
+        assert!(green, "the hovered group's style is drawn");
     }
 }

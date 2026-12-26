@@ -1129,16 +1129,20 @@ impl Builder<'_, '_> {
                 crate::piece::is_piece_root(self.tree, id, styled.decl())
             };
         // A node that animates draws its frames alone (Task 13), unless it can't be a piece or
-        // is hidden by `display: none` (then it doesn't animate). Once a piece it stays one while
-        // it declares the animation or transition: going back inline would change its elements'
-        // GPUI ids, dropping their state (a click pressed but not yet released, say).
+        // is hidden by `display: none` (then it doesn't animate). It becomes a piece, or goes back
+        // inline, only while no mouse button is down: either changes its elements' GPUI ids, and
+        // a press whose element changed identity before the release delivers no click.
         let animated = !auto && !matches!(self.pieces.policy, crate::piece::PiecePolicy::None) && !self.display_none && {
             let styled = self.styled_decl(id, props);
             let decl = styled.decl();
             decl.display != Some(Display::None)
                 && (decl.animation.is_some() || decl.transition.is_some())
                 && crate::piece::can_root(self.tree, id, decl)
-                && (self.animator.animates(id, decl) || self.pieces.has_piece(id))
+                && if self.window.karui_pointer_pressed() {
+                    self.pieces.has_piece(id)
+                } else {
+                    self.animator.animates(id, decl)
+                }
         };
         self.pieces.is_root(id, || auto, || animated)
     }

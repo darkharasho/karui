@@ -769,6 +769,51 @@ impl LineLayoutCache {
         }
     }
 
+    /// KarUI (M3 Task 13): [`Self::reuse_layouts`] for a frame that splices the root: the
+    /// range's keys are used again in place, and their layouts stay in last frame's map, which
+    /// [`Self::karui_finish_spliced`] keeps whole (no layout is moved key by key).
+    pub(crate) fn karui_reuse_keys(&self, range: Range<LineLayoutIndex>) {
+        let font_generation = self.clear_if_font_generation_changed();
+        if range.start.font_generation != font_generation
+            || range.end.font_generation != font_generation
+        {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        let LineLayoutCacheState {
+            previous_frame,
+            current_frame,
+        } = &mut *state;
+        current_frame.used_lines.extend_from_slice(
+            &previous_frame.used_lines[range.start.lines_index..range.end.lines_index],
+        );
+        current_frame.used_wrapped_lines.extend_from_slice(
+            &previous_frame.used_wrapped_lines
+                [range.start.wrapped_lines_index..range.end.wrapped_lines_index],
+        );
+    }
+
+    /// KarUI (M3 Task 13): [`Self::finish_frame`] for a frame that spliced the root: last
+    /// frame's layouts (what the replayed parts use) and this frame's (what the holes laid out
+    /// or took) make the next frame's cache. Layouts the holes no longer use stay until a frame
+    /// that isn't spliced.
+    pub(crate) fn karui_finish_spliced(&self) {
+        let _font_generation = self.clear_if_font_generation_changed();
+        let LineLayoutCacheState {
+            previous_frame,
+            current_frame,
+        } = &mut *self.state.borrow_mut();
+        let lines = std::mem::take(&mut current_frame.lines);
+        current_frame.lines = std::mem::take(&mut previous_frame.lines);
+        current_frame.lines.extend(lines);
+        let wrapped = std::mem::take(&mut current_frame.wrapped_lines);
+        current_frame.wrapped_lines = std::mem::take(&mut previous_frame.wrapped_lines);
+        current_frame.wrapped_lines.extend(wrapped);
+        std::mem::swap(previous_frame, current_frame);
+        current_frame.used_lines.clear();
+        current_frame.used_wrapped_lines.clear();
+    }
+
     pub fn truncate_layouts(&self, index: LineLayoutIndex) {
         let font_generation = self.clear_if_font_generation_changed();
         if index.font_generation != font_generation {

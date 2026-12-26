@@ -970,7 +970,7 @@ impl Element for Probe {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         layout: &mut LayoutId,
         window: &mut Window,
         cx: &mut App,

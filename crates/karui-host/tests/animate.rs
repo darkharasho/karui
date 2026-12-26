@@ -281,31 +281,6 @@ fn hover_colour_transitions(cx: &mut TestAppContext) {
     assert!(bg(cx) > 0.99, "hovered colour reached");
 }
 
-#[test]
-fn running_nodes_lists_what_runs() {
-    let t = Transition { props: Some(vec![TransitionProp::Opacity]), ms: Some(100), ease: Some(Ease::Linear) };
-    let spin = Animation { name: "spin".into(), ms: 1000, iterations: Iterations::INFINITE, ease: Ease::Linear };
-    let frames = vec![Keyframe { at: 1.0, rotate: Some(360.0), ..Default::default() }];
-    let own = Own { opacity: 1.0, offset: (0.0, 0.0) };
-    let t0 = Instant::now();
-    let mut a = Animator::default();
-    a.begin(t0);
-    a.transition(1, TransitionProp::Opacity, Value::Number(1.0), Some(&t));
-    a.animation(2, Some(&spin), &frames, own);
-    assert!(a.finish());
-    assert_eq!(a.running_nodes(), [2].into_iter().collect(), "a first sighting starts no transition");
-    a.begin(t0 + ms(10));
-    a.transition(1, TransitionProp::Opacity, Value::Number(0.0), Some(&t));
-    a.animation(2, Some(&spin), &frames, own);
-    assert!(a.finish());
-    assert_eq!(a.running_nodes(), [1, 2].into_iter().collect());
-    a.begin(t0 + ms(500));
-    a.transition(1, TransitionProp::Opacity, Value::Number(0.0), Some(&t));
-    a.animation(2, None, &frames, own);
-    assert!(!a.finish());
-    assert!(a.running_nodes().is_empty());
-}
-
 /// Two groups of 20 boxes with `extra` after them (no long list: nothing is a piece but what
 /// animates).
 fn with_boxes(extra: &str) -> String {

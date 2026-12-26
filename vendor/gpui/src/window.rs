@@ -1071,6 +1071,9 @@ pub(crate) struct KaruiSplice {
     /// A view asked for a paint-only frame since this was last reset: a child view of the
     /// root records its span only then (the others can't be holes next draw).
     pub(crate) paint_requested: std::cell::Cell<bool>,
+    /// This draw spliced the root (its finish keeps last frame's element states and line
+    /// layouts whole).
+    pub(crate) spliced: bool,
     /// How many draws spliced the root, and how many draws there were.
     pub(crate) splices: u64,
     pub(crate) draws: u64,
@@ -1101,6 +1104,8 @@ pub(crate) struct KaruiSpan {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) prepaint: Range<PrepaintStateIndex>,
     pub(crate) paint: Range<PaintIndex>,
+    /// The `group` hitboxes painted around it (`group-hover:` and the like inside it read them).
+    pub(crate) groups: crate::elements::KaruiGroups,
 }
 
 /// KarUI (M3 Task 13): a hole the root's prepaint splice drew, for its paint.
@@ -1324,6 +1329,17 @@ impl Frame {
         self.focus
             .map(|focus_id| self.dispatch_tree.focus_path(focus_id))
             .unwrap_or_default()
+    }
+
+    /// KarUI (M3 Task 13): `finish` for a frame that spliced the root. Every state the root's
+    /// replayed parts read is in `prev_frame`'s map (what the holes read again was moved here), so
+    /// the maps are swapped instead of moving each accessed key. States of the holes' last render
+    /// that they don't read now stay until the root's next render.
+    pub(crate) fn karui_finish_spliced(&mut self, prev_frame: &mut Self) {
+        let drawn = mem::take(&mut self.element_states);
+        self.element_states = mem::take(&mut prev_frame.element_states);
+        self.element_states.extend(drawn);
+        self.scene.finish();
     }
 
     pub(crate) fn finish(&mut self, prev_frame: &mut Self) {
@@ -1624,7 +1640,6 @@ impl WindowGlyphCache {
     }
 }
 
-
 /// KarUI: one frame's time in each of GPUI's draw phases, and in presenting it (see
 /// [`Window::last_frame_timing`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1688,6 +1703,8 @@ pub struct Window {
     pub(crate) dirty_views: FxHashSet<EntityId>,
     /// KarUI (M3 Task 13): the root view drawn as a cached view, spliced (see [`KaruiSplice`]).
     pub(crate) karui: KaruiSplice,
+    /// KarUI (M3 Task 13): the mouse buttons down now (see [`Window::karui_pointer_pressed`]).
+    karui_pressed: SmallVec<[MouseButton; 2]>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2897,6 +2914,7 @@ impl Window {
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
             karui: KaruiSplice::default(),
+            karui_pressed: SmallVec::new(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -4447,8 +4465,16 @@ impl Window {
         }
 
         self.layout_engine.as_mut().unwrap().clear();
-        self.text_system().finish_frame();
-        self.next_frame.finish(&mut self.rendered_frame);
+        if self.karui.spliced {
+            self.text_system().karui_finish_spliced();
+        } else {
+            self.text_system().finish_frame();
+        }
+        if mem::take(&mut self.karui.spliced) {
+            self.next_frame.karui_finish_spliced(&mut self.rendered_frame);
+        } else {
+            self.next_frame.finish(&mut self.rendered_frame);
+        }
 
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
@@ -5231,6 +5257,12 @@ impl Window {
         });
     }
 
+    /// KarUI (M3 Task 13): whether a mouse button is down in this window (pressed here and not
+    /// yet released). An element that changes identity then would lose the press's click.
+    pub fn karui_pointer_pressed(&self) -> bool {
+        !self.karui_pressed.is_empty()
+    }
+
     /// KarUI (M3 Task 13): how many draws this window made, and how many of them spliced the
     /// root instead of rendering it.
     pub fn karui_draws(&self) -> (u64, u64) {
@@ -5240,6 +5272,7 @@ impl Window {
     /// KarUI (M3 Task 13): decides whether this draw splices the root or renders it.
     fn karui_plan_draw(&mut self) {
         self.karui.draws += 1;
+        self.karui.spliced = false;
         self.karui.holes = None;
         self.karui.root = if self.karui.cached_root {
             self.root.as_ref().map(|root| root.entity_id())
@@ -5262,8 +5295,9 @@ impl Window {
         }
     }
 
-    /// The root's children views to draw again, when every notification is a paint-only frame
-    /// of a view drawn under one of them, and each has a span with no deferred draws.
+    /// KarUI (M3 Task 13): the root's children views to draw again, when every notification is
+    /// a paint-only frame of a view drawn under one of them, and each has a span with no
+    /// deferred draws.
     fn karui_holes(&self, root: EntityId) -> Option<Vec<EntityId>> {
         if self.karui.notified.is_empty() {
             return None;
@@ -5335,15 +5369,22 @@ impl Window {
             bounds,
             prepaint: start..self.prepaint_index(),
             paint: PaintIndex::default()..PaintIndex::default(),
+            groups: Default::default(),
         };
         self.next_frame.karui_spans.insert(view.entity_id(), span);
     }
 
     /// KarUI (M3 Task 13): records a child view's paint span.
-    pub(crate) fn karui_record_paint(&mut self, entity: EntityId, start: PaintIndex) {
+    pub(crate) fn karui_record_paint(
+        &mut self,
+        entity: EntityId,
+        start: PaintIndex,
+        groups: crate::elements::KaruiGroups,
+    ) {
         let end = self.paint_index();
         if let Some(span) = self.next_frame.karui_spans.get_mut(&entity) {
             span.paint = start..end;
+            span.groups = groups;
         }
     }
 
@@ -5375,7 +5416,7 @@ impl Window {
                 .map(|(id, type_id)| (id.clone(), *type_id)),
         );
         self.text_system
-            .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+            .karui_reuse_keys(range.start.line_layout_index..range.end.line_layout_index);
         let old = range.start.dispatch_tree_index..range.end.dispatch_tree_index;
         let (new_start, contains_focus) = self.next_frame.dispatch_tree.karui_reuse_nodes(
             old.clone(),
@@ -5453,6 +5494,7 @@ impl Window {
         self.next_frame.karui_spans = mem::take(&mut self.rendered_frame.karui_spans);
         self.karui.root_stale |= stale;
         self.karui.splices += 1;
+        self.karui.spliced = true;
         self.karui.paint = Some(spliced);
     }
 
@@ -7296,16 +7338,25 @@ impl Window {
             PlatformInput::MouseMove(mouse_move) => {
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
+                // KarUI (M3 Task 13): a move with no button down ends any press whose release
+                // the window missed.
+                if mouse_move.pressed_button.is_none() {
+                    self.karui_pressed.clear();
+                }
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                if !self.karui_pressed.contains(&mouse_down.button) {
+                    self.karui_pressed.push(mouse_down.button);
+                }
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
+                self.karui_pressed.retain(|button| *button != mouse_up.button);
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MousePressure(mouse_pressure) => {

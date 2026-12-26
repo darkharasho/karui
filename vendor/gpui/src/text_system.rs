@@ -766,6 +766,16 @@ impl WindowTextSystem {
         self.line_layout_cache.reuse_layouts(index)
     }
 
+    /// KarUI (M3 Task 13): see [`LineLayoutCache::karui_reuse_keys`].
+    pub(crate) fn karui_reuse_keys(&self, index: Range<LineLayoutIndex>) {
+        self.line_layout_cache.karui_reuse_keys(index)
+    }
+
+    /// KarUI (M3 Task 13): see [`LineLayoutCache::karui_finish_spliced`].
+    pub(crate) fn karui_finish_spliced(&self) {
+        self.line_layout_cache.karui_finish_spliced()
+    }
+
     pub(crate) fn truncate_layouts(&self, index: LineLayoutIndex) {
         self.line_layout_cache.truncate_layouts(index)
     }

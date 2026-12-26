@@ -4,10 +4,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Entity, TestAppContext, VisualTestContext, point, px};
+use gpui::{Entity, MouseButton, Modifiers, TestAppContext, VisualTestContext, point, px};
 use karui_host::commands::HostCore;
 use karui_host::frame_profile::FrameProfile;
-use karui_host::view::WindowView;
+use karui_host::view::{EventSink, WindowView};
 use karui_tree::{StyleTable, Tree, decode_batch};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -27,7 +27,8 @@ fn styles() -> StyleTable {
             "animate-pulse":{"variant":"base","order":30,"decl":{"animation":{"name":"pulse","ms":2000,"iterations":"infinite","ease":"linear"}}},
             "transition-colors":{"variant":"base","order":31,"decl":{"transition":{"props":["color","backgroundColor","borderColor"],"ms":150,"ease":"linear"}}},
             "bg-line":{"variant":"base","order":32,"decl":{"background":{"color":[0,0,0,1]}}},
-            "hover:bg-raised":{"variant":"hover","order":33,"decl":{"background":{"color":[1,1,1,1]}}}
+            "hover:bg-raised":{"variant":"hover","order":33,"decl":{"background":{"color":[1,1,1,1]}}},
+            "group-hover:bg-on":{"variant":"group-hover","order":34,"decl":{"background":{"color":[0,1,0,1]}}}
         },"root":{"fontSize":14},
         "keyframes":{"pulse":[{"at":0.5,"opacity":0.5}]}}"#,
     )
@@ -388,4 +389,82 @@ fn transition_on_hover_repaints_only_the_hovered_node(cx: &mut TestAppContext) {
     let own = profiles.iter().filter(|p| p.nodes_built <= 2 && p.whole_tree_passes == 0).count();
     assert!(whole <= 3, "{profiles:?}");
     assert!(own >= 4, "{profiles:?}");
+}
+
+/// `busy_page` with node 500 a `group` holding a transitioning button (501, white on hover) that
+/// holds a span (502) green on `group-hover:`.
+fn group_page() -> String {
+    busy_page("group", "div").replace(
+        r#"["a",4,500]"#,
+        r#"["a",4,500],["c",501,"button",{"className":"small bg-line hover:bg-raised transition-colors","onClick":true}],["a",500,501],["c",502,"span",{"className":"small group-hover:bg-on"}],["a",501,502]"#,
+    )
+}
+
+/// Whether the frame painted node `id` green (`bg-on`).
+fn painted_green(view: &Entity<WindowView>, cx: &mut VisualTestContext, id: u64) -> bool {
+    let b = view.read_with(cx, |v, _| v.bounds_of(id)).expect("laid out");
+    cx.update(|window, _| {
+        let s = window.scale_factor();
+        window.painted_quads().iter().any(|q| {
+            let same = |a: gpui::ScaledPixels, b: gpui::Pixels| (a.0 - f32::from(b) * s).abs() < 0.01;
+            same(q.bounds.origin.x, b.origin.x)
+                && same(q.bounds.origin.y, b.origin.y)
+                && q.background.as_solid().is_some_and(|c| {
+                    let c = c.to_rgb();
+                    c.g > 0.99 && c.r < 0.01
+                })
+        })
+    })
+}
+
+#[gpui::test]
+fn group_hover_shows_in_spliced_frames(cx: &mut TestAppContext) {
+    // The pointer over the span: the group (outside the button's piece) is hovered, and the
+    // button's hover starts its colour transition, whose frames draw the button's piece alone.
+    let (view, cx) = open_batch(cx, &group_page());
+    let at = view.read_with(cx, |v, _| v.bounds_of(502)).expect("laid out").center();
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.run_until_parked();
+    let (_, splices_before) = cx.update(|window, _| window.karui_draws());
+    let mut frames = 0;
+    while tick(cx) > 0 {
+        frames += 1;
+        assert!(frames < 30, "the 150 ms transition never ended");
+        assert!(painted_green(&view, cx, 502), "frame {frames} drew the span without its group-hover style");
+    }
+    let (_, splices) = cx.update(|window, _| window.karui_draws());
+    assert!(splices - splices_before >= 4, "the transition's frames were spliced: {}", splices - splices_before);
+    assert!(painted_green(&view, cx, 502), "the last frame keeps the group-hover style");
+}
+
+#[gpui::test]
+fn click_pressed_while_a_transition_starts_is_delivered(cx: &mut TestAppContext) {
+    // The press lands as the hover starts the button's transition; the transition's frames run
+    // before the release (they would make the button a piece, changing its GPUI ids).
+    let sent: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
+    let sink: EventSink = {
+        let sent = sent.clone();
+        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
+    };
+    let core = core_with(styles(), &group_page());
+    let (view, cx) = cx.add_window_view(move |_, _| WindowView::new(core, 1).with_sink(sink));
+    cx.run_until_parked();
+    let at = view.read_with(cx, |v, _| v.bounds_of(502)).expect("laid out").center();
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        tick(cx);
+    }
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let clicks: Vec<_> = sent.borrow().iter().filter(|e| e["type"] == "click").cloned().collect();
+    assert_eq!(clicks.len(), 1, "{:?}", sent.borrow());
+    while tick(cx) > 0 {}
+    // Released, the transition's frames can draw the button alone again.
+    cx.simulate_mouse_move(at + point(px(0.), px(200.)), None, Modifiers::default());
+    cx.run_until_parked();
+    let (_, before) = cx.update(|window, _| window.karui_draws());
+    while tick(cx) > 0 {}
+    let (_, after) = cx.update(|window, _| window.karui_draws());
+    assert!(after > before, "the hover-out transition was spliced");
 }

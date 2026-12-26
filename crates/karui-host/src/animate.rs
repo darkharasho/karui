@@ -147,10 +147,9 @@ pub struct Animator {
     /// The reused pieces' nodes, which count as drawn (see `piece`).
     kept: crate::piece::Kept,
     running: bool,
-    /// The nodes something ran in since [`Animator::begin`], and those of them whose running
-    /// values move or size the node (a width or offset).
-    running_ids: HashSet<u64>,
-    layout_ids: HashSet<u64>,
+    /// Something ran since [`Animator::begin`] whose running values move or size its node (a
+    /// width or offset).
+    layout_ran: bool,
 }
 
 /// What ran in a piece's render (see [`Animator::end_piece`]).
@@ -166,16 +165,12 @@ impl Animator {
     pub fn begin(&mut self, now: Instant) {
         self.now = Some(now);
         self.running = false;
-        self.running_ids.clear();
-        self.layout_ids.clear();
+        self.layout_ran = false;
     }
 
-    fn ran(&mut self, id: u64, layout: bool) {
+    fn ran(&mut self, layout: bool) {
         self.running = true;
-        self.running_ids.insert(id);
-        if layout {
-            self.layout_ids.insert(id);
-        }
+        self.layout_ran |= layout;
     }
 
     /// Whether node `id`, whose style is `decl`, animates this frame: its animation has not
@@ -223,7 +218,7 @@ impl Animator {
             return target;
         }
         let value = run.value_at(now);
-        self.ran(id, matches!(prop, TransitionProp::Width | TransitionProp::Offset));
+        self.ran(matches!(prop, TransitionProp::Width | TransitionProp::Offset));
         value
     }
 
@@ -256,7 +251,7 @@ impl Animator {
             return None;
         }
         let p = iteration.fract();
-        self.ran(id, frames.iter().any(|k| k.offset_x.is_some() || k.offset_y.is_some()));
+        self.ran(frames.iter().any(|k| k.offset_x.is_some() || k.offset_y.is_some()));
         let track = |get: &dyn Fn(&Keyframe) -> Option<f32>, own: f32| sample(frames, get, own, p, anim.ease);
         let opacity = track(&|k| k.opacity, own.opacity);
         let x = track(&|k| k.offset_x, own.offset.0);
@@ -274,16 +269,7 @@ impl Animator {
     /// piece (the piece's record keeps its nodes, so its marks are dropped).
     pub(crate) fn end_piece(&mut self) -> PieceRun {
         self.seen.clear();
-        let run = PieceRun { running: std::mem::take(&mut self.running), layout: !self.layout_ids.is_empty() };
-        self.running_ids.clear();
-        self.layout_ids.clear();
-        run
-    }
-
-    /// The nodes something ran in this frame (since [`Animator::begin`]): each asks for the next
-    /// frame (through its piece when it roots one).
-    pub fn running_nodes(&self) -> HashSet<u64> {
-        self.running_ids.clone()
+        PieceRun { running: std::mem::take(&mut self.running), layout: std::mem::take(&mut self.layout_ran) }
     }
 
     /// Ends the frame: forgets nodes that were not drawn, and says whether anything is still
