@@ -210,9 +210,16 @@ const OPENABLE = /^(https?|mailto):/i;
 /** `input` types that are not a single-line text field: Enter in them does not submit. */
 const NOT_TEXT = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden']);
 
-/** The browser's default actions of a click or an Enter, for what no handler prevented. */
+/** The browser's default actions of a click, an Enter or a Tab, for what no handler prevented. */
 function defaultAction(event: SyntheticEvent, target: KarElement | null): void {
-  if (event.defaultPrevented || !target) return;
+  if (event.defaultPrevented) return;
+  // Tab moves focus with or without a focused node. The host, which knows what is drawn, picks
+  // the next one. Addressed to the page container, which is always live.
+  if (event.type === 'keydown' && event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    queuePseudo(['p', 0, { __focusNext: event.shiftKey ? -1 : 1 }, []]);
+    return;
+  }
+  if (!target) return;
   if (event.type === 'click') {
     const link = closest(target, 'a');
     const href = link?.props.href;

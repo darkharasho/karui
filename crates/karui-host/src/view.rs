@@ -459,16 +459,23 @@ impl WindowView {
     /// Scrolls every scroll container around `id` so that its top shows (as `scrollIntoView()`,
     /// block `start`). False when `id` was not laid out in the last frame.
     pub(crate) fn scroll_into_view(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
+        self.scroll_to_show(id, false, cx)
+    }
+
+    /// [`WindowView::scroll_into_view`]; with `only_clipped`, a scroll container that already
+    /// shows all of `id` stays where it is (as when Tab focuses a node).
+    pub(crate) fn scroll_to_show(&mut self, id: u64, only_clipped: bool, cx: &mut Context<Self>) -> bool {
         let Some(target) = self.bounds_of(id) else { return false };
         let core = self.core.clone();
         let Ok(core) = core.try_borrow() else { return false };
         let Some(tree) = core.tree(self.wc) else { return false };
         let scroll = self.scroll.borrow();
         let mut moved = Vec::new();
-        let mut top = f32::from(target.top());
+        let (mut top, height) = (f32::from(target.top()), f32::from(target.size.height));
         let mut at = tree.parent(id);
         while let Some(parent) = at {
-            if let Some(handle) = scroll.get(&parent) {
+            let shows = |port: Bounds<Pixels>| top >= f32::from(port.top()) && top + height <= f32::from(port.bottom());
+            if let Some(handle) = scroll.get(&parent).filter(|h| !(only_clipped && shows(h.bounds()))) {
                 let (offset, max) = (handle.offset(), f32::from(handle.max_offset().y));
                 let old = -f32::from(offset.y);
                 let new = (old + top - f32::from(handle.bounds().top())).clamp(0.0, max);
@@ -1604,6 +1611,7 @@ impl Builder<'_, '_> {
             layer: self.layer,
             parent: self.hit_parent,
             takes: !pointer_none && !self.invisible,
+            unseen: self.invisible || display_none,
             clips: false,
         }));
         self.hit_parent = Some(id);
@@ -1927,7 +1935,12 @@ impl Builder<'_, '_> {
             || *tag == Tag::Select;
         let blocked = disabled || inert;
         self.apply_blocked(id, blocked);
-        if !pointer_none && !blocked && let Some(handle) = self.focus_handle(id, wants_focus) {
+        // `pointer-events: none` takes no pointer, but the keyboard can focus it: once focused,
+        // the element tracks its handle.
+        if !blocked
+            && let Some(handle) = self.focus_handle(id, wants_focus && !pointer_none)
+            && (!pointer_none || handle.is_focused(self.window))
+        {
             el = el.track_focus(&handle);
             if let Some(focus) = &computed.focus {
                 let refinement = state_refinement(decl, focus, &self.ctx);

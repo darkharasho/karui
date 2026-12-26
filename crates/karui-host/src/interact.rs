@@ -211,6 +211,12 @@ impl WindowView {
                     state.prop = Some(state.entity.read(cx).as_shown(&value).into_owned());
                 }
             }
+            NodeFocus::FocusNext(direction) => {
+                if !self.focus_next(direction, window, cx) {
+                    self.interact.pending.push(op);
+                    cx.notify();
+                }
+            }
             NodeFocus::RestoreChecked(id, checked) => self.restore_checked(id, checked, cx),
             NodeFocus::SetOpen(id, open, close) => {
                 if !self.set_open(id, open, close, cx) {

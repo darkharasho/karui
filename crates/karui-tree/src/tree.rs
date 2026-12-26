@@ -140,6 +140,9 @@ pub struct Applied {
     /// From `__refocus`: a prevented `mousedown` asks to put focus back on this node (`0`: on no
     /// node, i.e. blur). The last one wins.
     pub refocus: Option<u64>,
+    /// From `__focusNext` (an unprevented Tab): focus moves this way in the Tab order, `1` forward
+    /// or `-1` back. The last one wins.
+    pub focus_next: Option<i8>,
     /// Every node id freed by the batch (whole subtrees, parents first).
     pub removed: Vec<u64>,
     /// Every node the batch changed that is still there, sorted: props or text set, children
@@ -653,6 +656,9 @@ impl Tree {
             // One focus target survives a commit, so the last request wins (it is where the page
             // finally wants focus); restores above are per node, so each is kept.
             applied.refocus = Some(id);
+        }
+        if let Some(direction) = set.get("__focusNext").and_then(serde_json::Value::as_i64) {
+            applied.focus_next = Some(if direction < 0 { -1 } else { 1 });
         }
         if on("__scrollIntoView") {
             applied.scroll_into_view.push(id);

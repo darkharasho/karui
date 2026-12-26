@@ -576,6 +576,49 @@ describe('host events', () => {
     expect(batches).toEqual([]);
   });
 
+  it('an unprevented Tab queues __focusNext', async () => {
+    await mount(<input />);
+    batches.length = 0;
+    send({ type: 'keydown', target: 2, key: 'Tab' });
+    await tick();
+    send({ type: 'keydown', target: 2, key: 'Tab', shiftKey: true });
+    await tick();
+    // With nothing focused too.
+    send({ type: 'keydown', target: null, key: 'Tab' });
+    await tick();
+    const next = (n: number) => [['p', 0, { __focusNext: n }, []]];
+    expect(batches).toEqual([next(1), next(-1), next(1)]);
+    batches.length = 0;
+    for (const mod of ['ctrlKey', 'altKey', 'metaKey']) send({ type: 'keydown', target: 2, key: 'Tab', [mod]: true });
+    send({ type: 'keyup', target: 2, key: 'Tab' });
+    await tick();
+    expect(batches).toEqual([]);
+  });
+
+  it('prevented_tab_keydown_does_not_move_focus', async () => {
+    await mount(<input onKeyDown={(e) => e.preventDefault()} />);
+    batches.length = 0;
+    send({ type: 'keydown', target: 2, key: 'Tab' });
+    await tick();
+    expect(batches).toEqual([]);
+  });
+
+  it('tabIndex reads the prop or the tag default, and writing it tells the host', async () => {
+    const els: any[] = [];
+    const ref = (el: unknown) => void (el && els.push(el));
+    await mount(
+      <div ref={ref}>
+        <button ref={ref} />
+        <span ref={ref} tabIndex={3} />
+      </div>,
+    );
+    expect(els.map((e) => e.tabIndex).sort()).toEqual([-1, 0, 3]);
+    batches.length = 0;
+    els[0].tabIndex = -1;
+    await tick();
+    expect(batches).toEqual([[['p', els[0].id, { tabIndex: -1 }, []]]]);
+  });
+
   it('removing_focused_node_resets_active_element', async () => {
     const root = await mount(<input />);
     send({ type: 'focus', target: 2 });

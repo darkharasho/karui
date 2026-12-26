@@ -46,6 +46,8 @@ pub enum NodeFocus {
     ScrollIntoView(u64),
     /// A `mousedown` the page prevented: focus goes back to this node (`0`: to none, so blur).
     Refocus(u64),
+    /// Tab (`1`) or Shift+Tab (`-1`) the page did not prevent: focus moves along the Tab order.
+    FocusNext(i8),
     /// `el.open = x`, `show()` or `close()` on a `<details>` or `<dialog>`: it shows this state.
     /// The flag is set by `dialog.close()`, which makes the host send `close`.
     SetOpen(u64, bool, bool),
@@ -1006,6 +1008,10 @@ impl HostCore {
                         }
                         if let Some(id) = applied.refocus {
                             ui.node_focus(wc, NodeFocus::Refocus(id));
+                        }
+                        // After `el.focus()`: Tab moves on from where the handler put focus.
+                        if let Some(direction) = applied.focus_next {
+                            ui.node_focus(wc, NodeFocus::FocusNext(direction));
                         }
                         for (id, top) in applied.scroll_top {
                             ui.node_focus(wc, NodeFocus::ScrollTop(id, top));

@@ -63,6 +63,8 @@ pub(crate) struct HitNode {
     pub(crate) parent: Option<u64>,
     /// Takes the pointer: not `pointer-events: none` and not invisible.
     pub(crate) takes: bool,
+    /// Not seen: invisible, or `display: none` (its own or an ancestor's). Tab skips it.
+    pub(crate) unseen: bool,
     /// Clips what is inside it (any `overflow` but visible).
     pub(crate) clips: bool,
 }

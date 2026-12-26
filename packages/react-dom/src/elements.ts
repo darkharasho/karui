@@ -25,6 +25,9 @@ const BOOLEANISH = new Set(['contenteditable', 'draggable', 'spellcheck']);
 /** React props that are the attributes of another name. */
 const ATTRIBUTE_PROPS: Record<string, string> = { class: 'classname', for: 'htmlfor' };
 
+/** The tags whose `tabIndex` is 0 without the attribute. */
+const TAB_STOPS = new Set(['a', 'button', 'input', 'select', 'summary', 'textarea']);
+
 export class KarElement {
   id: number;
   tagName: string;
@@ -55,10 +58,22 @@ export class KarElement {
     if (this.sent) queuePseudo(value ? ['p', this.id, { inert: true }, []] : ['p', this.id, {}, ['inert']]);
   }
 
+  /** `tabIndex` as the page last set it; `null` follows React's prop. */
+  private tabIndexSet: number | null = null;
+  get tabIndex(): number {
+    const set = this.tabIndexSet ?? Number.parseInt(String(this.props.tabIndex), 10);
+    return Number.isNaN(set) ? (TAB_STOPS.has(this.tagName) ? 0 : -1) : set;
+  }
+  set tabIndex(value: number) {
+    this.tabIndexSet = Math.trunc(Number(value)) || 0;
+    if (this.sent) queuePseudo(['p', this.id, { tabIndex: this.tabIndexSet }, []]);
+  }
+
   /** React changed this element's props (`old` are the previous ones; `this.props` the new). */
   propsChanged(old: Record<string, unknown>): void {
     // A change of React's `inert` prop wins over what the page set.
     if (!!old.inert !== !!this.props.inert) this.inertSet = null;
+    if (old.tabIndex !== this.props.tabIndex) this.tabIndexSet = null;
   }
 
   private pseudo(key: '__focus' | '__blur' | '__select' | '__scrollIntoView'): void {

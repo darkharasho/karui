@@ -34,7 +34,9 @@ fn styles() -> StyleTable {
             "badge":{"variant":"base","order":42,"decl":{"position":"absolute","top":{"px":50},"left":{"px":0},"width":{"px":120},"height":{"px":40}}},
             "backdrop":{"variant":"base","order":43,"decl":{"position":"fixed","zIndex":55,"top":{"px":0},"left":{"px":0},"right":{"px":0},"bottom":{"px":0}}},
             "hidden":{"variant":"base","order":44,"decl":{"display":"none"}},
-            "spacer":{"variant":"base","order":45,"decl":{"width":{"px":120},"height":{"px":200}}}
+            "spacer":{"variant":"base","order":45,"decl":{"width":{"px":120},"height":{"px":200}}},
+            "invisible":{"variant":"base","order":46,"decl":{"visibilityHidden":true}},
+            "focus-visible:wide":{"variant":"focus-visible","order":47,"decl":{"width":{"px":200}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -1514,4 +1516,148 @@ fn first_hover_after_a_reload_reusing_ids_sends_mouseenter(cx: &mut TestAppConte
     let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
     cx.simulate_mouse_move(at, None, Modifiers::none());
     assert_eq!(rig.events("mouseenter").len(), 2, "{:?}", rig.sent.borrow());
+}
+
+fn focused(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext) -> Option<u64> {
+    cx.update(|window, app| view.read(app).focused(window, app))
+}
+
+/// The page's answer to a Tab it did not prevent: `__focusNext`, delivered as the backend does.
+fn focus_next(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, rig: &Rig, direction: i8) {
+    let ops = rig.batch(&format!(r#"[["p",0,{{"__focusNext":{direction}}},[]]]"#));
+    for op in ops {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    cx.run_until_parked();
+    redraw(cx);
+}
+
+/// Tab (or Shift+Tab) as the user presses it, and the page's answer; returns what has focus.
+fn tab(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, rig: &Rig, shift: bool) -> Option<u64> {
+    cx.simulate_keystrokes(if shift { "shift-tab" } else { "tab" });
+    assert_eq!(rig.events("keydown").last().expect("the page hears Tab")["key"], "Tab");
+    focus_next(view, cx, rig, if shift { -1 } else { 1 });
+    focused(view, cx)
+}
+
+const THREE: &str = r#"[["c",3,"button",{"className":"box"}],["c",5,"div",{}],["c",4,"a",{"className":"box","href":"https://x.example"}],["a",5,4],
+    ["c",6,"input",{"className":"box"}],["c",7,"div",{"className":"box"}],["a",0,3],["a",0,5],["a",0,7],["a",1,6]]"#;
+
+#[gpui::test]
+fn tab_moves_focus_in_dom_order_and_wraps(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, THREE);
+    assert_eq!(focused(&view, cx), None);
+    // The page, then the body layer (portals); the plain div is not a stop.
+    let order: Vec<_> = (0..4).map(|_| tab(&view, cx, &rig, false)).collect();
+    assert_eq!(order, [Some(3), Some(4), Some(6), Some(3)], "{:?}", rig.sent.borrow());
+    let focus: Vec<_> = rig.events("focus").iter().map(|e| e["target"].as_u64().unwrap()).collect();
+    assert_eq!(focus, [3, 4, 6, 3], "the page hears each move");
+}
+
+#[gpui::test]
+fn shift_tab_moves_back(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, THREE);
+    let order: Vec<_> = (0..4).map(|_| tab(&view, cx, &rig, true)).collect();
+    assert_eq!(order, [Some(6), Some(4), Some(3), Some(6)]);
+}
+
+#[gpui::test]
+fn tabindex_positive_comes_first_negative_is_skipped(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box"}],["c",4,"div",{"className":"box","tabIndex":2}],["c",5,"button",{"className":"box","tabIndex":-1}],
+        ["c",6,"div",{"className":"box","tabIndex":"1"}],["c",7,"div",{"className":"box","tabIndex":0}],["c",8,"span",{"className":"box","tabIndex":2}],
+        ["a",0,3],["a",0,4],["a",0,5],["a",0,6],["a",0,7],["a",0,8]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let order: Vec<_> = (0..6).map(|_| tab(&view, cx, &rig, false).unwrap()).collect();
+    assert_eq!(order, [6, 4, 8, 3, 7, 6]);
+    // From a node Tab does not stop at, focus moves on from its place in the document.
+    for (shift, next) in [(false, 7), (true, 3)] {
+        for op in rig.batch(r#"[["p",5,{"__focus":true},[]]]"#) {
+            cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+        }
+        redraw(cx);
+        assert_eq!(focused(&view, cx), Some(5));
+        assert_eq!(tab(&view, cx, &rig, shift), Some(next));
+    }
+}
+
+#[gpui::test]
+fn tab_skips_disabled_inert_and_hidden(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box"}],
+        ["c",4,"button",{"className":"box","disabled":true}],
+        ["c",5,"fieldset",{"disabled":true}],["c",6,"input",{"className":"box"}],["a",5,6],
+        ["c",7,"div",{"inert":true}],["c",8,"button",{"className":"box"}],["a",7,8],
+        ["c",9,"button",{"className":"box hidden"}],
+        ["c",10,"div",{"className":"hidden"}],["c",11,"button",{"className":"box"}],["a",10,11],
+        ["c",12,"button",{"className":"box","__hidden":true}],
+        ["c",13,"details",{}],["c",14,"summary",{"className":"box"}],["c",15,"button",{"className":"box"}],["a",13,14],["a",13,15],
+        ["c",16,"dialog",{}],["c",17,"button",{"className":"box"}],["a",16,17],
+        ["c",18,"button",{"className":"box invisible"}],
+        ["c",19,"input",{"type":"hidden"}],
+        ["c",20,"a",{"className":"box"}],
+        ["c",21,"textarea",{"className":"box"}],
+        ["c",22,"select",{"className":"box"}],
+        ["a",0,3],["a",0,4],["a",0,5],["a",0,7],["a",0,9],["a",0,10],["a",0,12],["a",0,13],["a",0,16],["a",0,18],["a",0,19],["a",0,20],["a",0,21],["a",0,22]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let order: Vec<_> = (0..5).map(|_| tab(&view, cx, &rig, false).unwrap()).collect();
+    assert_eq!(order, [3, 14, 21, 22, 3]);
+}
+
+#[gpui::test]
+fn tab_focus_is_focus_visible(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box focus-visible:wide"}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let width = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| {
+        f32::from(view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().size.width)
+    };
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    redraw(cx);
+    assert_eq!(focused(&view, cx), Some(3));
+    assert_eq!(width(&view, cx), 120.0, "a click shows no focus-visible style");
+    cx.update(|window, app| window.blur(app));
+    redraw(cx);
+    assert_eq!(tab(&view, cx, &rig, false), Some(3));
+    assert_eq!(width(&view, cx), 200.0, "Tab does");
+}
+
+#[gpui::test]
+fn tab_scrolls_the_focused_node_into_view(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"scroller"}],["c",4,"button",{"className":"box"}],["c",5,"div",{"className":"spacer"}],
+        ["c",6,"div",{}],["c",7,"button",{"className":"box"}],["a",6,7],["c",8,"div",{"className":"spacer"}],
+        ["a",3,4],["a",3,5],["a",3,6],["a",3,8],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let bounds = |cx: &mut VisualTestContext, id| view.read_with(cx, |v, _| v.bounds_of(id)).unwrap();
+    let shown = |cx: &mut VisualTestContext, id| {
+        let (node, port) = (bounds(cx, id), bounds(cx, 3));
+        node.top() >= port.top() && node.bottom() <= port.bottom()
+    };
+    assert!(!shown(cx, 7), "node 7 starts scrolled out of view");
+    let top = bounds(cx, 4).top();
+    assert_eq!(tab(&view, cx, &rig, false), Some(4));
+    assert_eq!(bounds(cx, 4).top(), top, "a node in view does not scroll");
+    assert_eq!(tab(&view, cx, &rig, false), Some(7));
+    assert!(shown(cx, 7), "{:?}", bounds(cx, 7));
+    assert_eq!(tab(&view, cx, &rig, false), Some(4));
+    assert!(shown(cx, 4), "and back");
+}
+
+#[gpui::test]
+fn tab_reaches_a_pointer_events_none_node(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"button",{"className":"box none"}],["c",4,"button",{"className":"box"}],["a",0,3],["a",0,4]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    assert_eq!(tab(&view, cx, &rig, false), Some(3));
+    assert_eq!(rig.events("focus").last().expect("a focus event")["target"], 3);
+    assert_eq!(tab(&view, cx, &rig, false), Some(4));
+}
+
+#[gpui::test]
+fn tab_sees_nodes_committed_with_it(cx: &mut TestAppContext) {
+    // The keydown handler mounted a button: the same batch carries `__focusNext` and the node.
+    let (view, cx, rig) = open(cx, r#"[["c",3,"button",{"className":"box"}],["a",0,3]]"#);
+    assert_eq!(tab(&view, cx, &rig, false), Some(3));
+    for op in rig.batch(r#"[["p",0,{"__focusNext":1},[]],["c",4,"button",{"className":"box"}],["a",0,4]]"#) {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    cx.run_until_parked();
+    assert_eq!(focused(&view, cx), Some(4));
 }

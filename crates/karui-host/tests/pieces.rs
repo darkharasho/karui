@@ -1707,3 +1707,39 @@ fn replayed_card_after_subpixel_move_matches_fresh_render(cx: &mut TestAppContex
     assert_eq!(replayed.0, fresh.0, "the replayed quads are a fresh render's");
     assert_eq!(replayed.1, fresh.1, "the replayed glyphs are a fresh render's");
 }
+
+#[gpui::test]
+fn tab_reaches_a_button_inside_a_reused_piece(cx: &mut TestAppContext) {
+    // A list long enough that each item is a piece, a button in each.
+    let mut ops = vec![r#"["c",10,"div",{}]"#.to_owned(), r#"["a",0,10]"#.to_owned()];
+    for i in 0..24 {
+        let (item, button) = (100 + i, 200 + i);
+        ops.push(format!(r#"["c",{item},"div",{{}}]"#));
+        ops.push(format!(r#"["c",{button},"button",{{}}]"#));
+        ops.push(format!(r#"["a",{item},{button}]"#));
+        ops.push(format!(r#"["a",10,{item}]"#));
+    }
+    let mut rig = open_auto(cx, &format!("[{}]", ops.join(",")));
+    let renders = rig.renders(101);
+    rig.frame();
+    assert!(renders > 0 && rig.renders(101) == renders, "the piece is reused");
+    let focused = |rig: &mut Rig| {
+        let view = rig.view.clone();
+        rig.cx.update(|window, app| view.read(app).focused(window, app))
+    };
+    for expect in [200, 201] {
+        rig.batch(r#"[["p",0,{"__focusNext":1},[]]]"#);
+        rig.settle();
+        assert_eq!(focused(&mut rig), Some(expect));
+        assert_eq!(rig.events("focus").last().expect("a focus event")["target"], expect);
+    }
+    // Backwards past the start: the last item, in a piece nothing has touched.
+    for expect in [200, 223] {
+        rig.batch(r#"[["p",0,{"__focusNext":-1},[]]]"#);
+        rig.settle();
+        assert_eq!(focused(&mut rig), Some(expect));
+    }
+    rig.frame();
+    rig.frame();
+    assert_eq!(focused(&mut rig), Some(223), "focus stays over frames that reuse the piece");
+}

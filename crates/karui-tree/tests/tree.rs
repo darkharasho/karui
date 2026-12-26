@@ -581,3 +581,11 @@ fn applied_touched_lists_changed_nodes_and_parents_of_inserted() {
     let a = apply(&mut t, r##"[["v","--accent","#ff0000"],["rattr","data-x","1"],["l","click",true]]"##);
     assert!(a.cascade.is_empty());
 }
+
+#[test]
+fn focus_next_pseudo_prop_is_reported() {
+    let mut t = Tree::new();
+    assert_eq!(apply(&mut t, r#"[["p",0,{"__focusNext":1},[]]]"#).focus_next, Some(1));
+    assert_eq!(apply(&mut t, r#"[["p",0,{"__focusNext":-1},[]]]"#).focus_next, Some(-1));
+    assert_eq!(apply(&mut t, r#"[["c",10,"div",{"tabIndex":0}],["a",0,10]]"#).focus_next, None);
+}

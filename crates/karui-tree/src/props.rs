@@ -163,6 +163,8 @@ pub struct Props {
     /// A `<details>`'s `open` (for `[&[open]]:` and `[[open]>&]:`).
     pub open: bool,
     pub auto_focus: bool,
+    /// `tabIndex`: the node's place in the Tab order (negative: none).
+    pub tab_index: Option<i32>,
     /// An `<a>`'s `href`.
     pub href: Option<String>,
     /// A form control's `name`.
@@ -311,6 +313,7 @@ impl Props {
             "checked" => self.checked = false,
             "open" => self.open = false,
             "autoFocus" => self.auto_focus = false,
+            "tabIndex" => self.tab_index = None,
             "href" => self.href = None,
             "name" => self.name = None,
             "id" => self.id = None,
@@ -360,6 +363,7 @@ impl Props {
             "checked" => self.checked = truthy(v),
             "open" => self.open = truthy(v),
             "autoFocus" => self.auto_focus = truthy(v),
+            "tabIndex" => self.tab_index = text_of(v).and_then(|i| i.trim().parse().ok()),
             "href" => self.href = text_of(v),
             "name" => self.name = text_of(v),
             "id" => self.id = text_of(v),

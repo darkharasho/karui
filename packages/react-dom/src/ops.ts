@@ -18,8 +18,8 @@
 // what the page made of that event's text), `__restoreChecked` (a boolean: a controlled checkbox or radio's `checked` to show
 // again), `__refocus` (a node id, 0 for none: a prevented mousedown's focus to restore),
 // `__open` (a boolean: a `details` or `dialog`'s open state, set by the page), `__close` (`true`
-// with `__open: false`: a dialog's `close()`, so the host sends its `close` event) and
-// `__hidden`.
+// with `__open: false`: a dialog's `close()`, so the host sends its `close` event),
+// `__focusNext` (1 or -1: a Tab or Shift+Tab the page did not prevent) and `__hidden`.
 import { getBridge } from './bridge';
 
 export type Op = unknown[];
