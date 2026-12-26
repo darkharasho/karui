@@ -678,9 +678,13 @@ nodes).
 **Where it went.** (Corrected after review with a per-key Linux trace; the first version of this
 paragraph named the wrong causes.) Typing frames build a median of 695 nodes, not 3011, but that
 is not "the chrome and the short lists": HML hides Favorites and Your games from the first key on,
-and HML debounces its search by 150 ms while the keys come every 120 ms, so no search answer that
-filters the grid lands in a sample at all. The 695 nodes are card pieces rendered again for no
-reason (below). Scroll frames got more expensive too:
+and HML debounces its search by 150 ms while the keys come every 120 ms, so a search answer that
+filters the grid should not land in a sample while the keys keep to time. None did in the traced
+runs (9 warm runs over two rounds: during typing the page sent only the input's new value, plus the
+first key's batch that hides the two sections). The `t11b` runs leave one doubt, taken up in round
+2 below: in 4 of 12 runs two back-to-back frames of about 182 pieces came after key 1 or 2, once
+with an off-pattern 38.75 ms sample. The 695 nodes are card pieces rendered again for no reason
+(below). Scroll frames got more expensive too:
 
 - **Scroll frames.** Every card piece moves on a wheel step, so stock GPUI renders it again (ruling
   F4). As a cache miss, a piece costs more than building it in place: its own builder and record,
@@ -775,6 +779,72 @@ The repeat's profile reads the same within 0.02 ms (typing 61 nodes, 3 pieces).
   node on Titan, the overhead is roughly 1.7 ms of the ~8 ms by which Titan's cache-missing scroll
   frames grew (32 against 24 ms); the rest is the cache miss itself: each piece's own builder,
   record and Taffy layout, and the probe's second layout of each measured card.
+
+
+### Review round 2 (Linux, `m3-linux-t11c`)
+
+KarUI `3540b64` (on `0a9c25f`, the Titan log; benched from that tree before the commit).
+
+- **A piece that changes width re-measures its siblings again.** Round 1's rule (only a change in
+  a piece's own unsnapped height counts) missed a piece that gets wider or narrower without
+  getting taller: in a flex row, or a grid with content-sized columns, the siblings take a new
+  width but kept their old minimum height, so wrapped text could overflow. A width change of more
+  than a pixel now counts too, and marks every sibling; a height change counts above half a pixel.
+- **Cached boxes take the exact size their piece was measured at.** The 1829-node, 222-piece frame
+  two frames after key 0, in every `t11b` run, was a correction frame. Key 0 moves the grid, 28 to
+  31 cards come into image range and are measured, and the next frame caches them again, but at a
+  different height: the cached box took the measured height snapped to device pixels (and the
+  probe measured at the snapped width, which moves a 3:4 cover's height between 261 and 262.3 px
+  for a 162 or 163 px column), so every card after them moved by a pixel and rendered again. The
+  vendored GPUI now gives a cached box exact lengths (`Style::exact_width`, `exact_height`,
+  `exact_min_height`, not snapped in Taffy) and reads a node's unsnapped layout size
+  (`Window::unsnapped_layout_size`), and the probe measures at the unsnapped width. A measured piece
+  records its unsnapped size, and its cached box takes it. That frame is gone: two frames after key
+  0 now render the 30 measured cards' second render (Task 9 M1), 287 nodes. The pre-key frames that
+  re-rendered 229 cards at `t11b` (frames 0 and 1 of the typing phase, the same correction after the
+  scroll phase) now render 30. These frames are not moves Task 12 could replay: the layout itself
+  changed between the two renders.
+- **The 182-piece frame pairs** did not come back: none in the 12 `t11c` runs or 6 traced runs
+  (against 4 of 12 at `t11b`), and the traced runs show no page batch but the input's value during
+  typing. They had the shape of the same correction (a card's own height measured at a snapped
+  width changed with its column, and round 1's rule re-measured its row), not of a search answer;
+  this is inferred from their disappearance, not caught in a trace.
+- **The 2 to 4 pieces each typing frame renders** are cover images finishing their decode. Key 0's
+  move brings about 30 cards into the lazy-load range; their covers decode one or two per frame,
+  and each finished image marks its card's piece (it must paint the picture): measured in that
+  frame, cached again in the next (Task 9 M1), so one or two cards in each of two frames. About 30
+  nodes a frame, 0.4 ms of piece work. Not a defect; a cover that keeps its box could skip the
+  measure, a possible later saving.
+
+**Conditions.** As above, `BENCH_LINUX t11c`, then a repeat. Load average at start / end: 1.20 /
+0.40 (`results/m3-linux-t11c`); repeat 0.40 / 0.50 (`results/m3-linux-t11c-repeat`). 6 of 6 runs
+completed on both engines in both.
+
+| Measure | Round 1 (`t11b`) | Round 1 repeat | Round 2 (`t11c`) | Round 2 repeat | Electron (`t11c`) | Speed gate (`t11c`) |
+|---|---|---|---|---|---|---|
+| launch to first screen (ms) | 474.0 | 470.5 | 475.0 | 469.0 | 469.0 | PASS 1.013 |
+| memory (MB, PSS, warm) | 170.1 | 170.3 | 169.5 | 171.0 | 351.8 | PASS 0.482 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 0 | 0 | PASS (bar 5) |
+| typing median (ms) | 33.5 | 31.4 | 28.4 | 30.4 | 27.5 | **HALF-GAP** (bar 27.5, half-gap line 30.2); repeat FAIL |
+| typing p95 (ms) | 42.2 | 57.8 | 46.8 | 62.5 | 32.5 | **FAIL** (bar 40.6, half-gap line 41.7) |
+| first key (ms, 6 runs) | 41 to 58 | 37 to 58 | 45 to 63 | 46 to 65 | | |
+| later keys: median / mean (ms) | 33.2 / 30.6 | 28.3 / 29.5 | 28.0 / 27.0 | 28.7 / 28.4 | 25.6 / 25.6 | |
+
+Frame profile medians read as round 1 within 0.1 ms (scroll build 4.72, layout 3.51, of which
+pieces 0.57; typing 61 nodes, 3 pieces).
+
+**Verdict (warm, against the A0 baseline): NO-GO** on typing p95 in both runs and the median in the
+repeat; the `t11c` median makes the half-gap line.
+
+- **Later keys.** The two tick classes are 22 and 30 ms now (25 and 33 at `t11b`): the cheaper
+  frames before the first key changed the phase the keys land at. Their mean fell 2 to 3 ms (27.0
+  and 28.4 against 30.6 and 29.5), 1.4 to 2.7 ms above Electron's. Samples of about 38 ms in 5 of
+  12 runs are mostly key 1 (4 of them), which arrives while key 0's 3011-node frame (16 ms of CPU)
+  still runs; the fifth (key 3, 38.3 ms) is not explained by these traces.
+- **The first key** reads 45 to 46 ms, or 62 to 65 when its 3011-node frame misses a tick: the same
+  frame as before (all 369 cards moved, F4), now on the other side of the phase. It is the p95, and
+  Task 12 (replaying a moved piece) is what removes it.
 
 Titan: pending (controller).
 
