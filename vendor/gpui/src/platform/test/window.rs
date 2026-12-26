@@ -570,13 +570,11 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn minimize(&self) {
-        unimplemented!()
-    }
+    // KarUI: nothing to do without a real window; tests read what the host asked for.
+    fn minimize(&self) {}
 
-    fn zoom(&self) {
-        unimplemented!()
-    }
+    // KarUI: nothing to do without a real window; tests read what the host asked for.
+    fn zoom(&self) {}
 
     fn toggle_fullscreen(&self) {
         let platform = {
@@ -749,9 +747,8 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn start_window_move(&self) {
-        unimplemented!()
-    }
+    // KarUI: nothing to do without a real window; tests read what the host asked for.
+    fn start_window_move(&self) {}
 
     fn can_start_external_drag(&self) -> bool {
         true

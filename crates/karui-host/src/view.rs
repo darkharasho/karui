@@ -152,6 +152,14 @@ pub struct WindowView {
     pub(crate) _subs: Vec<Subscription>,
 }
 
+/// What a press on a drag region asked the window to do (Linux; Windows and macOS do it
+/// natively). Recorded for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowGesture {
+    Move,
+    Zoom,
+}
+
 impl WindowView {
     pub fn new(core: Rc<RefCell<HostCore>>, wc: u32) -> WindowView {
         let sink: EventSink = {
@@ -220,6 +228,18 @@ impl WindowView {
         let mut hits = Vec::new();
         crate::stacking::flatten(&self.hits, &|root| self.pieces.hits(root), &mut hits);
         crate::stacking::topmost(&hits, at, |id| drawn.contains(&id).then(|| bounds.get(&id).copied()).flatten())
+    }
+
+    /// The `-webkit-app-region` of the node that took the last mouse press (tests).
+    #[doc(hidden)]
+    pub fn last_press_region(&self) -> Option<AppRegion> {
+        self.shared.down.region()
+    }
+
+    /// The window moves and zooms that presses on drag regions asked for, in order (tests).
+    #[doc(hidden)]
+    pub fn window_gestures(&self) -> Vec<WindowGesture> {
+        self.shared.gestures.borrow().clone()
     }
 
     /// How many file-drag listeners the last frame put up (tests).
@@ -876,8 +896,13 @@ impl Render for WindowView {
                 #[cfg(target_os = "linux")]
                 {
                     let down = shared.down.clone();
+                    let gestures = shared.gestures.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
                         if phase.bubble() && event.button == gpui::MouseButton::Left && down.region() == Some(AppRegion::Drag) {
+                            if RECORD_DIAGNOSTICS {
+                                let gesture = if event.click_count == 2 { WindowGesture::Zoom } else { WindowGesture::Move };
+                                gestures.borrow_mut().push(gesture);
+                            }
                             if event.click_count == 2 {
                                 window.zoom_window();
                             } else {

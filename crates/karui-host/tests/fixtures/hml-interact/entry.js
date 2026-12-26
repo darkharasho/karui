@@ -6,6 +6,7 @@
 // - Images (any URL whose path ends in an image extension) get cover.png, a solid colour, so
 //   covers load and a game's accent colour is always the same.
 // - Everything else fails as fetch does offline, and the URL is logged.
+// - Steam, game runners and desktop tools are never started (see `guard`).
 'use strict'
 const fs = require('node:fs')
 const path = require('node:path')
@@ -42,6 +43,25 @@ globalThis.fetch = async function fixtureFetch(input) {
   }
   console.log(`karui-interact: offline fetch ${url}`)
   throw new TypeError('fetch failed')
+}
+
+// No scenario starts Steam, a game or a desktop tool, whatever HML finds: those commands are
+// swapped for one that does not exist, so the call fails as a missing program does.
+const childProcess = require('node:child_process')
+const { promisify } = require('node:util')
+const LAUNCHERS = /^(steam|flatpak|proton|wine|wine64|reg|xdg-open|xdg-mime)(\.exe)?$/i
+const guard = (command) => {
+  if (!LAUNCHERS.test(String(command).split(/[\\/]/).pop())) return command
+  console.log(`karui-interact: blocked process ${command}`)
+  return path.join(here, 'blocked-process')
+}
+for (const name of ['spawn', 'execFile']) {
+  const real = childProcess[name]
+  const guarded = (command, ...rest) => real(guard(command), ...rest)
+  if (real[promisify.custom]) {
+    guarded[promisify.custom] = (command, ...rest) => real[promisify.custom](guard(command), ...rest)
+  }
+  childProcess[name] = guarded
 }
 
 // The main process's own errors, counted by zero_js_errors_across_all_scenarios. An uncaught

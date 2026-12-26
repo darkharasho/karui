@@ -329,6 +329,12 @@ jobs:
           KARUI_REQUIRE_STAGE: "1"
         run: cargo test --release -p karui-host --test hml_interact
 
+      - name: HML hand-check scenarios (Linux)
+        if: runner.os == 'Linux'
+        env:
+          KARUI_REQUIRE_STAGE: "1"
+        run: cargo test --release -p karui-host --test hml_handcheck
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: cargo build --release -p karui-host -p karui-bench

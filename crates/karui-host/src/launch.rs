@@ -339,6 +339,8 @@ struct Ui {
     quiet: RefCell<QuietTimer>,
     /// Whether a task is waiting for the next page to go quiet.
     quiet_task: Cell<bool>,
+    /// The window operations the main process asked for, in order (tests).
+    ops_seen: RefCell<Vec<(u32, WindowOp)>>,
 }
 
 fn hex_color(text: &str) -> Option<Hsla> {
@@ -478,6 +480,9 @@ impl Ui {
             }
         }
         for (id, op) in effects.ops {
+            if crate::interact::RECORD_DIAGNOSTICS {
+                self.ops_seen.borrow_mut().push((id, op));
+            }
             match op {
                 WindowOp::Close | WindowOp::Destroy => self.close(id, cx),
                 op => self.window_op(id, op, cx),
@@ -709,6 +714,7 @@ impl Host {
             wake: msgs.clone(),
             quiet: RefCell::default(),
             quiet_task: Cell::new(false),
+            ops_seen: RefCell::default(),
         });
         Ok(Host { ui, inbox, main_thread, cmd_thread, exit })
     }
@@ -716,6 +722,12 @@ impl Host {
     /// The core, for tools that look at the trees.
     pub fn core(&self) -> Rc<RefCell<HostCore>> {
         self.ui.core.clone()
+    }
+
+    /// The window operations (window id, operation) the main process asked for (tests).
+    #[doc(hidden)]
+    pub fn window_ops(&self) -> Vec<(u32, WindowOp)> {
+        self.ui.ops_seen.borrow().clone()
     }
 
     /// The open windows' handles.

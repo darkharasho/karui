@@ -21,6 +21,7 @@ use gpui::{
     AnyWindowHandle, HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px,
 };
+use karui_electron::WindowOp;
 use karui_host::launch::{AppOptions, Host};
 use karui_host::view::WindowView;
 use karui_tree::{NodeKind, Tag, Tree};
@@ -76,7 +77,9 @@ pub fn jobs() -> usize {
 pub fn run_child(name: &str) -> Outcome {
     let data = std::env::temp_dir().join(format!("karui-interact-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
-    std::fs::create_dir_all(&data).unwrap();
+    for dir in ["home", "run"] {
+        std::fs::create_dir_all(data.join(dir)).unwrap();
+    }
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["scenario_child", "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, name)
@@ -85,6 +88,17 @@ pub fn run_child(name: &str) -> Outcome {
         .env("XDG_CONFIG_HOME", &data)
         .env("APPDATA", &data)
         .env("LOCALAPPDATA", &data)
+        // HML looks for Steam (and keeps desktop files) under the home folder: an empty one, so
+        // no scenario sees the user's Steam, settings or files.
+        .env("HOME", data.join("home"))
+        .env("USERPROFILE", data.join("home"))
+        .env("XDG_DATA_HOME", data.join("xdg-data"))
+        .env("XDG_CACHE_HOME", data.join("xdg-cache"))
+        .env("XDG_STATE_HOME", data.join("xdg-state"))
+        // Nothing can reach the desktop's displays.
+        .env("XDG_RUNTIME_DIR", data.join("run"))
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
         // HML notifies about mod updates: never through the desktop's session bus (Linux).
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/karui-test-bus")
         // Covers are https URLs the host's own image loader would fetch: fail them at once.
@@ -416,6 +430,21 @@ impl Rig {
         rig
     }
 
+    /// The IPC channels the pages used, first use first.
+    pub fn ipc_channels(&self) -> Vec<String> {
+        self.host().core().borrow().ipc_channels()
+    }
+
+    /// The clipboard's text: the test platform's own, never the desktop's.
+    pub fn clipboard_text(&mut self) -> Option<String> {
+        self.cx.update(|app| app.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    /// The window operations (window id, operation) the main process asked for.
+    pub fn window_ops(&self) -> Vec<(u32, WindowOp)> {
+        self.host().window_ops()
+    }
+
     pub fn host(&self) -> &Host {
         self.host.as_ref().unwrap()
     }
@@ -612,6 +641,11 @@ impl Rig {
 
     /// Opens the Lethal Company card from the grid and waits for its mod list.
     pub fn open_game(&mut self) {
+        self.open_game_showing("1 of 1 enabled");
+    }
+
+    /// [`Rig::open_game`] for a profile whose mod list counts as `enabled`.
+    pub fn open_game_showing(&mut self, enabled: &str) {
         // The card is the cover button above the name.
         let card = self.find("Lethal Company card", |t| {
             let name = find_exact(t, "Lethal Company")?;
@@ -620,7 +654,7 @@ impl Rig {
         });
         self.click(card);
         self.wait_for("TableMod in the mod list", |t| find_exact(t, "TableMod").is_some());
-        self.wait_for("the enabled count", |t| find_text(t, "1 of 1 enabled").is_some());
+        self.wait_for("the enabled count", |t| find_text(t, enabled).is_some());
         self.settle(300);
     }
 

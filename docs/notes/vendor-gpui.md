@@ -103,3 +103,7 @@ A twelfth change, marked `KarUI`, in `src/window.rs` and `src/elements/div.rs`. 
 ## Outlines and rings (M3 Task 21)
 
 A change marked `KarUI` in `src/style.rs`: `Style::karui_outlines` (a list of `KaruiOutline`: outset, width, colour, corner radius), painted by `Style::paint` after the element's border. Each is a border-only quad `outset` px outside the box, so a ring or outline takes no layout, no pointer and no fill. `Style::paint` runs under the parent's content mask (the element's own overflow clip is applied inside it), so `overflow: hidden` does not cut the ring; an ancestor's clip does, as in CSS. Being a style field, `hover`, `group-hover`, `active`, `focus` and `focus-visible` refinements switch it like any other property (a refinement replaces the whole list), and a cached view's replay and extent (Task 12) cover its quads. `Window::karui_painted_shadow_count` (test support) counts the last frame's box shadows.
+
+## The test window takes window moves, minimise and zoom (M3 Task 22)
+
+A change marked `KarUI` in `src/platform/test/window.rs`: `TestWindow`'s `minimize`, `zoom` and `start_window_move` do nothing where stock GPUI has `unimplemented!()`, so the HML scenarios can press the title bar and the window buttons (`hml_handcheck`). They read what the host asked for from `Host::window_ops` and `WindowView::window_gestures`.
