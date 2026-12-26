@@ -442,3 +442,33 @@ Build is 0.2 ms lower and paint 0.07 ms lower (HML listens for drags, so every n
 three listeners). The repeat reads the same within 0.04 ms.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 7 on Titan
+
+`BENCH_TITAN t7` at 60a0961, 6 warm runs per engine, with the A0 Titan baseline. All runs completed.
+
+| Measure | KarUI | Electron | Result | Task 6 KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 680.0 | 704.0 | PASS (0.966) | 692.5 |
+| memory (MB) | 159.8 | 350.7 | PASS (0.456) | 145.7 |
+| scroll frame median (ms) | 34.0 | 16.7 | FAIL (half-gap line 27.9) | 37.4 |
+| long frames (of 360) | 348 | 0 | FAIL (half-gap line 179.5) | 354 |
+| typing median (ms) | 54.2 | 26.6 | FAIL (half-gap line 43.7) | 58.8 |
+| typing p95 (ms) | 98.6 | 33.1 | FAIL (half-gap line 77.5) | 102.1 |
+
+Frame profile, median per scroll frame against Task 6:
+
+| | Task 7 | Task 6 |
+|---|---|---|
+| style (ms) | 1.42 | 1.36 |
+| build (ms) | 8.38 | 9.66 |
+| layout (ms) | 9.93 | 10.33 |
+| paint (ms) | 5.71 | 6.41 |
+| present (ms) | 0.64 | 0.64 |
+
+Dropping per-node drag listeners cut build by 1.3 ms and paint by 0.7 ms per frame. Scroll improved from
+37.4 to 34.0 ms.
+
+Warm memory rose by 14 MB (145.7 to 159.8 MB, still 0.456 of Electron, under the 0.5 bar). Linux
+memory didn't move. The cover decode rounds up to 64 px steps, which may decode some covers larger
+than before at Titan's display scale (unverified). Watch this in Task 8.
