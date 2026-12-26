@@ -1,5 +1,5 @@
 use crate::stats::{median, p95};
-use crate::{Condition, Engine, FrameProfile, RunResult};
+use crate::{Condition, DriveSpec, Engine, FrameProfile, RunResult};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -17,6 +17,8 @@ pub struct Summary {
     pub type_p95_ms: Option<f64>,
     pub mem_mb: Option<f64>,
     pub errors: u32,
+    /// Completed runs whose scroll or typing samples are not the full set, or that say why not.
+    pub partial_runs: usize,
 }
 
 pub fn summarize(runs: &[RunResult]) -> Summary {
@@ -32,7 +34,17 @@ pub fn summarize(runs: &[RunResult]) -> Summary {
     let types: Vec<f64> = reports.iter().flat_map(|p| p.type_ms.iter().copied()).collect();
     let long_frames = frames.iter().filter(|&&f| f > LONG_FRAME_MS).count();
     let mems: Vec<f64> = done.iter().filter_map(|r| r.mem_mb).collect();
+    let spec = DriveSpec::default();
+    let partial_runs = reports
+        .iter()
+        .filter(|p| {
+            p.interactive_fail.is_some()
+                || p.frame_ms.len() < spec.scroll_steps as usize
+                || p.type_ms.len() < spec.type_text.chars().count()
+        })
+        .count();
     Summary {
+        partial_runs,
         // Re-takes are recorded beside the runs; they are not runs of the gate.
         runs: runs.iter().filter(|r| r.counts).count(),
         completed: done.len(),
@@ -278,12 +290,18 @@ pub fn verdict_of(outcomes: impl IntoIterator<Item = Outcome>) -> Verdict {
     verdict
 }
 
-/// The speed gate's verdict. Incomplete runs are a rerun, as for the spike.
+/// The speed gate's verdict. Incomplete runs are a rerun, as for the spike, and so are partial
+/// scroll or typing samples: a missing sample is often the slowest one. A half-gap rests on the
+/// baseline too, so a partial baseline gives none.
 pub fn speed_verdict(k: &Summary, e: &Summary, a0: Option<&(Summary, Summary)>, tol: f64) -> Verdict {
-    if !spike_complete(k, e) {
+    if !spike_complete(k, e) || k.partial_runs > 0 || e.partial_runs > 0 {
         return Verdict::Incomplete;
     }
-    verdict_of(evaluate_speed(k, e, a0, tol).iter().map(|r| r.outcome))
+    let partial_baseline = a0.is_some_and(|(k, e)| k.partial_runs > 0 || e.partial_runs > 0);
+    match verdict_of(evaluate_speed(k, e, a0, tol).iter().map(|r| r.outcome)) {
+        Verdict::HalfGap if partial_baseline => Verdict::Incomplete,
+        verdict => verdict,
+    }
 }
 
 /// The warm medians of both engines, written beside each report as `summary.json` and read back
@@ -407,7 +425,15 @@ fn section_body(
                 GateKind::Speed => (evaluate_speed(&c.karui, e, a0, tol), speed_verdict(&c.karui, e, a0, tol)),
                 _ => (evaluate(kind, &c.karui, e, tol), verdict(kind, &c.karui, e, tol)),
             };
-            format!("{}\n{}\n", render_table(&rows), verdict_line(verdict))
+            let mut table = render_table(&rows);
+            let baseline = a0.map_or(0, |(k, e)| k.partial_runs + e.partial_runs);
+            if kind == GateKind::Speed && c.karui.partial_runs + e.partial_runs + baseline > 0 {
+                table.push_str(&format!(
+                    "\nPartial interactive samples: KarUI {} run(s), Electron {}, baseline {}\n",
+                    c.karui.partial_runs, e.partial_runs, baseline
+                ));
+            }
+            format!("{table}\n{}\n", verdict_line(verdict))
         }
         None => {
             let fmt = |v: Option<f64>| v.map_or("missing".to_string(), |x| format!("{x:.1}"));

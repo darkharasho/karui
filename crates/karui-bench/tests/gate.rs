@@ -36,6 +36,7 @@ fn sum(launch: f64, json: f64, sort: f64, lp: f64, fr: f64, tm: f64, tp: f64, me
         type_p95_ms: Some(tp),
         mem_mb: Some(mem),
         errors: 0,
+        partial_runs: 0,
     }
 }
 
@@ -678,4 +679,55 @@ fn frame_profile_table_splits_scroll_and_typing_frames() {
     let mut electron = a;
     electron.engine = Engine::Electron;
     assert_eq!(profile_table(&[retake, electron]), "");
+}
+
+#[test]
+fn speed_gate_is_incomplete_on_partial_samples() {
+    let spec = DriveSpec::default();
+    let full = || {
+        let mut r = run(Some(rep(vec![16.0; spec.scroll_steps as usize], vec![10.0; spec.type_text.len()])), false);
+        r.condition = Condition::Warm;
+        r
+    };
+    let six = |odd: RunResult| {
+        let mut runs = vec![full(); 5];
+        runs.push(odd);
+        summarize(&runs)
+    };
+    let whole = six(full());
+    assert_eq!(whole.partial_runs, 0);
+    let mut failed = full();
+    failed.report.as_mut().unwrap().interactive_fail = Some("typing: keystroke 3 not drawn".into());
+    let mut short_scroll = full();
+    short_scroll.report.as_mut().unwrap().frame_ms.pop();
+    let mut short_typing = full();
+    short_typing.report.as_mut().unwrap().type_ms.pop();
+    assert_eq!(speed_verdict(&whole, &whole, None, 0.05), Verdict::NoGo, "memory is 1.0x Electron");
+    // Numbers that would be GO, and numbers that would be HALF-GAP.
+    let e = Summary { mem_mb: Some(350.0), ..whole.clone() };
+    let go = Summary { mem_mb: Some(100.0), ..whole.clone() };
+    let half = Summary { frame_median_ms: Some(30.0), ..go.clone() };
+    let a0 = (Summary { frame_median_ms: Some(60.0), ..go.clone() }, e.clone());
+    assert_eq!(speed_verdict(&go, &e, Some(&a0), 0.05), Verdict::Go);
+    assert_eq!(speed_verdict(&half, &e, Some(&a0), 0.05), Verdict::HalfGap);
+    for odd in [failed, short_scroll, short_typing] {
+        let partial = six(odd).partial_runs;
+        assert_eq!(partial, 1);
+        for k in [&go, &half] {
+            let k = Summary { partial_runs: partial, ..k.clone() };
+            assert_eq!(speed_verdict(&k, &e, Some(&a0), 0.05), Verdict::Incomplete, "KarUI partial");
+        }
+        let e_partial = Summary { partial_runs: partial, ..e.clone() };
+        assert_eq!(speed_verdict(&go, &e_partial, Some(&a0), 0.05), Verdict::Incomplete, "Electron partial");
+        // A half-gap rests on the baseline, so a partial baseline cannot give one.
+        let bad_a0 = (Summary { partial_runs: partial, ..a0.0.clone() }, a0.1.clone());
+        assert_eq!(speed_verdict(&half, &e, Some(&bad_a0), 0.05), Verdict::Incomplete, "baseline partial");
+    }
+    // The report says why, and the spike gate is unaffected.
+    let k = Summary { partial_runs: 1, ..go };
+    let warm = cs(Condition::Warm, k.clone(), Some(e.clone()));
+    let md = render_gate_report(GateKind::Speed, "hdr", Some(&warm), None, None, 0.05);
+    assert!(md.contains("Partial interactive samples: KarUI 1 run(s), Electron 0, baseline 0"), "{md}");
+    assert!(md.contains("**Verdict (warm, gating): INCOMPLETE (rerun)**"), "{md}");
+    assert_eq!(verdict(GateKind::Spike, &k, &e, 0.05), Verdict::Go);
 }
