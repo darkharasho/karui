@@ -1262,3 +1262,22 @@ On Linux the first key didn't get faster when its frame's CPU dropped from 12 ms
 frames already fit inside a tick. On Titan, where that frame cost about three times as much, the typing p95
 fell by 19 ms. Typing on both platforms is now bounded by what happens before the frame: the round trip to
 the page, React's work and applying the batch. Task 15's trace splits those up.
+
+## 2026-12-26: Task 13 on Titan
+
+`BENCH_TITAN t13` at 30977b0 (the root is drawn as a cached view; animation frames redraw only their
+piece). 6 warm runs per engine with the A0 Titan baseline; all runs completed.
+
+| Measure | KarUI | Electron | Result | t12c KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 700.0 | 708.5 | PASS (0.988) | 681.0 |
+| memory (MB) | 162.2 | 352.1 | PASS (0.461) | 163.8 |
+| scroll frame median (ms) | 16.9 | 16.7 | HALF-GAP (line 27.9) | 16.7 |
+| long frames (of 360) | 0 | 0 | PASS | 0 |
+| typing median (ms) | 37.6 | 27.8 | HALF-GAP (line 43.7) | 37.9 |
+| typing p95 (ms) | 51.6 | 33.1 | HALF-GAP (line 77.5) | 54.5 |
+
+**Verdict (warm, gating): HALF-GAP.** Cold is NO-GO (reported, not gating). The cached root
+changed nothing measurable on the speed rows: the scroll median is within 0.2 ms, and the frame profile
+matches t12c within 0.35 ms per phase. Titan has no idle gate. Linux idle passed at 4.1% of a core
+(see Task 13's Linux section).
