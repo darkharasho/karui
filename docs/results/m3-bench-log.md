@@ -908,3 +908,84 @@ Frame profile (medians per frame):
 The p95 fell by 36 ms once focus and the modality switch stopped re-rendering every card. What remains is the
 first key: hiding two sections moves the grid, so all 369 cards render again. Cheaper per-piece work cut 4.7 ms
 off the scroll median. Both the first key and scroll need moved pieces to be replayed (Task 12).
+
+## 2026-12-26: Task 12, a moved cached piece is replayed at its new origin (Linux)
+
+KarUI `5be7388` (on `a9c7e5d`; benched from that tree before a doc-comment fix). The vendored GPUI
+replays a cached view that moved when what of it shows is the same relative to its origin: the
+same size, a whole number of device pixels moved, the same visible part of its unclipped extent
+and of its hitboxes, and nothing absolute in it (input handler, deferred draw, path, blur layer,
+transformed or animated sprite). Hitboxes and primitives move with the replay
+(`docs/notes/vendor-gpui.md`). The host puts a replayed piece's nodes at its new origin and checks
+its lazy images' range (`piece::Fixup`). HML `c6b247d`, Electron 44.8.0, same staged apps as A0.
+
+**Conditions.** As Task 11: headless cage session, `BENCH_LINUX t12` (6 warm runs per engine,
+`--baseline bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3. Load average at start / end:
+2.47 / 0.67 (`results/m3-linux-t12`; above 1 from the release build that had just finished, under
+the protocol's 4); repeat 0.67 / 1.03 (`results/m3-linux-t12-repeat`). 6 of 6 runs completed on
+both engines in both.
+
+| Measure | Before (Task 11 round 2, `t11c`) | Before repeat | Task 12 | Task 12 repeat | Electron (`t12`) | Speed gate (`t12`) |
+|---|---|---|---|---|---|---|
+| launch to first screen (ms) | 475.0 | 469.0 | 475.0 | 473.0 | 467.0 | PASS 1.017 |
+| memory (MB, PSS, warm) | 169.5 | 171.0 | 169.4 | 169.6 | 352.2 | PASS 0.481 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 | 0 | 0 | 0 | 0 | PASS (bar 5) |
+| typing median (ms) | 28.4 | 30.4 | 30.7 | 28.7 | 27.2 | **FAIL** (bar 27.2, half-gap line 30.2); repeat HALF-GAP |
+| typing p95 (ms) | 46.8 | 62.5 | 43.4 | 43.4 | 33.1 | **FAIL** (bar 41.4, half-gap line 41.7) |
+| first key (ms, 6 runs) | 45 to 63 | 46 to 65 | 43.2 to 43.5 | 42.7 to 43.6 | 32.0 to 33.3 | |
+| later keys: median / mean (ms) | 28.0 / 27.0 | 28.7 / 28.4 | 28.4 / 30.3 | 28.4 / 29.3 | 25.7 / 25.6 | |
+
+### Frame profile (KarUI, medians per frame)
+
+| Part | Scroll, `t11c` | Scroll, `t12` | Typing, `t11c` | Typing, `t12` |
+|---|---|---|---|---|
+| frames | 360 | 360 | 169 | 182 |
+| style (ms) | 0.53 | 0.15 | 0.10 | 0.10 |
+| build (ms) | 4.72 | 1.26 | 0.79 | 0.80 |
+| layout (ms) | 3.51 | 1.71 | 1.00 | 0.99 |
+| paint (ms) | 1.58 | 0.42 | 0.22 | 0.23 |
+| present (ms) | 1.20 | 1.17 | 1.16 | 1.15 |
+| of which pieces (ms) | 0.57 | 0.52 | 0.42 | 0.43 |
+| pieces rendered | 369 | 42 | 3 | 3 |
+| nodes built | 3051 | 413 | 61 | 61 |
+| CPU: style + build + layout + paint (ms) | 10.34 | 3.54 | 2.11 | 2.12 |
+
+| First key's frame (typing frame 4, every run) | `t11c` | `t12` | `t12` repeat |
+|---|---|---|---|
+| nodes built | 3011 | 2391 | 2391 |
+| pieces rendered | 369 | 292 | 292 |
+| CPU (ms, range over 6 runs) | 15.7 to 16.2 | 11.7 to 12.7 | 11.4 to 11.9 |
+| of which layout (ms) | 8.7 to 9.1 | 5.8 to 6.3 | 5.7 to 5.9 |
+
+The repeat's scroll profile reads the same within 0.02 ms (413 nodes, 42 pieces); its typing frames
+build 53 nodes and render 2 pieces.
+
+**Verdict (warm, against the A0 baseline): NO-GO** on typing p95 in both runs (1.7 ms over the
+half-gap line) and the median in the `t12` run; the repeat's median makes the half-gap line.
+Scroll, long frames, launch and memory pass.
+
+- **Scroll frames do a third of the work.** A wheel step renders 42 pieces (413 nodes) instead of all
+  369 (3051), and the frame's CPU fell from 10.3 to 3.5 ms. Of the 42, about 15 are cards whose
+  visible part changed (cut by the scroller's edge, coming into view or leaving it, counted with a
+  scratch build that logged each cache miss). The other ~27 are cards marked by the host: a 120 px
+  step brings about one row into the lazy-image range and takes one out of the keep range, and each
+  such card is drawn again to request or release its cover, measured and then cached again (Task 9
+  M1's double render), plus covers finishing their decode. Linux was already at the 16.0 ms frame,
+  so the median does not move here; Titan's scroll frames were CPU-bound (25 ms of CPU at Task 7, more
+  since Task 11's cache misses) and are where this should show.
+- **The first key** no longer misses a tick: 42.7 to 43.6 ms in all 12 runs, against 45 to 65 ms
+  (the 62 to 65 ms class is gone), so the p95 is steady at 43.4 instead of 46.8 / 62.5. Its frame
+  still renders 292 of the 369 cards. The scratch build's log says why: those cards are 1 px taller
+  or shorter after the move (261 against 262 px, 280 against 281). Hiding Favorites and Your games
+  moves the grid up by a distance that is not a whole number of pixels (their cards' heights are
+  fractional: a 3:4 cover in a 162.67 px column), so every grid row lands at a different fraction
+  of a pixel and snaps to a different whole-pixel height. A card whose box changed size lays out differently and must render
+  again for the screen to be exact; only the 77 cards whose snapped height held are replayed. Making
+  the grid move by whole pixels (for instance cached boxes and the probe agreeing on a height
+  rounded to device pixels, or snapping grid rows) is a separate change.
+- **Typing median.** Later keys still fall into the two tick classes (22 and 30 ms); which class
+  holds 4 of 7 keys decides the median, and it moves between runs as before (`t11c` 28.4 / 30.4,
+  `t12` 30.7 / 28.7). Typing frames themselves are unchanged (61 nodes, 2.1 ms of CPU).
+
+Titan: pending (controller).
