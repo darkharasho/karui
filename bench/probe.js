@@ -40,26 +40,34 @@
     }
   }
 
-  // One key every keyIntervalMs: keystroke -> the frame after the first frame drawing the new value.
+  // One key every keyIntervalMs: a real keystroke (the main process presses it, over CDP) -> the
+  // frame after the first frame drawing the new value, as KarUI's drive samples it.
   async function type(I) {
     const inp = bench(drive.typeTarget)
     if (!inp) throw new Error(`no [data-bench=${drive.typeTarget}]`)
     inp.focus()
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
     const start = performance.now()
     let v = inp.value
     for (let k = 0; k < drive.typeText.length; k++) {
       const wait = start + k * drive.keyIntervalMs - performance.now()
       if (wait > 0) await sleep(wait)
-      v += drive.typeText[k]
-      const s = performance.now()
-      set.call(inp, v)
-      inp.dispatchEvent(new Event('input', { bubbles: true }))
-      // React renders the input event before the next frame: the first callback is that frame's
-      // start, the second is the next frame's, after the change was presented.
-      await raf(); await raf()
-      if (inp.value !== v) throw new Error(`keystroke ${k} not shown (value ${JSON.stringify(inp.value)})`)
-      I.typeMs.push(round(performance.now() - s))
+      const ch = drive.typeText[k]
+      v += ch
+      const pressed = new Promise(r => inp.addEventListener('keydown', e => r(e.timeStamp), { capture: true, once: true }))
+      let expired = false
+      const sample = (async () => {
+        const s = await pressed
+        // The first callback that finds the value is the start of the frame drawing it; the one
+        // after is the next frame's, after the change was presented.
+        do { await raf() } while (inp.value !== v && !expired)
+        await raf()
+        return performance.now() - s
+      })()
+      console.log('__karui_bench_key__:' + ch)
+      const ms = await Promise.race([sample, sleep(drive.frameTimeoutMs).then(() => null)])
+      expired = true
+      if (ms === null) throw new Error(`keystroke ${k} (${JSON.stringify(ch)}) not drawn within ${drive.frameTimeoutMs} ms (value ${JSON.stringify(inp.value)})`)
+      I.typeMs.push(round(ms))
     }
   }
 

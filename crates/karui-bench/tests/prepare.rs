@@ -144,3 +144,27 @@ fn no_focus_hook_without_a_drive() {
     assert_eq!(pkg["main"], "./out/main/index.js");
     assert!(!dest.join("__karui_bench_main.js").exists());
 }
+
+/// Electron's typing sample starts at a real keystroke, as KarUI's does: the hook presses the key
+/// through the page's own debugger session (CDP), with no debugging port opened.
+#[test]
+fn focus_hook_dispatches_cdp_key_events() {
+    let st = fake_stage();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("stage");
+    let spec = karui_bench::DriveSpec::default();
+    prepare_electron_stage(st.path(), &dest, "", &ProbeConfig { t0_ms: 1, report_url: "http://127.0.0.1:1/r", drive: Some(&spec) }).unwrap();
+    let hook = std::fs::read_to_string(dest.join("__karui_bench_main.js")).unwrap();
+    for want in ["debugger.attach", "Input.dispatchKeyEvent", "\"keyDown\"", "\"keyUp\"", KEY_TOKEN] {
+        assert!(hook.contains(want), "{want} in {hook}");
+    }
+    assert!(!hook.contains("remote-debugging-port") && !hook.contains("9333"), "{hook}");
+}
+
+#[test]
+fn probe_types_with_real_keys() {
+    let probe = include_str!("../../../bench/probe.js");
+    assert!(probe.contains(KEY_TOKEN), "the probe asks with the same token");
+    assert!(probe.contains("timeStamp"), "a sample starts at the keydown's timeStamp");
+    assert!(!probe.contains("new Event('input'"), "no synthetic input events");
+}

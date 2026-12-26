@@ -130,18 +130,35 @@ pub fn prepare_electron_stage(stage: &Path, dest: &Path, probe_js: &str, config:
 
 /// What the probe logs (`console.log`) to ask the main process to focus its window.
 pub const FOCUS_TOKEN: &str = "__karui_bench_focus__";
+/// What the probe logs, followed by one character, to ask the main process to type that key.
+pub const KEY_TOKEN: &str = "__karui_bench_key__:";
 
-/// The stage's new main: on the probe's request it shows and focuses the window that asked (in the
-/// main process, where `BrowserWindow` lives), then it loads the app's own main.
+/// The stage's new main: on the probe's requests it shows and focuses the window that asked (in the
+/// main process, where `BrowserWindow` lives), or presses one key in it through the page's own
+/// debugger session (CDP, no port is opened), so a typing sample starts at a real keystroke as
+/// KarUI's does. Then it loads the app's own main.
 fn focus_hook(app_main: &str) -> String {
     format!(
-        r#"// Added by karui-bench: focuses a window when its page logs {token} (the probe does, just
-// before its scripted scroll and typing), then loads the app's own main.
+        r#"// Added by karui-bench: focuses a window when its page logs {token}, and types a character
+// into it when its page logs {key_token} followed by that character (the probe does both, around
+// its scripted scroll and typing), then loads the app's own main.
 const {{ app }} = require("electron");
+async function pressKey(contents, char) {{
+  if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
+  const upper = char.toUpperCase();
+  const code = char === " " ? "Space" : /[0-9]/.test(char) ? "Digit" + char : "Key" + upper;
+  const key = {{ key: char, code, windowsVirtualKeyCode: upper.charCodeAt(0) }};
+  await contents.debugger.sendCommand("Input.dispatchKeyEvent", {{ type: "keyDown", text: char, ...key }});
+  await contents.debugger.sendCommand("Input.dispatchKeyEvent", {{ type: "keyUp", ...key }});
+}}
 app.on("browser-window-created", (_created, win) => {{
   win.webContents.on("console-message", (event, _level, legacyMessage) => {{
-    const message = event && typeof event.message === "string" ? event.message : legacyMessage;
-    if (String(message).includes({token:?}) && !win.isDestroyed()) {{
+    const message = String(event && typeof event.message === "string" ? event.message : legacyMessage);
+    if (win.isDestroyed()) return;
+    if (message.startsWith({key_token:?})) {{
+      pressKey(win.webContents, message.slice({key_token:?}.length))
+        .catch((e) => console.error("karui-bench: key not sent: " + e));
+    }} else if (message.includes({token:?})) {{
       win.show();
       win.focus();
     }}
@@ -150,6 +167,7 @@ app.on("browser-window-created", (_created, win) => {{
 require({app_main:?});
 "#,
         token = FOCUS_TOKEN,
+        key_token = KEY_TOKEN,
     )
 }
 

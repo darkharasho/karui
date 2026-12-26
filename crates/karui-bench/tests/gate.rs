@@ -495,3 +495,10 @@ fn retries_are_stated_per_engine() {
     let line = retries_line(0, 3);
     assert!(line.contains("KarUI 0") && line.contains("Electron 3"), "{line}");
 }
+
+#[test]
+fn interactive_note_says_both_engines_type_real_keys() {
+    let note = gate::INTERACTIVE_NOTE;
+    assert!(note.contains("Both engines start each typing sample at a real keystroke"), "{note}");
+    assert!(!note.lines().any(|l| l.starts_with("- Typing") && l.contains("favours Electron")), "{note}");
+}
