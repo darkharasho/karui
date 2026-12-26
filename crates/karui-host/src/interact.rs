@@ -46,14 +46,12 @@ impl InputState {
     /// The page kept `value` for edit `seq`: the field shows it, with what was typed since.
     fn answer(&mut self, seq: u64, value: &str, cx: &mut Context<WindowView>) {
         let value = self.entity.read(cx).as_shown(value).into_owned();
-        // The caret goes past what a second answer appends, as the later edits do.
-        let map = if self.in_flight.answered(seq) { Change::map_past } else { Change::map };
         match self.in_flight.answer(seq, &value) {
             Some(text) => {
                 let old = std::mem::replace(&mut self.shown, text.clone());
                 if old != text {
                     let change = Change::between(&old, &text);
-                    self.entity.update(cx, |input, cx| input.follow(text, |at| map(&change, at), cx));
+                    self.entity.update(cx, |input, cx| input.follow(text, |range| change.map_selection(range), cx));
                 }
             }
             // Its edit is no longer in the text. A later edit's answer will say what is; with none

@@ -478,15 +478,14 @@ impl TextInput {
     }
 
     /// Follows the page's answer to what was typed: `text` replaces the text, without telling
-    /// listeners and without an undo step, and `map` says where an offset of the old text is in it
-    /// (for the caret, the selection and what an input method is composing).
-    pub(crate) fn follow(&mut self, text: SharedString, map: impl Fn(usize) -> usize, cx: &mut Context<Self>) {
+    /// listeners and without an undo step, and `map` says where a range of the old text is in it
+    /// (the caret or selection, and what an input method is composing).
+    pub(crate) fn follow(&mut self, text: SharedString, map: impl Fn(&Range<usize>) -> Range<usize>, cx: &mut Context<Self>) {
         if self.content == text {
             return;
         }
-        let map_range = |range: &Range<usize>| map(range.start)..map(range.end);
-        self.selected_range = map_range(&self.selected_range);
-        self.marked_range = self.marked_range.as_ref().map(map_range).filter(|m| !m.is_empty());
+        self.selected_range = map(&self.selected_range);
+        self.marked_range = self.marked_range.as_ref().map(&map).filter(|m| !m.is_empty());
         self.content = text;
         self.history.last = None;
         self.caret_moved();

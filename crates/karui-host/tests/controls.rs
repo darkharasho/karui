@@ -635,6 +635,32 @@ fn textarea_second_sync_commit_answer_shows_while_typing_ahead(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn answer_that_appends_moves_caret_after_it(cx: &mut TestAppContext) {
+    // A date field that formats `12` as `12/`, answering before the next key.
+    let batch = r#"[["c",3,"input",{"value":"1","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("2");
+    let seq = rig.events("input")[0]["seq"].as_u64().unwrap();
+    rig.batch(&view, cx, &format!(r#"[["p",3,{{"value":"12/","__answer":{seq}}},[]]]"#));
+    assert_eq!(caret_of(&view, cx, 3), 3);
+    cx.simulate_input("3");
+    assert_eq!(text_of(&view, cx, 3), "12/3");
+    assert_eq!(caret_of(&view, cx, 3), 4);
+}
+
+#[gpui::test]
+fn answer_that_appends_with_typing_ahead(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"value":"1","onChange":true,"autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("2");
+    cx.simulate_input("3");
+    let seq = rig.events("input")[0]["seq"].as_u64().unwrap();
+    rig.batch(&view, cx, &format!(r#"[["p",3,{{"value":"12/","__answer":{seq}}},[]]]"#));
+    assert_eq!(text_of(&view, cx, 3), "12/3");
+    assert_eq!(caret_of(&view, cx, 3), 4);
+}
+
+#[gpui::test]
 fn textarea_crlf_prop_restore_keeps_typed_ahead_keys(cx: &mut TestAppContext) {
     // The page's value has CRLF; the field holds LF. A refused key while ahead must not make the
     // next frame think the prop changed (which would drop the key typed after it).

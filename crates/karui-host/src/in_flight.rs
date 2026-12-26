@@ -11,10 +11,14 @@
 //!
 //! One `input` event can be answered more than once (a handler's `setState`, then a layout
 //! effect's, each a commit of its own). The newest answered edit is remembered, and another answer
-//! for it moves the later edits from the previous answer onto the new one. What that one appends
-//! goes before what was typed there since: it is part of the answer the typing follows.
+//! for it moves the later edits from the previous answer onto the new one.
+//!
+//! What any answer inserts where typing (or the caret) is goes before it: the page's value is
+//! authoritative, and what was typed since follows it. So `12` answered with `12/` leaves the
+//! caret after the `/`.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use gpui::SharedString;
 
@@ -58,13 +62,21 @@ impl Change {
     }
 
     /// [`Change::map`], except that an offset where the change only inserts goes past what was
-    /// inserted (for a second answer: see the module's notes).
-    pub(crate) fn map_past(&self, at: usize) -> usize {
+    /// inserted: where a caret, or the start of an edit, is after an answer.
+    fn map_past(&self, at: usize) -> usize {
         if self.removed == 0 && at == self.at {
             at + self.inserted.len()
         } else {
             self.map(at)
         }
+    }
+
+    /// Where a selection (or a caret, an empty one) is after the change. A selection that ends
+    /// where the change only inserts does not grow over what was inserted.
+    pub(crate) fn map_selection(&self, range: &Range<usize>) -> Range<usize> {
+        let start = self.map_past(range.start);
+        let end = if range.is_empty() { start } else { self.map(range.end).max(start) };
+        start..end
     }
 
     /// `text` with the change made.
@@ -78,13 +90,11 @@ impl Change {
         out
     }
 
-    /// The change moved through `by` (a change made before it in the same text), its offsets
-    /// mapped by `map`: [`Change::map`] or [`Change::map_past`].
-    fn rebase(&self, by: &Change, map: fn(&Change, usize) -> usize) -> Change {
-        let at = map(by, self.at);
-        // A deletion that ends where `by` inserts does not reach into the insertion.
-        let end = if self.removed == 0 { at } else { by.map(self.at + self.removed).max(at) };
-        Change { at, removed: end - at, inserted: self.inserted.clone() }
+    /// The change moved through `by` (a change made before it in the same text): what it removes
+    /// maps as a selection does, so a deletion that ends where `by` inserts keeps the insertion.
+    fn rebase(&self, by: &Change) -> Change {
+        let range = by.map_selection(&(self.at..self.at + self.removed));
+        Change { at: range.start, removed: range.len(), inserted: self.inserted.clone() }
     }
 }
 
@@ -136,18 +146,12 @@ impl InFlight {
         self.edits.iter().rev().find(|e| e.after.as_ref() == value).map(|e| e.seq)
     }
 
-    /// Whether `seq` is the newest answered edit, so that an answer for it now is another one.
-    pub(crate) fn answered(&self, seq: u64) -> bool {
-        self.last.as_ref().is_some_and(|(last, _)| *last == seq)
-    }
-
     /// The page kept `value` for edit `seq`: returns what the field shows now (`value` with the
     /// later edits on top). `seq` may be the newest answered edit again: `value` then replaces
     /// the earlier answer. `None` for any other edit that is not waiting (answered before that
     /// one, or dropped).
     pub(crate) fn answer(&mut self, seq: u64, value: &str) -> Option<SharedString> {
         // The text the waiting edits were made on top of, which `value` replaces.
-        let map = if self.answered(seq) { Change::map_past } else { Change::map };
         let mut old: SharedString = match &self.last {
             Some((last, previous)) if *last == seq => previous.clone(),
             _ => {
@@ -159,7 +163,7 @@ impl InFlight {
         self.last = Some((seq, new.clone()));
         for edit in self.edits.iter_mut() {
             let by = Change::between(&old, &new);
-            let change = edit.change.rebase(&by, map);
+            let change = edit.change.rebase(&by);
             let text = SharedString::from(change.apply(&new));
             old = std::mem::replace(&mut edit.after, text.clone());
             edit.change = change;
@@ -225,6 +229,39 @@ mod tests {
         f.push("xa", "xab".into());
         assert_eq!(f.answer(one, "X").as_deref(), Some("Xab"));
         assert_eq!(f.answer(one, "Xy").as_deref(), Some("Xyab"));
+    }
+
+    #[test]
+    fn first_answer_appending_text_goes_before_later_typing() {
+        let mut f = InFlight::default();
+        let one = f.push("", "x".into());
+        f.push("x", "xa".into());
+        f.push("xa", "xab".into());
+        assert_eq!(f.answer(one, "x-").as_deref(), Some("x-ab"));
+    }
+
+    #[test]
+    fn selection_ending_at_insertion_point_does_not_grow() {
+        let by = Change::between("12", "12/");
+        assert_eq!(by.map_selection(&(0..2)), 0..2);
+        // A caret there, and a selection starting there, go past what was inserted.
+        assert_eq!(by.map_selection(&(2..2)), 3..3);
+        assert_eq!(Change::between("1234", "12/34").map_selection(&(2..4)), 3..5);
+    }
+
+    #[test]
+    fn max_eviction_resets_last() {
+        let mut f = InFlight::default();
+        let one = f.push("", "x".into());
+        assert_eq!(f.answer(one, "x").as_deref(), Some("x"));
+        let mut shown = String::from("x");
+        for _ in 0..=MAX {
+            let next = format!("{shown}a");
+            f.push(&shown, next.clone().into());
+            shown = next;
+        }
+        // The oldest waiting edit is gone: the others no longer start at that answer.
+        assert_eq!(f.answer(one, "X"), None);
     }
 
     #[test]
