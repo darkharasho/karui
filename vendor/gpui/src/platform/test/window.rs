@@ -67,6 +67,18 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    karui_calls: KaruiWindowCalls,
+}
+
+/// KarUI: how often a test window was asked to minimise, zoom or start a move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KaruiWindowCalls {
+    /// `PlatformWindow::minimize`.
+    pub minimize: usize,
+    /// `PlatformWindow::zoom`.
+    pub zoom: usize,
+    /// `PlatformWindow::start_window_move`.
+    pub start_window_move: usize,
 }
 
 #[derive(Clone)]
@@ -91,6 +103,10 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    pub(crate) fn karui_calls(&self) -> KaruiWindowCalls {
+        self.0.lock().karui_calls
+    }
+
     #[cfg(feature = "bench-support")]
     pub(crate) fn take_gpu_stats(&self) -> anyhow::Result<crate::GpuStats> {
         match self.0.lock().renderer.as_mut() {
@@ -168,6 +184,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            karui_calls: KaruiWindowCalls::default(),
         })))
     }
     pub fn simulate_close(&self) {
@@ -570,11 +587,15 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    // KarUI: nothing to do without a real window; tests read what the host asked for.
-    fn minimize(&self) {}
+    // KarUI: without a real window there is only the count, which tests read.
+    fn minimize(&self) {
+        self.0.lock().karui_calls.minimize += 1;
+    }
 
-    // KarUI: nothing to do without a real window; tests read what the host asked for.
-    fn zoom(&self) {}
+    // KarUI: as `minimize`.
+    fn zoom(&self) {
+        self.0.lock().karui_calls.zoom += 1;
+    }
 
     fn toggle_fullscreen(&self) {
         let platform = {
@@ -747,8 +768,10 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    // KarUI: nothing to do without a real window; tests read what the host asked for.
-    fn start_window_move(&self) {}
+    // KarUI: as `minimize`.
+    fn start_window_move(&self) {
+        self.0.lock().karui_calls.start_window_move += 1;
+    }
 
     fn can_start_external_drag(&self) -> bool {
         true

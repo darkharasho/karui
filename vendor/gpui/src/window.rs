@@ -3763,6 +3763,12 @@ impl Window {
         self.rendered_frame.scene.monochrome_sprites.clone()
     }
 
+    /// KarUI: what this window's platform was asked to do, on a test window (`None` otherwise).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn karui_window_calls(&mut self) -> Option<crate::KaruiWindowCalls> {
+        self.platform_window.as_test().map(|window| window.karui_calls())
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);

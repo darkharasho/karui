@@ -9,6 +9,10 @@ description = "Electron's main-process API for KarUI, with no web engine in it"
 name = "karui-electron-test"
 path = "src/bin/karui-electron-test.rs"
 
+[features]
+# `KARUI_TEST_NO_OPENERS` stops `shell` from starting anything; off in production.
+test-support = []
+
 [dependencies]
 anyhow = "1"
 karui-js = { path = "../karui-js" }

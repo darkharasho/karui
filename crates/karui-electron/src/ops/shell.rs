@@ -29,7 +29,27 @@ fn prepare(command: &mut Command, get: &dyn Fn(&str) -> Option<String>) {
 
 /// Starts `command` detached from the app (its output is discarded, and it is reaped on its own
 /// thread). `Ok` means it started, not that it succeeded.
-fn launch(mut command: Command) -> Result<(), String> {
+fn launch(command: Command) -> Result<(), String> {
+    // Tests set this so that nothing reaches the user's browser or file manager.
+    #[cfg(any(test, feature = "test-support"))]
+    if std::env::var_os(NO_OPENERS_ENV).is_some() {
+        record(&command);
+        return Ok(());
+    }
+    spawn(command)
+}
+
+/// With `test-support`, set: openers are printed and not started.
+#[cfg(any(test, feature = "test-support"))]
+pub const NO_OPENERS_ENV: &str = "KARUI_TEST_NO_OPENERS";
+
+#[cfg(any(test, feature = "test-support"))]
+fn record(command: &Command) {
+    let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+    eprintln!("karui-test: blocked opener {} {}", command.get_program().to_string_lossy(), args.join(" "));
+}
+
+fn spawn(mut command: Command) -> Result<(), String> {
     prepare(&mut command, &|k| std::env::var(k).ok());
     match command.spawn() {
         Ok(mut child) => {
@@ -121,6 +141,17 @@ mod tests {
             assert!(!is_openable(url), "{url}");
         }
         assert!(open_external("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn with_the_test_switch_nothing_is_started() {
+        // No other test here reads or sets the variable's value.
+        let missing = || Command::new("/nonexistent/karui-opener");
+        assert!(launch(missing()).is_err());
+        unsafe { std::env::set_var(NO_OPENERS_ENV, "1") };
+        let result = launch(missing());
+        unsafe { std::env::remove_var(NO_OPENERS_ENV) };
+        assert_eq!(result, Ok(()));
     }
 
     #[test]

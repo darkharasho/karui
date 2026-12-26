@@ -103,6 +103,9 @@ pub fn run_child(name: &str) -> Outcome {
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/karui-test-bus")
         // Covers are https URLs the host's own image loader would fetch: fail them at once.
         .env(karui_host::images::OFFLINE_ENV, "1")
+        // `shell.openExternal`, `openPath` and clicked links are printed, not opened (they are
+        // started from Rust, past entry.js's guard).
+        .env("KARUI_TEST_NO_OPENERS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

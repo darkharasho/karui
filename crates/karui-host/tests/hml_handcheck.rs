@@ -217,6 +217,13 @@ fn title_bar_body(rig: &mut Rig) {
     let button = |rig: &Rig, title: &str| rig.find(title, |t| find_title(t, title));
     let minimise = button(rig, "Minimize");
     let header = rig.find("the title bar", |t| ancestor(t, minimise, |tag, _| *tag == Tag::Header));
+    // What the window itself was asked to do: (minimise, zoom, start a move).
+    fn calls(rig: &mut Rig) -> (usize, usize, usize) {
+        let window = rig.window;
+        let calls = rig.cx.update_window(window, |_, window, _| window.karui_window_calls()).unwrap().expect("a test window");
+        (calls.minimize, calls.zoom, calls.start_window_move)
+    }
+    assert_eq!(calls(rig), (0, 0, 0));
     let spacer = rig.find("the title bar's spacer", |t| {
         descendant(t, header, &|_, p| p.class_name.as_deref().is_some_and(|c| c.contains("min-w-4 flex-1")))
     });
@@ -226,23 +233,29 @@ fn title_bar_body(rig: &mut Rig) {
     // Windows and macOS move and zoom from the drag region themselves.
     if cfg!(target_os = "linux") {
         assert_eq!(rig.view(|v, _, _| v.window_gestures()), [WindowGesture::Move], "a press moves the window");
+        assert_eq!(calls(rig), (0, 0, 1), "a press starts one window move");
         for click_count in [1, 2] {
             mouse_down(rig, at, click_count);
             mouse_up(rig, at, click_count);
         }
         assert_eq!(rig.view(|v, _, _| v.window_gestures().last().copied()), Some(WindowGesture::Zoom), "a double press");
+        // Its first press starts a move, its second zooms.
+        assert_eq!(calls(rig), (0, 1, 2), "a double press zooms");
     }
     let gestures = rig.view(|v, _, _| v.window_gestures()).len();
+    let (_, zooms, moves) = calls(rig);
 
     let asked = |rig: &Rig, op: WindowOp| rig.window_ops().iter().any(|(_, o)| *o == op);
     rig.click(minimise);
     assert_ne!(rig.view(|v, _, _| v.last_press_region()), Some(AppRegion::Drag), "the button is not a drag region");
     rig.wait_until("the minimise request", |rig| asked(rig, WindowOp::Minimize));
     assert!(rig.ipc_channels().iter().any(|c| c == "hml:window:minimize"), "{:?}", rig.ipc_channels());
+    assert_eq!(calls(rig), (1, zooms, moves), "the window was not minimised");
 
     let maximise = button(rig, "Maximize");
     rig.click(maximise);
     rig.wait_until("the maximise request", |rig| asked(rig, WindowOp::Maximize));
+    assert_eq!(calls(rig), (1, zooms + 1, moves), "the window was not zoomed");
     assert_eq!(rig.view(|v, _, _| v.window_gestures()).len(), gestures, "a button press moved the window");
 
     let close = button(rig, "Close");
@@ -395,15 +408,27 @@ fn toast_body(rig: &mut Rig) {
     let toggle = rig.find("Glow's switch", |t| toggle_near(t, "Glow"));
     rig.click(toggle);
     rig.wait_for("the edit (a Reset link)", |t| find_exact(t, "Reset").is_some());
-    assert!(rig.tree(|t| find_exact(t, SAVED).is_none()));
+    assert!(rig.tree(|t| find_exact(t, SAVED).is_none()), "the toast is up before the save");
+    let pressed = Instant::now();
     rig.ctrl("s");
     rig.wait_for("the saved toast", |t| find_exact(t, SAVED).is_some());
     let shown = Instant::now();
     let message = rig.find("the toast's message", |t| find_exact(t, SAVED));
     wait_on_top(rig, "the toast", message);
     rig.shot("1-toast");
-    rig.wait_for("the toast to go", |t| find_exact(t, SAVED).is_none());
-    // HML dismisses a success toast after 4 s (store.ts, `toast`).
-    let lasted = shown.elapsed();
-    assert!((Duration::from_secs(3)..=Duration::from_secs(5)).contains(&lasted), "the toast lasted {lasted:?}");
+    // HML dismisses a success toast after 4 s (store.ts, `toast`): it must be gone 1 s after
+    // that. A poll fails only if it began past the limit and still finds the toast, so a slow
+    // machine that polls late does not.
+    let limit = shown + Duration::from_secs(5);
+    loop {
+        let poll = Instant::now();
+        rig.settle(50);
+        if rig.tree(|t| find_exact(t, SAVED).is_none()) {
+            break;
+        }
+        assert!(poll <= limit, "the toast is still up {:?} after it appeared", poll - shown);
+    }
+    // The timer cannot have started before the key, so a slow machine only lengthens this.
+    let after = pressed.elapsed();
+    assert!(after >= Duration::from_secs(4), "the toast went {after:?} after the save");
 }
