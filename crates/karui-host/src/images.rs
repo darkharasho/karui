@@ -633,6 +633,8 @@ pub(crate) struct ImageState {
     /// The page's folder, which relative and `app:` image paths resolve against.
     pub(crate) app_dir: Option<std::path::PathBuf>,
     pub(crate) pump: Option<gpui::Task<()>>,
+    /// Where the workers report to the pump (tests feed it from the test's own thread).
+    pub(crate) pump_tx: Option<async_channel::Sender<ImageDone>>,
     /// Tests: the view drains finished images when it renders instead of being woken by the
     /// workers (GPUI's test scheduler refuses wake-ups from other threads).
     pub(crate) polled: bool,

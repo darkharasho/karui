@@ -363,7 +363,7 @@ impl WindowView {
     /// Starts the fetches a build asked for and sends its `load` and `error` events.
     pub(crate) fn start_images(&mut self, mut wanted: Vec<(crate::images::ImageKey, f32)>, events: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if !wanted.is_empty() {
-            if self.images.loader.is_none() && !self.start_image_loader(cx) {
+            if self.images.loader.is_none() && !self.start_image_loader(window, cx) {
                 // The core was busy: forget the requests and try again next frame.
                 for (key, _) in &wanted {
                     self.images.unrequest(key);
@@ -388,9 +388,10 @@ impl WindowView {
 
     /// Creates the window's image loader and connects it to the host core. False when the core
     /// is borrowed right now.
-    fn start_image_loader(&mut self, cx: &mut Context<Self>) -> bool {
+    fn start_image_loader(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let Ok(mut core) = self.core.try_borrow_mut() else { return false };
         let (done, finished) = async_channel::unbounded();
+        self.images.pump_tx = Some(done.clone());
         let loader = Arc::new(crate::images::ImageLoader::with_port(
             self.images.schemes.clone(),
             done,
@@ -402,12 +403,17 @@ impl WindowView {
         if self.images.polled {
             self.images.finished = Some(finished);
         } else {
-            self.images.pump = Some(cx.spawn(async move |this, cx| {
+            // A finished decode is drawn by the next frame, which the view is notified at the
+            // start of (as `on_next_frame` callbacks run before the frame checks for changes): the
+            // window does not sit dirty between frames, so a key arriving meanwhile is not held
+            // behind a draw (GPUI draws a dirty window before it routes a key).
+            self.images.pump = Some(cx.spawn_in(window, async move |this, cx| {
                 while let Ok(done) = finished.recv().await {
-                    let alive = this.update(cx, |this, cx| {
+                    let alive = this.update_in(cx, |this, window, cx| {
                         let affected = this.images.apply(done);
                         this.pieces.mark_nodes(&affected);
-                        cx.notify();
+                        let view_id = cx.entity_id();
+                        window.on_next_frame(move |_, cx| cx.notify(view_id));
                     });
                     if alive.is_err() {
                         break;
@@ -416,6 +422,13 @@ impl WindowView {
             }));
         }
         true
+    }
+
+    /// Tests: sends `done` to the view's pump as a worker would (unpolled images only). False
+    /// before the loader exists.
+    #[doc(hidden)]
+    pub fn send_image_done(&self, done: crate::images::ImageDone) -> bool {
+        self.images.pump_tx.as_ref().is_some_and(|tx| tx.try_send(done).is_ok())
     }
 
     /// Tests: pretends the image workers reported `done`.

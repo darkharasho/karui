@@ -120,11 +120,16 @@ mod drive {
         /// The grid's largest scroll offset seen.
         scrolled: f32,
         core: Rc<RefCell<HostCore>>,
+        /// What the page heard (event type, field events only), each with the number of frames
+        /// simulated before it.
+        heard: Vec<(String, u32)>,
     }
 
-    /// Runs the drive on a headless window (GPUI's test platform). With `answer`, the page (this
-    /// test) answers each `input` with the new `value` a frame late, as React on the renderer
-    /// thread would; without, the page never takes the typed text.
+    /// Runs the drive on a headless window (GPUI's test platform), one 16 ms turn per frame. With
+    /// `answer`, the page (this test) answers each `input` it heard by the end of a turn at the
+    /// start of the next turn, before that turn's frame, as React on the renderer thread would;
+    /// the view is told what the batch touched, and frames draw only what changed. Without, the
+    /// page never takes the typed text.
     fn drive(cx: &mut TestAppContext, answer: bool, spec: DriveSpec) -> Drove {
         drive_with(cx, answer, spec, false)
     }
@@ -132,11 +137,23 @@ mod drive {
     /// As [`drive`]; with `inactive`, the window is deactivated (another window has focus) before
     /// the drive starts.
     fn drive_with(cx: &mut TestAppContext, answer: bool, spec: DriveSpec, inactive: bool) -> Drove {
-        drive_page(cx, PAGE, answer, spec, inactive)
+        let answers = if answer { Answers::BeforeTheFrame } else { Answers::Never };
+        drive_page(cx, PAGE, answers, spec, inactive)
+    }
+
+    /// When the test page answers what it heard.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answers {
+        Never,
+        /// At the start of the next turn, before its frame.
+        BeforeTheFrame,
+        /// 1 ms into the next turn's frame, after its start (a next-frame callback that runs after
+        /// the drive's): that frame does not draw it.
+        JustAfterTheFrameStarted,
     }
 
     /// As [`drive_with`], on page `page` (which has [`PAGE`]'s two bench nodes).
-    fn drive_page(cx: &mut TestAppContext, page: &str, answer: bool, spec: DriveSpec, inactive: bool) -> Drove {
+    fn drive_page(cx: &mut TestAppContext, page: &str, answers: Answers, spec: DriveSpec, inactive: bool) -> Drove {
         let (events, _rx) = unbounded_channel();
         let mut core = HostCore::new(events, std::sync::Arc::new(|_, _| {}));
         let mut tree = Tree::new();
@@ -145,10 +162,15 @@ mod drive {
         let core = Rc::new(RefCell::new(core));
         let inputs: Rc<RefCell<Vec<String>>> = Rc::default();
         let scrolled: Rc<RefCell<f32>> = Rc::default();
+        let frames = Rc::new(std::cell::Cell::new(0u32));
+        let heard: Rc<RefCell<Vec<(String, u32)>>> = Rc::default();
         let sink: EventSink = {
-            let inputs = inputs.clone();
+            let (inputs, frames, heard) = (inputs.clone(), frames.clone(), heard.clone());
             Rc::new(move |json| {
                 let event: Value = serde_json::from_str(&json).unwrap();
+                if event["target"] == 5 {
+                    heard.borrow_mut().push((event["type"].as_str().unwrap_or_default().to_owned(), frames.get()));
+                }
                 if event["type"] == "input" && event["target"] == 5 {
                     inputs.borrow_mut().push(event["value"].as_str().unwrap().to_owned());
                 }
@@ -186,15 +208,38 @@ mod drive {
             cx.executor().advance_clock(Duration::from_millis(16));
             // The page answers what it heard by the last frame; the view is told what the batch
             // touched, as the app's backend tells it.
-            for value in inputs.borrow_mut().drain(..).filter(|_| answer) {
-                let batch = format!(r#"[["p",5,{{"value":{}}},[]]]"#, serde_json::to_string(&value).unwrap());
-                let mut touched = Touched::default();
-                core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(batch.into()), &mut touched);
-                view.update(cx, |v, cx| v.batch_applied(&touched.0, touched.1, cx));
+            let answer = {
+                let (core, view) = (core.clone(), view.clone());
+                move |heard: Vec<String>, app: &mut gpui::App| {
+                    for value in heard {
+                        let batch = format!(r#"[["p",5,{{"value":{}}},[]]]"#, serde_json::to_string(&value).unwrap());
+                        let mut touched = Touched::default();
+                        core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(batch.into()), &mut touched);
+                        view.update(app, |v, cx| v.batch_applied(&touched.0, touched.1, cx));
+                    }
+                }
+            };
+            let heard_now = inputs.take();
+            match answers {
+                Answers::Never => {}
+                Answers::BeforeTheFrame => cx.update(|_, app| answer(heard_now, app)),
+                Answers::JustAfterTheFrameStarted => {
+                    let executor = cx.executor().clone();
+                    cx.update(|window, _| {
+                        window.on_next_frame(move |_, app| {
+                            // The clock alone: `advance_clock` would run the drive here, inside
+                            // the frame.
+                            let test = executor.dispatcher().as_test().expect("the test platform");
+                            test.scheduler().clock().advance(Duration::from_millis(1));
+                            answer(heard_now, app);
+                        })
+                    });
+                }
             }
             cx.run_until_parked();
             // A frame: draws what changed (a window with nothing new only ticks).
             cx.update(|window, app| window.simulate_next_frame(app));
+            frames.set(frames.get() + 1);
             cx.run_until_parked();
             let top = view.read_with(cx, |v, _| v.bench_scroll_metrics(3)).map_or(0.0, |(top, _)| top);
             let mut most = scrolled.borrow_mut();
@@ -203,7 +248,8 @@ mod drive {
         let result = result.borrow_mut().take().expect("the drive finished");
         println!("{result:?} (most scrolled {})", scrolled.borrow());
         let scrolled = *scrolled.borrow();
-        Drove { result, scrolled, core }
+        let heard = heard.borrow().clone();
+        Drove { result, scrolled, core, heard }
     }
 
     /// The driver scrolls 60 times and types `valheim`; every step and keystroke is timed.
@@ -211,7 +257,7 @@ mod drive {
     fn bench_drive_records_60_scroll_frames_and_7_keystrokes(cx: &mut TestAppContext) {
         let spec = DriveSpec { start_after_ms: 100, ..DriveSpec::default() };
         assert_eq!((spec.scroll_steps, spec.scroll_px, spec.type_text.as_str()), (60, 120.0, "valheim"));
-        let Drove { result, scrolled, core } = drive(cx, true, spec);
+        let Drove { result, scrolled, core, .. } = drive(cx, true, spec);
         assert_eq!(result.fail, None);
         assert_eq!(result.frame_ms.len(), 60, "{result:?}");
         assert!(result.frame_ms.iter().all(|&f| f > 0.0), "{result:?}");
@@ -302,6 +348,32 @@ mod drive {
         }
     }
 
+    /// An answer applied after a frame started is not drawn by that frame: the drive takes the
+    /// next frame as the drawing frame (`drawn_by`), so the trace stays in order and the sample
+    /// spans a frame more.
+    #[gpui::test]
+    fn typing_answer_applied_after_a_frame_started_is_drawn_by_the_next(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 2, ..DriveSpec::default() };
+        let Drove { result, .. } = drive_page(cx, PAGE, Answers::JustAfterTheFrameStarted, spec, false);
+        assert_eq!(result.fail, None);
+        assert_eq!(result.typing_trace.len(), 7, "{result:?}");
+        for (k, t) in result.typing_trace.iter().enumerate() {
+            assert!(t.batch_applied <= t.drawn && t.drawn < t.presented, "key {k}: {t:?}");
+            assert_eq!(t.presented, result.type_ms[k], "key {k}: {t:?}");
+        }
+    }
+
+    /// As the Electron probe does, the field is focused at least two frames before the first key.
+    #[gpui::test]
+    fn typing_focuses_the_field_two_frames_before_the_first_key(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 2, type_text: "va".into(), ..DriveSpec::default() };
+        let Drove { result, heard, .. } = drive_page(cx, PAGE, Answers::BeforeTheFrame, spec, false);
+        assert_eq!(result.fail, None);
+        let at = |kind: &str| heard.iter().find(|(k, _)| k == kind).map(|(_, f)| *f);
+        let (focus, key) = (at("focus").expect("the field was focused"), at("keydown").expect("a key was pressed"));
+        assert!(key >= focus + 2, "focus at frame {focus}, first key at frame {key}: {heard:?}");
+    }
+
     /// Trim 1 (Task 11): the page's answer to a key touches only the field, so its frame renders
     /// no cached piece and builds only what sits outside the list's items: the scroller, its
     /// content, the field and the list (4 of the page's 64 nodes).
@@ -315,7 +387,7 @@ mod drive {
         }
         page.push(']');
         let spec = DriveSpec { start_after_ms: 100, scroll_steps: 2, ..DriveSpec::default() };
-        let Drove { result, .. } = drive_page(cx, &page, true, spec, false);
+        let Drove { result, .. } = drive_page(cx, &page, Answers::BeforeTheFrame, spec, false);
         assert_eq!(result.fail, None);
         assert_eq!(result.typing_trace.len(), 7, "{result:?}");
         let typing: Vec<_> = result.profile.iter().filter(|p| p.phase == Some(karui_host::frame_profile::DrivePhase::Typing)).collect();

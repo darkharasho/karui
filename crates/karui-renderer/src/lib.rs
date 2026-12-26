@@ -44,9 +44,10 @@ pub mod trace {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Stage {
-        /// The runtime took a host event off its queue (`input` is whether it was an `input`
-        /// event); the page's handlers run next, in the same loop turn.
-        EventDequeued { input: bool },
+        /// The page's dispatcher (`__karuiDispatch`) is about to run a host event (`input` is
+        /// whether it is an `input` event): whatever the loop ran before it (timers, other
+        /// completions) is behind this stamp.
+        EventDispatched { input: bool },
         /// `__karui.commit` sent the page's batch `generation` (batches count from 1, as the
         /// host counts them).
         Committed { generation: u64 },
@@ -203,6 +204,9 @@ struct Link {
     next_local_id: u32,
     /// Batches committed so far: the generation a layout read waits for.
     committed: u64,
+    /// The host event `rendererNext` just handed the page, while the trace is armed: whether it
+    /// is an `input` event.
+    dispatching: Option<bool>,
 }
 
 struct Incoming(UnboundedReceiver<RendererInput>);
@@ -234,6 +238,7 @@ pub fn spawn(
                     sink: link_sink,
                     next_local_id: 1,
                     committed: 0,
+                    dispatching: None,
                 });
                 rt.put_state(Incoming(rx));
                 rt.run_main(MainEntry::Eval(String::new()))
@@ -259,6 +264,7 @@ fn extension() -> Extension {
     ops.sync("karuiClipboard", clipboard);
     ops.sync("karuiStorageLoad", storage_load);
     ops.sync("karuiStorageSave", storage_save);
+    ops.sync("rendererDispatching", dispatching);
     ops.async_op("rendererNext", next);
     Extension {
         ops,
@@ -367,6 +373,16 @@ fn commit(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     Ok(OpValue::Undefined)
 }
 
+/// `rendererDispatching()`: the page's dispatcher is about to run the host event `rendererNext`
+/// returned (a typing-trace stamp; nothing while the trace is off).
+fn dispatching(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let link = link(state)?;
+    if let Some(input) = link.dispatching.take() {
+        trace::stamp(link.boot.web_contents_id, trace::Stage::EventDispatched { input });
+    }
+    Ok(OpValue::Undefined)
+}
+
 /// `karuiOpenExternal(url)`: the page asks the host to open a clicked link.
 fn open_external(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let url = string_arg(&args, 0);
@@ -471,13 +487,10 @@ fn next(
         };
         let next = rx.recv().await;
         if let (true, Some(RendererInput::Event(text))) = (trace::armed(), &next) {
-            let wc = state
-                .borrow_mut()
-                .extra::<Link>()
-                .map(|l| l.boot.web_contents_id);
-            if let Some(wc) = wc {
-                let input = trace::is_input(text);
-                trace::stamp(wc, trace::Stage::EventDequeued { input });
+            // Stamped when the page's dispatcher takes it (`rendererDispatching`).
+            let input = trace::is_input(text);
+            if let Some(link) = state.borrow_mut().extra::<Link>() {
+                link.dispatching = Some(input);
             }
         }
         state.borrow_mut().put_extra(Incoming(rx));

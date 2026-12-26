@@ -105,6 +105,7 @@ ops.rendererLoaded();
       if (next.kind === 'ipc') {
         globalThis.__karuiDeliver(boot.nonce, next.text);
       } else if (next.kind === 'event') {
+        ops.rendererDispatching();
         globalThis.__karuiDispatch(next.text);
       } else if (next.kind === 'clipboard') {
         page.clipboardAnswer(next.localId, next.text);

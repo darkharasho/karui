@@ -10,10 +10,11 @@
 //!   runs from the keystroke to the start of the frame after the first frame that draws the page's
 //!   new `value` (the page has answered, through React on the renderer thread, and that frame was
 //!   presented). Frames keep running for the whole typing phase ([`KeepFrames`]), as the Electron
-//!   probe keeps Chromium's with a `requestAnimationFrame` loop.
+//!   probe keeps Chromium's with a `requestAnimationFrame` loop. The field is focused before the
+//!   loop starts and the first key comes two frames later, as in the probe.
 //! - Typing trace: each key is followed through the round trip ([`TypingTrace`]): the host
 //!   stamps the `input` event's send (`interact`), the answer batch's receipt and apply
-//!   (`commands`), the renderer thread stamps when it took the event off its queue and when it
+//!   (`commands`), the renderer thread stamps when the page's dispatcher got the event and when it
 //!   committed the answer (`karui_renderer::trace`), and the drive reads the frames.
 
 use std::cell::{Cell, RefCell};
@@ -104,7 +105,9 @@ pub struct TypingTrace {
     pub key_at: f64,
     /// The host sent the field's `input` event to the renderer.
     pub event_sent: f64,
-    /// The renderer thread took the `input` event off its queue (`None` without a renderer).
+    /// The page's dispatcher on the renderer thread took the `input` event (`None` without a
+    /// renderer). The field keeps its name: the queue wait before it is everything the renderer
+    /// thread ran first.
     pub event_dequeued: Option<f64>,
     /// The renderer committed the batch that answers it (`None` without a renderer).
     pub batch_sent: Option<f64>,
@@ -223,16 +226,19 @@ pub fn start(
             fails.push(format!("scroll: {e}"));
         }
         let mut frames = profile_phase(window, &view, cx, Some(DrivePhase::Typing)).unwrap_or_default();
+        // As the Electron probe does: focus the field, start the frame loop, and press the first
+        // key two frames later, so the focus is drawn before the first key's clock starts and the
+        // first key lands on running frames, not on the first frame of the loop.
+        let focused = focus_field(window, &view, &spec, cx);
         let kept = KeepFrames::start(window, cx);
-        // The first key also lands on running frames, not on the first frame of the loop.
-        let settled = match kept {
-            Ok(_) => next_frame(window, cx, &stayed).await.and(next_frame(window, cx, &stayed).await),
-            Err(ref e) => Err(e.clone()),
+        let settled = match (&focused, &kept) {
+            (Ok(_), Ok(_)) => next_frame(window, cx, &stayed).await.and(next_frame(window, cx, &stayed).await),
+            (Err(e), _) | (_, Err(e)) => Err(e.clone()),
         };
-        match settled {
-            Ok(_) => {
+        match settled.and(focused) {
+            Ok(id) => {
                 let (samples, traces) = (&mut result.type_ms, &mut result.typing_trace);
-                if let Err(e) = typing(window, &view, &spec, cx, &stayed, samples, traces).await {
+                if let Err(e) = typing(window, &view, &spec, id, cx, &stayed, samples, traces).await {
                     fails.push(format!("typing: {e}"));
                 }
             }
@@ -418,21 +424,29 @@ async fn scroll(
     Ok(())
 }
 
+/// Focuses the `type_target` field; returns its node.
+fn focus_field(window: AnyWindowHandle, view: &Entity<WindowView>, spec: &DriveSpec, cx: &mut AsyncApp) -> Result<u64, String> {
+    let name = &spec.type_target;
+    let id = with_view(window, view, cx, |v, _| v.bench_node(name))?.ok_or_else(|| format!("no [data-bench={name}]"))?;
+    window
+        .update(cx, |_, window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(id), window, cx)))
+        .map_err(|_| CLOSED.to_string())?;
+    Ok(id)
+}
+
+/// Types `spec.type_text` into field `id` (focused by [`focus_field`]).
+#[allow(clippy::too_many_arguments)]
 async fn typing(
     window: AnyWindowHandle,
     view: &Entity<WindowView>,
     spec: &DriveSpec,
+    id: u64,
     cx: &mut AsyncApp,
     stayed: &Cell<bool>,
     samples: &mut Vec<f64>,
     traces: &mut Vec<TypingTrace>,
 ) -> Result<(), String> {
-    let name = &spec.type_target;
-    let id = with_view(window, view, cx, |v, _| v.bench_node(name))?.ok_or_else(|| format!("no [data-bench={name}]"))?;
     let wc = with_view(window, view, cx, |v, _| v.wc)?;
-    window
-        .update(cx, |_, window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(id), window, cx)))
-        .map_err(|_| CLOSED.to_string())?;
     // What is in the field already (normally nothing) stays in front of what is typed.
     let mut expected = with_view(window, view, cx, |v, app| v.input_text(id, app))?.unwrap_or_default();
     let timeout = Duration::from_millis(spec.frame_timeout_ms);
@@ -503,7 +517,7 @@ fn trace_of(
     };
     let ours = |s: &&karui_renderer::trace::Stamp| Some(s.web_contents_id) == wc;
     let event_dequeued =
-        stamps.iter().filter(ours).find(|s| s.stage == Stage::EventDequeued { input: true }).map(|s| after(s.at));
+        stamps.iter().filter(ours).find(|s| s.stage == Stage::EventDispatched { input: true }).map(|s| after(s.at));
     let batch_sent = answer.and_then(|(_, _, generation)| {
         stamps.iter().filter(ours).find(|s| s.stage == Stage::Committed { generation }).map(|s| after(s.at))
     });

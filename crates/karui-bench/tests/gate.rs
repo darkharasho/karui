@@ -703,7 +703,7 @@ fn typing_trace_table_splits_the_first_key_from_the_rest() {
     let md = typing_trace_table(&[a.clone()]);
     assert!(md.contains("## Typing trace (KarUI, medians)"), "{md}");
     assert!(md.contains("| Stage | First key (1) | Later keys (2) |"), "{md}");
-    assert!(md.contains("| queued until the renderer takes it | 19.8 | 0.4 |"), "{md}");
+    assert!(md.contains("| queued until the page's dispatcher runs it | 19.8 | 0.4 |"), "{md}");
     assert!(md.contains("| page: handlers, React, commit | 2.0 | 2.0 |"), "{md}");
     assert!(md.contains("| wait for the drawing frame | 7.0 | 9.6 |"), "{md}");
     assert!(md.contains("| sample | 46.0 | 29.0 |"), "{md}");

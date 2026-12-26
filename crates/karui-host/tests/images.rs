@@ -668,3 +668,96 @@ fn cover_redecoded_when_drawn_larger(cx: &mut TestAppContext) {
     settle(cx, |cx| view.read_with(cx, |v, _| v.decoded_images()) == (1, 216 * 320 * 4));
     assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 2);
 }
+
+/// As [`open`], with finished images coming in through the view's own pump (as in the app), not
+/// polled at each frame, and the window's keys going to the page. Image `hml-art://` URLs go to a
+/// protocol handler that never answers: the test reports their decodes itself, from its own
+/// thread (GPUI's test scheduler refuses wake-ups from worker threads).
+fn open_pumped<'a>(cx: &'a mut TestAppContext, batch: &str) -> (gpui::Entity<WindowView>, &'a mut VisualTestContext, Rig) {
+    let (events, _rx) = unbounded_channel();
+    let mut core = HostCore::new(events, Arc::new(|_, _| {}));
+    let scheme = Scheme { scheme: "hml-art".into(), standard: true, secure: true, support_fetch_api: true, cors_enabled: true };
+    core.handle(UiCommand::RegisterSchemes { schemes: vec![scheme] }, &mut NoWindows);
+    let mut tree = Tree::new();
+    tree.apply(decode_batch(batch).unwrap()).unwrap();
+    core.attach_static_page(1, 1, tree, styles());
+    let core = Rc::new(RefCell::new(core));
+    let sent: Rc<RefCell<Vec<Value>>> = Rc::default();
+    let sink: EventSink = {
+        let sent = sent.clone();
+        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
+    };
+    cx.update(karui_host::text_input::bind_keys);
+    let page = core.clone();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = WindowView::new(core, 1).with_sink(sink);
+        view.attach(window, cx);
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    for _ in 0..2 {
+        cx.update(|window, app| {
+            window.refresh();
+            window.simulate_next_frame(app);
+        });
+        cx.run_until_parked();
+    }
+    (view, cx, Rig { sent, core: page })
+}
+
+/// Frames built since the last call.
+fn frames_built(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext) -> usize {
+    cx.update(|window, app| {
+        view.update(app, |v, _| {
+            v.close_frame_profile(window);
+            v.take_frame_profiles().len()
+        })
+    })
+}
+
+/// Reports image node `id`'s decode to the view's pump, as a worker would, and lets the pump run
+/// (no frame).
+fn decode_arrives(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, id: u64) {
+    let key = view.read_with(cx, |v, _| v.image_wanted_key(id)).expect("the image wants a decode");
+    let png = encode(gradient(8, 12), image::ImageFormat::Png);
+    let picture = Arc::new(karui_host::images::decode_for_key(&png, &key).unwrap());
+    assert!(view.read_with(cx, |v, _| v.send_image_done(ImageDone::Ready(key, picture))), "the pump is running");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.decoded_images().0), 1, "the pump took the decode in");
+}
+
+/// A decode that comes in between frames draws nothing there and then: the next frame draws the
+/// cover (its `load` event goes out at the end of that frame).
+#[gpui::test]
+fn decoded_cover_is_drawn_by_the_next_frame(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"img",{"src":"hml-art://steam/1","className":"cover"}],["a",0,3]]"#;
+    let (view, cx, rig) = open_pumped(cx, batch);
+    assert_eq!(view.read_with(cx, |v, _| v.image_status(3)), ImageStatus::Loading);
+    frames_built(&view, cx);
+    decode_arrives(&view, cx, 3);
+    assert_eq!(frames_built(&view, cx), 0, "the decode drew nothing between frames");
+    assert_eq!(rig.events("load", 3), 0);
+    cx.update(|window, app| window.simulate_next_frame(app));
+    cx.run_until_parked();
+    assert!(frames_built(&view, cx) >= 1, "the next frame drew");
+    assert_eq!(view.read_with(cx, |v, _| v.image_status(3)), ImageStatus::Ready);
+    assert_eq!(rig.events("load", 3), 1, "the next frame drew the cover: {:?}", rig.sent.borrow());
+}
+
+/// A key that comes after a decode and before the next frame is not held behind a draw of the
+/// cover (GPUI draws a dirty window before it routes a key): the window is not dirty then.
+#[gpui::test]
+fn key_after_a_decode_is_not_preceded_by_a_draw(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"img",{"src":"hml-art://steam/1","className":"cover"}],["a",0,3],
+        ["c",5,"input",{"className":"icon","value":"","onChange":true,"autoFocus":true}],["a",0,5]]"#;
+    let (view, cx, rig) = open_pumped(cx, batch);
+    assert_eq!(rig.events("focus", 5), 1, "the field has focus: {:?}", rig.sent.borrow());
+    frames_built(&view, cx);
+    decode_arrives(&view, cx, 3);
+    assert_eq!(frames_built(&view, cx), 0, "nothing was drawn before the key");
+    cx.simulate_input("a");
+    assert_eq!(rig.events("input", 5), 1, "the key reached the page: {:?}", rig.sent.borrow());
+    cx.update(|window, app| window.simulate_next_frame(app));
+    cx.run_until_parked();
+    assert_eq!(rig.events("load", 3), 1, "the cover was drawn: {:?}", rig.sent.borrow());
+}

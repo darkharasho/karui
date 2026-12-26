@@ -570,7 +570,7 @@ pub fn typing_trace_table(runs: &[RunResult]) -> String {
     );
     let stages: [(&str, fn(&TypingTrace) -> Option<f64>); 9] = [
         ("key to `input` sent (host)", |t| Some(t.event_sent)),
-        ("queued until the renderer takes it", |t| Some(t.event_dequeued? - t.event_sent)),
+        ("queued until the page's dispatcher runs it", |t| Some(t.event_dequeued? - t.event_sent)),
         ("page: handlers, React, commit", |t| Some(t.batch_sent? - t.event_dequeued?)),
         ("batch transfer to the UI thread", |t| Some(t.batch_received - t.batch_sent?)),
         ("batch apply", |t| Some(t.batch_applied - t.batch_received)),
