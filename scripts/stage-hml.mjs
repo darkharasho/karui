@@ -1,7 +1,9 @@
-// Stages HML built two ways from one commit, under target/stage/:
+// Stages HML built two ways from one commit, under target/stage/ (or --out):
 //   electron/  HML's package.json, out/ from `electron-vite build`, a node_modules link
 //   karui/     the same, but out/renderer/ is the KarUI build (apps/hml)
-// Usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>]
+// Usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>] [--out <dir>] [--pulse-dot]
+// --pulse-dot adds one always-animating dot to the game grid's header in the copy, for the idle-CPU
+// measurement (stage it with --out, beside the plain stage).
 //
 // HML is only ever read. electron-vite writes a temp copy of its config next to the config file,
 // so both builds run from a copy of HML's sources (target/stage/.src) with HML's node_modules
@@ -17,18 +19,21 @@ import { homedir } from 'node:os'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
+const usage = 'usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>] [--out <dir>] [--pulse-dot]'
 const option = (name) => {
   const i = args.indexOf(name)
   if (i >= 0 && !args[i + 1]) {
-    console.error('usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>]')
+    console.error(usage)
     process.exit(2)
   }
   return i < 0 ? undefined : args[i + 1]
 }
 const hmlArg = option('--hml')
 const ref = option('--ref')
+const out = option('--out')
+const pulseDot = args.includes('--pulse-dot')
 if (!hmlArg) {
-  console.error('usage: node scripts/stage-hml.mjs --hml <dir> [--ref <commit-ish>]')
+  console.error(usage)
   process.exit(2)
 }
 const hml = resolve(hmlArg.replace(/^~(?=\/|$)/, homedir()))
@@ -45,7 +50,7 @@ function run(cmd, cmdArgs, opts = {}) {
   return r
 }
 
-const stage = join(repo, 'target/stage')
+const stage = resolve(repo, out ?? 'target/stage')
 const inside = (parent, child) => {
   const rel = relative(parent, child)
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
@@ -106,6 +111,18 @@ function prepare(name) {
   return dir
 }
 
+/** The idle-CPU measurement's dot (the one in HML's install ProgressLine), after the grid's title. */
+function addPulseDot(dir) {
+  const file = join(dir, 'src/renderer/src/components/GamePicker.tsx')
+  const anchor = '<h1 className="shrink-0 text-base font-semibold tracking-tight">Choose a game</h1>'
+  const dot = '<span className="size-1.5 shrink-0 animate-pulse rounded-full bg-ember" />'
+  const parts = existsSync(file) ? readFileSync(file, 'utf8').split(anchor) : []
+  if (parts.length !== 2) {
+    throw new Error(`--pulse-dot: expected the grid header's title exactly once in ${file}: ${anchor}`)
+  }
+  writeFileSync(file, parts.join(`${anchor}\n        ${dot}`))
+}
+
 const src = join(stage, '.src')
 let electron, karui
 try {
@@ -120,6 +137,7 @@ try {
       if (existsSync(join(hml, name))) cpSync(join(hml, name), join(src, name), { recursive: true })
     }
   }
+  if (pulseDot) addPulseDot(src)
   electron = prepare('electron')
   // A real node_modules of per-entry links, so Vite's cache (node_modules/.vite) and temp config
   // files land in the copy and never reach HML through a directory link.
@@ -156,6 +174,6 @@ if (process.exitCode) process.exit()
 
 const builtAt = new Date().toISOString()
 for (const dir of [electron, karui]) {
-  writeFileSync(join(dir, 'stage.json'), JSON.stringify({ hmlCommit, builtAt }, null, 2) + '\n')
+  writeFileSync(join(dir, 'stage.json'), JSON.stringify({ hmlCommit, builtAt, ...(pulseDot && { pulseDot }) }, null, 2) + '\n')
 }
-console.log(`stage-hml: staged HML ${hmlCommit.slice(0, 7)} into ${stage}/{electron,karui}`)
+console.log(`stage-hml: staged HML ${hmlCommit.slice(0, 7)} into ${stage}/{electron,karui}${pulseDot ? ' with the pulse dot' : ''}`)

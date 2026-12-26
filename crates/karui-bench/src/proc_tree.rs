@@ -186,6 +186,16 @@ impl Spawned {
         self.child.try_wait().ok().flatten()
     }
 
+    /// utime + stime, in clock ticks, of every process in the tree (threads included, as
+    /// `/proc/<pid>/stat` sums them).
+    #[cfg(target_os = "linux")]
+    pub fn tree_cpu_ticks(&self) -> CpuTicks {
+        self.tree_processes()
+            .into_iter()
+            .filter_map(|(pid, _)| Some((pid, stat_ticks(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?)))
+            .collect()
+    }
+
     /// Every process the memory reading covers, with its name.
     #[cfg(not(windows))]
     pub fn tree_processes(&self) -> Vec<(u32, String)> {
@@ -269,6 +279,27 @@ pub(crate) fn signal_group(pgid: libc::pid_t, sig: libc::c_int) -> io::Result<()
     Ok(())
 }
 
+/// CPU time used so far, per pid, in clock ticks.
+#[cfg(target_os = "linux")]
+pub type CpuTicks = std::collections::HashMap<u32, u64>;
+
+#[cfg(target_os = "linux")]
+fn stat_ticks(stat: &str) -> Option<u64> {
+    // Fields after the parenthesised name start at field 3; utime and stime are 14 and 15.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// CPU used between two readings of a tree, as percent of one core. A process that started in
+/// between counts from zero; one that ended in between is not counted.
+#[cfg(target_os = "linux")]
+pub fn cpu_percent(before: &CpuTicks, after: &CpuTicks, ticks_per_s: f64, seconds: f64) -> f64 {
+    let ticks: u64 = after.iter().map(|(pid, t)| t.saturating_sub(before.get(pid).copied().unwrap_or(0))).sum();
+    ticks as f64 / ticks_per_s / seconds * 100.0
+}
+
 #[cfg(not(windows))]
 fn pss_bytes(pid: u32) -> u64 {
     let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) else {
@@ -283,6 +314,24 @@ fn pss_bytes(pid: u32) -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_ticks_are_utime_plus_stime_whatever_the_name() {
+        // Field 2 (comm) may hold spaces and parentheses; utime and stime are fields 14 and 15.
+        let stat = "42 (a) b (c)) S 1 42 42 0 -1 4194560 900 800 1 2 250 50 7 9 20 0 3 0 100 1000 200";
+        assert_eq!(stat_ticks(stat), Some(300));
+        assert_eq!(stat_ticks("garbage"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_percent_counts_new_processes_and_ignores_gone_ones() {
+        let before = [(1, 100), (2, 50)].into();
+        let after = [(1, 300), (3, 40)].into();
+        // 240 ticks at 100 Hz over 20 s is 12% of one core.
+        assert_eq!(cpu_percent(&before, &after, 100.0, 20.0), 12.0);
+    }
 
     #[test]
     fn signal_group_refuses_ids_that_are_not_a_started_group() {

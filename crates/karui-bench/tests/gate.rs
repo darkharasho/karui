@@ -1,3 +1,4 @@
+use karui_bench::gate::{half_gap_line, profile_table, render_gate_report, speed_bar, speed_outcome, speed_verdict, verdict_of, evaluate_speed, BenchSummary, SpeedRow};
 use karui_bench::stats::{median, p95};
 use karui_bench::*;
 
@@ -501,4 +502,180 @@ fn interactive_note_says_both_engines_type_real_keys() {
     let note = gate::INTERACTIVE_NOTE;
     assert!(note.contains("Both engines start each typing sample at a real keystroke"), "{note}");
     assert!(!note.lines().any(|l| l.starts_with("- Typing") && l.contains("favours Electron")), "{note}");
+}
+
+// The M3 speed gate (Task 3).
+
+fn speed(launch: f64, mem: f64, frame: f64, long: usize, tm: f64, tp: f64) -> Summary {
+    Summary {
+        runs: 6,
+        completed: 6,
+        launch_ms: Some(launch),
+        mem_mb: Some(mem),
+        frame_median_ms: Some(frame),
+        long_frames: long,
+        type_median_ms: Some(tm),
+        type_p95_ms: Some(tp),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn speed_bar_long_frames_is_twice_electron_or_five() {
+    let e = |n| speed(500.0, 350.0, 16.7, n, 17.0, 34.1);
+    assert_eq!(speed_bar(SpeedRow::LongFrames, &e(1)), 5.0);
+    assert_eq!(speed_bar(SpeedRow::LongFrames, &e(4)), 8.0);
+}
+
+#[test]
+fn speed_bar_typing_p95_is_electron_times_1_25() {
+    let e = speed(500.0, 350.0, 16.7, 0, 17.0, 34.1);
+    assert!((speed_bar(SpeedRow::TypeP95, &e) - 42.625).abs() < 1e-9);
+    assert_eq!(speed_bar(SpeedRow::FrameMedian, &e), 16.7);
+    assert_eq!(speed_bar(SpeedRow::TypeMedian, &e), 17.0);
+    assert_eq!(speed_bar(SpeedRow::IdleCpu, &e), 5.0);
+    // Nothing from Electron to compare with: no bar, so nothing can pass it.
+    assert!(speed_bar(SpeedRow::TypeP95, &Summary::default()).is_nan());
+    assert!(speed_bar(SpeedRow::LongFrames, &Summary::default()).is_nan());
+}
+
+#[test]
+fn half_gap_is_measured_from_the_a0_baseline() {
+    let line = half_gap_line(63.8, 17.8).unwrap();
+    assert!((line - 40.8).abs() < 1e-9, "{line}");
+    let at = |now| speed_outcome(now, 18.0, Some(63.8), Some(17.8));
+    assert_eq!(at(40.0), Outcome::HalfGap);
+    assert_eq!(at(41.0), Outcome::Fail);
+    assert_eq!(at(17.0), Outcome::Pass);
+    // Without a baseline a missed row is a plain failure.
+    assert_eq!(speed_outcome(40.0, 18.0, None, None), Outcome::Fail);
+    // A row that met its bar at A0 had no gap to halve: getting worse is a failure.
+    assert_eq!(half_gap_line(17.0, 17.8), None);
+    assert_eq!(speed_outcome(17.5, 17.0, Some(17.0), Some(17.8)), Outcome::Fail);
+    // Nothing measured, or nothing to compare with, never passes.
+    assert_eq!(speed_outcome(f64::NAN, 18.0, Some(63.8), Some(17.8)), Outcome::Fail);
+    assert_eq!(speed_outcome(10.0, f64::NAN, None, None), Outcome::Fail);
+}
+
+#[test]
+fn memory_and_launch_never_half_gap() {
+    let e = speed(500.0, 350.0, 16.7, 1, 17.0, 34.0);
+    // Memory 0.6x and launch 1.2x, both much better than a terrible A0.
+    let k = speed(600.0, 210.0, 16.0, 1, 17.0, 34.0);
+    let a0 = (speed(5000.0, 3000.0, 63.0, 200, 60.0, 90.0), e.clone());
+    let rows = evaluate_speed(&k, &e, Some(&a0), 0.05);
+    assert_eq!(row(&rows, "memory (MB)").outcome, Outcome::Fail);
+    assert_eq!(row(&rows, "launch to first screen (ms)").outcome, Outcome::Fail);
+    assert_eq!(speed_verdict(&k, &e, Some(&a0), 0.05), Verdict::NoGo);
+}
+
+#[test]
+fn speed_verdict_half_gap_only_when_every_missed_row_half_closed() {
+    let e = speed(500.0, 350.0, 16.7, 1, 17.0, 34.0);
+    let a0 = (speed(500.0, 170.0, 63.8, 201, 57.0, 90.0), e.clone());
+    let v = |k: &Summary| speed_verdict(k, &e, Some(&a0), 0.05);
+    assert_eq!(v(&speed(500.0, 170.0, 16.0, 5, 17.0, 42.5)), Verdict::Go);
+    // Every missed row (frame median, long frames) past its half-gap line.
+    let half = speed(500.0, 170.0, 40.0, 100, 17.0, 34.0);
+    assert_eq!(v(&half), Verdict::HalfGap);
+    assert_eq!(Verdict::HalfGap.to_string(), "HALF-GAP");
+    // One missed row not half closed: the typing median is still 50 of 57.
+    assert_eq!(v(&speed(500.0, 170.0, 40.0, 100, 50.0, 34.0)), Verdict::NoGo);
+    // Without the baseline the same numbers are NO-GO.
+    assert_eq!(speed_verdict(&half, &e, None, 0.05), Verdict::NoGo);
+    assert_eq!(verdict(GateKind::Speed, &half, &e, 0.05), Verdict::NoGo);
+    // Incomplete runs are a rerun, whatever the numbers.
+    let short = Summary { completed: 5, ..half };
+    assert_eq!(v(&short), Verdict::Incomplete);
+    // A missing metric fails its row.
+    let none = Summary { type_median_ms: None, ..speed(500.0, 170.0, 16.0, 1, 17.0, 34.0) };
+    assert_eq!(v(&none), Verdict::NoGo);
+}
+
+#[test]
+fn verdict_of_combines_row_outcomes_with_the_idle_one() {
+    use Outcome::*;
+    assert_eq!(verdict_of([Pass, Info, Pass]), Verdict::Go);
+    assert_eq!(verdict_of([Pass, HalfGap]), Verdict::HalfGap);
+    assert_eq!(verdict_of([HalfGap, Fail]), Verdict::NoGo);
+}
+
+#[test]
+fn summary_json_round_trips() {
+    let both = BenchSummary { karui: speed(512.5, 171.0, 33.4, 120, 41.0, 66.0), electron: speed(500.0, 350.0, 16.7, 1, 17.0, 34.1) };
+    let text = serde_json::to_string(&both).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["karui"]["frame_median_ms"], 33.4);
+    assert_eq!(json["electron"]["type_p95_ms"], 34.1);
+    let back: BenchSummary = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, both);
+}
+
+#[test]
+fn speed_report_is_gating_and_shows_the_outcomes() {
+    let e = speed(500.0, 350.0, 16.7, 1, 17.0, 34.0);
+    let a0 = (speed(500.0, 170.0, 63.8, 201, 57.0, 90.0), speed(500.0, 350.0, 17.8, 1, 17.0, 34.0));
+    let k = speed(500.0, 170.0, 40.0, 1, 17.0, 34.0);
+    let warm = cs(Condition::Warm, k.clone(), Some(e.clone()));
+    let cold = cs(Condition::Cold, k, Some(e));
+    let md = render_gate_report(GateKind::Speed, "hdr", Some(&warm), Some(&cold), Some(&a0), 0.05);
+    assert!(md.contains("| scroll frame median (ms) | 40.0 | 16.7 | HALF-GAP (bar 16.7, half-gap line 40.8) |"), "{md}");
+    assert!(md.contains("| typing median (ms) | 17.0 | 17.0 | PASS (bar 17.0, half-gap line "), "{md}");
+    assert!(md.contains("**Verdict (warm, gating): HALF-GAP**"), "{md}");
+    // The A0 baseline is warm, so the cold section has no half-gap.
+    assert!(md.contains("Cold verdict (reported, not gating): NO-GO"), "{md}");
+    assert!(md.contains("## Interactive rows (gating)"), "{md}");
+    assert!(!md.contains("reported, not gating, in M2"), "{md}");
+    // The spike report is as it was.
+    let spike_md = render_report("hdr", Some(&warm), None, 0.05);
+    assert!(spike_md.contains("## Interactive rows (reported, not gating)"), "{spike_md}");
+}
+
+fn profile(phase: &str, walk: f64, nodes: u32) -> FrameProfile {
+    FrameProfile { phase: Some(phase.into()), walk, nodes_built: nodes, present: 2.0, ..Default::default() }
+}
+
+#[test]
+fn frame_profile_is_read_from_the_interactive_report_and_merged() {
+    let mut first: ProbeReport = serde_json::from_str(r#"{"engine":"karui","gridSinceLaunch":500}"#).unwrap();
+    let second: ProbeReport = serde_json::from_str(
+        r#"{"engine":"karui","phase":"interactive","driveStart":2000,"frameMs":[16.6],"typeMs":[30.0],
+            "frameProfile":[{"walk":1.5,"style":2,"build":3,"layout":4,"paint":5,"present":6,"nodesBuilt":7,"stylesComputed":8,"wholeTreePasses":5,"elements":900,"phase":"scroll"}]}"#,
+    )
+    .unwrap();
+    first.merge_interactive(second.clone(), 1500);
+    let p = &first.frame_profile[0];
+    assert_eq!((p.walk, p.present, p.nodes_built, p.styles_computed, p.whole_tree_passes, p.elements), (1.5, 6.0, 7, 8, 5, 900));
+    assert_eq!(p.phase.as_deref(), Some("scroll"));
+    // Samples that are dropped take their profile with them.
+    let mut early = first.clone();
+    early.merge_interactive(second, 2500);
+    assert!(early.frame_profile.is_empty());
+    // A re-take's profile moves with its samples.
+    let mut retake = run(Some(rep(vec![16.0], vec![20.0])), false);
+    retake.report.as_mut().unwrap().frame_profile = vec![profile("scroll", 9.0, 1)];
+    let mut queue = vec![retake, no_interactive()];
+    let attempts = run_with_retries(|| queue.pop().unwrap());
+    assert_eq!(attempts[0].report.as_ref().unwrap().frame_profile.len(), 1);
+}
+
+#[test]
+fn frame_profile_table_splits_scroll_and_typing_frames() {
+    let mut a = run(Some(rep(vec![], vec![])), false);
+    a.condition = Condition::Warm;
+    a.report.as_mut().unwrap().frame_profile =
+        vec![profile("scroll", 1.0, 100), profile("scroll", 3.0, 300), profile("typing", 8.0, 50)];
+    let md = profile_table(&[a.clone()]);
+    assert!(md.contains("## Frame profile (KarUI, medians per frame)"), "{md}");
+    assert!(md.contains("| Part | Scroll frames | Typing frames |"), "{md}");
+    assert!(md.contains("| frames | 2 | 1 |"), "{md}");
+    assert!(md.contains("| walk (ms) | 2.00 | 8.00 |"), "{md}");
+    assert!(md.contains("| present (ms) | 2.00 | 2.00 |"), "{md}");
+    assert!(md.contains("| nodes built | 200 | 50 |"), "{md}");
+    // Re-takes and Electron runs are not pooled; with nothing to pool there is no table.
+    let mut retake = a.clone();
+    retake.counts = false;
+    let mut electron = a;
+    electron.engine = Engine::Electron;
+    assert_eq!(profile_table(&[retake, electron]), "");
 }

@@ -1,10 +1,11 @@
 use anyhow::{anyhow, bail, Context, Result};
+use karui_bench::gate::{profile_table, render_gate_report, BenchSummary, Summary};
 use karui_bench::isolation::{absolutize, check_env, RealCacheWatch};
 use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_probe, ProbeConfig};
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
 use karui_bench::report_server::ReportServer;
 use karui_bench::warm::{env_with_dirs, run_env, WarmStore};
-use karui_bench::{render_report, retries_line, retry_count, run_with_retries, summarize, ExitInfo, NO_INTERACTIVE_REPORT, Condition, ConditionSummary, DriveSpec, Engine, ProbeReport, RunResult};
+use karui_bench::{retries_line, retry_count, run_with_retries, summarize, ExitInfo, NO_INTERACTIVE_REPORT, Condition, ConditionSummary, DriveSpec, Engine, GateKind, ProbeReport, RunResult};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,7 +21,7 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(45);
 /// drive starts `DriveSpec::start_after_ms` after the first screen and takes about 3 s.
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
-const USAGE: &str = "usage: karui-bench --karui <bin> --karui-app <dir> --electron <bin> --electron-app <dir> --profile <dir> [--runs 6] [--tolerance 0.05] [--gate spike] [--condition cold|warm|both] [--only karui|electron] [--visible] [--out <dir>]\n       karui-bench --measure-only [--visible] [--warm-root <dir>] -- <cmd> [args...]";
+const USAGE: &str = "usage: karui-bench --karui <bin> --karui-app <dir> --electron <bin> --electron-app <dir> --profile <dir> [--runs 6] [--tolerance 0.05] [--gate spike|speed] [--baseline <summary.json>] [--condition cold|warm|both] [--only karui|electron] [--visible] [--out <dir>]\n       karui-bench --idle-cpu --karui <bin> --karui-app <dir> --profile <dir> [--runs 3] [--settle-s 15] [--window-s 20] [--baseline-pct <pct>]\n       karui-bench --measure-only [--visible] [--warm-root <dir>] -- <cmd> [args...]";
 
 struct Args {
     karui: PathBuf,
@@ -35,6 +36,9 @@ struct Args {
     warm: bool,
     only: Option<Engine>,
     visible: bool,
+    gate: GateKind,
+    /// The speed gate's A0 `summary.json`.
+    baseline: Option<PathBuf>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args> {
@@ -43,6 +47,7 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
         (None, None, None, None, None, None);
     let (mut runs, mut tolerance) = (6usize, 0.05f64);
     let (mut cold, mut warm, mut only, mut visible) = (true, true, None, false);
+    let (mut gate, mut baseline) = (GateKind::Spike, None);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| anyhow!("{a} needs a value"));
         match a.as_str() {
@@ -54,11 +59,13 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
             "--runs" => runs = val()?.parse()?,
             "--tolerance" => tolerance = val()?.parse()?,
             "--gate" => {
-                let kind = val()?;
-                if kind != "spike" {
-                    bail!("--gate {kind}: only the spike gate runs the whole app");
-                }
+                gate = match val()?.as_str() {
+                    "spike" => GateKind::Spike,
+                    "speed" => GateKind::Speed,
+                    other => bail!("--gate {other}: the whole app runs the spike or the speed gate"),
+                };
             }
+            "--baseline" => baseline = Some(absolutize(Path::new(&val()?))?),
             "--condition" => {
                 let c = val()?;
                 (cold, warm) = match c.as_str() {
@@ -86,7 +93,12 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
         absolutize(&v.ok_or_else(|| anyhow!("{name} is required"))?)
     };
     let out = out.unwrap_or_else(|| PathBuf::from(format!("results/{}-{}", today(), std::env::consts::OS)));
+    if baseline.is_some() && gate != GateKind::Speed {
+        bail!("--baseline needs --gate speed");
+    }
     Ok(Args {
+        gate,
+        baseline,
         karui: need(karui, "--karui")?,
         karui_app: need(karui_app, "--karui-app")?,
         electron: need(electron, "--electron")?,
@@ -100,6 +112,139 @@ fn parse_args(args: Vec<String>) -> Result<Args> {
         visible,
         out: absolutize(&out)?,
     })
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct IdleArgs {
+    karui: PathBuf,
+    karui_app: PathBuf,
+    profile: PathBuf,
+    runs: usize,
+    /// From launch to the start of the CPU window.
+    settle_s: u64,
+    window_s: u64,
+    /// A0's median, for the half-gap rule.
+    baseline_pct: Option<f64>,
+}
+
+/// The arguments after `--idle-cpu`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_idle_args(args: Vec<String>) -> Result<IdleArgs> {
+    let mut it = args.into_iter();
+    let (mut karui, mut karui_app, mut profile, mut baseline_pct) = (None, None, None, None);
+    let (mut runs, mut settle_s, mut window_s) = (3usize, 15u64, 20u64);
+    while let Some(a) = it.next() {
+        let mut val = || it.next().ok_or_else(|| anyhow!("{a} needs a value"));
+        match a.as_str() {
+            "--karui" => karui = Some(absolutize(Path::new(&val()?))?),
+            "--karui-app" => karui_app = Some(absolutize(Path::new(&val()?))?),
+            "--profile" => profile = Some(absolutize(Path::new(&val()?))?),
+            "--runs" => runs = val()?.parse()?,
+            "--settle-s" => settle_s = val()?.parse()?,
+            "--window-s" => window_s = val()?.parse()?,
+            "--baseline-pct" => baseline_pct = Some(val()?.parse()?),
+            other => bail!("unknown argument {other} for --idle-cpu"),
+        }
+    }
+    if runs == 0 || window_s == 0 {
+        bail!("--runs and --window-s must be at least 1");
+    }
+    let need = |v: Option<PathBuf>, name: &str| v.ok_or_else(|| anyhow!("{name} is required"));
+    Ok(IdleArgs {
+        karui: need(karui, "--karui")?,
+        karui_app: need(karui_app, "--karui-app")?,
+        profile: need(profile, "--profile")?,
+        runs,
+        settle_s,
+        window_s,
+        baseline_pct,
+    })
+}
+
+/// One idle launch: the CPU KarUI's process tree uses over the window, as percent of one core.
+/// Anything that could make an app that is not idling on its first screen read as 0% fails the run.
+#[cfg(target_os = "linux")]
+fn idle_run(args: &IdleArgs, session: &Session) -> Result<f64> {
+    let root = tempfile::tempdir()?;
+    let env = run_env(root.path(), Condition::Cold, None);
+    let app_data = root.path().join("appdata");
+    for (_, dir) in &env {
+        std::fs::create_dir_all(dir)?;
+    }
+    let stage = root.path().join("stage");
+    let expected_fetched_at = prepare_profile(&args.profile, &app_data, now_ms())?;
+    prepare_karui_stage(&args.karui_app, &stage)?;
+    let server = ReportServer::start()?;
+    let mut cmd = Command::new(&args.karui);
+    cmd.arg("--app-dir").arg(&stage).arg("--bench-report").arg(server.url()).arg("--bench-t0").arg(now_ms().to_string());
+    cmd.envs(env.iter().map(|(k, v)| (*k, v)));
+    session.apply(&mut cmd);
+    guard_launch(&cmd)?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    let launched = std::time::Instant::now();
+    let mut proc = spawn(cmd).context("spawning karui")?;
+    let body = server.wait_report(REPORT_TIMEOUT).ok_or_else(|| anyhow!("no first-screen report within {REPORT_TIMEOUT:?}"))?;
+    let report: ProbeReport = serde_json::from_str(&body)?;
+    if report.errors > 0 {
+        bail!("the page had {} JS errors", report.errors);
+    }
+    std::thread::sleep(Duration::from_secs(args.settle_s).saturating_sub(launched.elapsed()));
+    session.check_tree(&proc)?;
+    let before = proc.tree_cpu_ticks();
+    let start = std::time::Instant::now();
+    std::thread::sleep(Duration::from_secs(args.window_s));
+    let after = proc.tree_cpu_ticks();
+    let seconds = start.elapsed().as_secs_f64();
+    if let Some(status) = proc.try_exit() {
+        bail!("karui {} before the window ended", exit_info(&status));
+    }
+    proc.kill_tree();
+    if fetched_at(&app_data)? != expected_fetched_at {
+        bail!("ecosystem.json fetchedAt changed: the app did not idle on the fixture");
+    }
+    // SAFETY: sysconf has no preconditions.
+    let ticks_per_s = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    Ok(karui_bench::proc_tree::cpu_percent(&before, &after, ticks_per_s, seconds))
+}
+
+/// `--idle-cpu`: KarUI's CPU while it sits on the first screen of `--karui-app`, headless.
+#[cfg(target_os = "linux")]
+fn idle_cpu(argv: &[String]) -> Result<()> {
+    use karui_bench::gate::{speed_outcome, IDLE_CPU_BAR_PCT};
+    let args = parse_idle_args(argv.to_vec()).unwrap_or_else(|e| {
+        eprintln!("{USAGE}\n{e}");
+        std::process::exit(2);
+    });
+    let watch = RealCacheWatch::start();
+    let mut session = Session::start(false)?;
+    let result = (|| -> Result<Vec<f64>> {
+        let mut percents = Vec::new();
+        for i in 0..args.runs {
+            let pct = idle_run(&args, &session).with_context(|| format!("idle run {}", i + 1))?;
+            println!("run {}: {pct:.1}% of one core over {} s", i + 1, args.window_s);
+            percents.push(pct);
+        }
+        Ok(percents)
+    })();
+    session.shutdown();
+    let touched = watch.as_ref().map_or(Ok(()), RealCacheWatch::verify);
+    let median = karui_bench::stats::median(&result?).ok_or_else(|| anyhow!("no idle runs"))?;
+    let outcome = speed_outcome(median, IDLE_CPU_BAR_PCT, args.baseline_pct, Some(IDLE_CPU_BAR_PCT));
+    println!("median: {median:.1}% of one core (bar {IDLE_CPU_BAR_PCT:.1}%)");
+    println!("idle CPU: {}", outcome.word());
+    touched
+}
+
+#[cfg(not(target_os = "linux"))]
+fn idle_cpu(_: &[String]) -> Result<()> {
+    bail!("--idle-cpu is measured on Linux only")
+}
+
+/// The `--baseline` file's (KarUI, Electron) summaries.
+fn read_baseline(path: &Path) -> Result<(Summary, Summary)> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading the baseline {}", path.display()))?;
+    let summary: BenchSummary = serde_json::from_str(&text).with_context(|| format!("{} is not a summary.json", path.display()))?;
+    Ok((summary.karui, summary.electron))
 }
 
 fn today() -> String {
@@ -306,8 +451,19 @@ fn header(args: &Args) -> String {
     let cpu = sys.cpus().first().map_or("unknown".to_string(), |c| c.brand().trim().to_string());
     let karui_size = std::fs::metadata(&args.karui).map_or(0, |m| m.len());
     let electron_size = args.electron.parent().map_or(0, dir_size);
+    let (title, baseline) = match args.gate {
+        GateKind::Speed => (
+            "M3 speed gate",
+            // The file name only: a full path names the machine's user.
+            format!(
+                "\n- Baseline: {}",
+                args.baseline.as_deref().and_then(Path::file_name).map_or("none (no half-gap rule)".into(), |n| n.to_string_lossy().into_owned())
+            ),
+        ),
+        _ => ("spike gate", String::new()),
+    };
     format!(
-        "# KarUI vs Electron spike gate (whole app, HML grid screen)\n\n- OS: {} {}\n- CPU: {} ({} threads)\n- RAM: {:.1} GB\n- Runs per engine: {}\n- Conditions: {}\n- Warm definition: the installed app's second launch (whole cache dir and whole userData persist after one discarded warm-up; HML's data files re-seeded)\n- Display: {}\n- Tolerance: {}\n- Memory kind: {}\n- {}\n- KarUI binary size: {:.1} MB\n- Electron install size: {:.1} MB",
+        "# KarUI vs Electron {title} (whole app, HML grid screen)\n\n- OS: {} {}\n- CPU: {} ({} threads)\n- RAM: {:.1} GB\n- Runs per engine: {}\n- Conditions: {}\n- Warm definition: the installed app's second launch (whole cache dir and whole userData persist after one discarded warm-up; HML's data files re-seeded)\n- Display: {}\n- Tolerance: {}\n- Memory kind: {}\n- {}\n- KarUI binary size: {:.1} MB\n- Electron install size: {:.1} MB{baseline}",
         sysinfo::System::name().unwrap_or_default(),
         sysinfo::System::os_version().unwrap_or_default(),
         cpu,
@@ -529,21 +685,26 @@ fn main() -> Result<()> {
     if argv.first().map(String::as_str) == Some("--measure-only") {
         return measure_only(&argv[1..]).inspect_err(|e| eprintln!("{e:#}"));
     }
+    if argv.first().map(String::as_str) == Some("--idle-cpu") {
+        return idle_cpu(&argv[1..]).inspect_err(|e| eprintln!("{e:#}"));
+    }
     let args = parse_args(argv).unwrap_or_else(|e| {
         eprintln!("{USAGE}\n{e}");
         std::process::exit(2);
     });
+    // Read before any launch, so a wrong path does not cost a whole bench.
+    let baseline = args.baseline.as_deref().map(read_baseline).transpose()?;
     std::fs::create_dir_all(&args.out)?;
     let watch = RealCacheWatch::start();
     let mut session = Session::start(args.visible)?;
-    let outcome = run_bench(&args, &session);
+    let outcome = run_bench(&args, baseline.as_ref(), &session);
     session.shutdown();
     // A run that touched the owner's real cache dir is not a valid run, whatever else it did.
     let touched = watch.as_ref().map_or(Ok(()), RealCacheWatch::verify);
     outcome.and(touched)
 }
 
-fn run_bench(args: &Args, session: &Session) -> Result<()> {
+fn run_bench(args: &Args, baseline: Option<&(Summary, Summary)>, session: &Session) -> Result<()> {
     let engines: Vec<Engine> = match args.only {
         Some(e) => vec![e],
         None => vec![Engine::Karui, Engine::Electron],
@@ -612,7 +773,13 @@ fn run_bench(args: &Args, session: &Session) -> Result<()> {
     let warm = args.warm.then(|| summarize_condition(&all, Condition::Warm, args.only));
     let cold = args.cold.then(|| summarize_condition(&all, Condition::Cold, args.only));
     let (karui_retries, electron_retries) = retries.get();
-    let md = render_report(&(header(args) + &retries_line(karui_retries, electron_retries)), warm.as_ref(), cold.as_ref(), args.tolerance)
+    if let Some(ConditionSummary { karui, electron: Some(electron), .. }) = &warm {
+        let summary = BenchSummary { karui: karui.clone(), electron: electron.clone() };
+        std::fs::write(args.out.join("summary.json"), serde_json::to_string_pretty(&summary)? + "\n")?;
+    }
+    let header = header(args) + &retries_line(karui_retries, electron_retries);
+    let md = render_gate_report(args.gate, &header, warm.as_ref(), cold.as_ref(), baseline, args.tolerance)
+        + &profile_table(&all)
         + &raw_table(&all);
     std::fs::write(args.out.join("report.md"), &md)?;
     println!("{md}");
@@ -655,5 +822,44 @@ mod tests {
         }
         let err = guard_launch(&cmd).unwrap_err();
         assert!(err.to_string().contains("not absolute"), "{err}");
+    }
+
+    fn words(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn idle_cpu_args_parse_and_default_to_three_runs() {
+        let base = words(&["--karui", "bin/karui", "--karui-app", "app", "--profile", "p"]);
+        let a = parse_idle_args(base.clone()).unwrap();
+        assert_eq!((a.runs, a.settle_s, a.window_s, a.baseline_pct), (3, 15, 20, None));
+        assert!(a.karui.is_absolute() && a.karui_app.is_absolute() && a.profile.is_absolute());
+        let mut more = base.clone();
+        more.extend(words(&["--runs", "1", "--settle-s", "2", "--window-s", "3", "--baseline-pct", "97.1"]));
+        let a = parse_idle_args(more).unwrap();
+        assert_eq!((a.runs, a.settle_s, a.window_s, a.baseline_pct), (1, 2, 3, Some(97.1)));
+        assert!(parse_idle_args(words(&["--karui", "k"])).is_err());
+        for bad in [["--runs", "0"], ["--window-s", "0"], ["--electron", "e"]] {
+            let mut args = base.clone();
+            args.extend(words(&bad));
+            assert!(parse_idle_args(args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn gate_and_baseline_args() {
+        let a = parse_args(argv("results/gate")).unwrap();
+        assert_eq!((a.gate, a.baseline), (GateKind::Spike, None));
+        let mut args = argv("results/gate");
+        args.extend(words(&["--gate", "speed", "--baseline", "bench/baselines/a0.json"]));
+        let a = parse_args(args).unwrap();
+        assert_eq!(a.gate, GateKind::Speed);
+        assert!(a.baseline.unwrap().is_absolute());
+        let mut args = argv("results/gate");
+        args.extend(words(&["--baseline", "a0.json"]));
+        assert!(parse_args(args).is_err(), "--baseline only means something to the speed gate");
+        let mut args = argv("results/gate");
+        args.extend(words(&["--gate", "parity"]));
+        assert!(parse_args(args).is_err());
     }
 }

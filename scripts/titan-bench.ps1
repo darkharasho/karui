@@ -4,13 +4,14 @@ The whole-app gate on a real Windows GPU: KarUI against Electron running HML, wa
 Made for Titan (a Windows 11 mini PC with a Radeon 780M), where an agent runs it from a checkout of
 the commit to measure:
 
-  pwsh -File scripts\titan-bench.ps1 [-Runs 6] [-StageOnly]
+  pwsh -File scripts\titan-bench.ps1 [-Runs 6] [-Gate speed|spike] [-Baseline <summary.json>] [-StageOnly]
 
 It must run in the signed-in desktop session (a sai-rs agent chat does; a plain ssh shell does not):
 the bench opens windows and needs the GPU. Leave Titan alone while it runs. Needs Node, Rust, LLVM
 and MozTools set up as in ci.yml's Windows job. -StageOnly builds and stages without benching, for
 trying the app by hand.
-Results: conditions.txt and report.md in results/<OutName>. An INCOMPLETE or NO-GO verdict is in
+-Baseline is the speed gate's A0 summary.json (a path from the repo root), for the half-gap rule.
+Results: conditions.txt, report.md and summary.json in results/<OutName>. An INCOMPLETE, HALF-GAP or NO-GO verdict is in
 report.md; the exit code only says whether the bench ran.
 #>
 param(
@@ -18,6 +19,9 @@ param(
   # A commit on darkharasho/hml's karui branch (O3); re-pin after a rebase.
   [string]$HmlSha = 'c6b247d2d42aa6d6e5d1151470129f8c576dc6ef',
   [string]$OutName = 'titan-gpu',
+  [ValidateSet('speed', 'spike')]
+  [string]$Gate = 'speed',
+  [string]$Baseline,
   # Shared by every checkout, so a fresh worktree doesn't build SpiderMonkey again.
   [string]$CacheDir = (Join-Path $env:LOCALAPPDATA 'karui-titan'),
   [switch]$StageOnly
@@ -27,6 +31,11 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path $PSScriptRoot)
 if ((Get-Process -Id $PID).SessionId -eq 0) {
   throw 'This is not the signed-in desktop session (ssh runs in session 0), so there is no desktop or GPU.'
+}
+
+if ($Baseline) {
+  if ($Gate -ne 'speed') { throw '-Baseline needs -Gate speed' }
+  if (-not (Test-Path $Baseline)) { throw "no baseline at $Baseline" }
 }
 
 $env:CARGO_TARGET_DIR = Join-Path $CacheDir 'target'
@@ -60,13 +69,15 @@ $gpus = (Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) (d
   'Linux-only levers do not apply here (Vulkan pin, wgpu pipeline cache, glibc allocator); these are KarUI numbers without them.'
   "Runs on Titan's signed-in desktop (--visible). Gate evaluated on warm runs; cold reported beside it."
   "gpu: $gpus"
+  "gate: $Gate$(if ($Baseline) { ", baseline $(Split-Path -Leaf $Baseline)" })"
   "karui commit: $(git rev-parse --short HEAD)$(if (git status --porcelain --untracked-files=no) { ' with uncommitted changes' })"
   "hml commit: $HmlSha"
   "os: $($os.Caption) ($($os.BuildNumber))"
   "date: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))"
 ) | Set-Content "$out/conditions.txt"
 
+$baselineArgs = @(if ($Baseline) { '--baseline'; $Baseline })
 & "$bin\karui-bench.exe" --karui "$bin\karui.exe" --karui-app target/stage/karui `
   --electron "$hml\node_modules\electron\dist\electron.exe" --electron-app target/stage/electron `
-  --profile bench/fixtures/hml-profile --runs $Runs --gate spike --condition both --visible --out $out
+  --profile bench/fixtures/hml-profile --runs $Runs --gate $Gate @baselineArgs --condition both --visible --out $out
 Get-Content "$out/conditions.txt", "$out/report.md"

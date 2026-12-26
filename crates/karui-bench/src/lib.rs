@@ -45,6 +45,26 @@ pub struct ProbeReport {
     /// Whether the window had focus as the drive started (KarUI: GPUI's active window, which an
     /// inactive one is held to 30 fps without; Electron: `document.hasFocus()`).
     pub window_active: Option<bool>,
+    /// KarUI only: what each frame of the drive cost (the second report).
+    pub frame_profile: Vec<FrameProfile>,
+}
+
+/// One frame of KarUI's profile, as `karui-host` posts it. Durations are in ms.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FrameProfile {
+    pub walk: f64,
+    pub style: f64,
+    pub build: f64,
+    pub layout: f64,
+    pub paint: f64,
+    pub present: f64,
+    pub nodes_built: u32,
+    pub styles_computed: u32,
+    pub whole_tree_passes: u32,
+    pub elements: u32,
+    /// `"scroll"` or `"typing"`.
+    pub phase: Option<String>,
 }
 
 impl ProbeReport {
@@ -58,6 +78,7 @@ impl ProbeReport {
             None => {
                 self.frame_ms.clear();
                 self.type_ms.clear();
+                self.frame_profile.clear();
                 self.interactive_fail = Some(format!(
                     "the interactive report failed: {}",
                     second.interactive_fail.or(second.fail).unwrap_or_else(|| "no drive start and no reason given".into())
@@ -66,12 +87,14 @@ impl ProbeReport {
             Some(start) if start >= memory_read_at as f64 => {
                 self.frame_ms = second.frame_ms;
                 self.type_ms = second.type_ms;
+                self.frame_profile = second.frame_profile;
                 self.interactive_fail = second.interactive_fail.or(second.fail);
                 self.window_active = second.window_active;
             }
             _ => {
                 self.frame_ms.clear();
                 self.type_ms.clear();
+                self.frame_profile.clear();
                 self.interactive_fail = Some(format!(
                     "the drive started before memory was read (drive {:?}, memory read at {memory_read_at}); samples dropped",
                     second.drive_start
@@ -234,6 +257,7 @@ pub fn run_with_retries(mut attempt: impl FnMut() -> RunResult) -> Vec<RunResult
                 let (from, to) = (retake.report.as_ref().unwrap(), first.report.as_mut().unwrap());
                 to.frame_ms = from.frame_ms.clone();
                 to.type_ms = from.type_ms.clone();
+                to.frame_profile = from.frame_profile.clone();
                 to.window_active = from.window_active;
                 to.interactive_fail = from.interactive_fail.clone();
                 first.note = Some(format!("interactive samples from re-take {k} (no interactive report the first time)"));

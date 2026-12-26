@@ -1,8 +1,9 @@
 use crate::stats::{median, p95};
-use crate::{Condition, RunResult};
+use crate::{Condition, Engine, FrameProfile, RunResult};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub runs: usize,
     pub completed: usize,
@@ -61,6 +62,9 @@ pub enum GateKind {
     Parity,
     /// The spike gate (spec section 6): only launch and memory decide.
     Spike,
+    /// The M3 speed gate: launch, memory and the scroll and typing rows decide, with the owner's
+    /// stopping rule for a speed row that half closed its gap.
+    Speed,
 }
 
 /// The spike needs this many completed runs per engine for its verdict to count.
@@ -77,6 +81,21 @@ pub enum Outcome {
     /// Measured beside the gate, labelled "reported, not gating" (the interactive rows in M2;
     /// spec section 6's ship gate makes them gating in M5).
     Reported,
+    /// A missed speed row that closed at least half of its gap since the baseline.
+    HalfGap,
+}
+
+impl Outcome {
+    /// How the outcome of a gating row is printed.
+    pub fn word(self) -> &'static str {
+        match self {
+            Outcome::Pass => "PASS",
+            Outcome::Fail => "FAIL",
+            Outcome::HalfGap => "HALF-GAP",
+            Outcome::Info => "\u{2014}",
+            Outcome::Reported => "reported, not gating",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +108,10 @@ pub struct Row {
     pub na: bool,
     /// Raw `karui / electron`, shown beside the result of the two gating rows.
     pub ratio: Option<f64>,
+    /// The speed gate's bar for this row, when it is not Electron's own number that says it.
+    pub bar: Option<f64>,
+    /// The speed gate's half-gap line, when a baseline gives one.
+    pub half_line: Option<f64>,
 }
 
 impl Row {
@@ -102,6 +125,8 @@ pub enum Verdict {
     Go,
     NoGo,
     Incomplete,
+    /// Speed gate: every missed row half closed its gap, and launch and memory pass.
+    HalfGap,
 }
 
 impl fmt::Display for Verdict {
@@ -110,6 +135,7 @@ impl fmt::Display for Verdict {
             Verdict::Go => "GO",
             Verdict::NoGo => "NO-GO",
             Verdict::Incomplete => "INCOMPLETE (rerun)",
+            Verdict::HalfGap => "HALF-GAP",
         })
     }
 }
@@ -145,7 +171,127 @@ pub fn verdict(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Verdict {
             let all = evaluate(kind, k, e, tol).iter().all(|r| r.outcome != Outcome::Fail);
             if all { Verdict::Go } else { Verdict::NoGo }
         }
+        GateKind::Speed => speed_verdict(k, e, None, tol),
     }
+}
+
+/// The rows of the speed gate that the stopping rule applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedRow {
+    FrameMedian,
+    LongFrames,
+    TypeMedian,
+    TypeP95,
+    IdleCpu,
+}
+
+/// The idle-CPU bar, in percent of one core (spec goal 1).
+pub const IDLE_CPU_BAR_PCT: f64 = 5.0;
+
+impl SpeedRow {
+    fn value(self, s: &Summary) -> Option<f64> {
+        match self {
+            SpeedRow::FrameMedian => s.frame_median_ms,
+            // No frames at all is missing, not zero long frames.
+            SpeedRow::LongFrames => s.frame_median_ms.map(|_| s.long_frames as f64),
+            SpeedRow::TypeMedian => s.type_median_ms,
+            SpeedRow::TypeP95 => s.type_p95_ms,
+            SpeedRow::IdleCpu => None,
+        }
+    }
+}
+
+/// What KarUI must not exceed, given Electron's numbers on the same machine. NaN (which nothing
+/// passes) when Electron has no number to compare with.
+pub fn speed_bar(row: SpeedRow, electron: &Summary) -> f64 {
+    if row == SpeedRow::IdleCpu {
+        return IDLE_CPU_BAR_PCT;
+    }
+    let Some(e) = row.value(electron) else { return f64::NAN };
+    match row {
+        SpeedRow::LongFrames => (2.0 * e).max(5.0),
+        SpeedRow::TypeP95 => e * 1.25,
+        _ => e,
+    }
+}
+
+/// What KarUI must be at or under to have closed half of its gap to the bar since the baseline
+/// (A0: KarUI's number, and the bar from Electron's A0 number). `None` when there was no gap.
+pub fn half_gap_line(karui_a0: f64, bar_a0: f64) -> Option<f64> {
+    (karui_a0 > bar_a0).then(|| karui_a0 - (karui_a0 - bar_a0) / 2.0)
+}
+
+/// One speed row under the owner's stopping rule. Pass or fail is against this run's bar; a
+/// missed row is a half-gap only with a baseline.
+pub fn speed_outcome(karui_now: f64, bar_now: f64, karui_a0: Option<f64>, bar_a0: Option<f64>) -> Outcome {
+    if karui_now <= bar_now {
+        return Outcome::Pass;
+    }
+    match karui_a0.zip(bar_a0).and_then(|(k, b)| half_gap_line(k, b)) {
+        // A bar that could not be computed (NaN) is missing data, not a gap to half close.
+        Some(line) if !bar_now.is_nan() && karui_now <= line => Outcome::HalfGap,
+        _ => Outcome::Fail,
+    }
+}
+
+/// The speed gate's rows. `a0` is the baseline run's (KarUI, Electron), for the half-gap rule.
+/// Launch and memory are hard rows: never a half-gap.
+pub fn evaluate_speed(k: &Summary, e: &Summary, a0: Option<&(Summary, Summary)>, tol: f64) -> Vec<Row> {
+    let spike = evaluate(GateKind::Spike, k, e, tol);
+    // Completed runs, launch, memory and JS errors are the spike gate's rows.
+    let mut rows: Vec<Row> = spike.into_iter().take(4).collect();
+    for (name, row) in [
+        ("scroll frame median (ms)", SpeedRow::FrameMedian),
+        ("long frames", SpeedRow::LongFrames),
+        ("typing median (ms)", SpeedRow::TypeMedian),
+        ("typing p95 (ms)", SpeedRow::TypeP95),
+    ] {
+        let (karui, electron) = (row.value(k), row.value(e));
+        let bar = speed_bar(row, e);
+        let base = a0.map(|(ka, ea)| (row.value(ka), speed_bar(row, ea)));
+        let (karui_a0, bar_a0) = (base.and_then(|b| b.0), base.map(|b| b.1).filter(|b| !b.is_nan()));
+        rows.push(Row {
+            name,
+            karui,
+            electron,
+            outcome: speed_outcome(karui.unwrap_or(f64::NAN), bar, karui_a0, bar_a0),
+            na: false,
+            ratio: None,
+            bar: Some(bar).filter(|b| !b.is_nan()),
+            half_line: karui_a0.zip(bar_a0).and_then(|(k, b)| half_gap_line(k, b)),
+        });
+    }
+    rows
+}
+
+/// The verdict over gating outcomes: any failure is `NO-GO`, else any half-gap is `HALF-GAP`.
+/// The M3 close-out adds the idle-CPU outcome to the speed rows' with this.
+pub fn verdict_of(outcomes: impl IntoIterator<Item = Outcome>) -> Verdict {
+    let mut verdict = Verdict::Go;
+    for o in outcomes {
+        match o {
+            Outcome::Fail => return Verdict::NoGo,
+            Outcome::HalfGap => verdict = Verdict::HalfGap,
+            _ => {}
+        }
+    }
+    verdict
+}
+
+/// The speed gate's verdict. Incomplete runs are a rerun, as for the spike.
+pub fn speed_verdict(k: &Summary, e: &Summary, a0: Option<&(Summary, Summary)>, tol: f64) -> Verdict {
+    if !spike_complete(k, e) {
+        return Verdict::Incomplete;
+    }
+    verdict_of(evaluate_speed(k, e, a0, tol).iter().map(|r| r.outcome))
+}
+
+/// The warm medians of both engines, written beside each report as `summary.json` and read back
+/// by `--baseline`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchSummary {
+    pub karui: Summary,
+    pub electron: Summary,
 }
 
 pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> {
@@ -156,6 +302,8 @@ pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> 
         outcome: if pass { Outcome::Pass } else { Outcome::Fail },
         na: false,
         ratio: None,
+        bar: None,
+        half_line: None,
     };
     let time = |name, kv: Option<f64>, ev: Option<f64>| {
         row(name, kv, ev, matches!((kv, ev), (Some(a), Some(b)) if a <= b * (1.0 + tol)))
@@ -182,8 +330,8 @@ pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> 
             le("JS errors", k.errors as f64, e.errors as f64),
         ],
         GateKind::Spike => {
-            let na = |name| Row { name, karui: None, electron: None, outcome: Outcome::Info, na: true, ratio: None };
-            let reported = |name, karui, electron| Row { name, karui, electron, outcome: Outcome::Reported, na: false, ratio: None };
+            let na = |name| Row { na: true, outcome: Outcome::Info, ..row(name, None, None, true) };
+            let reported = |name, karui, electron| Row { outcome: Outcome::Reported, ..row(name, karui, electron, true) };
             // No frames at all is missing, not zero long frames.
             let long = |s: &Summary| s.frame_median_ms.map(|_| s.long_frames as f64);
             vec![
@@ -209,6 +357,7 @@ pub fn evaluate(kind: GateKind, k: &Summary, e: &Summary, tol: f64) -> Vec<Row> 
                 na("plain loop (ms)"),
             ]
         }
+        GateKind::Speed => evaluate_speed(k, e, None, tol),
     }
 }
 
@@ -221,16 +370,15 @@ fn render_table(rows: &[Row]) -> String {
     let mut s = String::from("| Measure | KarUI | Electron | Result |\n|---|---|---|---|\n");
     for row in rows {
         let (k, e) = if row.na { ("n/a".to_string(), "n/a".to_string()) } else { (fmt(row.karui), fmt(row.electron)) };
-        let result = match (row.outcome, row.ratio) {
-            (Outcome::Info, _) => "\u{2014}".to_string(),
-            (Outcome::Reported, _) => "reported, not gating".to_string(),
-            (o, r) => {
-                let word = if o == Outcome::Pass { "PASS" } else { "FAIL" };
-                match r {
-                    Some(r) => format!("{word} (raw ratio {r:.3})"),
-                    None => word.to_string(),
-                }
-            }
+        let word = row.outcome.word();
+        let result = match (row.outcome, row.ratio, row.bar) {
+            (Outcome::Info | Outcome::Reported, ..) => word.to_string(),
+            (_, Some(r), _) => format!("{word} (raw ratio {r:.3})"),
+            (_, None, Some(bar)) => match row.half_line {
+                Some(line) => format!("{word} (bar {bar:.1}, half-gap line {line:.1})"),
+                None => format!("{word} (bar {bar:.1})"),
+            },
+            (_, None, None) => word.to_string(),
         };
         s.push_str(&format!("| {} | {k} | {e} | {result} |\n", row.name));
     }
@@ -246,11 +394,20 @@ pub struct ConditionSummary {
 }
 
 /// One section's body: the table and the verdict (or KarUI's medians when there is no Electron).
-fn section_body(c: &ConditionSummary, tol: f64, verdict_line: impl Fn(Verdict) -> String) -> String {
+fn section_body(
+    kind: GateKind,
+    c: &ConditionSummary,
+    a0: Option<&(Summary, Summary)>,
+    tol: f64,
+    verdict_line: impl Fn(Verdict) -> String,
+) -> String {
     match &c.electron {
         Some(e) => {
-            let rows = evaluate(GateKind::Spike, &c.karui, e, tol);
-            format!("{}\n{}\n", render_table(&rows), verdict_line(verdict(GateKind::Spike, &c.karui, e, tol)))
+            let (rows, verdict) = match kind {
+                GateKind::Speed => (evaluate_speed(&c.karui, e, a0, tol), speed_verdict(&c.karui, e, a0, tol)),
+                _ => (evaluate(kind, &c.karui, e, tol), verdict(kind, &c.karui, e, tol)),
+            };
+            format!("{}\n{}\n", render_table(&rows), verdict_line(verdict))
         }
         None => {
             let fmt = |v: Option<f64>| v.map_or("missing".to_string(), |x| format!("{x:.1}"));
@@ -267,6 +424,19 @@ fn section_body(c: &ConditionSummary, tol: f64, verdict_line: impl Fn(Verdict) -
 
 /// The report's two sections. Warm gates; cold is reported beside it.
 pub fn render_report(header: &str, warm: Option<&ConditionSummary>, cold: Option<&ConditionSummary>, tol: f64) -> String {
+    render_gate_report(GateKind::Spike, header, warm, cold, None, tol)
+}
+
+/// [`render_report`] for `kind`. `a0` is the speed gate's warm baseline, so it applies to the warm
+/// section only.
+pub fn render_gate_report(
+    kind: GateKind,
+    header: &str,
+    warm: Option<&ConditionSummary>,
+    cold: Option<&ConditionSummary>,
+    a0: Option<&(Summary, Summary)>,
+    tol: f64,
+) -> String {
     let mut s = format!("{header}\n");
     if warm.is_none() {
         s.push_str("\ncold-only run: not the gate\n");
@@ -274,24 +444,77 @@ pub fn render_report(header: &str, warm: Option<&ConditionSummary>, cold: Option
     if let Some(w) = warm {
         s.push_str(&format!(
             "\n## Warm caches (gating)\n\n{}",
-            section_body(w, tol, |v| format!("**Verdict (warm, gating): {v}**"))
+            section_body(kind, w, a0, tol, |v| format!("**Verdict (warm, gating): {v}**"))
         ));
     }
     if let Some(c) = cold {
         s.push_str(&format!(
             "\n## Cold caches (reported, not gating)\n\n{}",
-            section_body(c, tol, |v| format!("Cold verdict (reported, not gating): {v}"))
+            section_body(kind, c, None, tol, |v| format!("Cold verdict (reported, not gating): {v}"))
         ));
     }
-    s.push_str(INTERACTIVE_NOTE);
+    s.push_str(&interactive_note(kind));
+    s
+}
+
+/// [`INTERACTIVE_NOTE`] under a heading that says whether the rows gate in this kind of run.
+pub fn interactive_note(kind: GateKind) -> String {
+    let (heading, intro) = match kind {
+        GateKind::Speed => ("gating", "The scroll and typing rows are gating in this M3 speed gate, on warm runs."),
+        GateKind::Spike | GateKind::Parity => (
+            "reported, not gating",
+            "The scroll and typing rows are reported, not gating, in M2; spec section 6's ship gate makes them gating in M5.",
+        ),
+    };
+    format!("\n## Interactive rows ({heading})\n\n{intro} {INTERACTIVE_NOTE}")
+}
+
+/// The KarUI frame profile: what the warm runs' (else the cold runs') scroll and typing frames
+/// cost, each value the median over the pooled frames. Empty when there are no profiles.
+pub fn profile_table(runs: &[RunResult]) -> String {
+    let pooled = |condition: Condition, phase: &str| -> Vec<&FrameProfile> {
+        runs.iter()
+            .filter(|r| r.engine == Engine::Karui && r.condition == condition && r.completed())
+            .filter_map(|r| r.report.as_ref())
+            .flat_map(|p| &p.frame_profile)
+            .filter(|f| f.phase.as_deref() == Some(phase))
+            .collect()
+    };
+    let Some((scroll, typing)) = [Condition::Warm, Condition::Cold]
+        .into_iter()
+        .map(|c| (pooled(c, "scroll"), pooled(c, "typing")))
+        .find(|(s, t)| !s.is_empty() || !t.is_empty())
+    else {
+        return String::new();
+    };
+    let cell = |frames: &[&FrameProfile], part: fn(&FrameProfile) -> f64, decimals: usize| {
+        median(&frames.iter().map(|f| part(f)).collect::<Vec<_>>()).map_or("missing".to_string(), |v| format!("{v:.decimals$}"))
+    };
+    let mut s = format!(
+        "\n## Frame profile (KarUI, medians per frame)\n\n| Part | Scroll frames | Typing frames |\n|---|---|---|\n| frames | {} | {} |\n",
+        scroll.len(),
+        typing.len()
+    );
+    let parts: [(&str, fn(&FrameProfile) -> f64, usize); 10] = [
+        ("walk (ms)", |f| f.walk, 2),
+        ("style (ms)", |f| f.style, 2),
+        ("build (ms)", |f| f.build, 2),
+        ("layout (ms)", |f| f.layout, 2),
+        ("paint (ms)", |f| f.paint, 2),
+        ("present (ms)", |f| f.present, 2),
+        ("nodes built", |f| f64::from(f.nodes_built), 0),
+        ("styles computed", |f| f64::from(f.styles_computed), 0),
+        ("whole-tree passes", |f| f64::from(f.whole_tree_passes), 0),
+        ("elements", |f| f64::from(f.elements), 0),
+    ];
+    for (name, part, decimals) in parts {
+        s.push_str(&format!("| {name} | {} | {} |\n", cell(&scroll, part, decimals), cell(&typing, part, decimals)));
+    }
     s
 }
 
 /// How the interactive rows are measured, printed under the tables.
-pub const INTERACTIVE_NOTE: &str = "
-## Interactive rows (reported, not gating)
-
-The scroll and typing rows are reported, not gating, in M2; spec section 6's ship gate makes them gating in M5. Memory is read on the untouched first screen; the scripted scroll and typing start 5 s after the first screen, after that reading (a drive that started earlier has its samples dropped). Both engines run the same script on the same nodes (HML's `data-bench` attributes):
+pub const INTERACTIVE_NOTE: &str = "Memory is read on the untouched first screen; the scripted scroll and typing start 5 s after the first screen, after that reading (a drive that started earlier has its samples dropped). Both engines run the same script on the same nodes (HML's `data-bench` attributes):
 
 - Scroll: 60 steps of 120 px on `[data-bench=grid-scroll]`, one step per frame, turning back at either end. Each sample is one step's frame interval. KarUI dispatches a real wheel event (`ScrollEvent`) at the container's centre and times the interval between successive GPUI frames (next-frame callbacks, which run at the start of each frame, so an interval spans one presented frame). Electron sets `scrollTop` from the page and times the interval between successive `requestAnimationFrame` callbacks.
 - Long frames: scroll samples over 25 ms (1.5 x 16.7 ms, so 60 Hz vsync jitter does not count), summed over the runs.
