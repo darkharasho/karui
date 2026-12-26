@@ -1,10 +1,13 @@
 //! OS file drags: `dragenter`, `dragover`, `dragleave` and `drop` with the dragged paths.
 //!
 //! GPUI turns a file drag into a stream of mouse moves with an active drag holding the
-//! `ExternalPaths`, and the drop into a mouse up. The topmost node under the pointer takes each
-//! move (its listener runs first, claims it and stops it, so no `mousemove` or hover reaches the
-//! page during a file drag) and each drop. A page that listens for no drag event at all never sees
-//! the drag: the window swallows the moves and the drop.
+//! `ExternalPaths`, and the drop into a mouse up. No node carries a listener of its own: one on
+//! the root container (and the window's mouse up) takes each move and the drop, asks
+//! [`WindowView::topmost_at`] which node is under the pointer, and stops the event, so no
+//! `mousemove` or hover reaches the page during a file drag. They do not depend on GPUI's hover,
+//! so a box over the page (a modal, a toast) hides nothing from `document` listeners. A page that
+//! listens for no drag event at all never sees the drag: the window swallows the moves and the
+//! drop.
 //!
 //! Browser order is kept: a new target gets `dragenter` before the old one gets `dragleave`;
 //! `dragover` goes out at most once a frame; a drop is not preceded by `dragleave`.
@@ -14,12 +17,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{ExternalPaths, FileDropEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window};
-use karui_tree::{EventMask, ROOT};
+use gpui::{Context, DragMoveEvent, ExternalPaths, FileDropEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, WeakEntity, Window};
+use karui_tree::{EventMask, Node, NodeKind, ROOT};
 use serde_json::{Value, json};
 
 use crate::interact::Shared;
-use crate::view::{Builder, EventSink};
+use crate::view::{EventSink, WindowView};
 use crate::window_events::MoveThrottle;
 
 /// The node and its relevant drag events (its own and its ancestors', and the page's) that
@@ -70,15 +73,14 @@ impl DragState {
     }
 
     /// The files were dropped on node `id`.
-    fn dropped(&self, id: u64, rel: EventMask, paths: &ExternalPaths, at: Point<Pixels>, sink: &EventSink) {
+    fn dropped(&self, id: u64, rel: EventMask, at: Point<Pixels>, sink: &EventSink) {
         self.throttle.cancel();
         self.current.set(None);
-        self.paths.borrow_mut().clear();
+        let paths = std::mem::take(&mut *self.paths.borrow_mut());
         if rel.contains(EventMask::DROP) {
             // The page always hears a `dragover` for the node it is dropped on (a browser keeps
             // sending them): the throttled one may have been held back, and it is what tells the
             // page the node takes the drop.
-            let paths = path_strings(paths);
             sink(drag_json("dragover", Some(id), &paths, at));
             sink(drag_json("drop", Some(id), &paths, at));
         }
@@ -97,43 +99,44 @@ impl DragState {
     }
 }
 
-impl Builder<'_, '_> {
-    /// The file-drag listeners of node `id`, built only when some node or the page wants a drag
-    /// event. `relevant` is the drag events its own handlers, its ancestors' and the page's cover.
-    pub(crate) fn drag_listeners(&self, el: gpui::Stateful<gpui::Div>, id: u64, relevant: EventMask) -> gpui::Stateful<gpui::Div> {
-        if !self.shared.mask.get().intersects(EventMask::DRAG) {
-            return el;
-        }
-        let (state, sink) = (self.shared.drag.clone(), self.sink.clone());
-        let mut el = el.on_mouse_move({
-            let (state, sink) = (state.clone(), sink.clone());
-            move |ev: &MouseMoveEvent, window, cx| {
-                if cx.has_active_drag() {
-                    state.over(id, relevant, ev.position, &sink, window);
-                    cx.stop_propagation();
-                }
+impl WindowView {
+    /// The node a file drag at `at` is over (the bare page is [`ROOT`]) and the drag events its
+    /// own handlers, its ancestors' and the page's cover.
+    fn drag_target(&self, at: Point<Pixels>) -> (u64, EventMask) {
+        let id = self.topmost_at(at).unwrap_or(ROOT);
+        let Ok(core) = self.core.try_borrow() else { return (id, EventMask::default()) };
+        let Some(tree) = core.tree(self.wc) else { return (id, EventMask::default()) };
+        let mut relevant = tree.listeners().intersection(EventMask::DRAG);
+        let mut node = Some(id);
+        while let Some(n) = node {
+            if let Some(Node { kind: NodeKind::Element { props, .. }, .. }) = tree.node(n) {
+                relevant.insert(props.events.intersection(EventMask::DRAG));
             }
-        });
-        if id == ROOT {
-            // Capture phase, before any node's listener: what is being dragged.
-            let state = state.clone();
-            el = el.on_drag_move::<ExternalPaths>(move |ev, _, cx| {
-                *state.paths.borrow_mut() = path_strings(ev.drag(cx));
-            });
+            node = tree.parent(n);
         }
-        el.on_drop::<ExternalPaths>(move |paths, window, _| {
-            state.dropped(id, relevant, paths, window.mouse_position(), &sink);
-        })
+        (id, relevant)
     }
 }
 
-/// The window-level listeners: the file drag leaving the window, and the swallowing of a drag no
-/// node or page listener wants (it must not reach the page as moves, hover or a `mouseup`).
-pub(crate) fn paint_listeners(shared: &Shared, sink: EventSink, window: &mut Window) {
-    let state = shared.drag.clone();
+/// The root container's file-drag listener: every move of a file drag, wherever the pointer is.
+pub(crate) fn root_listener(root: gpui::Stateful<gpui::Div>, cx: &mut Context<WindowView>) -> gpui::Stateful<gpui::Div> {
+    root.on_drag_move::<ExternalPaths>(cx.listener(|view, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+        *view.shared.drag.paths.borrow_mut() = path_strings(ev.drag(cx));
+        let at = ev.event.position;
+        let (id, relevant) = view.drag_target(at);
+        view.shared.drag.over(id, relevant, at, &view.sink, window);
+        cx.stop_propagation();
+    }))
+}
+
+/// The window-level listeners: the file drag leaving the window, the drop, and the swallowing of
+/// a drag no node or page listener wants (it must not reach the page as moves, hover or a
+/// `mouseup`).
+pub(crate) fn paint_listeners(shared: &Shared, sink: EventSink, view: WeakEntity<WindowView>, window: &mut Window) {
+    let (state, exit_sink) = (shared.drag.clone(), sink.clone());
     window.on_mouse_event(move |ev: &FileDropEvent, phase, _, _| {
         if phase.capture() && matches!(ev, FileDropEvent::Exited) {
-            state.exited(&sink);
+            state.exited(&exit_sink);
         }
     });
     let mask = shared.mask.clone();
@@ -142,10 +145,20 @@ pub(crate) fn paint_listeners(shared: &Shared, sink: EventSink, window: &mut Win
             cx.stop_propagation();
         }
     });
-    let mask = shared.mask.clone();
-    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-        if phase.capture() && cx.has_active_drag() && !mask.get().intersects(EventMask::DRAG) {
-            cx.stop_propagation();
+    let (mask, state) = (shared.mask.clone(), shared.drag.clone());
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+        if !phase.capture() || !cx.has_active_drag() {
+            return;
         }
+        // A file drag has entered a node (`current`); GPUI ends the drag after this event.
+        if mask.get().intersects(EventMask::DRAG) {
+            if state.current.get().is_none() {
+                return;
+            }
+            if let Ok((id, relevant)) = view.read_with(cx, |view, _| view.drag_target(ev.position)) {
+                state.dropped(id, relevant, ev.position, &sink);
+            }
+        }
+        cx.stop_propagation();
     });
 }

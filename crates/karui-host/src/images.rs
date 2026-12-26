@@ -7,7 +7,8 @@
 //!   [`ImageDone`]s.
 //! - [`ImageState`] is a window's side: which node shows which decoded image, the cache, and the
 //!   once-per-(node, src) `load`/`error` events. What bounds total decoded-image memory:
-//!   a decoded image is at most (laid-out size x scale factor, rounded up to 32) pixels; only
+//!   a decoded image is at most (laid-out size x scale factor, rounded up to 32; a `cover` to 64
+//!   on one side, and never larger than its source) pixels; only
 //!   images of nodes within [`KEEP_MARGIN`] of the viewport are kept (lazy ones; others always);
 //!   an image no node uses any more is dropped from the cache and from GPUI's atlas at once.
 
@@ -87,6 +88,20 @@ fn round_up_32(v: f32) -> u32 {
     (((v - 0.01).ceil().max(1.0) as u32) + 31) / 32 * 32
 }
 
+/// The decode size for a `cover` picture drawn at `width` x `height` device pixels: one side
+/// rounded up to a multiple of 64 (so small layout changes do not re-decode) and the other
+/// following the box's shape (up to a multiple of 8), so the crop taken at decode matches what
+/// is drawn. Rounding both sides to 64 would cut a 2:3 cover to 3:5 and then crop it again.
+fn cover_size(width: f32, height: f32) -> (u32, u32) {
+    let up = |v: f32, step: u32| (((v - 0.01).ceil().max(1.0) as u32).div_ceil(step)) * step;
+    let (cw, ch) = (up(width, 64), up(height, 64));
+    if cw as f32 / width <= ch as f32 / height {
+        (cw, up(height * cw as f32 / width, 8).min(ch))
+    } else {
+        (up(width * ch as f32 / height, 8).min(cw), ch)
+    }
+}
+
 /// The decode size for a node laid out at `size` on a display with `scale` pixels per point.
 pub fn target_size(size: Size<Pixels>, scale: f32) -> (u32, u32) {
     (
@@ -147,7 +162,16 @@ fn decode_sized(
     shrink_only: bool,
 ) -> anyhow::Result<RenderImage> {
     let decoded = decode_limited(bytes)?;
-    let (width, height) = (target.0.max(1), target.1.max(1));
+    let (mut width, mut height) = (target.0.max(1), target.1.max(1));
+    if cover {
+        // Never larger than the source: keep the shape, take the most the source has of it (the
+        // GPU scales it up when drawing).
+        let fit = (decoded.width() as f32 / width as f32).min(decoded.height() as f32 / height as f32);
+        if fit < 1.0 {
+            width = ((width as f32 * fit).round() as u32).clamp(1, decoded.width().max(1));
+            height = ((height as f32 * fit).round() as u32).clamp(1, decoded.height().max(1));
+        }
+    }
     if shrink_only && !cover && decoded.width() <= width && decoded.height() <= height {
         return Ok(render_image(decoded));
     }
@@ -520,6 +544,8 @@ fn distance(bounds: Option<Bounds<Pixels>>, viewport: Size<Pixels>) -> f32 {
 enum Sizing {
     /// A CSS-sized image: the laid-out size x scale, rounded up to 32.
     Layout,
+    /// A CSS-sized `object-fit: cover` image (see [`cover_size`]).
+    Cover,
     /// No CSS size: a fixed decode that does not follow the layout (which follows it).
     Fixed,
     /// A coloured SVG: the exact laid-out size x scale, at most [`SVG_MAX_PX`].
@@ -544,6 +570,7 @@ fn target_of(bounds: Option<Bounds<Pixels>>, scale: f32, sizing: Sizing) -> Opti
             let exact = |v: f32| ((v * scale - 0.01).ceil().max(1.0) as u32).min(SVG_MAX_PX);
             (exact(f32::from(size.width)), exact(f32::from(size.height)))
         }
+        Sizing::Cover => cover_size(f32::from(size.width) * scale, f32::from(size.height) * scale),
         _ => target_size(size, scale),
     })
 }
@@ -831,8 +858,12 @@ impl Builder<'_, '_> {
         let scale = self.window.scale_factor();
         let bounds = self.last_bounds.borrow().get(&id).copied();
         let intrinsic = decl.width.is_none() && decl.height.is_none() && decl.aspect_ratio.is_none();
-        let sizing = if intrinsic { Sizing::Fixed } else { Sizing::Layout };
         let cover = decl.object_fit_cover == Some(true);
+        let sizing = match (intrinsic, cover) {
+            (true, _) => Sizing::Fixed,
+            (false, true) => Sizing::Cover,
+            (false, false) => Sizing::Layout,
+        };
         let zone = zone_of(bounds, viewport, props.lazy);
         let target = target_of(bounds, scale, sizing);
         let dist = distance(bounds, viewport);

@@ -15,7 +15,7 @@
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels,
-    Window,
+    Point, Window,
 };
 
 /// Where a node is in the stacking contexts: its context's key and how deep that is.
@@ -51,6 +51,49 @@ impl Stack {
     pub(crate) fn above_flow(self) -> usize {
         self.key as usize + 1
     }
+}
+
+/// What [`topmost`] needs to know of one element node built this frame, in paint order.
+pub(crate) struct HitNode {
+    pub(crate) id: u64,
+    pub(crate) layer: Layer,
+    /// The entry of the element around it (`None` for a `position: fixed` box, which its DOM
+    /// ancestors do not clip).
+    pub(crate) parent: Option<usize>,
+    /// Takes the pointer: not `pointer-events: none` and not invisible.
+    pub(crate) takes: bool,
+    /// Clips what is inside it (any `overflow` but visible).
+    pub(crate) clips: bool,
+}
+
+/// When a node is drawn: GPUI draws a raised box after the whole tree, one nested in another
+/// after every outer one, each round by priority (the gap the module docs describe).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Layer {
+    pub(crate) raised: u8,
+    pub(crate) priority: usize,
+}
+
+/// The node a click at `at` would hit: of those that take the pointer, contain `at` and are not
+/// clipped away there, the one drawn last. `bounds` gives a node's bounds if it was drawn.
+pub(crate) fn topmost(nodes: &[HitNode], at: Point<Pixels>, bounds: impl Fn(u64) -> Option<Bounds<Pixels>>) -> Option<u64> {
+    let contains = |id| bounds(id).is_some_and(|b| b.contains(&at));
+    let shown = |node: &HitNode| {
+        let mut above = node.parent;
+        while let Some(parent) = above.map(|i| &nodes[i]) {
+            if parent.clips && !contains(parent.id) {
+                return false;
+            }
+            above = parent.parent;
+        }
+        true
+    };
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.takes && contains(n.id) && shown(n))
+        .max_by_key(|(order, n)| (n.layer, *order))
+        .map(|(_, n)| n.id)
 }
 
 /// `child`, drawn after the page at `priority` (see the module docs), clipped as it would be in

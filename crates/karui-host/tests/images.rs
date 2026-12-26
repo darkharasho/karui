@@ -232,6 +232,7 @@ fn styles() -> StyleTable {
         r#"{"classes":{
             "spacer":{"variant":"base","order":1,"decl":{"height":{"px":3000},"width":{"px":50}}},
             "cover":{"variant":"base","order":2,"decl":{"width":{"px":100},"height":{"px":150},"objectFitCover":true}},
+            "art":{"variant":"base","order":5,"decl":{"width":{"px":90},"height":{"px":135},"objectFitCover":true}},
             "scroller":{"variant":"base","order":3,"decl":{"height":{"px":400},"overflowY":"scroll"}},
             "icon":{"variant":"base","order":4,"decl":{"width":{"px":20},"height":{"px":20}}}
         },"root":{"fontSize":14}}"#,
@@ -333,15 +334,12 @@ fn image_loads_once_and_is_released_with_its_node(cx: &mut TestAppContext) {
     frames(cx, 3);
     assert_eq!(rig.events("load", 3), 1);
     assert_eq!(rig.events("error", 3), 0);
-    // Decoded at the laid-out size (100 x 150, rounded up to 32s, at the test scale factor).
+    // Decoded at the drawn size: 100 x 150 at the test platform's scale of 2 is 200 x 300; the
+    // height goes up to a multiple of 64 and the width follows the box's shape.
     let (count, bytes) = view.read_with(cx, |v, _| v.decoded_images());
     assert_eq!(count, 1);
-    let scale = cx.update(|window, _| window.scale_factor());
-    let (w, h) = (
-        (100.0 * scale / 32.0).ceil() as usize * 32,
-        (150.0 * scale / 32.0).ceil() as usize * 32,
-    );
-    assert_eq!(bytes, w * h * 4);
+    assert_eq!(cx.update(|window, _| window.scale_factor()), 2.0);
+    assert_eq!(bytes, 216 * 320 * 4);
     assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 1);
 
     // The node goes away: its decoded image is released.
@@ -624,4 +622,49 @@ fn an_offline_loader_fails_http_images_without_connecting() {
     };
     drop(conn);
     assert!(matches!(wait_done(&rx), ImageDone::Failed(..)));
+}
+
+/// The decoded bytes of a `source` cover drawn in a box of class `class`.
+fn cover_bytes(cx: &mut TestAppContext, source: (u32, u32), class: &str) -> usize {
+    let url = png_data_url(source.0, source.1);
+    let batch = format!(r#"[["c",3,"img",{{"src":"{url}","className":"{class}"}}],["a",0,3]]"#);
+    let (view, cx, _rig) = open(cx, &batch);
+    settle(cx, |cx| view.read_with(cx, |v, _| v.image_status(3)) == ImageStatus::Ready);
+    frames(cx, 2);
+    view.read_with(cx, |v, _| v.decoded_images()).1
+}
+
+#[gpui::test]
+fn cover_decoded_at_drawn_size_not_source_size(cx: &mut TestAppContext) {
+    // 90 x 135 at scale 2: 180 x 270 device pixels.
+    let bytes = cover_bytes(cx, (1024, 1536), "art");
+    assert_eq!(bytes, 192 * 288 * 4);
+    assert!(bytes <= 192 * 320 * 4);
+}
+
+#[gpui::test]
+fn cover_never_decoded_larger_than_source(cx: &mut TestAppContext) {
+    assert_eq!(cover_bytes(cx, (64, 96), "art"), 64 * 96 * 4);
+}
+
+#[test]
+fn a_small_source_is_cropped_to_the_box_shape_not_enlarged() {
+    let png = encode(gradient(100, 100), image::ImageFormat::Png);
+    let cover = decode_to_render_image(&png, (192, 288), true).unwrap();
+    assert_eq!(dims(&cover), (67, 100));
+}
+
+#[gpui::test]
+fn cover_redecoded_when_drawn_larger(cx: &mut TestAppContext) {
+    let url = png_data_url(1024, 1536);
+    let page = |class: &str| format!(r#"[["c",3,"img",{{"src":"{url}","className":"{class}"}}],["a",0,3]]"#);
+    let (view, cx, rig) = open(cx, &page("art"));
+    settle(cx, |cx| view.read_with(cx, |v, _| v.image_status(3)) == ImageStatus::Ready);
+    frames(cx, 2);
+    assert_eq!(view.read_with(cx, |v, _| v.decoded_images()), (1, 192 * 288 * 4));
+    let mut larger = Tree::new();
+    larger.apply(decode_batch(&page("cover")).unwrap()).unwrap();
+    rig.core.borrow_mut().attach_static_page(1, 1, larger, styles());
+    settle(cx, |cx| view.read_with(cx, |v, _| v.decoded_images()) == (1, 216 * 320 * 4));
+    assert_eq!(view.read_with(cx, |v, _| v.image_request_count()), 2);
 }

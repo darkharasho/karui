@@ -41,6 +41,7 @@ use karui_tree::{
 use crate::interact::RECORD_DIAGNOSTICS;
 use crate::commands::{HostCore, NodeFocus};
 use crate::images::{FrameImages, ImageState, ImageStatus};
+use crate::stacking::{HitNode, Layer};
 use crate::interact::{Interact, Shared};
 use crate::events;
 use crate::frame_profile::{BuildCounters, DrivePhase, FrameProfile, Profiles, Walk};
@@ -135,6 +136,10 @@ pub struct WindowView {
     pub(crate) interact: Interact,
     pub(crate) images: ImageState,
     pub(crate) animator: crate::animate::Animator,
+    /// The element nodes of the last frame built, for [`WindowView::topmost_at`].
+    pub(crate) hits: Vec<HitNode>,
+    /// File-drag listeners the last frame put up (see [`crate::drag`]).
+    drag_listeners: usize,
     /// The last frames' profiles (see [`crate::frame_profile`]).
     pub(crate) profiles: Profiles,
     /// The whole-tree passes' results, for as long as their inputs stay the same.
@@ -168,6 +173,8 @@ impl WindowView {
             interact: Interact::default(),
             images: ImageState::default(),
             animator: Default::default(),
+            hits: Vec::new(),
+            drag_listeners: 0,
             profiles: Profiles::default(),
             frame_cache: FrameCache::default(),
             published: Rc::default(),
@@ -200,6 +207,19 @@ impl WindowView {
     /// Where node `id` was laid out in the last frame, in window coordinates.
     pub fn bounds_of(&self, id: u64) -> Option<Bounds<Pixels>> {
         self.last_bounds.borrow().get(&id).copied()
+    }
+
+    /// The element node drawn on top at `at` (window coordinates) in the last frame: the one a
+    /// click there would hit. `None` over the bare page.
+    pub fn topmost_at(&self, at: gpui::Point<Pixels>) -> Option<u64> {
+        let (bounds, drawn) = (self.last_bounds.borrow(), self.drawn.borrow());
+        crate::stacking::topmost(&self.hits, at, |id| drawn.contains(&id).then(|| bounds.get(&id).copied()).flatten())
+    }
+
+    /// How many file-drag listeners the last frame put up (tests).
+    #[doc(hidden)]
+    pub fn drag_listener_count(&self) -> usize {
+        self.drag_listeners
     }
 
     /// The nodes with a `hover:` style that the pointer is over (for tests).
@@ -514,6 +534,7 @@ impl Render for WindowView {
         self.shared.rotations.borrow_mut().clear();
         self.shared.selection.borrow_mut().begin_frame();
         self.animator.begin(cx.background_executor().now());
+        self.hits.clear();
         // The whole-tree passes, each walking every element (see `frame_profile`), run only when
         // what they read changed (see `FrameInputs`).
         let mut walk = Walk::default();
@@ -592,7 +613,10 @@ impl Render for WindowView {
             page,
             move_handler: false,
             wheel_handler: false,
-            drag_handler: EventMask::default(),
+            layer: Default::default(),
+            hit_parent: None,
+            invisible: false,
+            hits: &mut self.hits,
             images: &mut self.images,
             animator: &mut self.animator,
             frame_images: FrameImages::default(),
@@ -666,7 +690,7 @@ impl Render for WindowView {
             |_, _, _| (),
             move |_, _, window, _| {
                 paint_listeners(&shared, window);
-                crate::drag::paint_listeners(&shared, drag_sink.clone(), window);
+                crate::drag::paint_listeners(&shared, drag_sink.clone(), view.clone(), window);
                 crate::controls::paint_listeners(&shared, view.clone(), window);
                 crate::selection::paint_listeners(&shared.selection, view.clone(), window);
                 let (down, up, click, toggle) =
@@ -706,6 +730,8 @@ impl Render for WindowView {
 
         // Once every node has been laid out (this runs after all of the root's descendants'
         // prepaint), the frame's layout goes to the page's store.
+        let wants_drag = self.shared.mask.get().intersects(EventMask::DRAG);
+        self.drag_listeners = usize::from(wants_drag);
         let mut root = div()
             .on_key_up(cx.listener(Self::key_up))
             .on_key_down(cx.listener(|this, ev, window, cx| this.control_key(ev, window, cx)))
@@ -721,6 +747,9 @@ impl Render for WindowView {
             Some(color) => Some(Fill::from(color)),
             None => root_style.background,
         };
+        if wants_drag {
+            root = crate::drag::root_listener(root, cx);
+        }
         let root = root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element();
         self.profiles.push(render_start.elapsed(), walk.time, walk.passes, element_count, counters);
         root
@@ -758,7 +787,9 @@ pub(crate) struct Inherited {
     groups: Vec<SharedString>,
     move_handler: bool,
     wheel_handler: bool,
-    drag_handler: EventMask,
+    layer: Layer,
+    hit_parent: Option<usize>,
+    invisible: bool,
     text: TextFlow,
     stack: crate::stacking::Stack,
 }
@@ -801,8 +832,13 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) move_handler: bool,
     /// Some ancestor (or this node) has `onWheel`.
     pub(crate) wheel_handler: bool,
-    /// The drag handlers of this node and its ancestors (`EventMask::DRAG` bits).
-    pub(crate) drag_handler: EventMask,
+    /// Where the nodes being built are drawn (see [`Layer`]).
+    pub(crate) layer: Layer,
+    /// The hit entry of the element around the one being built.
+    pub(crate) hit_parent: Option<usize>,
+    /// `visibility: hidden` is inherited.
+    pub(crate) invisible: bool,
+    pub(crate) hits: &'a mut Vec<HitNode>,
     pub(crate) images: &'a mut ImageState,
     pub(crate) animator: &'a mut crate::animate::Animator,
     pub(crate) frame_images: FrameImages,
@@ -833,7 +869,9 @@ impl Builder<'_, '_> {
             groups: self.groups.clone(),
             move_handler: self.move_handler,
             wheel_handler: self.wheel_handler,
-            drag_handler: self.drag_handler,
+            layer: self.layer,
+            hit_parent: self.hit_parent,
+            invisible: self.invisible,
             text: self.text,
             stack: self.stack,
         }
@@ -846,7 +884,9 @@ impl Builder<'_, '_> {
         self.groups = from.groups;
         self.move_handler = from.move_handler;
         self.wheel_handler = from.wheel_handler;
-        self.drag_handler = from.drag_handler;
+        self.layer = from.layer;
+        self.hit_parent = from.hit_parent;
+        self.invisible = from.invisible;
         self.text = from.text;
         self.stack = from.stack;
     }
@@ -873,7 +913,6 @@ impl Builder<'_, '_> {
             // Bare page: a click that lands on no node still reaches `document` listeners.
             el = self.pointer_listeners(el, ROOT, None, self.page.contains(EventMask::CLICK), false);
             el = self.move_listener(el, ROOT, self.page.contains(EventMask::MOUSE_MOVE));
-            el = self.drag_listeners(el, ROOT, self.page.intersection(EventMask::DRAG));
         }
         el.children(kids.into_iter().map(|(_, e)| e)).into_any_element()
     }
@@ -887,6 +926,9 @@ impl Builder<'_, '_> {
             let (id, z, inherited) = self.fixed[next].clone();
             next += 1;
             self.inherit(inherited);
+            // A fixed box is raised from the window, not from the boxes around it in the DOM.
+            self.layer.raised = 0;
+            self.hit_parent = None;
             if let Some(el) = self.node(id, 0.0, true) {
                 built.push((z, id, el));
             }
@@ -1142,8 +1184,22 @@ impl Builder<'_, '_> {
         let move_relevant = self.move_handler || self.page.contains(EventMask::MOUSE_MOVE);
         self.wheel_handler |= props.events.contains(EventMask::WHEEL);
         let wheel_relevant = self.wheel_handler || self.page.contains(EventMask::WHEEL);
-        self.drag_handler.insert(props.events.intersection(EventMask::DRAG));
-        let drag_relevant = self.drag_handler.union(self.page.intersection(EventMask::DRAG));
+        let positioned_svg = matches!(tag, Tag::Svg) && decl.position == Some(Position::Absolute);
+        match raised {
+            Some(stack) => self.layer = Layer { raised: self.layer.raised + 1, priority: stack.priority() },
+            None if positioned_svg => self.layer = Layer { raised: self.layer.raised + 1, priority: self.stack.above_flow() },
+            None => {}
+        }
+        self.invisible = decl.visibility_hidden.unwrap_or(self.invisible);
+        let hit = self.hits.len();
+        self.hits.push(HitNode {
+            id,
+            layer: self.layer,
+            parent: self.hit_parent,
+            takes: !pointer_none && !self.invisible,
+            clips: false,
+        });
+        self.hit_parent = Some(hit);
         if let Some(group) = &own_group {
             self.groups.push(group.clone());
         }
@@ -1317,6 +1373,8 @@ impl Builder<'_, '_> {
             style.overflow.y == Some(gpui::Overflow::Scroll),
         );
 
+        self.hits[hit].clips = [style.overflow.x, style.overflow.y].iter().any(|o| o.is_some_and(|o| o != gpui::Overflow::Visible));
+
         let handle = (scroll_x || scroll_y).then(|| {
             self.seen_scroll.insert(id);
             self.scroll.borrow_mut().entry(id).or_default().clone()
@@ -1455,7 +1513,6 @@ impl Builder<'_, '_> {
             (el, tip_probe) = self.title_tooltip(el, id, props.title.as_deref());
             el = self.move_listener(el, id, move_relevant);
             el = self.wheel_listener(el, id, wheel_relevant);
-            el = self.drag_listeners(el, id, drag_relevant);
         }
         // A fixed or raised node covers what is behind it, as in a browser.
         if raised.is_some() && !pointer_none {
@@ -1467,7 +1524,7 @@ impl Builder<'_, '_> {
         if let Some(stack) = raised {
             return Some(crate::stacking::raise(built, stack.priority()));
         }
-        if matches!(tag, Tag::Svg) && decl.position == Some(Position::Absolute) {
+        if positioned_svg {
             return Some(crate::stacking::raise(built, self.stack.above_flow()));
         }
         Some(built)

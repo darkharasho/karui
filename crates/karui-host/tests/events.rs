@@ -1353,3 +1353,67 @@ fn raised_bar_stays_above_a_lower_fixed_backdrop(cx: &mut TestAppContext) {
 fn one_line(batch: &str) -> String {
     batch.lines().map(str::trim).collect()
 }
+
+/// `topmost_at` sees what a click would: the later sibling, the raised box, not what a scroller
+/// clips away or what takes no pointer.
+#[gpui::test]
+fn page_drag_listener_targets_topmost_node_without_per_node_listeners(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"box"}],["c",4,"div",{"className":"abs box"}],["a",0,3],["a",0,4],["l","dragover",true]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/tmp/a.zip"]) });
+    let over = rig.events("dragover");
+    assert_eq!(over.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(over[0]["target"], 4);
+    assert_eq!(over[0]["paths"], serde_json::json!(["/tmp/a.zip"]));
+    assert_eq!(view.read_with(cx, |v, _| (v.topmost_at(at), v.drag_listener_count())), (Some(4), 1));
+    assert!(rig.events("mousemove").is_empty());
+}
+
+#[gpui::test]
+fn page_drop_over_a_raised_box_goes_to_it(cx: &mut TestAppContext) {
+    // The fixed layer is first in tree order, and still over the box after it.
+    let batch = r#"[["c",3,"div",{"className":"backdrop"}],["c",4,"div",{"className":"box"}],["a",0,3],["a",0,4],["l","drop",true]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: at, paths: files(&["/tmp/a.zip"]) });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: at });
+    let drops = rig.events("drop");
+    assert_eq!(drops.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(drops[0]["target"], 3);
+    assert!(rig.events("mouseup").is_empty() && rig.events("mousemove").is_empty());
+}
+
+#[gpui::test]
+fn file_drag_over_a_child_of_a_drop_zone_targets_the_child(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"onDragEnter":true,"onDragLeave":true,"onDrop":true}],["c",4,"div",{"className":"box"}],
+        ["c",5,"div",{"className":"box"}],["a",3,4],["a",0,3],["a",0,5]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    let (child, outside) = view.read_with(cx, |v, _| (v.bounds_of(4).unwrap().center(), v.bounds_of(5).unwrap().center()));
+    cx.simulate_event(gpui::FileDropEvent::Entered { position: child, paths: files(&["/tmp/a.zip"]) });
+    assert_eq!(rig.events("dragenter")[0]["target"], 4);
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: outside });
+    let leave = rig.events("dragleave");
+    assert_eq!(leave.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(leave[0]["target"], 4);
+    assert_eq!(rig.events("dragenter").len(), 1, "node 5 is outside the zone");
+    cx.simulate_event(gpui::FileDropEvent::Pending { position: child });
+    cx.simulate_event(gpui::FileDropEvent::Submit { position: child });
+    assert_eq!(rig.events("drop")[0]["target"], 4);
+    assert_eq!(view.read_with(cx, |v, _| v.drag_listener_count()), 1);
+}
+
+#[gpui::test]
+fn topmost_at_skips_clipped_and_pointerless_nodes(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"scroller"}],["c",4,"div",{"className":"tall"}],
+        ["c",5,"div",{"className":"abs none box"}],["a",3,4],["a",0,3],["a",0,5]]"#;
+    let (view, cx, _rig) = open(cx, batch);
+    let (scroller, tall) = view.read_with(cx, |v, _| (v.bounds_of(3).unwrap(), v.bounds_of(4).unwrap()));
+    let below = gpui::point(tall.center().x, scroller.bottom() + gpui::px(20.));
+    assert!(tall.contains(&below));
+    view.read_with(cx, |v, _| {
+        assert_ne!(v.topmost_at(below), Some(4), "clipped by the scroller");
+        // Node 5 covers the scroller's top, but takes no pointer.
+        assert_eq!(v.topmost_at(scroller.origin + gpui::point(gpui::px(5.), gpui::px(5.))), Some(4));
+    });
+}
