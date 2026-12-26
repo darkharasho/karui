@@ -1016,3 +1016,37 @@ renders on every step (the pointer is at a different place in it), with the one 
 step crosses a card's edge: half a piece and 6 nodes a frame more in the median.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 12 on Titan
+
+`BENCH_TITAN t12` at 1c70042: moved-origin replay, before fix round 1's hover check (`1b4bc30`), which
+renders the one or two cards whose relation to the pointer changed. 6 warm runs per engine with the A0
+Titan baseline; all runs completed.
+
+| Measure | KarUI | Electron | Result | t11b KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 698.5 | 694.5 | PASS (1.006) | 694.0 |
+| memory (MB) | 162.3 | 352.9 | PASS (0.460) | 162.9 |
+| scroll frame median (ms) | 16.7 | 16.7 | HALF-GAP (equal to the bar at display precision) | 36.5 |
+| long frames (of 360) | 0 | 0 | PASS | 354 |
+| typing median (ms) | 37.8 | 27.8 | HALF-GAP (line 43.7) | 36.2 |
+| typing p95 (ms) | 73.3 | 32.9 | HALF-GAP (line 77.5) | 88.6 |
+
+**Verdict (warm, gating): HALF-GAP.** This is the first Titan run that isn't NO-GO: every row passes or has
+closed at least half its gap to Electron. Cold is NO-GO (reported, not gating).
+
+Frame profile (medians per frame):
+
+| | Scroll | Typing |
+|---|---|---|
+| style (ms) | 0.49 | 0.32 |
+| build (ms) | 3.54 | 2.35 |
+| layout (ms) | 5.20 | 3.53 |
+| paint (ms) | 1.26 | 0.74 |
+| present (ms) | 0.63 | 0.62 |
+| pieces rendered | 40 | 2 |
+| nodes built | 398 | 61 |
+
+Scroll frames render 40 cards instead of 369. CPU per scroll frame fell from about 28 ms to 10.5 ms, so
+Titan now scrolls at the display rate. The typing p95 is still the first key: a sub-pixel move of the grid
+snaps card heights, and 292 cards render again. Task 12b takes that on.
