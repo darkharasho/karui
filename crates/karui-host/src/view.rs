@@ -1130,19 +1130,7 @@ impl Builder<'_, '_> {
     fn element(&self, id: u64, kids: &[(Option<u64>, AnyElement)], scroll: Option<&ScrollHandle>) -> gpui::Stateful<gpui::Div> {
         let mut el = div();
         if !kids.is_empty() {
-            let record = self.recorder(kids.iter().map(|(id, _)| *id).collect(), scroll.cloned());
-            if scroll.is_none() && self.piece.is_some_and(|p| p.root == id && p.mode == Mode::Measure) {
-                // A measured piece root: where its children end, for its content height.
-                let extent = self.pieces.extent.clone();
-                el = el.on_children_prepainted(move |bounds, window, cx| {
-                    if let Some(bottom) = bounds.iter().map(|b| f32::from(b.bottom())).reduce(f32::max) {
-                        extent.borrow_mut().insert(id, bottom);
-                    }
-                    record(bounds, window, cx)
-                });
-            } else {
-                el = el.on_children_prepainted(record);
-            }
+            el = el.on_children_prepainted(self.recorder(kids.iter().map(|(id, _)| *id).collect(), scroll.cloned()));
         }
         let mut el = el.id(ElementId::Integer(id));
         if let Some(handle) = scroll {

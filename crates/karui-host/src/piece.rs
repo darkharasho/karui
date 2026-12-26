@@ -40,7 +40,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, DefiniteLength, Entity, EntityId, Length, Pixels, Size, StyleRefinement, WeakEntity, Window, div, px, relative};
+use gpui::{
+    AnyElement, App, AvailableSpace, Bounds, Context, DefiniteLength, Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId,
+    LayoutId, Length, Pixels, Size, StyleRefinement, WeakEntity, Window, div, px, relative,
+};
 use karui_tree::{Cascade, EventMask, Tree};
 
 use crate::commands::PageKey;
@@ -113,16 +116,13 @@ pub(crate) struct Record {
     /// The parent can stretch the root on its cross axis (a flex row or a grid): the cached box
     /// leaves its height to the row (see `content`), and siblings that change size re-measure it.
     pub(crate) watch_height: bool,
-    /// The root's own content height when last measured (where its height is free, see
-    /// `free`): the cached box's minimum height, so the row's stretch applies and a row that
-    /// loses its tallest item shrinks. `None`: the box keeps the measured height.
+    /// The root's intrinsic height when last measured: its subtree laid out on its own at its
+    /// width, unstretched (see [`Probe`]). The cached box's minimum height, so the row's stretch
+    /// applies and a row that loses its tallest item shrinks. `None`: the box keeps the
+    /// measured height.
     pub(crate) content: Option<f32>,
-    /// The root's bottom padding plus border and its minimum height, when its own height is
-    /// free (auto, no maximum, no aspect ratio).
-    pub(crate) free: Option<(f32, f32)>,
-    /// The cached box came out shorter than measured (at this height): the next measure checks
-    /// the content estimate allowed it.
-    pub(crate) verify: Option<f32>,
+    /// The root's own style leaves its height to its content (see [`height_free`]).
+    pub(crate) free: bool,
     pub(crate) hits: Vec<HitSlot>,
     /// Its `position: fixed` boxes, for the root's overlay.
     pub(crate) fixed: Vec<(u64, i32, Inherited)>,
@@ -182,8 +182,8 @@ pub(crate) struct Pieces {
     pub(crate) vars_gen: u64,
     page_state: Option<PageState>,
     pub(crate) page_state_gen: u64,
-    /// The bottom of each measured piece root's lowest child, written by the root's recorder.
-    pub(crate) extent: Rc<RefCell<HashMap<u64, f32>>>,
+    /// Each probed piece root's intrinsic height, written by its [`Probe`] in prepaint.
+    pub(crate) intrinsic: Rc<RefCell<HashMap<u64, f32>>>,
 }
 
 impl Pieces {
@@ -300,10 +300,10 @@ impl Pieces {
         }
         // What the pieces that rendered last frame drew, relative to their origins.
         let (bounds, drawn) = (bounds.borrow(), drawn.borrow());
-        let mut extent = self.extent.borrow_mut();
+        let mut intrinsic = self.intrinsic.borrow_mut();
         let mut resized_parents = Vec::new();
         for (root, rec) in self.records.borrow_mut().iter_mut() {
-            let bottom = extent.remove(root);
+            let measured = intrinsic.remove(root);
             if !std::mem::take(&mut rec.finalize) {
                 continue;
             }
@@ -322,21 +322,16 @@ impl Pieces {
                 let old = rec.size.replace(origin.size);
                 rec.parent_size = tree.parent(*root).and_then(|p| bounds.get(&p)).map(|b| b.size);
                 let height = f32::from(origin.size.height);
-                let verify = rec.verify.take();
-                rec.content = match (rec.watch_height, rec.free, bottom) {
-                    (true, Some((edge, min)), Some(bottom)) => match verify {
-                        // The box shrank below what the content needs: it keeps this height.
-                        Some(was) if height > was + 0.5 => Some(height),
-                        _ => Some((bottom - f32::from(origin.origin.y) + edge).max(min).min(height)),
-                    },
-                    _ => None,
-                };
+                // Within a pixel of the measured height: not stretched (pixel snapping).
+                rec.content = measured
+                    .filter(|_| rec.watch_height && rec.free)
+                    .map(|own| if height - own < 1. { height } else { own.min(height) });
                 if old.is_some_and(|old| old != origin.size) && rec.watch_height {
                     resized_parents.extend(rec.parent_node.map(|p| (p, *root)));
                 }
             }
         }
-        drop(extent);
+        drop(intrinsic);
         // A piece that changed size in a flex row may change its siblings' share of the row, and
         // one in a grid row the height of siblings whose box keeps its measured height.
         if !resized_parents.is_empty() {
@@ -620,7 +615,7 @@ pub(crate) struct Built {
     pub(crate) animating: bool,
     pub(crate) inline: bool,
     /// See [`Record::free`].
-    pub(crate) free: Option<(f32, f32)>,
+    pub(crate) free: bool,
 }
 
 /// What the view must do after recording a piece render.
@@ -662,27 +657,67 @@ pub(crate) fn fill_cached_box(style: &mut StyleRefinement) {
     style.grid_location = None;
 }
 
-/// A piece root's bottom padding plus border and its minimum height, in pixels, when its own
-/// style leaves its height to its content and its parent (auto height, no maximum, no aspect
-/// ratio, lengths that need no parent size).
-pub(crate) fn free_height(style: &StyleRefinement, rem: Pixels) -> Option<(f32, f32)> {
-    let auto = |l: Option<Length>| matches!(l, None | Some(Length::Auto));
-    if !auto(style.size.height) || !auto(style.max_size.height) || style.aspect_ratio.is_some() {
-        return None;
+/// Whether a piece root's own style leaves its height to its content and its parent (auto
+/// height, a minimum that needs no parent size), so its intrinsic height can be the cached box's
+/// minimum.
+pub(crate) fn height_free(style: &StyleRefinement) -> bool {
+    matches!(style.size.height, None | Some(Length::Auto))
+        && !matches!(style.min_size.height, Some(Length::Definite(DefiniteLength::Fraction(_))))
+}
+
+impl Pieces {
+    /// Whether piece `root` is measured with a [`Probe`] this frame (in a flex row or grid).
+    pub(crate) fn probes(&self, root: u64) -> bool {
+        self.records.borrow().get(&root).is_some_and(|r| r.mode == Mode::Measure && r.watch_height)
     }
-    let absolute = |l: Option<DefiniteLength>| match l {
-        None => Some(0.),
-        Some(DefiniteLength::Absolute(a)) => Some(f32::from(a.to_pixels(rem))),
-        Some(DefiniteLength::Fraction(0.)) => Some(0.),
-        Some(DefiniteLength::Fraction(_)) => None,
-    };
-    let min = match style.min_size.height {
-        None | Some(Length::Auto) => 0.,
-        Some(Length::Definite(d)) => absolute(Some(d))?,
-    };
-    let pad = absolute(style.padding.bottom)?;
-    let border = style.border_widths.bottom.map_or(0., |b| f32::from(b.to_pixels(rem)));
-    Some((pad + border, min))
+}
+
+/// A measured piece's root element. Once the subtree is prepainted (its bounds for this frame
+/// are taken), it lays the subtree out again on its own at its width with an unconstrained
+/// height, ignoring the row's stretch: the root's intrinsic height, which counts what a guess
+/// from the children could not (`flex-1` and auto-margin children, a flex row root, absolute
+/// children, the last child's margin).
+struct Probe {
+    child: AnyElement,
+    root: u64,
+    sink: Rc<RefCell<HashMap<u64, f32>>>,
+}
+
+impl Element for Probe {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, LayoutId) {
+        let id = self.child.request_layout(window, cx);
+        (id, id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+        let space = gpui::size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::MinContent);
+        let own = window.measure_subtree(*layout, space, cx);
+        self.sink.borrow_mut().insert(self.root, f32::from(own.height));
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut LayoutId, _: &mut (), window: &mut Window, cx: &mut App) {
+        self.child.paint(window, cx);
+    }
 }
 
 /// Whether the parent a cached piece was measured in is a different width now.
@@ -706,7 +741,7 @@ pub(crate) struct Fixup {
 
 impl Fixup {
     pub(crate) fn run(&self, window: &mut Window) {
-        let mut records = self.records.borrow_mut();
+        let records = self.records.borrow();
         let mut stale = Vec::new();
         let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
         // Parents first: a reused piece puts its children pieces' roots in place.
@@ -716,7 +751,7 @@ impl Fixup {
             if !seen.insert(root) {
                 continue;
             }
-            let Some(rec) = records.get_mut(&root) else { continue };
+            let Some(rec) = records.get(&root) else { continue };
             queue.extend(rec.children.iter().copied());
             if rec.mode == Mode::Cached {
                 // A cached piece keeps the width it was measured at: when its parent's width
@@ -727,15 +762,7 @@ impl Fixup {
                     .filter(|p| drawn.contains(p))
                     .and_then(|p| bounds.get(&p))
                     .is_some_and(|b| rec.parent_size.is_some_and(|then| parent_changed(b.size, then)));
-                // A box that follows its row came out shorter than measured: the next measure
-                // checks its content fits.
-                let now = bounds.get(&root).filter(|_| drawn.contains(&root)).map(|b| f32::from(b.size.height));
-                let shrunk = rec.content.is_some()
-                    && now.zip(rec.size).is_some_and(|(now, size)| now < f32::from(size.height) - 0.5);
-                if shrunk {
-                    rec.verify = now;
-                }
-                if parent_moved || shrunk {
+                if parent_moved {
                     stale.push(root);
                 }
             }
@@ -843,7 +870,7 @@ impl WindowView {
             window.request_animation_frame();
         }
         let extra: HashSet<u64> = out.frame_images.seen_images.into_iter().chain(out.frame_images.seen_svgs).collect();
-        let free = out.root_style.as_ref().and_then(|s| free_height(s, window.rem_size()));
+        let free = out.root_style.as_ref().is_some_and(height_free);
         let built = Built {
             free,
             nodes: out.built,
@@ -861,7 +888,11 @@ impl WindowView {
             window.on_next_frame(move |_, cx| cx.notify(view_id));
         }
         self.profiles.add_piece(start.elapsed(), out.counters);
-        el.unwrap_or_else(|| div().into_any_element())
+        let el = el.unwrap_or_else(|| div().into_any_element());
+        if free && self.pieces.probes(root) {
+            return Probe { child: el, root, sink: self.pieces.intrinsic.clone() }.into_any_element();
+        }
+        el
     }
 }
 

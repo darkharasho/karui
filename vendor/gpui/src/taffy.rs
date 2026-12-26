@@ -497,6 +497,57 @@ impl TaffyLayoutEngine {
             }
         }
 
+        self.run_taffy(id, available_space, false, window, cx);
+    }
+
+    /// KarUI: lays out `id`'s subtree as if it were a root in `available_space` and returns its
+    /// size, leaving this frame's bounds as they were computed (they are cached for the frame
+    /// before this pass runs). The subtree's Taffy layouts now hold this
+    /// pass, so the node and its ancestors are marked dirty and the next frame lays them out in
+    /// place again.
+    #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
+    pub(crate) fn measure_subtree(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Size<Pixels> {
+        let scale_factor = window.scale_factor();
+        // Every node's frame bounds are cached first: what prepaints later (a deferred draw in
+        // the subtree) reads them, not this pass.
+        let mut stack = std::mem::take(&mut self.layout_bounds_scratch_space);
+        stack.push(id);
+        while let Some(node) = stack.pop() {
+            self.layout_bounds(node, scale_factor);
+            stack.extend(
+                self.taffy
+                    .children(node.into())
+                    .expect(EXPECT_MESSAGE)
+                    .into_iter()
+                    .map(LayoutId::from),
+            );
+        }
+        self.layout_bounds_scratch_space = stack;
+        self.run_taffy(id, available_space, true, window, cx);
+        let size = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
+        self.taffy.mark_dirty(id.0).expect(EXPECT_MESSAGE);
+        Size {
+            width: Pixels(size.width / scale_factor),
+            height: Pixels(size.height / scale_factor),
+        }
+    }
+
+    /// `probe`: a measuring pass, whose measurements are not the final ones (a text keeps the
+    /// lines it will paint).
+    fn run_taffy(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        probe: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let scale_factor = window.scale_factor();
 
         let transform = |v: AvailableSpace| match v {
@@ -545,7 +596,8 @@ impl TaffyLayoutEngine {
                                 untransform(available_space.height),
                             );
 
-                            let final_layout = input.run_mode == taffy::RunMode::PerformLayout;
+                            let final_layout =
+                                !probe && input.run_mode == taffy::RunMode::PerformLayout;
                             let measured_size = node_context.measure(
                                 known_dimensions,
                                 available_space,

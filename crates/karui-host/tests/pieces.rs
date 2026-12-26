@@ -42,6 +42,13 @@ fn styles() -> StyleTable {
             "col-start-2":{"variant":"base","order":19,"decl":{"gridColumn":2}},
             "divide-y":{"variant":"base","order":20,"decl":{"divideY":1}},
             "bg-accent":{"variant":"base","order":21,"decl":{"background":{"color":{"var":"--accent","fallback":"#000000ff"}}}},
+            "flex-col":{"variant":"base","order":22,"decl":{"flexDirection":"column"}},
+            "flex-1":{"variant":"base","order":23,"decl":{"flexGrow":1,"flexShrink":1,"flexBasis":{"pct":0}}},
+            "mt-auto":{"variant":"base","order":24,"decl":{"marginTop":"auto"}},
+            "mb-4":{"variant":"base","order":25,"decl":{"marginBottom":{"px":16}}},
+            "relative":{"variant":"base","order":26,"decl":{"position":"relative"}},
+            "absolute":{"variant":"base","order":27,"decl":{"position":"absolute"}},
+            "inset-0":{"variant":"base","order":28,"decl":{"top":{"px":0},"right":{"px":0},"bottom":{"px":0},"left":{"px":0}}},
             "has-[:checked]:bg-on":{"variant":"has-checked","order":40,"decl":{"background":{"color":[0,1,0,1]}}}
         },"root":{"fontSize":14}}"##,
     )
@@ -585,4 +592,75 @@ fn checkbox_toggled_in_reused_piece_repaints(cx: &mut TestAppContext) {
     assert_eq!(rig.view.read_with(rig.cx, |v, _| v.checked_of(11)), Some(true));
     assert!(rig.renders(10) > renders, "the piece drew the checked box");
     assert!(green_of(&mut rig, 10) > 0.99, "and its has-[:checked] background");
+}
+
+/// Piece 10 (built by `piece`, children from id 12) beside piece 20 in a grid row; 20's text
+/// grows to many lines, then back. The row must come back to its first height, on the first frame.
+fn grid_row_shrinks_back_beside(cx: &mut TestAppContext, piece: &str) {
+    let batch = format!(
+        r#"[["c",5,"div",{{"className":"grid grid-cols-2 w-200"}}],{piece},
+            ["c",20,"div",{{}}],["t",21,"y"],["a",20,21],["a",5,10],["a",5,20],["a",0,5]]"#
+    );
+    let mut rig = open(cx, &batch, &[10, 20]);
+    let first = height(rig.bounds(10));
+    rig.batch(r#"[["x",21,"one two three four five six seven eight nine ten eleven twelve thirteen fourteen"]]"#);
+    let tall = height(rig.bounds(20));
+    assert!(tall > first + 20.0, "the sibling wraps: {first} -> {tall}");
+    assert_eq!(height(rig.bounds(10)), tall, "piece 10 stretches to the taller row");
+    rig.settle();
+    rig.batch(r#"[["x",21,"y"]]"#);
+    assert_eq!(height(rig.bounds(10)), first, "the row is back to its first height on the first frame");
+    rig.settle();
+    assert_eq!(height(rig.bounds(10)), first, "and stays there");
+    assert_eq!(height(rig.bounds(20)), first);
+}
+
+#[gpui::test]
+fn row_shrinks_back_beside_piece_with_flex_1_child(cx: &mut TestAppContext) {
+    grid_row_shrinks_back_beside(cx, r#"["c",10,"div",{"className":"flex flex-col"}],["c",12,"div",{"className":"flex-1"}],["t",13,"x"],["a",12,13],["a",10,12]"#);
+}
+
+#[gpui::test]
+fn row_shrinks_back_beside_piece_with_mt_auto_child(cx: &mut TestAppContext) {
+    grid_row_shrinks_back_beside(
+        cx,
+        r#"["c",10,"div",{"className":"flex flex-col"}],["c",12,"div",{}],["t",13,"x"],["a",12,13],["c",14,"div",{"className":"mt-auto"}],["t",15,"z"],["a",14,15],["a",10,12],["a",10,14]"#,
+    );
+}
+
+#[gpui::test]
+fn row_shrinks_back_beside_piece_with_absolute_inset_0_child(cx: &mut TestAppContext) {
+    grid_row_shrinks_back_beside(
+        cx,
+        r#"["c",10,"div",{"className":"relative"}],["c",12,"div",{}],["t",13,"x"],["a",12,13],["c",14,"div",{"className":"absolute inset-0"}],["a",10,12],["a",10,14]"#,
+    );
+}
+
+#[gpui::test]
+fn row_shrinks_back_beside_flex_row_piece(cx: &mut TestAppContext) {
+    grid_row_shrinks_back_beside(
+        cx,
+        r#"["c",10,"div",{"className":"flex"}],["c",12,"div",{}],["t",13,"x"],["a",12,13],["c",14,"div",{}],["t",15,"z"],["a",14,15],["a",10,12],["a",10,14]"#,
+    );
+}
+
+#[gpui::test]
+fn last_child_margin_counts_so_a_shrinking_row_never_cuts_it(cx: &mut TestAppContext) {
+    // A flex column root (its children's margins do not collapse through it) whose last child
+    // has `mb-4`: its height includes the 16px.
+    let piece = r#"["c",10,"div",{"className":"flex flex-col"}],["c",12,"div",{}],["t",13,"x"],["a",12,13],["c",14,"div",{"className":"mb-4"}],["t",15,"z"],["a",14,15],["a",10,12],["a",10,14]"#;
+    let batch = format!(
+        r#"[["c",5,"div",{{"className":"grid grid-cols-2 w-200"}}],{piece},
+            ["c",20,"div",{{}}],["t",21,"y"],["a",20,21],["a",5,10],["a",5,20],["a",0,5]]"#
+    );
+    let mut rig = open(cx, &batch, &[10, 20]);
+    let first = rig.bounds(10);
+    let gap = f32::from(first.bottom()) - f32::from(rig.bounds(14).bottom());
+    assert_eq!(gap, 16.0, "the margin is inside the root");
+    rig.batch(r#"[["x",21,"one two three four five six seven eight nine ten eleven twelve thirteen fourteen"]]"#);
+    rig.settle();
+    rig.batch(r#"[["x",21,"y"]]"#);
+    assert_eq!(height(rig.bounds(10)), height(first), "no frame where the row cuts the margin");
+    let gap = f32::from(rig.bounds(10).bottom()) - f32::from(rig.bounds(14).bottom());
+    assert_eq!(gap, 16.0);
 }

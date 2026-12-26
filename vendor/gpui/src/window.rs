@@ -6352,6 +6352,23 @@ impl Window {
         self.layout_engine = Some(layout_engine);
     }
 
+    /// KarUI: the size `layout_id`'s subtree takes laid out on its own in `available_space` (its
+    /// intrinsic size, ignoring the stretch its parent gives it), measured after the subtree's
+    /// prepaint without changing the bounds this frame computed. See `docs/notes/vendor-gpui.md`.
+    pub fn measure_subtree(
+        &mut self,
+        layout_id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        cx: &mut App,
+    ) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+
+        let mut layout_engine = self.layout_engine.take().unwrap();
+        let size = layout_engine.measure_subtree(layout_id, available_space, self, cx);
+        self.layout_engine = Some(layout_engine);
+        size
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
