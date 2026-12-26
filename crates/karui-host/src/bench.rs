@@ -62,6 +62,7 @@ pub fn interactive_body(result: &crate::bench_drive::DriveResult, errors: usize)
         "interactiveFail": result.fail,
         "windowActive": result.window_active,
         "frameProfile": result.profile,
+        "typingTrace": result.typing_trace,
     })
     .to_string()
 }

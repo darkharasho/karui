@@ -1,5 +1,5 @@
 use crate::stats::{median, p95};
-use crate::{Condition, DriveSpec, Engine, FrameProfile, RunResult};
+use crate::{Condition, DriveSpec, Engine, FrameProfile, RunResult, TypingTrace};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -539,6 +539,48 @@ pub fn profile_table(runs: &[RunResult]) -> String {
     ];
     for (name, part, decimals) in parts {
         s.push_str(&format!("| {name} | {} | {} |\n", cell(&scroll, part, decimals), cell(&typing, part, decimals)));
+    }
+    s
+}
+
+/// Where KarUI's typing time goes, stage by stage: the warm runs' (else the cold runs') traced
+/// keys, the first key of each run apart from the rest, each value the median over the pooled
+/// keys. Empty when there are no traces.
+pub fn typing_trace_table(runs: &[RunResult]) -> String {
+    let pooled = |condition: Condition| -> Vec<&[TypingTrace]> {
+        runs.iter()
+            .filter(|r| r.engine == Engine::Karui && r.condition == condition && r.completed())
+            .filter_map(|r| r.report.as_ref())
+            .map(|p| p.typing_trace.as_slice())
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    let Some(traces) = [Condition::Warm, Condition::Cold].into_iter().map(pooled).find(|t| !t.is_empty()) else {
+        return String::new();
+    };
+    let first: Vec<&TypingTrace> = traces.iter().map(|t| &t[0]).collect();
+    let later: Vec<&TypingTrace> = traces.iter().flat_map(|t| &t[1..]).collect();
+    let cell = |keys: &[&TypingTrace], stage: fn(&TypingTrace) -> Option<f64>| {
+        median(&keys.iter().filter_map(|t| stage(t)).collect::<Vec<_>>()).map_or("missing".to_string(), |v| format!("{v:.1}"))
+    };
+    let mut s = format!(
+        "\n## Typing trace (KarUI, medians)\n\nms per stage of a key's round trip, each the median over the keys (so the stages add up to the sample only roughly). Without a renderer its two stamps are missing.\n\n| Stage | First key ({}) | Later keys ({}) |\n|---|---|---|\n",
+        first.len(),
+        later.len()
+    );
+    let stages: [(&str, fn(&TypingTrace) -> Option<f64>); 9] = [
+        ("key to `input` sent (host)", |t| Some(t.event_sent)),
+        ("queued until the renderer takes it", |t| Some(t.event_dequeued? - t.event_sent)),
+        ("page: handlers, React, commit", |t| Some(t.batch_sent? - t.event_dequeued?)),
+        ("batch transfer to the UI thread", |t| Some(t.batch_received - t.batch_sent?)),
+        ("batch apply", |t| Some(t.batch_applied - t.batch_received)),
+        ("wait for the drawing frame", |t| Some(t.drawn - t.batch_applied)),
+        ("drawing frame to the next (sample end)", |t| Some(t.presented - t.drawn)),
+        ("key to answer applied", |t| Some(t.batch_applied)),
+        ("sample", |t| Some(t.presented)),
+    ];
+    for (name, stage) in stages {
+        s.push_str(&format!("| {name} | {} | {} |\n", cell(&first, stage), cell(&later, stage)));
     }
     s
 }

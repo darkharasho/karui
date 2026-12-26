@@ -11,17 +11,21 @@
 //!   new `value` (the page has answered, through React on the renderer thread, and that frame was
 //!   presented). Frames keep running for the whole typing phase ([`KeepFrames`]), as the Electron
 //!   probe keeps Chromium's with a `requestAnimationFrame` loop.
+//! - Typing trace: each key is followed through the round trip ([`TypingTrace`]): the host
+//!   stamps the `input` event's send (`interact`), the answer batch's receipt and apply
+//!   (`commands`), the renderer thread stamps when it took the event off its queue and when it
+//!   committed the answer (`karui_renderer::trace`), and the drive reads the frames.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Entity, Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase,
+    AnyWindowHandle, App, AsyncApp, BackgroundExecutor, Entity, Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase,
     point, px,
 };
-use karui_tree::NodeKind;
+use karui_tree::{NodeKind, Tree};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::NodeFocus;
@@ -88,6 +92,75 @@ pub struct DriveResult {
     /// Frames that started during the typing phase, between keys too ([`KeepFrames`]); not
     /// posted.
     pub typing_frames: u32,
+    /// One per timed keystroke, in order: where its time went.
+    pub typing_trace: Vec<TypingTrace>,
+}
+
+/// One keystroke followed through the round trip. Every time but `key_at` is in ms after the
+/// keystroke; `key_at` is when the key was pressed, in ms after the first key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypingTrace {
+    pub key_at: f64,
+    /// The host sent the field's `input` event to the renderer.
+    pub event_sent: f64,
+    /// The renderer thread took the `input` event off its queue (`None` without a renderer).
+    pub event_dequeued: Option<f64>,
+    /// The renderer committed the batch that answers it (`None` without a renderer).
+    pub batch_sent: Option<f64>,
+    /// The UI thread took that batch in (after the page check).
+    pub batch_received: f64,
+    /// The batch is in the tree (the view is told in the same turn).
+    pub batch_applied: f64,
+    /// The start of the first frame that draws it.
+    pub drawn: f64,
+    /// The start of the frame after it: the sample's end.
+    pub presented: f64,
+}
+
+/// What the UI thread stamps for the key being traced.
+struct Probe {
+    wc: u32,
+    node: u64,
+    /// The `value` that answers the key.
+    expected: String,
+    clock: BackgroundExecutor,
+    event_sent: Option<Instant>,
+    /// (received, applied, the batch's generation) of the batch that put `expected` in the tree.
+    answer: Option<(Instant, Instant, u64)>,
+}
+
+thread_local! {
+    static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+}
+
+/// The text field `node` of web contents `wc` sent its `input` event (the first one counts).
+pub(crate) fn trace_event_sent(wc: u32, node: u64) {
+    PROBE.with_borrow_mut(|probe| {
+        if let Some(p) = probe.as_mut().filter(|p| p.wc == wc && p.node == node && p.event_sent.is_none()) {
+            p.event_sent = Some(p.clock.now());
+        }
+    });
+}
+
+/// A batch of `wc`'s shown page came in: when, if a key of that page is being traced.
+pub(crate) fn trace_batch_received(wc: u32) -> Option<Instant> {
+    PROBE.with_borrow(|probe| probe.as_ref().filter(|p| p.wc == wc && p.answer.is_none()).map(|p| p.clock.now()))
+}
+
+/// The batch received at `received` (`generation`) is in `tree`: it is the answer if the field
+/// now holds the expected value.
+pub(crate) fn trace_batch_applied(wc: u32, received: Instant, tree: &Tree, generation: u64) {
+    PROBE.with_borrow_mut(|probe| {
+        let Some(p) = probe.as_mut().filter(|p| p.wc == wc && p.answer.is_none()) else { return };
+        let value = match tree.node(p.node).map(|n| &n.kind) {
+            Some(NodeKind::Element { props, .. }) => props.value.as_deref(),
+            _ => None,
+        };
+        if value == Some(p.expected.as_str()) {
+            p.answer = Some((received, p.clock.now(), generation));
+        }
+    });
 }
 
 impl WindowView {
@@ -158,7 +231,8 @@ pub fn start(
         };
         match settled {
             Ok(_) => {
-                if let Err(e) = typing(window, &view, &spec, cx, &stayed, &mut result.type_ms).await {
+                let (samples, traces) = (&mut result.type_ms, &mut result.typing_trace);
+                if let Err(e) = typing(window, &view, &spec, cx, &stayed, samples, traces).await {
                     fails.push(format!("typing: {e}"));
                 }
             }
@@ -351,9 +425,11 @@ async fn typing(
     cx: &mut AsyncApp,
     stayed: &Cell<bool>,
     samples: &mut Vec<f64>,
+    traces: &mut Vec<TypingTrace>,
 ) -> Result<(), String> {
     let name = &spec.type_target;
     let id = with_view(window, view, cx, |v, _| v.bench_node(name))?.ok_or_else(|| format!("no [data-bench={name}]"))?;
+    let wc = with_view(window, view, cx, |v, _| v.wc)?;
     window
         .update(cx, |_, window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(id), window, cx)))
         .map_err(|_| CLOSED.to_string())?;
@@ -361,30 +437,77 @@ async fn typing(
     let mut expected = with_view(window, view, cx, |v, app| v.input_text(id, app))?.unwrap_or_default();
     let timeout = Duration::from_millis(spec.frame_timeout_ms);
     let start = cx.background_executor().now();
-    for (k, ch) in spec.type_text.chars().enumerate() {
-        let due = start + Duration::from_millis(spec.key_interval_ms * k as u64);
-        let now = cx.background_executor().now();
-        if due > now {
-            cx.background_executor().timer(due - now).await;
-        }
-        expected.push(ch);
-        let key = if ch == ' ' { "space".to_string() } else { ch.to_string() };
-        let keystroke = Keystroke { modifiers: Modifiers::none(), key, key_char: Some(ch.to_string()) };
-        let pressed = cx.background_executor().now();
-        window
-            .update(cx, |_, window, app| window.dispatch_keystroke(keystroke, app))
-            .map_err(|_| CLOSED.to_string())?;
-        loop {
-            let frame = next_frame(window, cx, stayed).await?;
-            if with_view(window, view, cx, |v, app| v.bench_shows(id, &expected, app))? {
-                let presented = next_frame(window, cx, stayed).await?;
-                samples.push(ms(presented.saturating_duration_since(pressed)));
-                break;
+    let result = async {
+        for (k, ch) in spec.type_text.chars().enumerate() {
+            let due = start + Duration::from_millis(spec.key_interval_ms * k as u64);
+            let now = cx.background_executor().now();
+            if due > now {
+                cx.background_executor().timer(due - now).await;
             }
-            if frame.saturating_duration_since(pressed) > timeout {
-                return Err(format!("keystroke {k} ({ch:?}) not drawn within {timeout:?}"));
+            expected.push(ch);
+            let key = if ch == ' ' { "space".to_string() } else { ch.to_string() };
+            let keystroke = Keystroke { modifiers: Modifiers::none(), key, key_char: Some(ch.to_string()) };
+            let clock = cx.background_executor().clone();
+            PROBE.set(Some(Probe { wc, node: id, expected: expected.clone(), clock, event_sent: None, answer: None }));
+            karui_renderer::trace::arm(true);
+            let pressed = cx.background_executor().now();
+            window
+                .update(cx, |_, window, app| window.dispatch_keystroke(keystroke, app))
+                .map_err(|_| CLOSED.to_string())?;
+            loop {
+                let frame = next_frame(window, cx, stayed).await?;
+                if with_view(window, view, cx, |v, app| v.bench_shows(id, &expected, app))? {
+                    let presented = next_frame(window, cx, stayed).await?;
+                    samples.push(ms(presented.saturating_duration_since(pressed)));
+                    let probe = PROBE.take();
+                    traces.push(trace_of(probe, karui_renderer::trace::take(), pressed, start, frame, presented));
+                    break;
+                }
+                if frame.saturating_duration_since(pressed) > timeout {
+                    return Err(format!("keystroke {k} ({ch:?}) not drawn within {timeout:?}"));
+                }
             }
         }
+        Ok::<(), String>(())
     }
-    Ok(())
+    .await;
+    PROBE.set(None);
+    karui_renderer::trace::arm(false);
+    result
+}
+
+/// The trace of the key pressed at `pressed` from what was stamped for it.
+fn trace_of(
+    probe: Option<Probe>,
+    stamps: Vec<karui_renderer::trace::Stamp>,
+    pressed: Instant,
+    first_key: Instant,
+    drawn: Instant,
+    presented: Instant,
+) -> TypingTrace {
+    use karui_renderer::trace::Stage;
+    let after = |at: Instant| ms(at.saturating_duration_since(pressed));
+    let (wc, event_sent, answer) = match &probe {
+        Some(p) => (Some(p.wc), p.event_sent, p.answer),
+        None => (None, None, None),
+    };
+    let ours = |s: &&karui_renderer::trace::Stamp| Some(s.web_contents_id) == wc;
+    let event_dequeued =
+        stamps.iter().filter(ours).find(|s| s.stage == Stage::EventDequeued { input: true }).map(|s| after(s.at));
+    let batch_sent = answer.and_then(|(_, _, generation)| {
+        stamps.iter().filter(ours).find(|s| s.stage == Stage::Committed { generation }).map(|s| after(s.at))
+    });
+    // A batch applied without the probe seeing it (it should not happen) reads as applied at the
+    // drawing frame.
+    let (received, applied) = answer.map_or((drawn, drawn), |(r, a, _)| (r, a));
+    TypingTrace {
+        key_at: ms(pressed.saturating_duration_since(first_key)),
+        event_sent: after(event_sent.unwrap_or(pressed)),
+        event_dequeued,
+        batch_sent,
+        batch_received: after(received),
+        batch_applied: after(applied),
+        drawn: after(drawn),
+        presented: after(presented),
+    }
 }

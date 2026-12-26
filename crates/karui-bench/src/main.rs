@@ -1,5 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
-use karui_bench::gate::{profile_table, render_gate_report, BenchSummary, Summary};
+use karui_bench::gate::{profile_table, render_gate_report, typing_trace_table, BenchSummary, Summary};
 use karui_bench::isolation::{absolutize, check_env, RealCacheWatch};
 use karui_bench::prepare::{prepare_electron_stage, prepare_karui_stage, write_probe, ProbeConfig};
 use karui_bench::proc_tree::{spawn, MemReading, MEM_KIND};
@@ -795,6 +795,7 @@ fn run_bench(args: &Args, baseline: Option<&(Summary, Summary)>, session: &Sessi
     let header = header(args) + &retries_line(karui_retries, electron_retries);
     let md = render_gate_report(args.gate, &header, warm.as_ref(), cold.as_ref(), baseline, args.tolerance)
         + &profile_table(&all)
+        + &typing_trace_table(&all)
         + &raw_table(&all);
     std::fs::write(args.out.join("report.md"), &md)?;
     println!("{md}");

@@ -1,4 +1,4 @@
-use karui_bench::gate::{half_gap_line, profile_table, render_gate_report, speed_bar, speed_outcome, speed_verdict, verdict_of, evaluate_speed, BenchSummary, SpeedRow};
+use karui_bench::gate::{half_gap_line, profile_table, typing_trace_table, render_gate_report, speed_bar, speed_outcome, speed_verdict, verdict_of, evaluate_speed, BenchSummary, SpeedRow};
 use karui_bench::stats::{median, p95};
 use karui_bench::*;
 
@@ -679,6 +679,40 @@ fn frame_profile_table_splits_scroll_and_typing_frames() {
     let mut electron = a;
     electron.engine = Engine::Electron;
     assert_eq!(profile_table(&[retake, electron]), "");
+}
+
+#[test]
+fn typing_trace_table_splits_the_first_key_from_the_rest() {
+    let key = |sent: f64, deq: Option<f64>, applied: f64, drawn: f64, presented: f64| TypingTrace {
+        key_at: 0.0,
+        event_sent: sent,
+        event_dequeued: deq,
+        batch_sent: deq.map(|d| d + 2.0),
+        batch_received: deq.map_or(applied, |d| d + 2.5),
+        batch_applied: applied,
+        drawn,
+        presented,
+    };
+    let mut a = run(Some(rep(vec![], vec![])), false);
+    a.condition = Condition::Warm;
+    a.report.as_mut().unwrap().typing_trace = vec![
+        key(0.2, Some(20.0), 23.0, 30.0, 46.0),
+        key(0.1, Some(0.6), 3.5, 10.0, 26.0),
+        key(0.1, Some(0.4), 3.3, 16.0, 32.0),
+    ];
+    let md = typing_trace_table(&[a.clone()]);
+    assert!(md.contains("## Typing trace (KarUI, medians)"), "{md}");
+    assert!(md.contains("| Stage | First key (1) | Later keys (2) |"), "{md}");
+    assert!(md.contains("| queued until the renderer takes it | 19.8 | 0.4 |"), "{md}");
+    assert!(md.contains("| page: handlers, React, commit | 2.0 | 2.0 |"), "{md}");
+    assert!(md.contains("| wait for the drawing frame | 7.0 | 9.6 |"), "{md}");
+    assert!(md.contains("| sample | 46.0 | 29.0 |"), "{md}");
+    // Without the renderer's stamps its stages are missing, not made up.
+    a.report.as_mut().unwrap().typing_trace = vec![key(0.2, None, 23.0, 30.0, 46.0)];
+    assert!(typing_trace_table(&[a.clone()]).contains("| batch transfer to the UI thread | missing | missing |"));
+    let mut electron = a;
+    electron.engine = Engine::Electron;
+    assert_eq!(typing_trace_table(&[electron]), "");
 }
 
 #[test]

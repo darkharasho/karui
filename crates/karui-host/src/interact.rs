@@ -332,6 +332,7 @@ impl Builder<'_, '_> {
                 state.shown = text;
                 let selection = input.read(cx).selection_utf16();
                 (this.sink)(with_selection(json, Some(selection)));
+                crate::bench_drive::trace_event_sent(this.wc, id);
             });
             let handle = entity.read(self.cx).focus_handle(self.cx);
             let focus = focus_listeners(id, &handle, self.window, self.cx);

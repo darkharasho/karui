@@ -80,15 +80,19 @@ mod drive {
     use serde_json::Value;
     use tokio::sync::mpsc::unbounded_channel;
 
+    /// What the app's backend keeps of an applied batch: what it touched, for the view's pieces.
     #[derive(Default)]
-    struct NoWindows;
+    struct Touched(Vec<u64>, karui_tree::Cascade);
 
-    impl WindowBackend for NoWindows {
+    impl WindowBackend for Touched {
         fn node_focus(&mut self, _: u32, _: NodeFocus) {}
         fn edit(&mut self, _: u32, _: EditCommand) {}
         fn create(&mut self, _: u32, _: u32, _: &Value) {}
         fn op(&mut self, _: u32, _: WindowOp) {}
-        fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
+        fn batch_applied(&mut self, _: u32, touched: &[u64], cascade: karui_tree::Cascade) {
+            self.0.extend_from_slice(touched);
+            self.1.insert(cascade);
+        }
         fn quit(&mut self, _: i32) {}
     }
 
@@ -128,10 +132,15 @@ mod drive {
     /// As [`drive`]; with `inactive`, the window is deactivated (another window has focus) before
     /// the drive starts.
     fn drive_with(cx: &mut TestAppContext, answer: bool, spec: DriveSpec, inactive: bool) -> Drove {
+        drive_page(cx, PAGE, answer, spec, inactive)
+    }
+
+    /// As [`drive_with`], on page `page` (which has [`PAGE`]'s two bench nodes).
+    fn drive_page(cx: &mut TestAppContext, page: &str, answer: bool, spec: DriveSpec, inactive: bool) -> Drove {
         let (events, _rx) = unbounded_channel();
         let mut core = HostCore::new(events, std::sync::Arc::new(|_, _| {}));
         let mut tree = Tree::new();
-        tree.apply(decode_batch(PAGE).unwrap()).unwrap();
+        tree.apply(decode_batch(page).unwrap()).unwrap();
         core.attach_static_page(1, 1, tree, styles());
         let core = Rc::new(RefCell::new(core));
         let inputs: Rc<RefCell<Vec<String>>> = Rc::default();
@@ -175,16 +184,17 @@ mod drive {
                 break;
             }
             cx.executor().advance_clock(Duration::from_millis(16));
-            cx.run_until_parked();
-            // The page answers what it heard since the last frame.
+            // The page answers what it heard by the last frame; the view is told what the batch
+            // touched, as the app's backend tells it.
             for value in inputs.borrow_mut().drain(..).filter(|_| answer) {
                 let batch = format!(r#"[["p",5,{{"value":{}}},[]]]"#, serde_json::to_string(&value).unwrap());
-                core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(batch.into()), &mut NoWindows);
+                let mut touched = Touched::default();
+                core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(batch.into()), &mut touched);
+                view.update(cx, |v, cx| v.batch_applied(&touched.0, touched.1, cx));
             }
-            cx.update(|window, app| {
-                window.simulate_next_frame(app);
-                window.refresh();
-            });
+            cx.run_until_parked();
+            // A frame: draws what changed (a window with nothing new only ticks).
+            cx.update(|window, app| window.simulate_next_frame(app));
             cx.run_until_parked();
             let top = view.read_with(cx, |v, _| v.bench_scroll_metrics(3)).map_or(0.0, |(top, _)| top);
             let mut most = scrolled.borrow_mut();
@@ -263,6 +273,57 @@ mod drive {
         // Scroll frames come before typing frames.
         let first_typing = phases.iter().position(|p| *p == "typing").unwrap();
         assert!(phases[first_typing..].iter().all(|p| *p == "typing"), "{phases:?}");
+    }
+
+    /// Every timed key is traced through the round trip, its stages in order, and the trace ends
+    /// where the sample does.
+    #[gpui::test]
+    fn typing_trace_stages_are_ordered_and_complete(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 3, ..DriveSpec::default() };
+        let Drove { result, .. } = drive(cx, true, spec.clone());
+        assert_eq!(result.fail, None);
+        assert_eq!(result.typing_trace.len(), 7, "{result:?}");
+        for (k, t) in result.typing_trace.iter().enumerate() {
+            assert!(
+                0.0 <= t.event_sent && t.event_sent <= t.batch_received && t.batch_received <= t.batch_applied
+                    && t.batch_applied <= t.drawn && t.drawn < t.presented,
+                "key {k}: {t:?}"
+            );
+            assert_eq!(t.presented, result.type_ms[k], "key {k} ends where its sample does: {t:?}");
+            assert!((t.key_at - (spec.key_interval_ms * k as u64) as f64).abs() < 20.0, "key {k}: {t:?}");
+            // No renderer here: its stamps are missing, not made up.
+            assert_eq!((t.event_dequeued, t.batch_sent), (None, None), "key {k}: {t:?}");
+        }
+        let v: Value = serde_json::from_str(&interactive_body(&result, 0)).unwrap();
+        let posted = v["typingTrace"].as_array().expect("typingTrace is posted");
+        assert_eq!(posted.len(), 7);
+        for key in ["keyAt", "eventSent", "batchReceived", "batchApplied", "drawn", "presented"] {
+            assert!(posted[0][key].as_f64().is_some(), "{key}: {}", posted[0]);
+        }
+    }
+
+    /// Trim 1 (Task 11): the page's answer to a key touches only the field, so its frame renders
+    /// no cached piece and builds only what sits outside the list's items: the scroller, its
+    /// content, the field and the list (4 of the page's 64 nodes).
+    #[gpui::test]
+    fn answer_batch_rebuilds_only_touched_pieces(cx: &mut TestAppContext) {
+        let mut page = PAGE.trim_end().trim_end_matches(']').to_string();
+        page += r#",["c",6,"ul",{}],["a",0,6]"#;
+        for i in 0..30u64 {
+            let (li, text) = (100 + 2 * i, 101 + 2 * i);
+            page += &format!(r#",["c",{li},"li",{{"className":"box"}}],["t",{text},"row {i}"],["a",{li},{text}],["a",6,{li}]"#);
+        }
+        page.push(']');
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 2, ..DriveSpec::default() };
+        let Drove { result, .. } = drive_page(cx, &page, true, spec, false);
+        assert_eq!(result.fail, None);
+        assert_eq!(result.typing_trace.len(), 7, "{result:?}");
+        let typing: Vec<_> = result.profile.iter().filter(|p| p.phase == Some(karui_host::frame_profile::DrivePhase::Typing)).collect();
+        assert!(typing.len() >= 7, "each key's answer frame was profiled: {typing:?}");
+        for p in &typing {
+            assert_eq!(p.pieces_rendered, 0, "no list item was rendered again: {typing:?}");
+            assert!(p.nodes_built <= 4, "only the nodes outside the items were built: {typing:?}");
+        }
     }
 
     /// The field's own echo of a keystroke is not the page drawing it: with no answer from the

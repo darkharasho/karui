@@ -47,6 +47,23 @@ pub struct ProbeReport {
     pub window_active: Option<bool>,
     /// KarUI only: what each frame of the drive cost (the second report).
     pub frame_profile: Vec<FrameProfile>,
+    /// KarUI only: each timed key followed through the round trip (the second report).
+    pub typing_trace: Vec<TypingTrace>,
+}
+
+/// One key of KarUI's typing trace, as `karui-host` posts it: ms after the keystroke (`key_at`:
+/// after the first key). The renderer's stamps are missing without a renderer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TypingTrace {
+    pub key_at: f64,
+    pub event_sent: f64,
+    pub event_dequeued: Option<f64>,
+    pub batch_sent: Option<f64>,
+    pub batch_received: f64,
+    pub batch_applied: f64,
+    pub drawn: f64,
+    pub presented: f64,
 }
 
 /// One frame of KarUI's profile, as `karui-host` posts it. Durations are in ms.
@@ -82,6 +99,7 @@ impl ProbeReport {
                 self.frame_ms.clear();
                 self.type_ms.clear();
                 self.frame_profile.clear();
+                self.typing_trace.clear();
                 self.interactive_fail = Some(format!(
                     "the interactive report failed: {}",
                     second.interactive_fail.or(second.fail).unwrap_or_else(|| "no drive start and no reason given".into())
@@ -91,6 +109,7 @@ impl ProbeReport {
                 self.frame_ms = second.frame_ms;
                 self.type_ms = second.type_ms;
                 self.frame_profile = second.frame_profile;
+                self.typing_trace = second.typing_trace;
                 self.interactive_fail = second.interactive_fail.or(second.fail);
                 self.window_active = second.window_active;
             }
@@ -98,6 +117,7 @@ impl ProbeReport {
                 self.frame_ms.clear();
                 self.type_ms.clear();
                 self.frame_profile.clear();
+                self.typing_trace.clear();
                 self.interactive_fail = Some(format!(
                     "the drive started before memory was read (drive {:?}, memory read at {memory_read_at}); samples dropped",
                     second.drive_start
@@ -261,6 +281,7 @@ pub fn run_with_retries(mut attempt: impl FnMut() -> RunResult) -> Vec<RunResult
                 to.frame_ms = from.frame_ms.clone();
                 to.type_ms = from.type_ms.clone();
                 to.frame_profile = from.frame_profile.clone();
+                to.typing_trace = from.typing_trace.clone();
                 to.window_active = from.window_active;
                 to.interactive_fail = from.interactive_fail.clone();
                 first.note = Some(format!("interactive samples from re-take {k} (no interactive report the first time)"));

@@ -31,6 +31,65 @@ pub use storage::save as save_storage_patch;
 
 include!(concat!(env!("OUT_DIR"), "/js_sources.rs"));
 
+/// Stamps for the bench's typing trace: when the renderer thread took a host `input` event off
+/// its queue, and when it committed each batch. Off (one relaxed load per event and commit)
+/// unless the bench arms it.
+pub mod trace {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static STAMPS: Mutex<Vec<Stamp>> = Mutex::new(Vec::new());
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Stage {
+        /// The runtime took a host event off its queue (`input` is whether it was an `input`
+        /// event); the page's handlers run next, in the same loop turn.
+        EventDequeued { input: bool },
+        /// `__karui.commit` sent the page's batch `generation` (batches count from 1, as the
+        /// host counts them).
+        Committed { generation: u64 },
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Stamp {
+        pub web_contents_id: u32,
+        pub stage: Stage,
+        pub at: Instant,
+    }
+
+    /// Starts (or stops) stamping; either way the stamps so far are dropped.
+    pub fn arm(on: bool) {
+        let mut stamps = STAMPS.lock().unwrap();
+        stamps.clear();
+        ARMED.store(on, Ordering::Relaxed);
+    }
+
+    pub fn armed() -> bool {
+        ARMED.load(Ordering::Relaxed)
+    }
+
+    /// The stamps since the last [`arm`] or `take`, oldest first.
+    pub fn take() -> Vec<Stamp> {
+        std::mem::take(&mut *STAMPS.lock().unwrap())
+    }
+
+    pub(crate) fn stamp(web_contents_id: u32, stage: Stage) {
+        if armed() {
+            let at = Instant::now();
+            STAMPS.lock().unwrap().push(Stamp { web_contents_id, stage, at });
+        }
+    }
+
+    /// Whether host event `json` is an `input` event (read only while armed).
+    pub(crate) fn is_input(json: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("input"))
+    }
+}
+
 /// A node's layout as the host last drew it: window coordinates, CSS px.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NodeLayout {
@@ -298,6 +357,12 @@ fn commit(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let batch = string_arg(&args, 0);
     let link = link(state)?;
     link.committed += 1;
+    trace::stamp(
+        link.boot.web_contents_id,
+        trace::Stage::Committed {
+            generation: link.committed,
+        },
+    );
     (link.sink)(RendererOutput::Batch(batch));
     Ok(OpValue::Undefined)
 }
@@ -405,6 +470,16 @@ fn next(
             return Ok(OpValue::Null);
         };
         let next = rx.recv().await;
+        if let (true, Some(RendererInput::Event(text))) = (trace::armed(), &next) {
+            let wc = state
+                .borrow_mut()
+                .extra::<Link>()
+                .map(|l| l.boot.web_contents_id);
+            if let Some(wc) = wc {
+                let input = trace::is_input(text);
+                trace::stamp(wc, trace::Stage::EventDequeued { input });
+            }
+        }
         state.borrow_mut().put_extra(Incoming(rx));
         let message = |kind: &str, text: String| {
             OpValue::Object(vec![

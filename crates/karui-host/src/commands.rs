@@ -965,6 +965,8 @@ impl HostCore {
                 let Some(page) = self.contents.get_mut(&wc).and_then(|c| c.page.as_mut()) else {
                     return;
                 };
+                // Stamped here, past the page check: a held or dropped batch is not this page's.
+                let received = crate::bench_drive::trace_batch_received(wc);
                 // Every batch counts, applied or not: the renderer counts its commits the same way.
                 page.generation += 1;
                 let applied = decode_batch(&json).and_then(|ops| page.tree.apply(ops));
@@ -1010,6 +1012,9 @@ impl HostCore {
                         }
                         for id in applied.scroll_into_view {
                             ui.node_focus(wc, NodeFocus::ScrollIntoView(id));
+                        }
+                        if let Some(at) = received {
+                            crate::bench_drive::trace_batch_applied(wc, at, &page.tree, page.generation);
                         }
                     }
                     Err(err) => {
