@@ -142,6 +142,14 @@ impl Builder<'_, '_> {
     /// Node `id`'s style: its classes in its state this frame (cached; see
     /// `StyleTable::computed`), a parent's divider, then the inline style.
     pub(crate) fn styled_decl(&mut self, id: u64, props: &Props) -> Styled {
+        let start = std::time::Instant::now();
+        let styled = self.styled_decl_uncounted(id, props);
+        self.counters.style += start.elapsed();
+        self.counters.styles_computed += 1;
+        styled
+    }
+
+    fn styled_decl_uncounted(&mut self, id: u64, props: &Props) -> Styled {
         let computed = self.computed_for(id, props);
         // The tag's own style (`pre`, `code`) under the classes.
         let mut own = match self.tree.node(id).map(|n| &n.kind) {

@@ -23,6 +23,7 @@ use karui_tree::NodeKind;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::NodeFocus;
+use crate::frame_profile::{DrivePhase, FrameProfile};
 use crate::view::WindowView;
 
 /// What the drive does. The bench writes every field; the defaults are the same values.
@@ -80,6 +81,8 @@ pub struct DriveResult {
     pub window_active: Option<bool>,
     /// What went wrong (the samples taken before it are kept).
     pub fail: Option<String>,
+    /// The frames built while scrolling and typing, oldest first, each tagged with its phase.
+    pub profile: Vec<FrameProfile>,
 }
 
 impl WindowView {
@@ -136,12 +139,17 @@ pub fn start(
                 fails.push(e);
             }
         }
+        // The frames before the drive (first screen, activation) are not its own.
+        let _ = profile_phase(window, &view, cx, Some(DrivePhase::Scroll));
         if let Err(e) = scroll(window, &view, &spec, cx, &stayed, &mut result.frame_ms).await {
             fails.push(format!("scroll: {e}"));
         }
+        let mut frames = profile_phase(window, &view, cx, Some(DrivePhase::Typing)).unwrap_or_default();
         if let Err(e) = typing(window, &view, &spec, cx, &stayed, &mut result.type_ms).await {
             fails.push(format!("typing: {e}"));
         }
+        frames.extend(profile_phase(window, &view, cx, None).unwrap_or_default());
+        result.profile = frames.into_iter().filter(|p| p.phase.is_some()).collect();
         result.window_active = Some(stayed.get());
         result.fail = (!fails.is_empty()).then(|| fails.join("; "));
         done(result);
@@ -163,6 +171,25 @@ fn with_view<R>(
     f: impl FnOnce(&WindowView, &App) -> R,
 ) -> Result<R, String> {
     window.update(cx, |_, _, app| f(view.read(app), app)).map_err(|_| CLOSED.to_string())
+}
+
+/// Stamps the frames built from now on with `phase`. Returns the frames built since the last
+/// call, the last one closed (GPUI's phases attached).
+fn profile_phase(
+    window: AnyWindowHandle,
+    view: &Entity<WindowView>,
+    cx: &mut AsyncApp,
+    phase: Option<DrivePhase>,
+) -> Result<Vec<FrameProfile>, String> {
+    window
+        .update(cx, |_, window, app| {
+            view.update(app, |v, _| {
+                v.close_frame_profile(window);
+                v.set_profile_phase(phase);
+                v.take_frame_profiles()
+            })
+        })
+        .map_err(|_| CLOSED.to_string())
 }
 
 /// Waits for the start of the window's next frame and returns when it was and whether the window

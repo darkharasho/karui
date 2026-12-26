@@ -1510,6 +1510,20 @@ impl WindowGlyphCache {
     }
 }
 
+/// KarUI: one frame's time in each of GPUI's draw phases, and in presenting it (see
+/// [`Window::last_frame_timing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameTiming {
+    /// The root's `request_layout`: rendering the views, and their layout requests.
+    pub request_layout: Duration,
+    /// Computing the layout and prepainting every element.
+    pub prepaint: Duration,
+    /// Painting into the scene (deferred draws and tooltips included).
+    pub paint: Duration,
+    /// The platform draw call: encode, submit and the swap chain's acquire or present wait.
+    pub present: Duration,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1576,6 +1590,10 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// KarUI: the phases of the last frame drawn and its present (see [`Window::last_frame_timing`]).
+    frame_timing: FrameTiming,
+    /// KarUI: whether `frame_timing.present` was recorded for the last frame drawn.
+    frame_timing_presented: bool,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -2779,6 +2797,8 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            frame_timing: FrameTiming::default(),
+            frame_timing_presented: false,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -4390,7 +4410,15 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        // KarUI: frame timing. The platform draw call: encode, submit and the swap chain's
+        // acquire or present wait. Only the first present of a drawn frame counts (a scene
+        // animation presents the same frame again).
+        let karui_present_start = std::time::Instant::now();
         self.platform_window.draw(&self.rendered_frame.scene);
+        if !self.frame_timing_presented {
+            self.frame_timing.present = karui_present_start.elapsed();
+            self.frame_timing_presented = true;
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4402,6 +4430,14 @@ impl Window {
         );
         self.needs_present.set(false);
         profiling::finish_frame!();
+    }
+
+    /// KarUI: how long the last frame drawn took in each phase, and its present. Read it at
+    /// the start of the next frame (a next-frame callback, or the next render) to get the frame
+    /// before's whole cost. `present` is zero until the frame has been presented (and stays zero
+    /// on platforms that draw without presenting, such as GPUI's test platform).
+    pub fn last_frame_timing(&self) -> FrameTiming {
+        self.frame_timing
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
@@ -4485,10 +4521,13 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
+        // KarUI: frame timing (see `Window::last_frame_timing`).
+        let karui_request_layout_start = std::time::Instant::now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();
+        let karui_prepaint_start = std::time::Instant::now();
         self.layout_engine
             .as_mut()
             .unwrap()
@@ -4528,6 +4567,7 @@ impl Window {
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
         let paint_start = Instant::now();
+        let karui_paint_start = std::time::Instant::now();
         self.invalidator.set_phase(DrawPhase::Paint);
         root_element.paint(self, cx);
 
@@ -4546,6 +4586,16 @@ impl Window {
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
+
+        // KarUI: frame timing. Written only now, so the next frame's render still reads this
+        // frame's numbers until its own draw is done.
+        self.frame_timing = FrameTiming {
+            request_layout: karui_prepaint_start.duration_since(karui_request_layout_start),
+            prepaint: karui_paint_start.duration_since(karui_prepaint_start),
+            paint: karui_paint_start.elapsed(),
+            present: Duration::ZERO,
+        };
+        self.frame_timing_presented = false;
 
         #[cfg(feature = "profiler")]
         self.window_profiler

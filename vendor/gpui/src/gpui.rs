@@ -148,6 +148,9 @@ pub use text_system::*;
 pub use util::{FutureExt, Timeout};
 pub use view::*;
 pub use window::*;
+// KarUI: the window's frame timing wins over the profiler's `FrameTiming` (still at
+// `gpui::profiler::FrameTiming`), which the `profiler` feature would otherwise make ambiguous.
+pub use window::FrameTiming;
 
 #[cfg(not(target_family = "wasm"))]
 pub use pollster::block_on;

@@ -227,6 +227,30 @@ mod drive {
         assert_eq!(v["windowActive"], true, "the drive asks for the window to be active");
     }
 
+    /// The drive's frames are profiled, each tagged with the phase it was drawn in, and the
+    /// interactive report carries them (camelCase keys).
+    #[gpui::test]
+    fn interactive_body_carries_frame_profile(cx: &mut TestAppContext) {
+        let spec = DriveSpec { start_after_ms: 100, scroll_steps: 3, type_text: "va".into(), ..DriveSpec::default() };
+        let Drove { result, .. } = drive(cx, true, spec);
+        assert_eq!(result.fail, None);
+        let v: Value = serde_json::from_str(&interactive_body(&result, 0)).unwrap();
+        let frames = v["frameProfile"].as_array().expect("frameProfile is an array");
+        assert!(!frames.is_empty(), "{v}");
+        assert!(frames[0]["nodesBuilt"].as_u64().is_some_and(|n| n > 0), "{}", frames[0]);
+        for key in ["walk", "style", "build", "layout", "paint", "present"] {
+            assert!(frames[0][key].as_f64().is_some(), "{key}: {}", frames[0]);
+        }
+        for key in ["stylesComputed", "wholeTreePasses", "elements"] {
+            assert!(frames[0][key].as_u64().is_some(), "{key}: {}", frames[0]);
+        }
+        let phases: Vec<&str> = frames.iter().map(|f| f["phase"].as_str().expect("every frame has a phase")).collect();
+        assert!(phases.contains(&"scroll") && phases.contains(&"typing"), "{phases:?}");
+        // Scroll frames come before typing frames.
+        let first_typing = phases.iter().position(|p| *p == "typing").unwrap();
+        assert!(phases[first_typing..].iter().all(|p| *p == "typing"), "{phases:?}");
+    }
+
     /// The field's own echo of a keystroke is not the page drawing it: with no answer from the
     /// page, the keystroke times out instead of being timed.
     #[gpui::test]

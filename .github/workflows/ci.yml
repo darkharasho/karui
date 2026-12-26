@@ -289,11 +289,11 @@ jobs:
       # the bench report. no_gpu and smoke need cage or a display and run elsewhere.
       - name: Test karui-host startup and idle (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench
+        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile
 
       - name: Test karui-host startup and idle (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench
+        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile
 
       - name: Test karui-bench (Linux)
         if: runner.os == 'Linux'

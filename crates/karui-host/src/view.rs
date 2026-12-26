@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
@@ -43,6 +44,7 @@ use crate::images::{FrameImages, ImageState, ImageStatus};
 use crate::interact::{Interact, Shared};
 use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::events;
+use crate::frame_profile::{BuildCounters, DrivePhase, FrameProfile, Profiles, Walk};
 use crate::scroll_events::{ScrollWants, ScrollWatch};
 use crate::window_events::{frame_mask, paint_listeners};
 use crate::style_map::{StyleCtx, autofill_columns, base_refinement, paint, px_of, state_refinement};
@@ -98,6 +100,8 @@ pub struct WindowView {
     pub(crate) interact: Interact,
     pub(crate) images: ImageState,
     pub(crate) animator: crate::animate::Animator,
+    /// The last frames' profiles (see [`crate::frame_profile`]).
+    pub(crate) profiles: Profiles,
     /// Window-level listeners (keys, bounds, activation), kept for as long as the view lives.
     pub(crate) _subs: Vec<Subscription>,
 }
@@ -125,6 +129,7 @@ impl WindowView {
             interact: Interact::default(),
             images: ImageState::default(),
             animator: Default::default(),
+            profiles: Profiles::default(),
             _subs: Vec::new(),
         }
     }
@@ -375,6 +380,28 @@ impl WindowView {
         true
     }
 
+    /// The profile of the last frame built (GPUI's phases in it are zero until the next frame, or
+    /// [`WindowView::close_frame_profile`], attaches them).
+    pub fn last_frame_profile(&self) -> Option<FrameProfile> {
+        self.profiles.last()
+    }
+
+    /// The profiles of the frames built since the last call (at most the last 600), oldest first.
+    pub fn take_frame_profiles(&mut self) -> Vec<FrameProfile> {
+        self.profiles.take()
+    }
+
+    /// Attaches GPUI's phases for the last frame built, as the next frame would. Call it outside
+    /// a draw, after the frame was presented (a next-frame callback, say).
+    pub fn close_frame_profile(&mut self, window: &Window) {
+        self.profiles.close(window.last_frame_timing());
+    }
+
+    /// Stamps the frames built from now on with the bench drive's phase.
+    pub fn set_profile_phase(&mut self, phase: Option<DrivePhase>) {
+        self.profiles.phase = phase;
+    }
+
     /// Tells the host core what the window looks like now.
     fn sync_window(&self, window: &Window) {
         let size = window.bounds().size;
@@ -394,6 +421,9 @@ impl WindowView {
 
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_start = Instant::now();
+        // GPUI's numbers for the frame before are complete now.
+        self.profiles.close(window.last_frame_timing());
         let fonts = self
             .fonts
             .take()
@@ -425,18 +455,21 @@ impl Render for WindowView {
         self.shared.rotations.borrow_mut().clear();
         self.shared.selection.borrow_mut().begin_frame();
         self.animator.begin(cx.background_executor().now());
-        let elements = element_ids(tree);
-        let shown_open = self.interact.disclosure.sync(tree, &elements);
+        // The whole-tree passes: each walks every element (see `frame_profile`).
+        let mut walk = Walk::default();
+        let elements = walk.pass(|| element_ids(tree));
+        let element_count = elements.len();
+        let shown_open = walk.pass(|| self.interact.disclosure.sync(tree, &elements));
         let page = tree.listeners();
-        let wants = ScrollWants {
+        let wants = walk.pass(|| ScrollWants {
             all: page.contains(EventMask::SCROLL),
             nodes: elements
                 .iter()
                 .copied()
                 .filter(|id| matches!(tree.node(*id), Some(Node { kind: NodeKind::Element { props, .. }, .. }) if props.events.contains(EventMask::SCROLL)))
                 .collect(),
-        };
-        self.shared.mask.set(frame_mask(tree, &elements));
+        });
+        self.shared.mask.set(walk.pass(|| frame_mask(tree, &elements)));
         let publish = Publish {
             store: core_layout_store,
             generation: core_generation,
@@ -456,7 +489,9 @@ impl Render for WindowView {
         let viewport_width = f32::from(viewport.width);
         let focused = crate::variants::focused_node(&self.interact, window, cx);
         let shown_checked = self.shown_checked();
-        let states = crate::variants::node_states(tree, styles, focused, window.last_input_was_keyboard(), &shown_checked, &shown_open);
+        let keyboard = window.last_input_was_keyboard();
+        let states =
+            walk.pass(|| crate::variants::node_states(tree, styles, focused, keyboard, &shown_checked, &shown_open));
         let mut builder = Builder {
             tree,
             styles,
@@ -501,6 +536,7 @@ impl Render for WindowView {
             parent_flex: None,
             select: None,
             stack: Default::default(),
+            counters: BuildCounters::default(),
         };
 
         let root_decl = builder.styles.root().clone();
@@ -516,7 +552,7 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let Builder { ctx, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, .. } = builder;
+        let Builder { ctx, seen_autofill, seen_scroll, seen_inputs, seen_focus, frame_images, counters, .. } = builder;
         drop(core);
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id));
         self.interact.markdown.end_frame();
@@ -613,7 +649,9 @@ impl Render for WindowView {
             Some(color) => Some(Fill::from(color)),
             None => root_style.background,
         };
-        root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element()
+        let root = root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element();
+        self.profiles.push(render_start.elapsed(), walk.time, walk.passes, element_count, counters);
+        root
     }
 }
 
@@ -761,6 +799,8 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) select: Option<crate::selection::Cursor>,
     /// The stacking context being built (see `stacking`).
     pub(crate) stack: crate::stacking::Stack,
+    /// What this render built and styled (see `frame_profile`).
+    pub(crate) counters: BuildCounters,
 }
 
 impl Builder<'_, '_> {
@@ -998,6 +1038,7 @@ impl Builder<'_, '_> {
                     true => format!("{DISC_MARKER}{shaped}"),
                     false => shaped.into_owned(),
                 };
+                self.counters.nodes_built += 1;
                 return Some(self.text_element(id, source, SharedString::from(text)));
             }
             NodeKind::Element { tag, props } => (tag, props),
@@ -1027,6 +1068,7 @@ impl Builder<'_, '_> {
             self.fixed.push((id, decl.z_index.unwrap_or(0), self.inherited()));
             return None;
         }
+        self.counters.nodes_built += 1;
         if let Tag::Unknown(name) = tag {
             warn_once(format!("tag {name}"), format!("karui: unknown tag {name}"));
         }

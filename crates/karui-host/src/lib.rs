@@ -10,6 +10,7 @@ mod disclosure;
 mod drag;
 mod edit;
 pub mod events;
+pub mod frame_profile;
 pub mod gradient;
 pub mod gpu_pin;
 pub mod headless;

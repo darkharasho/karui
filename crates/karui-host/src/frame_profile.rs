@@ -1,0 +1,134 @@
+//! The per-frame profile: what each frame the view built cost, by part, and how much it built.
+//!
+//! `WindowView::render` measures its own parts (the whole-tree passes, style resolution and the
+//! rest of the build) and counts what it did. GPUI's phases for that frame
+//! (`Window::last_frame_timing`) are only known after its draw and present, so they are attached
+//! at the start of the next frame (or when a reader closes the frame, see
+//! `WindowView::close_frame_profile`).
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use gpui::FrameTiming;
+use serde::Serialize;
+
+/// How many frames the view keeps.
+pub const PROFILE_RING: usize = 600;
+
+/// What the bench drive was doing when a frame was built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DrivePhase {
+    Scroll,
+    Typing,
+}
+
+/// One frame. Durations are in ms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameProfile {
+    /// The whole-tree passes before the build (element ids, disclosure, scroll wants, the frame's
+    /// event mask, node states).
+    pub walk: f64,
+    /// Style resolution (`styled_decl`).
+    pub style: f64,
+    /// The rest of the render: building the elements.
+    pub build: f64,
+    /// GPUI's request-layout minus the render, plus its prepaint (taffy layout and prepaint).
+    pub layout: f64,
+    pub paint: f64,
+    /// The platform draw call (zero where the platform does not present, as in tests).
+    pub present: f64,
+    /// Nodes (elements and text) turned into GPUI elements.
+    pub nodes_built: u32,
+    /// `styled_decl` computations.
+    pub styles_computed: u32,
+    pub whole_tree_passes: u32,
+    /// Element nodes in the page.
+    pub elements: u32,
+    /// The bench drive's phase when the frame was built (none outside a drive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<DrivePhase>,
+}
+
+pub(crate) fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+/// What one render counts while it builds.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BuildCounters {
+    pub(crate) style: Duration,
+    pub(crate) styles_computed: u32,
+    pub(crate) nodes_built: u32,
+}
+
+/// The view's frames: a ring of the last [`PROFILE_RING`], the newest possibly still waiting for
+/// GPUI's numbers.
+#[derive(Debug, Default)]
+pub(crate) struct Profiles {
+    ring: VecDeque<FrameProfile>,
+    /// The newest entry's render time, while GPUI's numbers for it are still to come.
+    open_render: Option<Duration>,
+    /// Stamped on each frame built from now on.
+    pub(crate) phase: Option<DrivePhase>,
+}
+
+impl Profiles {
+    /// Attaches GPUI's numbers for the newest frame, if it waits for them. `timing` is the last
+    /// frame GPUI drew, which is that frame as long as no other was drawn since.
+    pub(crate) fn close(&mut self, timing: FrameTiming) {
+        let Some(render) = self.open_render.take() else { return };
+        let Some(p) = self.ring.back_mut() else { return };
+        // The render runs inside the root's request-layout.
+        p.layout = ms(timing.request_layout.saturating_sub(render) + timing.prepaint);
+        p.paint = ms(timing.paint);
+        p.present = ms(timing.present);
+    }
+
+    /// Records a frame the render just built.
+    pub(crate) fn push(&mut self, render: Duration, walk: Duration, passes: u32, elements: usize, build: BuildCounters) {
+        if self.ring.len() == PROFILE_RING {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(FrameProfile {
+            walk: ms(walk),
+            style: ms(build.style),
+            build: ms(render.saturating_sub(walk).saturating_sub(build.style)),
+            nodes_built: build.nodes_built,
+            styles_computed: build.styles_computed,
+            whole_tree_passes: passes,
+            elements: elements.try_into().unwrap_or(u32::MAX),
+            phase: self.phase,
+            ..FrameProfile::default()
+        });
+        self.open_render = Some(render);
+    }
+
+    pub(crate) fn last(&self) -> Option<FrameProfile> {
+        self.ring.back().copied()
+    }
+
+    /// Every frame kept, oldest first; the ring is left empty.
+    pub(crate) fn take(&mut self) -> Vec<FrameProfile> {
+        self.open_render = None;
+        self.ring.drain(..).collect()
+    }
+}
+
+/// Times the whole-tree passes of one render.
+#[derive(Default)]
+pub(crate) struct Walk {
+    pub(crate) time: Duration,
+    pub(crate) passes: u32,
+}
+
+impl Walk {
+    pub(crate) fn pass<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let start = Instant::now();
+        let out = f();
+        self.time += start.elapsed();
+        self.passes += 1;
+        out
+    }
+}
