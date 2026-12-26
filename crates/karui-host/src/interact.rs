@@ -99,10 +99,10 @@ pub(crate) struct Shared {
     /// The nodes hovered now that the page was sent `mouseenter` for, by node id: a node whose
     /// element changes GPUI identity (a piece made or undone, Task 13) gets a fresh hover state,
     /// and GPUI reports the hover again; the page hears it once. Each frame drops the nodes not
-    /// drawn or not under the pointer (see `left_unsent`), and a new page empties it.
+    /// drawn or not under the pointer once laid out (see `left_unsent`), and a new page empties it.
     pub(crate) entered: Rc<RefCell<HashSet<u64>>>,
-    /// Nodes dropped from `entered` without a `mouseleave` (drawn no more, or not under the
-    /// pointer, at a frame's start): if GPUI still counts their element as hovered, its leave
+    /// Nodes dropped from `entered` without a `mouseleave` (not drawn, or not under the
+    /// pointer, in a frame just laid out): if GPUI still counts their element as hovered, its leave
     /// is sent when it comes.
     pub(crate) left_unsent: Rc<RefCell<HashSet<u64>>>,
     pub(crate) hover_built: Rc<RefCell<HashMap<u64, StyleRefinement>>>,

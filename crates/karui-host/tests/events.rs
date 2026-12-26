@@ -1470,6 +1470,35 @@ fn hover_after_a_move_away_and_back_sends_mouseenter(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn hover_on_a_node_moved_away_one_frame_ago_sends_mouseenter(cx: &mut TestAppContext) {
+    // The frame that moves the hovered node away is the only one drawn before the pointer
+    // finds it again.
+    let (view, cx, rig) = open(cx, MOVABLE);
+    let at = hover_node_3(&view, cx, &rig);
+    rig.batch(r#"[["a",4,3]]"#);
+    redraw(cx);
+    let moved = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap();
+    assert!(!moved.contains(&at), "moved away from the pointer: {moved:?} at {at:?}");
+    cx.simulate_mouse_move(moved.center(), None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 2, "exactly one new mouseenter: {:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn hover_on_a_node_shown_one_frame_after_its_parent_hid_sends_mouseenter(cx: &mut TestAppContext) {
+    // One frame with the parent hidden, the pointer leaves, one frame shown again, the pointer
+    // comes back.
+    let (view, cx, rig) = open(cx, MOVABLE);
+    let at = hover_node_3(&view, cx, &rig);
+    rig.batch(r#"[["p",2,{"className":"hidden"},[]]]"#);
+    redraw(cx);
+    cx.simulate_mouse_move(off_the_node(), None, Modifiers::none());
+    rig.batch(r#"[["p",2,{"className":""},[]]]"#);
+    redraw(cx);
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 2, "exactly one new mouseenter: {:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
 fn first_hover_after_a_reload_reusing_ids_sends_mouseenter(cx: &mut TestAppContext) {
     let (view, cx, rig) = open(cx, MOVABLE);
     hover_node_3(&view, cx, &rig);

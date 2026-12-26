@@ -683,23 +683,11 @@ impl Render for WindowView {
             self.shared.left_unsent.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         }
-        // `entered` holds only nodes hovered now: drawn last frame and under the pointer. A node
-        // hidden, moved away or on another page is dropped without a `mouseleave`, so its next
-        // hover sends `mouseenter` again.
+        // A new page starts with nothing entered (see `reconcile_entered` for the rest).
         if self.entered_page != page_install {
             self.entered_page = page_install;
             self.shared.entered.borrow_mut().clear();
             self.shared.left_unsent.borrow_mut().clear();
-        } else {
-            let (drawn, bounds, at) = (self.drawn.borrow(), self.last_bounds.borrow(), window.mouse_position());
-            let mut left_unsent = self.shared.left_unsent.borrow_mut();
-            self.shared.entered.borrow_mut().retain(|id| {
-                let hovered = drawn.contains(id) && bounds.get(id).is_some_and(|b| b.contains(&at));
-                if !hovered {
-                    left_unsent.insert(*id);
-                }
-                hovered
-            });
         }
         self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();
@@ -767,6 +755,12 @@ impl Render for WindowView {
             sink: self.sink.clone(),
             after: self.interact.disclosure.take_queued(),
             last: self.published.clone(),
+        };
+        let entered = EnteredCheck {
+            entered: self.shared.entered.clone(),
+            left_unsent: self.shared.left_unsent.clone(),
+            bounds: self.last_bounds.clone(),
+            drawn: self.drawn.clone(),
         };
         let mut hits = Vec::with_capacity(self.hits.len());
         let mut builder = self.builder(tree, styles, fonts, window, cx, &mut hits, None);
@@ -891,6 +885,7 @@ impl Render for WindowView {
                     fixup.run(window);
                 }
                 publish.run();
+                entered.run(window.mouse_position());
             })
             .id(ElementId::Name("karui-window".into()))
             .relative()
@@ -909,6 +904,33 @@ impl Render for WindowView {
         let root = root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element();
         self.profiles.push(render_start.elapsed(), walk.time, walk.passes, element_count, counters, window.karui_draws().0);
         root
+    }
+}
+
+/// Keeps `Shared::entered` to the nodes hovered now, once the frame is laid out: drawn this
+/// frame (a reused piece's nodes included, after the fixup) and under the pointer. A node hidden,
+/// moved away from the pointer or re-parented is dropped without a `mouseleave`, so its next
+/// hover sends `mouseenter` again, even when no other frame comes first. A dropped node GPUI
+/// still counts as hovered sends its leave later (`Shared::left_unsent`). Frames that replay the
+/// root (Task 13) change no layout, so the last root frame's check still holds for them.
+struct EnteredCheck {
+    entered: Rc<RefCell<HashSet<u64>>>,
+    left_unsent: Rc<RefCell<HashSet<u64>>>,
+    bounds: SharedBounds,
+    drawn: Rc<RefCell<HashSet<u64>>>,
+}
+
+impl EnteredCheck {
+    fn run(&self, at: gpui::Point<Pixels>) {
+        let (drawn, bounds) = (self.drawn.borrow(), self.bounds.borrow());
+        let mut left_unsent = self.left_unsent.borrow_mut();
+        self.entered.borrow_mut().retain(|id| {
+            let hovered = drawn.contains(id) && bounds.get(id).is_some_and(|b| b.contains(&at));
+            if !hovered {
+                left_unsent.insert(*id);
+            }
+            hovered
+        });
     }
 }
 

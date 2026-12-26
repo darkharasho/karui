@@ -408,13 +408,13 @@ impl HostCore {
         events
     }
 
-    /// The load whose page `wc` shows.
     /// Which install `wc`'s page is: a new number each time a page is put in (a load, or
     /// [`HostCore::attach_static_page`] again), unlike the static page's key.
     pub fn page_install(&self, wc: u32) -> Option<u64> {
         self.contents.get(&wc)?.page.as_ref().map(|p| p.install)
     }
 
+    /// The load whose page `wc` shows.
     pub fn page_key(&self, wc: u32) -> Option<PageKey> {
         self.contents.get(&wc)?.page.as_ref().map(|p| p.key)
     }
