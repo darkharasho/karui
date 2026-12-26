@@ -129,13 +129,15 @@ describe('compileClasses (HML main.css)', () => {
   })
   hmlIt('misc families', () => {
     expect(decl('place-items-center')).toEqual({ alignItems: 'center', justifyContent: 'center' })
-    expect(decl('sr-only')).toEqual({ display: 'none' })
     expect(decl('select-text')).toEqual({ selectText: true })
     expect(decl('grayscale-[0.7]')).toEqual({ grayscale: 0.7 })
     expect(decl('grid-cols-2')).toEqual({ gridCols: { repeat: 2 } })
     expect(decl('rounded-full')).toEqual({ radius: 9999 })
     expect(decl('group')).toEqual({})
     expect(cls('group').group).toBe(true)
+  })
+  hmlIt('sr-only compiles to srOnly', () => {
+    expect(decl('sr-only')).toEqual({ srOnly: true })
   })
   hmlIt('tracking-tight', () => {
     expect(decl('tracking-tight')).toEqual({})
@@ -233,7 +235,7 @@ describe('compileClasses state and width variants (Task 5)', () => {
     })
   }
   hmlIt('variant decls are the utility decls', () => {
-    expect(r.table.classes['max-[1000px]:sr-only'].decl).toEqual({ display: 'none' })
+    expect(r.table.classes['max-[1000px]:sr-only'].decl).toEqual({ srOnly: true })
     expect(r.table.classes['has-[:checked]:ring-1'].decl).toEqual({ ringWidth: 1 })
     expect(r.table.classes['md:flex'].decl).toEqual({ display: 'flex' })
   })

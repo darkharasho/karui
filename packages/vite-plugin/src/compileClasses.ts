@@ -977,7 +977,7 @@ export async function compileClasses(
     const o = orders.get(candidate)
     const order = o == null ? 0 : rank.get(o)!
     if (utility === 'sr-only') {
-      classes[candidate] = { variant, order, decl: { display: 'none' } }
+      classes[candidate] = { variant, order, decl: { srOnly: true } }
       return
     }
     if (/ > :not\(:last-child\)\)/.test(css)) {

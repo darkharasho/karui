@@ -796,3 +796,136 @@ fn text_min_content_is_the_longest_word(cx: &mut TestAppContext) {
         assert_eq!(wrapper.min_content_width("one\nlonger"), wrapper.min_content_width("longer"));
     });
 }
+
+// Focus rings (Task 21): outlines painted outside the box.
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+fn ring_styles() -> StyleTable {
+    StyleTable::from_json(
+        r##"{"classes":{
+            "box":{"variant":"base","order":1,"decl":{"width":{"px":120},"height":{"px":40},"marginTop":{"px":20},"marginLeft":{"px":20}}},
+            "overflow-hidden":{"variant":"base","order":2,"decl":{"overflowX":"hidden","overflowY":"hidden"}},
+            "rounded":{"variant":"base","order":3,"decl":{"radius":8}},
+            "focus-visible:ring-2":{"variant":"focus-visible","order":10,"decl":{"ringWidth":2,"ringColor":[1,0,0,1]}},
+            "focus-visible:outline-2":{"variant":"focus-visible","order":11,"decl":{"outlineStyle":"solid","outlineWidth":2,"outlineColor":[1,0,0,1]}},
+            "focus-visible:outline-offset-2":{"variant":"focus-visible","order":12,"decl":{"outlineOffset":2}}
+        },"root":{"fontSize":14}}"##,
+    )
+    .unwrap()
+}
+
+/// Focuses the one button with Tab, as the user and the page's answer do.
+fn tab_to_button<'a>(cx: &'a mut TestAppContext, class: &str) -> (gpui::Entity<WindowView>, &'a mut gpui::VisualTestContext) {
+    let batch = format!(r#"[["c",3,"button",{{"className":"{class}"}}],["a",0,3]]"#);
+    let core = core_with(ring_styles(), &batch);
+    let page = core.clone();
+    cx.update(karui_host::text_input::bind_keys);
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let mut view = WindowView::new(page, 1);
+        view.attach(window, cx);
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    let mut backend = Focus::default();
+    core.borrow_mut().on_renderer_output(
+        karui_host::commands::PageKey::static_page(1),
+        karui_renderer::RendererOutput::Batch(r#"[["p",0,{"__focusNext":1},[]]]"#.into()),
+        &mut backend,
+    );
+    cx.update(|window, app| view.update(app, |v, cx| backend.0.into_iter().for_each(|op| v.node_focus(op, window, cx))));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|window, app| view.read(app).focused(window, app)), Some(3));
+    (view, cx)
+}
+
+#[derive(Default)]
+struct Focus(Vec<karui_host::commands::NodeFocus>);
+
+impl karui_host::commands::WindowBackend for Focus {
+    fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}
+    fn op(&mut self, _: u32, _: karui_electron::WindowOp) {}
+    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
+    fn quit(&mut self, _: i32) {}
+    fn node_focus(&mut self, _: u32, op: karui_host::commands::NodeFocus) {
+        self.0.push(op);
+    }
+}
+
+/// What shows of everything painted in `color`, as one ring: the union of the visible parts
+/// (GPUI paints a border as strips, each the whole quad under a mask, or a plain rectangle).
+struct Ring {
+    bounds: (f32, f32, f32, f32),
+    width: f32,
+    radius: f32,
+    /// The visible parts, to check what they leave uncovered.
+    parts: Vec<Bounds<Pixels>>,
+}
+
+fn ring(cx: &mut gpui::VisualTestContext, color: [f32; 4]) -> Option<Ring> {
+    let color = karui_host::style_map::color(karui_tree::Rgba(color));
+    cx.update(|window, _| {
+        let scale = window.scale_factor();
+        let rect = |b: Bounds<gpui::ScaledPixels>| {
+            Bounds::new(gpui::point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)), gpui::size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)))
+        };
+        let (mut parts, mut width, mut radius) = (Vec::new(), 0.0, 0.0);
+        for q in window.painted_quads() {
+            let bordered = q.border_color == color && q.border_widths.top.0 > 0.0;
+            if !bordered && q.background != gpui::Background::from(color) {
+                continue;
+            }
+            let part = rect(q.bounds).intersect(&rect(q.content_mask.bounds));
+            if part.is_empty() {
+                continue;
+            }
+            width = match bordered {
+                true => q.border_widths.top.0 / scale,
+                false => f32::from(part.size.width).min(f32::from(part.size.height)),
+            };
+            radius = q.corner_radii.top_left.0 / scale;
+            parts.push(part);
+        }
+        let all = parts.iter().copied().reduce(|a, b| a.union(&b))?;
+        let bounds = (f32::from(all.origin.x), f32::from(all.origin.y), f32::from(all.size.width), f32::from(all.size.height));
+        Some(Ring { bounds, width, radius, parts })
+    })
+}
+
+fn inflated(b: Bounds<Pixels>, by: f32) -> (f32, f32, f32, f32) {
+    (f32::from(b.origin.x) - by, f32::from(b.origin.y) - by, f32::from(b.size.width) + 2.0 * by, f32::from(b.size.height) + 2.0 * by)
+}
+
+#[gpui::test]
+fn ring_draws_outside_transparent_button_without_fill(cx: &mut TestAppContext) {
+    let (view, cx) = tab_to_button(cx, "box focus-visible:ring-2");
+    let button = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap();
+    let painted = ring(cx, RED).expect("a ring");
+    assert_eq!(painted.bounds, inflated(button, 2.0));
+    assert_eq!(painted.width, 2.0);
+    assert!(painted.parts.iter().all(|p| !p.intersects(&button)), "nothing over the button: {:?}", painted.parts);
+    assert_eq!(view.read_with(cx, |v, _| v.background_of(3)), None, "the button stays transparent");
+    let shadows = cx.update(|window, _| window.karui_painted_shadow_count());
+    assert_eq!(shadows, 0, "no shadow fills the button");
+}
+
+#[gpui::test]
+fn outline_offset_places_ring_outside(cx: &mut TestAppContext) {
+    let (view, cx) = tab_to_button(cx, "box rounded focus-visible:outline-2 focus-visible:outline-offset-2");
+    let button = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap();
+    let painted = ring(cx, RED).expect("an outline");
+    assert_eq!(painted.bounds, inflated(button, 4.0));
+    assert_eq!(painted.width, 2.0, "the offset is a gap, not part of the ring");
+    assert_eq!(painted.radius, 12.0);
+}
+
+#[gpui::test]
+fn ring_on_overflow_hidden_button_is_not_clipped(cx: &mut TestAppContext) {
+    let (view, cx) = tab_to_button(cx, "box rounded overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2");
+    let button = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap();
+    let painted = ring(cx, RED).expect("an outline outside the button's clip");
+    assert_eq!(painted.bounds, inflated(button, 4.0), "all of it shows");
+}

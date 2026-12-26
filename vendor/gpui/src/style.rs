@@ -291,6 +291,9 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// KarUI: outlines and rings around the element, painted in order
+    pub karui_outlines: Vec<KaruiOutline>,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -365,6 +368,21 @@ pub enum Visibility {
     Visible,
     /// The element should not be drawn, but should still take up space in the layout.
     Hidden,
+}
+
+/// KarUI: a CSS `outline` or Tailwind `ring`: a border of `width` px whose outer edge is `outset`
+/// px outside the element's border box. It takes no layout and no pointer, is never filled, and
+/// is painted under the parent's content mask (so the element's own clip does not cut it).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KaruiOutline {
+    /// Outer edge, px outside the border box (negative: inside).
+    pub outset: Pixels,
+    /// Border width.
+    pub width: Pixels,
+    /// Border colour.
+    pub color: Hsla,
+    /// Outer corner radius; `None` follows the element's corners.
+    pub radius: Option<Pixels>,
 }
 
 /// The possible values of the box-shadow property
@@ -782,6 +800,30 @@ impl Style {
             ));
         }
 
+        // KarUI: outlines and rings. This is outside the element's own content mask (its
+        // overflow clip is applied inside `continuation`), as CSS outlines are.
+        for outline in &self.karui_outlines {
+            let outer = bounds.dilate(outline.outset);
+            if outer.size.width <= Pixels::ZERO || outer.size.height <= Pixels::ZERO {
+                continue;
+            }
+            let radii = match outline.radius {
+                Some(radius) => Corners::all(radius),
+                None => corner_radii.map(|&r| match r > Pixels::ZERO {
+                    true => (r + outline.outset).max(Pixels::ZERO),
+                    false => r,
+                }),
+            };
+            window.paint_quad(quad(
+                outer,
+                radii.clamp_radii_for_quad_size(outer.size),
+                Hsla { a: 0., ..outline.color },
+                Edges::all(outline.width),
+                outline.color,
+                BorderStyle::Solid,
+            ));
+        }
+
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.remove_global::<DebugBelow>();
@@ -833,6 +875,7 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            karui_outlines: Default::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,

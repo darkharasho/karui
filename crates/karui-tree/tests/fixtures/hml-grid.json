@@ -213,7 +213,7 @@
       "variant": "base",
       "order": 3,
       "decl": {
-        "display": "none"
+        "srOnly": true
       }
     },
     "pointer-events-none": {

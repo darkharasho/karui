@@ -4349,6 +4349,12 @@ impl Window {
         self.modifiers
     }
 
+    /// KarUI: how many box shadows the last frame drew (for tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn karui_painted_shadow_count(&self) -> usize {
+        self.rendered_frame.scene.shadows.len()
+    }
+
     /// KarUI: whether `:focus-visible` styles apply. A key press sets it and only a pointer press
     /// clears it (as in Chromium): the pointer moving ends keyboard modality, not the focus ring.
     pub fn karui_focus_visible(&self) -> bool {

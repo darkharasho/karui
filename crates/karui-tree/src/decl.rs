@@ -488,7 +488,7 @@ decl! {
     shadow: Vec<Shadow>,
     ring_width: f32,
     ring_color: Color,
-    /// An outline is drawn as a spread shadow, like `ring`, reaching `offset + width` out.
+    /// Like `ring`, drawn around the box without filling it, reaching `offset + width` out.
     outline_width: f32,
     outline_color: Color,
     outline_offset: f32,
@@ -537,6 +537,9 @@ decl! {
     accent_color: Color,
     /// `appearance: none`: a checkbox, radio or range draws no native box (its own styles show).
     appearance_none: bool,
+    /// Tailwind's `sr-only`: an invisible 1x1 px box out of the flow, still in the tree and
+    /// focusable.
+    sr_only: bool,
     // Motion (host: crate karui-host's animate.rs).
     transition: Transition,
     animation: Animation,

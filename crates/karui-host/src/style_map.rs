@@ -180,10 +180,66 @@ pub fn px_of(l: Option<Len>) -> Option<f32> {
     }
 }
 
-/// Whether `decl` sets anything the box shadows are made of.
-fn sets_shadows(decl: &Decl) -> bool {
-    decl.shadow.is_some()
-        || decl.ring_width.is_some()
+/// A ring or outline to draw around a box: a border of `width` px, never filled, whose outer edge
+/// is `outset` px outside the border box. It is painted by the vendored GPUI
+/// (`Style::karui_outlines`) rather than as a child element, so the box's own `overflow: hidden`
+/// does not clip it, and the state refinements (`focus:`, `focus-visible:`, `hover:` ...) switch
+/// it with the rest of the style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RingOverlay {
+    pub outset: f32,
+    pub width: f32,
+    pub color: Hsla,
+    /// The outer corner radius, when the decl rounds the box (else the box's corners decide).
+    pub radius: Option<f32>,
+}
+
+fn overlay(decl: &Decl, outset: f32, width: f32, color: &kt::Color, ctx: &StyleCtx) -> Option<RingOverlay> {
+    (width > 0.0).then(|| RingOverlay {
+        outset,
+        width,
+        color: paint(color, ctx),
+        radius: decl.radius.map(|r| if r > 0.0 { (r + outset).max(0.0) } else { 0.0 }),
+    })
+}
+
+/// Tailwind's `ring`: `width` px right outside the box (`ring-offset` is not supported).
+fn ring(decl: &Decl, ctx: &StyleCtx) -> Option<RingOverlay> {
+    // Tailwind's ring colour and the outline colour default to currentColor.
+    let width = decl.ring_width?;
+    overlay(decl, width, width, decl.ring_color.as_ref().or(decl.color.as_ref())?, ctx)
+}
+
+/// A solid CSS outline: its outer edge is `offset + width` outside the box.
+fn outline(decl: &Decl, ctx: &StyleCtx) -> Option<RingOverlay> {
+    if decl.outline_style != Some(kt::OutlineStyle::Solid) {
+        return None;
+    }
+    // `outline-style` alone gets the CSS initial width, `medium`.
+    let width = decl.outline_width.unwrap_or(3.0);
+    let outset = decl.outline_offset.unwrap_or(0.0) + width;
+    overlay(decl, outset, width, decl.outline_color.as_ref().or(decl.color.as_ref())?, ctx)
+}
+
+/// What shows focus on `decl`'s box: its outline, else its ring.
+pub(crate) fn focus_ring(decl: &Decl, ctx: &StyleCtx) -> Option<RingOverlay> {
+    outline(decl, ctx).or_else(|| ring(decl, ctx))
+}
+
+/// Everything drawn around `decl`'s box, in paint order: [`focus_ring`], over the ring when the
+/// box has an outline as well.
+fn outlines_of(decl: &Decl, ctx: &StyleCtx) -> Vec<gpui::KaruiOutline> {
+    let under = outline(decl, ctx).and_then(|_| ring(decl, ctx));
+    under
+        .into_iter()
+        .chain(focus_ring(decl, ctx))
+        .map(|o| gpui::KaruiOutline { outset: px(o.outset), width: px(o.width), color: o.color, radius: o.radius.map(px) })
+        .collect()
+}
+
+/// Whether `decl` sets anything the ring and the outline are made of.
+fn sets_outlines(decl: &Decl) -> bool {
+    decl.ring_width.is_some()
         || decl.ring_color.is_some()
         || decl.outline_style.is_some()
         || decl.outline_width.is_some()
@@ -191,18 +247,8 @@ fn sets_shadows(decl: &Decl) -> bool {
         || decl.outline_offset.is_some()
 }
 
-/// The box shadows of `decl`: its own, then the ring and the outline as spread shadows (the
-/// outline reaching `offset + width` out, where the outline's outer edge is).
 fn shadows_of(decl: &Decl, ctx: &StyleCtx) -> Vec<BoxShadow> {
-    let spread = |width: f32, c: &kt::Color| BoxShadow {
-        color: paint(c, ctx),
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(width),
-        inset: false,
-    };
-    let mut shadows: Vec<BoxShadow> = decl
-        .shadow
+    decl.shadow
         .iter()
         .flatten()
         .map(|sh| BoxShadow {
@@ -212,38 +258,43 @@ fn shadows_of(decl: &Decl, ctx: &StyleCtx) -> Vec<BoxShadow> {
             spread_radius: px(sh.spread),
             inset: false,
         })
-        .collect();
-    // Tailwind's ring colour and the outline colour default to currentColor.
-    if let (Some(ring), Some(c)) = (decl.ring_width, decl.ring_color.as_ref().or(decl.color.as_ref())) {
-        shadows.push(spread(ring, c));
-    }
-    if decl.outline_style == Some(kt::OutlineStyle::Solid)
-        && let Some(c) = decl.outline_color.as_ref().or(decl.color.as_ref())
-    {
-        // `outline-style` alone gets the CSS initial width, `medium`.
-        let reach = decl.outline_width.unwrap_or(3.0) + decl.outline_offset.unwrap_or(0.0);
-        if reach > 0.0 {
-            shadows.push(spread(reach, c));
-        }
-    }
-    shadows
+        .collect()
 }
 
 /// The refinement of a GPUI-state variant (`hover:`, `focus:` ...) laid over a node whose decl is
-/// `base`. GPUI replaces the whole shadow list, so a state that touches shadows, the ring or the
-/// outline gets the list of `base` and `state` together.
+/// `base`. GPUI replaces the whole outline list, so a state that touches the ring or the outline
+/// gets the list of `base` and `state` together.
 pub fn state_refinement(base: &Decl, state: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     let mut s = base_refinement(state, ctx);
-    if sets_shadows(state) || state.offset_x.is_some() || state.offset_y.is_some() {
+    if sets_outlines(state) || state.offset_x.is_some() || state.offset_y.is_some() {
         let mut both = base.clone();
         both.merge_from(state);
-        if sets_shadows(state) {
-            s.box_shadow = Some(shadows_of(&both, ctx));
+        if sets_outlines(state) {
+            s.karui_outlines = Some(outlines_of(&both, ctx));
         }
         // The offset moves the base's own insets.
         apply_offset(&mut s, &both);
     }
     s
+}
+
+/// Tailwind's `sr-only`: an invisible 1x1 px box out of the flow. Unlike `display: none` it is
+/// still laid out, so it can be focused and takes keys.
+fn apply_sr_only(s: &mut StyleRefinement) {
+    let one: Length = px(1.).into();
+    let none: Length = px(0.).into();
+    s.position = Some(Position::Absolute);
+    (s.size.width, s.size.height) = (Some(one), Some(one));
+    (s.min_size.width, s.min_size.height) = (Some(none), Some(none));
+    (s.margin.top, s.margin.right, s.margin.bottom, s.margin.left) = (Some(none), Some(none), Some(none), Some(none));
+    let zero: DefiniteLength = px(0.).into();
+    (s.padding.top, s.padding.right, s.padding.bottom, s.padding.left) = (Some(zero), Some(zero), Some(zero), Some(zero));
+    let flat: AbsoluteLength = px(0.).into();
+    (s.border_widths.top, s.border_widths.right) = (Some(flat), Some(flat));
+    (s.border_widths.bottom, s.border_widths.left) = (Some(flat), Some(flat));
+    (s.overflow.x, s.overflow.y) = (Some(Overflow::Hidden), Some(Overflow::Hidden));
+    s.text.white_space = Some(WhiteSpace::Nowrap);
+    s.opacity = Some(0.0);
 }
 
 /// `translate-x/y` in px as a relative offset (D1): the box moves by it without moving the boxes
@@ -379,8 +430,11 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
         Some(kt::Background::Color(c)) => Some(Fill::from(paint(c, ctx))),
         None => single_gradient(decl, ctx),
     };
-    if sets_shadows(decl) {
+    if decl.shadow.is_some() {
         s.box_shadow = Some(shadows_of(decl, ctx));
+    }
+    if sets_outlines(decl) {
+        s.karui_outlines = Some(outlines_of(decl, ctx));
     }
     s.opacity = decl.opacity;
     // Blur sigmas in px (GPUI draws nothing for zero, which a later `blur-none` sets).
@@ -401,6 +455,10 @@ pub fn base_refinement(decl: &Decl, ctx: &StyleCtx) -> StyleRefinement {
     let implied = (decl.truncate == Some(true) || decl.line_clamp.is_some()).then_some(Overflow::Hidden);
     s.overflow.x = decl.overflow_x.map(overflow).or(implied);
     s.overflow.y = decl.overflow_y.map(overflow).or(implied);
+    // Over everything else the decl says.
+    if decl.sr_only == Some(true) {
+        apply_sr_only(&mut s);
+    }
     s
 }
 

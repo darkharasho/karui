@@ -22,6 +22,8 @@ fn styles() -> StyleTable {
     StyleTable::from_json(
         r##"{"classes":{
             "box":{"variant":"base","order":1,"decl":{"width":{"px":100},"height":{"px":40}}},
+            "m-20":{"variant":"base","order":71,"decl":{"marginTop":{"px":20},"marginLeft":{"px":20}}},
+            "focus-visible:ring-2":{"variant":"focus-visible","order":70,"decl":{"ringWidth":2,"ringColor":[1,0,0,1]}},
             "row":{"variant":"base","order":2,"decl":{"height":{"px":30}}},
             "w-100":{"variant":"base","order":3,"decl":{"width":{"px":100}}},
             "w-200":{"variant":"base","order":4,"decl":{"width":{"px":200}}},
@@ -1745,4 +1747,46 @@ fn tab_reaches_a_button_inside_a_reused_piece(cx: &mut TestAppContext) {
     rig.frame();
     rig.frame();
     assert_eq!(focused(&mut rig), Some(223), "focus stays over frames that reuse the piece");
+}
+
+/// The union of what shows of everything painted in red (a ring's strips): `(x, y, w, h)`.
+fn red_rect(window: &gpui::Window) -> Option<(f32, f32, f32, f32)> {
+    let red = karui_host::style_map::color(karui_tree::Rgba([1.0, 0.0, 0.0, 1.0]));
+    let scale = window.scale_factor();
+    window
+        .painted_quads()
+        .into_iter()
+        .filter(|q| q.border_color == red && q.border_widths.top.0 > 0.0 || q.background == gpui::Background::from(red))
+        .map(|q| q.bounds.intersect(&q.content_mask.bounds))
+        .filter(|b| !b.is_empty())
+        .reduce(|a, b| a.union(&b))
+        .map(|b| (b.origin.x.0 / scale, b.origin.y.0 / scale, b.size.width.0 / scale, b.size.height.0 / scale))
+}
+
+#[gpui::test]
+fn focus_ring_inside_cached_piece_shows(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{}],["c",11,"button",{"className":"box m-20 focus-visible:ring-2"}],["a",10,11],
+        ["c",20,"div",{}],["c",21,"span",{}],["t",22,"other"],["a",21,22],["a",20,21],["c",5,"div",{}],["a",5,10],["a",5,20],["a",0,5]]"#;
+    // (In a wrapper: `__focusNext` is an op on node 0, which would re-measure its own children.)
+    let mut rig = open(cx, batch, &[10, 20]);
+    let ringed = |rig: &mut Rig| rig.cx.update(|window, _| red_rect(window));
+    let (focused, other) = (rig.renders(10), rig.renders(20));
+    rig.frame();
+    assert_eq!((rig.renders(10), rig.renders(20), ringed(&mut rig)), (focused, other, None), "both pieces reused, no ring");
+    // The Tab key itself switches the input modality; the page's answer then moves the focus.
+    rig.cx.simulate_keystrokes("tab");
+    rig.settle();
+    let (focused, other) = (rig.renders(10), rig.renders(20));
+    rig.batch(r#"[["p",0,{"__focusNext":1},[]]]"#);
+    rig.frame();
+    let button = rig.bounds(11);
+    let around = Some((f32::from(button.origin.x) - 2.0, f32::from(button.origin.y) - 2.0, width(button) + 4.0, height(button) + 4.0));
+    assert_eq!(ringed(&mut rig), around, "the ring shows on the next frame");
+    assert!(rig.renders(10) > focused, "the focused piece drew again");
+    assert_eq!(rig.renders(20), other, "the untouched piece was reused");
+    // And stays while the piece is replayed.
+    rig.settle();
+    let cached = rig.renders(10);
+    rig.frame();
+    assert_eq!((rig.renders(10), ringed(&mut rig)), (cached, around));
 }

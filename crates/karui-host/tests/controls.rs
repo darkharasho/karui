@@ -17,7 +17,9 @@ fn styles() -> StyleTable {
     StyleTable::from_json(
         r#"{"classes":{
             "box":{"variant":"base","order":1,"decl":{"width":{"px":120},"height":{"px":40}}},
-            "sr-only":{"variant":"base","order":2,"decl":{"display":"none"}},
+            "sr-only":{"variant":"base","order":2,"decl":{"srOnly":true}},
+            "has-[:focus-visible]:outline-2":{"variant":"has-focus-visible","order":8,"decl":{"outlineStyle":"solid","outlineWidth":2,"outlineColor":[1,0,0,1]}},
+            "m-20":{"variant":"base","order":9,"decl":{"marginTop":{"px":20},"marginLeft":{"px":20}}},
             "w-116":{"variant":"base","order":3,"decl":{"width":{"px":116}}},
             "far":{"variant":"base","order":5,"decl":{"width":{"px":120},"height":{"px":40},"marginLeft":{"px":300}}},
             "low":{"variant":"base","order":6,"decl":{"width":{"px":120},"height":{"px":40},"marginTop":{"px":1000}}},
@@ -1027,4 +1029,57 @@ fn password_field_never_hands_plaintext_to_text_services_or_composes(cx: &mut Te
     cx.run_until_parked();
     let content = field.read_with(cx, |input, _| input.text().to_owned());
     assert_eq!(content, "hunter2!");
+}
+
+/// Tab as the user presses it, and the page's answer (`__focusNext`).
+fn tab(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, rig: &Rig) {
+    cx.simulate_keystrokes("tab");
+    rig.batch(view, cx, r#"[["p",0,{"__focusNext":1},[]]]"#);
+}
+
+/// The union of what shows of everything painted in red (a ring's strips): `(x, y, w, h)`.
+fn red_rect(window: &gpui::Window) -> Option<(f32, f32, f32, f32)> {
+    let red = karui_host::style_map::color(karui_tree::Rgba([1.0, 0.0, 0.0, 1.0]));
+    let scale = window.scale_factor();
+    window
+        .painted_quads()
+        .into_iter()
+        .filter(|q| q.border_color == red && q.border_widths.top.0 > 0.0 || q.background == gpui::Background::from(red))
+        .map(|q| q.bounds.intersect(&q.content_mask.bounds))
+        .filter(|b| !b.is_empty())
+        .reduce(|a, b| a.union(&b))
+        .map(|b| (b.origin.x.0 / scale, b.origin.y.0 / scale, b.size.width.0 / scale, b.size.height.0 / scale))
+}
+
+const HIDDEN_RADIOS: &str = r#"[
+    ["c",3,"label",{"className":"box m-20 has-[:focus-visible]:outline-2"}],["c",4,"input",{"type":"radio","name":"g","className":"sr-only","checked":false,"onChange":true}],
+    ["t",5,"Fast"],["a",3,4],["a",3,5],["a",0,3],
+    ["c",6,"label",{"className":"box m-20 has-[:focus-visible]:outline-2"}],["c",7,"input",{"type":"radio","name":"g","className":"sr-only","checked":false,"onChange":true}],
+    ["t",8,"Slow"],["a",6,7],["a",6,8],["a",0,6]
+]"#;
+
+#[gpui::test]
+fn sr_only_radio_takes_focus_and_arrow_keys(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, HIDDEN_RADIOS);
+    let radio = bounds(&view, cx, 4);
+    assert_eq!((f32::from(radio.size.width), f32::from(radio.size.height)), (1.0, 1.0));
+    tab(&view, cx, &rig);
+    assert_eq!(rig.events("focus").last().expect("Tab focuses the radio")["target"], 4);
+    cx.simulate_keystrokes("down");
+    redraw(cx);
+    assert_eq!(rig.events("focus").last().unwrap()["target"], 7, "{:?}", rig.sent.borrow());
+    let change = rig.events("change");
+    assert_eq!(change.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!((change[0]["target"].clone(), change[0]["checked"].clone()), (Value::from(7), Value::from(true)));
+}
+
+#[gpui::test]
+fn has_focus_visible_shows_ring_on_label_of_focused_sr_only_radio(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, HIDDEN_RADIOS);
+    let ringed = |cx: &mut VisualTestContext| cx.update(|window, _| red_rect(window));
+    assert_eq!(ringed(cx), None);
+    tab(&view, cx, &rig);
+    let label = bounds(&view, cx, 3);
+    let (x, y, w, h) = (f32::from(label.origin.x), f32::from(label.origin.y), f32::from(label.size.width), f32::from(label.size.height));
+    assert_eq!(ringed(cx), Some((x - 2.0, y - 2.0, w + 4.0, h + 4.0)));
 }

@@ -12,7 +12,8 @@
 //! Drawing: a native box (16 px, rounded square or circle), filled with `accent-color` when checked
 //! (else the border colour: the node's `border-color`, else half its text colour); a range is a
 //! track with a thumb. `appearance-none` leaves the drawing to the node's own classes, and
-//! `sr-only` hides the input (its label still toggles it).
+//! `sr-only` leaves an invisible 1x1 px box: the input can still be focused and takes its keys
+//! (its label toggles it).
 //!
 //! `name` groups radios for the arrow keys only: the page decides what is checked.
 

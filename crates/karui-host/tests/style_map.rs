@@ -20,22 +20,24 @@ fn padding_and_flex() {
 }
 
 #[test]
-fn ring_becomes_spread_shadow() {
+fn ring_becomes_an_overlay_outside_the_box() {
     let ring = Rgba([1.0, 0.0, 0.0, 1.0]);
     let decl = Decl {
         shadow: Some(vec![Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Rgba([0.0, 0.0, 0.0, 0.5]).into() }]),
         ring_width: Some(2.0),
         ring_color: Some(ring.into()),
+        radius: Some(6.0),
         ..Default::default()
     };
-    let shadows = base_refinement(&decl, &ctx()).box_shadow.expect("shadows");
-    assert_eq!(shadows.len(), 2, "the ring is appended after the real shadow");
+    let s = base_refinement(&decl, &ctx());
+    let shadows = s.box_shadow.expect("shadows");
+    assert_eq!(shadows.len(), 1, "only the real shadow");
     assert_eq!(shadows[0].offset.y, px(2.));
-    let last = &shadows[1];
-    assert_eq!(last.spread_radius, px(2.));
-    assert_eq!(last.blur_radius, px(0.));
-    assert_eq!(last.offset, gpui::point(px(0.), px(0.)));
-    assert_eq!(last.color, karui_host::style_map::color(ring));
+    let rings = s.karui_outlines.expect("a ring");
+    assert_eq!(rings.len(), 1);
+    assert_eq!((rings[0].outset, rings[0].width), (px(2.), px(2.)));
+    assert_eq!(rings[0].radius, Some(px(8.)), "the corners grow with the outset");
+    assert_eq!(rings[0].color, karui_host::style_map::color(ring));
 }
 
 #[test]
@@ -118,7 +120,7 @@ fn text_features_and_white_space() {
 }
 
 #[test]
-fn outline_becomes_spread_shadow_and_none_removes_it() {
+fn outline_becomes_an_overlay_past_its_offset_and_none_removes_it() {
     use karui_tree::OutlineStyle;
     let ember = Rgba([1.0, 0.6, 0.24, 1.0]);
     let decl = Decl {
@@ -128,29 +130,43 @@ fn outline_becomes_spread_shadow_and_none_removes_it() {
         outline_color: Some(ember.into()),
         ..Default::default()
     };
-    let shadows = base_refinement(&decl, &ctx()).box_shadow.expect("an outline shadow");
-    assert_eq!(shadows.len(), 1);
-    // Its outer edge lands where the outline's does: offset + width outside the border box.
-    assert_eq!(shadows[0].spread_radius, px(4.));
-    assert_eq!(shadows[0].blur_radius, px(0.));
-    assert_eq!(shadows[0].color, karui_host::style_map::color(ember));
+    let s = base_refinement(&decl, &ctx());
+    assert_eq!(s.box_shadow, None, "no shadow that would fill a transparent box");
+    let rings = s.karui_outlines.expect("an outline");
+    assert_eq!(rings.len(), 1);
+    // Outer edge at offset + width; only the width is drawn, so the offset stays a gap.
+    assert_eq!((rings[0].outset, rings[0].width), (px(4.), px(2.)));
+    assert_eq!(rings[0].color, karui_host::style_map::color(ember));
     let none = Decl { outline_style: Some(OutlineStyle::None), ..decl };
-    assert_eq!(base_refinement(&none, &ctx()).box_shadow, Some(vec![]));
+    assert_eq!(base_refinement(&none, &ctx()).karui_outlines, Some(vec![]));
 }
 
 #[test]
-fn state_refinement_keeps_base_shadows_under_an_outline() {
+fn state_refinement_keeps_the_base_ring_under_an_outline() {
     use karui_host::style_map::state_refinement;
     use karui_tree::OutlineStyle;
     let base = Decl {
         shadow: Some(vec![Shadow { x: 0.0, y: 2.0, blur: 4.0, spread: 0.0, color: Rgba([0.0, 0.0, 0.0, 0.5]).into() }]),
+        ring_width: Some(1.0),
+        ring_color: Some(Rgba([1.0; 4]).into()),
         ..Default::default()
     };
     let focus = Decl { outline_style: Some(OutlineStyle::Solid), outline_width: Some(2.0), color: Some(Rgba([1.0; 4]).into()), ..Default::default() };
     let s = state_refinement(&base, &focus, &ctx());
-    assert_eq!(s.box_shadow.expect("shadows").len(), 2, "the base shadow and the outline");
+    assert_eq!(s.karui_outlines.expect("outlines").len(), 2, "the base ring and the outline");
+    assert_eq!(s.box_shadow, None, "the base shadow stays as it is");
     let plain = Decl { opacity: Some(0.5), ..Default::default() };
-    assert_eq!(state_refinement(&base, &plain, &ctx()).box_shadow, None);
+    assert_eq!(state_refinement(&base, &plain, &ctx()).karui_outlines, None);
+}
+
+#[test]
+fn sr_only_is_an_invisible_one_px_box_out_of_the_flow() {
+    let decl = Decl { sr_only: Some(true), width: Some(Len::Px(16.0)), ..Default::default() };
+    let s = base_refinement(&decl, &ctx());
+    assert_eq!(s.position, Some(gpui::Position::Absolute));
+    assert_eq!((s.size.width, s.size.height), (Some(Length::from(px(1.))), Some(Length::from(px(1.)))));
+    assert_eq!((s.overflow.x, s.overflow.y), (Some(gpui::Overflow::Hidden), Some(gpui::Overflow::Hidden)));
+    assert_eq!(s.opacity, Some(0.0));
 }
 
 #[test]
