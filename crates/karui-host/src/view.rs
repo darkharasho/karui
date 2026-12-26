@@ -675,6 +675,7 @@ impl Render for WindowView {
             // Forget what is kept about nodes that are gone.
             self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
             self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
+            self.shared.entered.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
         }
         self.interact.markdown.begin_frame();
@@ -1129,19 +1130,29 @@ impl Builder<'_, '_> {
                 crate::piece::is_piece_root(self.tree, id, styled.decl())
             };
         // A node that animates draws its frames alone (Task 13), unless it can't be a piece or
-        // is hidden by `display: none` (then it doesn't animate). It becomes a piece, or goes back
-        // inline, only while no mouse button is down: either changes its elements' GPUI ids, and
-        // a press whose element changed identity before the release delivers no click.
+        // is hidden by `display: none` (then it doesn't animate). It becomes a piece only while
+        // no mouse button is down, and goes back inline only once it has been idle for
+        // `DEMOTE_AFTER` with the pointer off it and no button down: either change gives its
+        // elements new GPUI ids (a press whose element changed identity delivers no click, and a
+        // hovered one is hovered again).
         let animated = !auto && !matches!(self.pieces.policy, crate::piece::PiecePolicy::None) && !self.display_none && {
             let styled = self.styled_decl(id, props);
             let decl = styled.decl();
             decl.display != Some(Display::None)
                 && (decl.animation.is_some() || decl.transition.is_some())
                 && crate::piece::can_root(self.tree, id, decl)
-                && if self.window.karui_pointer_pressed() {
-                    self.pieces.has_piece(id)
-                } else {
-                    self.animator.animates(id, decl)
+                && {
+                    let pressed = self.window.karui_pointer_pressed();
+                    let has = self.pieces.has_piece(id);
+                    if self.animator.animates(id, decl) {
+                        has || !pressed
+                    } else {
+                        // Undone only once idle for a while, unhovered and unpressed: a hover
+                        // back in soon after finds it still a piece.
+                        has && (pressed
+                            || self.last_bounds.borrow().get(&id).is_some_and(|b| b.contains(&self.window.mouse_position()))
+                            || self.animator.ran_within(id, crate::animate::DEMOTE_AFTER))
+                    }
                 }
         };
         self.pieces.is_root(id, || auto, || animated)
@@ -1816,7 +1827,7 @@ impl Builder<'_, '_> {
         // change draws the pieces that use it again (see `piece::Marker::mark_group_users`).
         let group_watch = (own_group.is_some() && self.pieces.active()).then(|| (self.pieces.marker(), self.view_id));
         if !pointer_none && (styled_hover || enter || leave || group_watch.is_some()) {
-            let (hovered, sink) = (self.shared.hovered.clone(), self.sink.clone());
+            let (hovered, entered, sink) = (self.shared.hovered.clone(), self.shared.entered.clone(), self.sink.clone());
             el = el.on_hover(move |on, window, cx| {
                 if let Some((marker, view)) = &group_watch
                     && marker.mark_group_users(id)
@@ -1830,7 +1841,9 @@ impl Builder<'_, '_> {
                         hovered.borrow_mut().remove(&id);
                     }
                 }
-                if (*on && enter) || (!*on && leave) {
+                // Once per hover, by node: a re-identified element reports it again.
+                let changed = if *on { entered.borrow_mut().insert(id) } else { entered.borrow_mut().remove(&id) };
+                if changed && ((*on && enter) || (!*on && leave)) {
                     let kind = if *on { "mouseenter" } else { "mouseleave" };
                     sink(events::hover_json(kind, id, window.mouse_position(), &window.modifiers()));
                 }

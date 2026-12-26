@@ -28,10 +28,12 @@ A node with a running animation or transition is a piece root too, under any pol
 frames render only that piece. A frame that changes only paint (opacity, colour, a transform that
 GPUI draws) asks for a paint-only frame (`Window::request_paint_frame`), so GPUI replays the rest
 of the window around it (`vendor-gpui.md`); one that changes layout (width, an offset keyframe)
-asks for an animation frame and measures the piece. A node becomes a piece, or goes back inline
-once it stops animating, only while no mouse button is down (`Window::karui_pointer_pressed`):
-either changes its elements' GPUI ids, which would drop a click pressed but not yet released. A
-node under `display: none`
+asks for an animation frame and measures the piece. A node becomes a piece only while no mouse
+button is down (`Window::karui_pointer_pressed`), and goes back inline only after 500 ms without a
+run (`animate::DEMOTE_AFTER`) with the pointer off it and no button down. Either change gives its
+elements new GPUI ids, which would drop a click pressed but not yet released; GPUI also reports a
+hovered element as hovered again, so `mouseenter`/`mouseleave` go to the page once per hover by
+node id (`Shared::entered`). A node under `display: none`
 doesn't animate. Pieces placed by fixed boxes (an animated dialog panel) count as kept for the
 frame's prunes (`keep_pieces` runs again after the overlay).
 

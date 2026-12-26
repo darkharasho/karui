@@ -150,7 +150,12 @@ pub struct Animator {
     /// Something ran since [`Animator::begin`] whose running values move or size its node (a
     /// width or offset).
     layout_ran: bool,
+    /// When each node last had something running (see [`Animator::ran_within`]).
+    last_ran: HashMap<u64, Instant>,
 }
+
+/// How long a node that stopped animating stays a piece (see `view::Builder::piece_root`).
+pub(crate) const DEMOTE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What ran in a piece's render (see [`Animator::end_piece`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,9 +173,16 @@ impl Animator {
         self.layout_ran = false;
     }
 
-    fn ran(&mut self, layout: bool) {
+    fn ran(&mut self, id: u64, layout: bool) {
         self.running = true;
         self.layout_ran |= layout;
+        let now = self.now();
+        self.last_ran.insert(id, now);
+    }
+
+    /// Whether something ran in node `id` within `window` of this frame.
+    pub(crate) fn ran_within(&self, id: u64, window: std::time::Duration) -> bool {
+        self.last_ran.get(&id).is_some_and(|at| self.now().saturating_duration_since(*at) < window)
     }
 
     /// Whether node `id`, whose style is `decl`, animates this frame: its animation has not
@@ -218,7 +230,7 @@ impl Animator {
             return target;
         }
         let value = run.value_at(now);
-        self.ran(matches!(prop, TransitionProp::Width | TransitionProp::Offset));
+        self.ran(id, matches!(prop, TransitionProp::Width | TransitionProp::Offset));
         value
     }
 
@@ -251,7 +263,7 @@ impl Animator {
             return None;
         }
         let p = iteration.fract();
-        self.ran(frames.iter().any(|k| k.offset_x.is_some() || k.offset_y.is_some()));
+        self.ran(id, frames.iter().any(|k| k.offset_x.is_some() || k.offset_y.is_some()));
         let track = |get: &dyn Fn(&Keyframe) -> Option<f32>, own: f32| sample(frames, get, own, p, anim.ease);
         let opacity = track(&|k| k.opacity, own.opacity);
         let x = track(&|k| k.offset_x, own.offset.0);
@@ -280,6 +292,7 @@ impl Animator {
         self.values.retain(|(id, _), _| met(id));
         self.runs.retain(|(id, _), _| met(id));
         self.animations.retain(|id, _| met(id));
+        self.last_ran.retain(|id, _| met(id));
         std::mem::take(&mut self.running)
     }
 }

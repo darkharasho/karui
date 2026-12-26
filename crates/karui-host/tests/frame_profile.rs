@@ -441,14 +441,7 @@ fn group_hover_shows_in_spliced_frames(cx: &mut TestAppContext) {
 fn click_pressed_while_a_transition_starts_is_delivered(cx: &mut TestAppContext) {
     // The press lands as the hover starts the button's transition; the transition's frames run
     // before the release (they would make the button a piece, changing its GPUI ids).
-    let sent: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
-    let sink: EventSink = {
-        let sent = sent.clone();
-        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
-    };
-    let core = core_with(styles(), &group_page());
-    let (view, cx) = cx.add_window_view(move |_, _| WindowView::new(core, 1).with_sink(sink));
-    cx.run_until_parked();
+    let (view, cx, sent) = open_with_sink(cx, &group_page());
     let at = view.read_with(cx, |v, _| v.bounds_of(502)).expect("laid out").center();
     cx.simulate_mouse_move(at, None, Modifiers::default());
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
@@ -467,4 +460,67 @@ fn click_pressed_while_a_transition_starts_is_delivered(cx: &mut TestAppContext)
     while tick(cx) > 0 {}
     let (_, after) = cx.update(|window, _| window.karui_draws());
     assert!(after > before, "the hover-out transition was spliced");
+}
+
+type Sent = Rc<RefCell<Vec<serde_json::Value>>>;
+
+/// `open_batch`, with the events the view sends to the page collected.
+fn open_with_sink<'a>(cx: &'a mut TestAppContext, batch: &str) -> (Entity<WindowView>, &'a mut VisualTestContext, Sent) {
+    let sent: Sent = Rc::default();
+    let sink: EventSink = {
+        let sent = sent.clone();
+        Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
+    };
+    let core = core_with(styles(), batch);
+    let (view, cx) = cx.add_window_view(move |_, _| WindowView::new(core, 1).with_sink(sink));
+    cx.run_until_parked();
+    (view, cx, sent)
+}
+
+fn count(sent: &Sent, kind: &str) -> usize {
+    sent.borrow().iter().filter(|e| e["type"] == kind).count()
+}
+
+#[gpui::test]
+fn hover_events_once_per_hover_across_piece_changes(cx: &mut TestAppContext) {
+    // A button with a hover colour transition and enter/leave listeners: hovering it in and out
+    // makes it a piece and, idle again, inline; the page hears each hover once.
+    let page = busy_page("small bg-line hover:bg-raised transition-colors", "button").replace(
+        r#"transition-colors"}"#,
+        r#"transition-colors","onMouseEnter":true,"onMouseLeave":true}"#,
+    );
+    let (view, cx, sent) = open_with_sink(cx, &page);
+    let at = view.read_with(cx, |v, _| v.bounds_of(500)).expect("laid out").center();
+    let away = at + point(px(0.), px(400.));
+    let settle = |cx: &mut VisualTestContext| {
+        let mut frames = 0;
+        while tick(cx) > 0 {
+            frames += 1;
+            assert!(frames < 60, "the transition never ended");
+        }
+    };
+    for cycle in 1..=2 {
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.run_until_parked();
+        // The transition ends with the pointer still inside; the page then draws again later
+        // (a root render), past the time a piece stays after its run.
+        settle(cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        settle(cx);
+        cx.simulate_mouse_move(away, None, Modifiers::default());
+        cx.run_until_parked();
+        settle(cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        settle(cx);
+        assert_eq!(
+            (count(&sent, "mouseenter"), count(&sent, "mouseleave")),
+            (cycle, cycle),
+            "after {cycle} hover cycles: {:?}",
+            sent.borrow().iter().map(|e| e["type"].clone()).collect::<Vec<_>>()
+        );
+    }
 }
