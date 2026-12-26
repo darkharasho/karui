@@ -313,7 +313,7 @@ impl VariantRig<'_> {
     fn batch(&mut self, json: &str) {
         self.core
             .borrow_mut()
-            .on_renderer_output(1, karui_renderer::RendererOutput::Batch(json.into()), &mut NoWindows);
+            .on_renderer_output(karui_host::commands::PageKey::static_page(1), karui_renderer::RendererOutput::Batch(json.into()), &mut NoWindows);
         self.redraw();
     }
 
@@ -514,7 +514,7 @@ impl Rig<'_> {
     fn batch(&mut self, json: &str) {
         self.core
             .borrow_mut()
-            .on_renderer_output(1, karui_renderer::RendererOutput::Batch(json.into()), &mut NoWindows);
+            .on_renderer_output(karui_host::commands::PageKey::static_page(1), karui_renderer::RendererOutput::Batch(json.into()), &mut NoWindows);
         self.redraw();
     }
 

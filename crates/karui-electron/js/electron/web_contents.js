@@ -57,11 +57,23 @@ class WebContents extends EventEmitter {
     return this._loading;
   }
 
-  // Resolves when the page has finished loading.
+  // Resolves when the page has finished loading, rejects when it can't be loaded.
   loadURL(url) {
     this._check();
     this._url = String(url);
-    const done = new Promise((resolve) => this.once('did-finish-load', resolve));
+    const done = new Promise((resolve, reject) => {
+      const finished = () => {
+        this.off('did-fail-load', failed);
+        resolve();
+      };
+      const failed = (_event, code, description, validatedURL) => {
+        this.off('did-finish-load', finished);
+        const err = new Error(`${description} (${code}) loading '${validatedURL}'`);
+        reject(Object.assign(err, { errno: code, code: description, url: validatedURL }));
+      };
+      this.once('did-finish-load', finished);
+      this.once('did-fail-load', failed);
+    });
     pump.send({ type: 'loadUrl', webContentsId: this.id, url: this._url });
     return done;
   }
@@ -160,6 +172,12 @@ pump.on('didFinishLoad', (e) => {
   wc._loading = false;
   wc.emit('did-finish-load');
 });
+pump.on('didFailLoad', (e) => {
+  const wc = registry.get(e.webContentsId);
+  if (!wc) return;
+  wc._loading = false;
+  wc.emit('did-fail-load', makeEvent(), e.errorCode, e.errorDescription, e.url, true);
+});
 pump.on('titleChanged', (e) => {
   const wc = registry.get(e.webContentsId);
   if (!wc) return;
@@ -226,7 +244,8 @@ pump.on('windowOpen', (e) => {
   if (allow) {
     const { BrowserWindow } = require('electron/browser_window');
     const child = new BrowserWindow({ ...(result.overrideBrowserWindowOptions || {}) });
-    child.loadURL(e.url);
+    // A page that can't be loaded is reported by `did-fail-load`; nobody awaits this one.
+    child.loadURL(e.url).catch(() => {});
     wc.emit('did-create-window', child, details);
   }
 });

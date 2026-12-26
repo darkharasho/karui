@@ -19,9 +19,9 @@ use serde_json::Value;
 
 use crate::bench::{self, BenchOptions};
 use crate::idle::QuietTimer;
-use crate::commands::{ClipboardAnswer, ClipboardRequest, HostCore, NodeFocus, WindowBackend, join_retired};
+use crate::commands::{ClipboardAnswer, ClipboardRequest, HostCore, NodeFocus, PageKey, WindowBackend, join_retired};
 use crate::dialog::{self, DialogRequest};
-use crate::prestart::Prestarter;
+use crate::prestart::{PageError, PreparedPage, Prestarter};
 use crate::view::WindowView;
 
 /// Exit code when no usable GPU was found.
@@ -214,7 +214,9 @@ pub struct AppOptions {
 enum Msg {
     /// The main process queued a command.
     Wake,
-    Output(u32, RendererOutput),
+    Output(PageKey, RendererOutput),
+    /// A load thread finished (`HostCore::page_prepared`).
+    PagePrepared(PageKey, Box<Result<PreparedPage, PageError>>),
     /// `run_main_process` returned.
     MainExited(i32),
 }
@@ -362,7 +364,12 @@ impl Ui {
             let mut core = self.core.borrow_mut();
             for msg in inbox {
                 match msg {
-                    Msg::Output(wc, out) => core.on_renderer_output(wc, out, &mut effects),
+                    Msg::Output(key, out) => core.on_renderer_output(key, out, &mut effects),
+                    Msg::PagePrepared(key, result) => {
+                        for event in core.page_prepared(key, *result, &mut effects) {
+                            let _ = self.events.send(event);
+                        }
+                    }
                     Msg::Wake => {
                         while let Ok(cmd) = self.commands.try_recv() {
                             if std::env::var_os("KARUI_TRACE").is_some() {
@@ -617,10 +624,14 @@ impl Host {
         let outputs = msgs.clone();
         let mut host_core = HostCore::new(
             handle.events.clone(),
-            Arc::new(move |wc, out| {
-                let _ = outputs.try_send(Msg::Output(wc, out));
+            Arc::new(move |key, out| {
+                let _ = outputs.try_send(Msg::Output(key, out));
             }),
         );
+        let prepared = msgs.clone();
+        host_core.set_prepared_sink(Arc::new(move |key, result| {
+            let _ = prepared.try_send(Msg::PagePrepared(key, Box::new(result)));
+        }));
         host_core.set_no_renderer(options.no_renderer);
         let mut prestarter = (!options.no_renderer).then(|| Prestarter::new(host_core.enable_prestart()));
         let (forward, commands) = mpsc::channel();
@@ -710,9 +721,21 @@ impl Host {
     /// After the window loop ended: lets the main process and the renderer threads finish and
     /// returns the exit code. This blocks, so it is only for exit, never for the event loop.
     pub fn finish(self) -> i32 {
-        let Host { ui, main_thread, cmd_thread, exit, .. } = self;
+        let Host { ui, inbox, main_thread, cmd_thread, exit } = self;
         let prestarted = ui.core.borrow().prestart_map();
         ui.core.borrow_mut().close_all();
+        // A page still being prepared is taken in (and, closed as everything is, dropped) so
+        // that its renderer is retired and joined below.
+        let loads_deadline = Instant::now() + SHUTDOWN;
+        while ui.core.borrow().loads_outstanding() > 0 && Instant::now() < loads_deadline {
+            match inbox.try_recv() {
+                Ok(Msg::PagePrepared(key, result)) => {
+                    ui.core.borrow_mut().page_prepared(key, *result, &mut Effects::default());
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
         drop(ui);
         let deadline = Instant::now() + SHUTDOWN;
         while !main_thread.is_finished() && Instant::now() < deadline {

@@ -298,7 +298,7 @@ fn checked_prop_change_restyles_its_peer_without_waiting(cx: &mut TestAppContext
     assert_eq!(rig.width(4), 10.0);
     rig.core
         .borrow_mut()
-        .on_renderer_output(1, karui_renderer::RendererOutput::Batch(r#"[["p",3,{"checked":true},[]]]"#.into()), &mut NoWindows);
+        .on_renderer_output(karui_host::commands::PageKey::static_page(1), karui_renderer::RendererOutput::Batch(r#"[["p",3,{"checked":true},[]]]"#.into()), &mut NoWindows);
     rig.frame();
     assert!(rig.next_frame() > 0, "the view asked for another frame");
     assert_eq!(rig.width(4), 50.0);

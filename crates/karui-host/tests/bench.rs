@@ -179,7 +179,7 @@ mod drive {
             // The page answers what it heard since the last frame.
             for value in inputs.borrow_mut().drain(..).filter(|_| answer) {
                 let batch = format!(r#"[["p",5,{{"value":{}}},[]]]"#, serde_json::to_string(&value).unwrap());
-                core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(batch.into()), &mut NoWindows);
+                core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(batch.into()), &mut NoWindows);
             }
             cx.update(|window, app| {
                 window.simulate_next_frame(app);

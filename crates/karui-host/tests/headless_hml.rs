@@ -180,8 +180,8 @@ fn protocol_answer_reaches_asking_renderer() {
     let out_tx = std::sync::Mutex::new(out_tx);
     let mut core = HostCore::new(
         events_tx,
-        std::sync::Arc::new(move |wc, out| {
-            let _ = out_tx.lock().unwrap().send((wc, out));
+        std::sync::Arc::new(move |key, out| {
+            let _ = out_tx.lock().unwrap().send((key, out));
         }),
     );
     let mut ui = NoWindows;
@@ -209,8 +209,9 @@ fn protocol_answer_reaches_asking_renderer() {
     let mut answers: Vec<String> = Vec::new();
     let mut page_id = None;
     while Instant::now() < deadline && (page_id.is_none() || answers.is_empty()) {
-        if let Ok((wc, out)) = outputs.recv_timeout(Duration::from_millis(20)) {
-            core.on_renderer_output(wc, out, &mut ui);
+        core.finish_loads(&mut ui);
+        if let Ok((key, out)) = outputs.recv_timeout(Duration::from_millis(20)) {
+            core.on_renderer_output(key, out, &mut ui);
         }
         while let Ok(event) = events.try_recv() {
             match event {
@@ -296,6 +297,7 @@ fn closing_a_window_does_not_wait_for_its_renderer() {
         },
         &mut ui,
     );
+    core.finish_loads(&mut ui);
     std::thread::sleep(Duration::from_millis(800));
     let start = Instant::now();
     core.handle(
@@ -310,4 +312,26 @@ fn closing_a_window_does_not_wait_for_its_renderer() {
     drop(core);
     assert!(join_retired(Duration::from_secs(20)), "the renderer thread never finished");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_file_of_unreadable_html_rejects() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/load-missing");
+    let profile = std::env::temp_dir().join(format!("karui-load-missing-{}", std::process::id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    // The app quits by itself: it never has a first screen.
+    let run = run_karui(&app, &profile, "--exit-after-first-screen");
+    let lines: Vec<&str> = run.lines.iter().map(|(_, l)| l.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "did-fail-load -6 ERR_FILE_NOT_FOUND missing.html true",
+            "rejected true loading=false",
+            "did-fail-load -6 ERR_FILE_NOT_FOUND broken.html true",
+            "rejected true loading=false",
+            "main-exited code=0",
+        ]
+    );
+    assert_eq!(run.exit, Some(0));
+    let _ = std::fs::remove_dir_all(&profile);
 }

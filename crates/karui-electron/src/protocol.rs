@@ -176,6 +176,13 @@ pub enum UiEvent {
     FirstFrame {
         web_contents_id: u32,
     },
+    /// A page could not be loaded (Chromium's net error code and name).
+    DidFailLoad {
+        web_contents_id: u32,
+        error_code: i32,
+        error_description: String,
+        url: String,
+    },
     TitleChanged {
         web_contents_id: u32,
         title: String,

@@ -65,7 +65,7 @@ impl Rig {
     /// The page commits a batch, and the window draws it.
     fn batch(&self, cx: &mut VisualTestContext, json: &str) {
         let mut backend = NoWindows::default();
-        self.core.borrow_mut().on_renderer_output(1, karui_renderer::RendererOutput::Batch(json.into()), &mut backend);
+        self.core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), karui_renderer::RendererOutput::Batch(json.into()), &mut backend);
         redraw(cx);
     }
 }

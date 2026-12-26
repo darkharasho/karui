@@ -11,7 +11,8 @@ use karui_renderer::RendererOutput;
 use karui_tree::Tag;
 use serde_json::Value;
 
-use crate::commands::{HostCore, WindowBackend, join_retired};
+use crate::commands::{HostCore, PageKey, WindowBackend, join_retired};
+use crate::prestart::{PageError, PreparedPage};
 
 /// The first screen has this many images.
 pub const FIRST_SCREEN_IMGS: usize = 10;
@@ -29,7 +30,9 @@ pub struct HeadlessOptions {
 enum Msg {
     /// The main process queued a command.
     Wake,
-    Output(u32, RendererOutput),
+    Output(PageKey, RendererOutput),
+    /// A load thread finished (`HostCore::page_prepared`).
+    PagePrepared(PageKey, Box<Result<PreparedPage, PageError>>),
     /// `run_main_process` returned.
     MainExited(anyhow::Result<i32>),
 }
@@ -48,6 +51,14 @@ impl WindowBackend for Backend {
     }
     fn quit(&mut self, code: i32) {
         self.quit = Some(code);
+    }
+}
+
+/// Nothing draws here: a layout read answers at once (with nothing) instead of waiting out its
+/// timeout.
+fn answer_layout_reads(core: &HostCore, wc: u32) {
+    if let (Some(store), Some(generation)) = (core.layout_store(wc), core.layout_generation(wc)) {
+        store.advance(generation);
     }
 }
 
@@ -76,13 +87,17 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
             let _ = exited.send(Msg::MainExited(result));
         })?;
 
+    let prepared = Mutex::new(msgs.clone());
     let outputs = Mutex::new(msgs);
     let mut core = HostCore::new(
         handle.events.clone(),
-        Arc::new(move |wc, out| {
-            let _ = outputs.lock().unwrap().send(Msg::Output(wc, out));
+        Arc::new(move |key, out| {
+            let _ = outputs.lock().unwrap().send(Msg::Output(key, out));
         }),
     );
+    core.set_prepared_sink(Arc::new(move |key, result| {
+        let _ = prepared.lock().unwrap().send(Msg::PagePrepared(key, Box::new(result)));
+    }));
     let mut backend = Backend::default();
     let mut printed = false;
 
@@ -102,13 +117,15 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
                     }
                 }
             }
-            Msg::Output(wc, out) => {
-                core.on_renderer_output(wc, out, &mut backend);
-                // Nothing draws here: a layout read answers at once (with nothing) instead of
-                // waiting out its timeout.
-                if let (Some(store), Some(generation)) = (core.layout_store(wc), core.layout_generation(wc)) {
-                    store.advance(generation);
+            Msg::Output(key, out) => {
+                core.on_renderer_output(key, out, &mut backend);
+                answer_layout_reads(&core, key.wc);
+            }
+            Msg::PagePrepared(key, result) => {
+                for event in core.page_prepared(key, *result, &mut backend) {
+                    let _ = handle.events.send(event);
                 }
+                answer_layout_reads(&core, key.wc);
             }
             Msg::MainExited(result) => {
                 main_code = Some(exit_code(result));
@@ -139,6 +156,23 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
         }
     }
     // The app quit (or its main process ended): let the main process finish, then every thread.
+    // A page still being prepared is taken in (and, closed as everything is, dropped) so that
+    // its renderer is retired and joined below.
+    core.close_all();
+    let deadline = Instant::now() + SHUTDOWN;
+    while core.loads_outstanding() > 0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match inbox.recv_timeout(left) {
+            Ok(Msg::PagePrepared(key, result)) => {
+                core.page_prepared(key, *result, &mut backend);
+            }
+            Ok(Msg::MainExited(result)) => main_code = Some(exit_code(result)),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
     drop(core);
     drop(handle.events);
     let deadline = Instant::now() + SHUTDOWN;

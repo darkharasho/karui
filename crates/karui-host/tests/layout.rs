@@ -52,7 +52,7 @@ impl Rig {
     /// backend does.
     fn batch(&self, cx: &mut VisualTestContext, json: &str) {
         let mut backend = Backend::default();
-        self.core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(json.into()), &mut backend);
+        self.core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
         for op in backend.0 {
             cx.update(|window, app| self.view.update(app, |view, cx| view.node_focus(op, window, cx)));
         }

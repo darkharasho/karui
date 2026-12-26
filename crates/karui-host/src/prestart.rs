@@ -1,10 +1,12 @@
-//! Starting a page's renderer before the UI thread handles the load.
+//! Reading a page and starting its renderer ([`prepare_page`]), which never happens on the UI
+//! thread, and doing it before the UI thread even handles the load.
 //!
 //! The UI thread spends its first ~200 ms creating the window and the GPU device while the main
 //! process (on its own thread) has already asked for the page. [`Prestarter`] watches the command
 //! stream on its way to the UI thread and starts the renderer for a `LoadUrl` at once, on the
-//! forwarder thread. `HostCore::load_url` then adopts the [`PreparedPage`] instead of spawning.
-//! The UI thread only ever takes the map lock briefly; file reads and the spawn happen outside it.
+//! forwarder thread. `HostCore::load_url` then adopts the [`PreparedPage`] instead of preparing
+//! one (on a thread of its own). The UI thread only ever takes the map lock briefly; file reads
+//! happen outside it, and it is held for no more than starting the renderer's threads.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,11 +20,13 @@ use karui_tree::StyleTable;
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-use crate::commands::{Deliver, file_url_path, nonce, platform, read_preload, retire};
+use crate::commands::{Deliver, PageKey, file_url_path, nonce, platform, read_preload, retire};
 use crate::layout_store::LayoutStore;
 
 /// A page whose renderer is running but which no window has adopted yet.
 pub struct PreparedPage {
+    /// The load this page is for; its renderer's output carries it.
+    pub key: PageKey,
     pub url: String,
     pub renderer: Option<RendererHandle>,
     pub styles: StyleTable,
@@ -113,16 +117,46 @@ pub fn set_user_data_dir(dir: PathBuf) {
     *USER_DATA.lock().unwrap() = Some(dir);
 }
 
+/// Which thread ran each `prepare_page` or prestart, by web contents (for tests).
+#[cfg(feature = "test-support")]
+static PREPARE_THREADS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+/// The names of the threads that read pages for `wc`, oldest first.
+#[cfg(feature = "test-support")]
+pub fn prepare_threads(wc: u32) -> Vec<String> {
+    let all = PREPARE_THREADS.lock().unwrap();
+    all.iter().filter(|(of, _)| *of == wc).map(|(_, name)| name.clone()).collect()
+}
+
 /// Reads `url`'s page, starts its renderer and loads its style table. `preload` is the preload
-/// script's path. The caller reports (and counts) errors.
+/// script's path. The caller reports (and counts) errors. This reads files: not for the UI thread.
 pub fn prepare_page(
-    wc: u32,
+    key: PageKey,
     url: &str,
     preload: Option<&str>,
     viewport: (f32, f32),
     ipc_tap: UnboundedSender<UiEvent>,
     deliver: Deliver,
 ) -> Result<PreparedPage, PageError> {
+    let files = read_page(key.wc, url, preload)?;
+    Ok(start_page(key, files, viewport, ipc_tap, deliver))
+}
+
+/// What a page is made of, read from disk.
+struct PageFiles {
+    url: String,
+    page_scripts: Vec<String>,
+    title: Option<String>,
+    preload: Option<(PathBuf, String)>,
+    styles: StyleTable,
+    styles_failed: bool,
+}
+
+fn read_page(wc: u32, url: &str, preload: Option<&str>) -> Result<PageFiles, PageError> {
+    #[cfg(feature = "test-support")]
+    PREPARE_THREADS.lock().unwrap().push((wc, std::thread::current().name().unwrap_or_default().to_owned()));
+    #[cfg(not(feature = "test-support"))]
+    let _ = wc;
     let path = file_url_path(url).ok_or(PageError::NotAFile)?;
     let html = std::fs::read_to_string(&path)
         .map_err(|err| PageError::Read(format!("{}: {err}", path.display())))?;
@@ -130,6 +164,32 @@ pub fn prepare_page(
     let (page_scripts, title) = page_scripts_from_html(&html, base)
         .map_err(|err| PageError::Scripts(format!("{}: {err:#}", path.display())))?;
     let preload = preload.and_then(read_preload);
+    let styles_path = base.join("karui-styles.json");
+    let mut styles_failed = false;
+    let styles = match std::fs::read_to_string(&styles_path) {
+        Ok(json) => StyleTable::from_json(&json).unwrap_or_else(|err| {
+            eprintln!("karui: {}: {err}", styles_path.display());
+            styles_failed = true;
+            crate::commands::empty_styles()
+        }),
+        Err(err) => {
+            eprintln!("karui: no karui-styles.json next to {}: {err}", path.display());
+            crate::commands::empty_styles()
+        }
+    };
+    Ok(PageFiles { url: url.to_owned(), page_scripts, title, preload, styles, styles_failed })
+}
+
+/// Starts the renderer of a page that has been read. Only spawns threads.
+fn start_page(
+    key: PageKey,
+    files: PageFiles,
+    viewport: (f32, f32),
+    ipc_tap: UnboundedSender<UiEvent>,
+    deliver: Deliver,
+) -> PreparedPage {
+    let PageFiles { url, page_scripts, title, preload, styles, styles_failed } = files;
+    let wc = key.wc;
     let nonce = nonce();
     let layout = LayoutStore::new();
     let boot = RendererBoot {
@@ -149,20 +209,6 @@ pub fn prepare_page(
         layout: Some(Arc::new(layout.clone())),
         storage_path: USER_DATA.lock().unwrap().as_ref().map(|d| d.join("Local Storage").join("karui.json")),
     };
-    let styles_path = base.join("karui-styles.json");
-    let mut styles_failed = false;
-    let styles = match std::fs::read_to_string(&styles_path) {
-        Ok(json) => StyleTable::from_json(&json).unwrap_or_else(|err| {
-            eprintln!("karui: {}: {err}", styles_path.display());
-            styles_failed = true;
-            crate::commands::empty_styles()
-        }),
-        Err(err) => {
-            eprintln!("karui: no karui-styles.json next to {}: {err}", path.display());
-            crate::commands::empty_styles()
-        }
-    };
-    // Styles are read first: the renderer starts last, so the page is in the map soon after.
     // The renderer talks to the main process through the gate; a thread moves its events along.
     let gate = Arc::new(IpcGate { state: Mutex::new(GateState::Held(Vec::new())), sink: ipc_tap });
     let (gated, mut held) = unbounded_channel::<UiEvent>();
@@ -176,16 +222,17 @@ pub fn prepare_page(
             }
         })
         .expect("spawning the IPC gate thread");
-    let renderer = spawn(boot, gated, Box::new(move |out| deliver(wc, out)));
-    Ok(PreparedPage {
-        url: url.to_owned(),
+    let renderer = spawn(boot, gated, Box::new(move |out| deliver(key, out)));
+    PreparedPage {
+        key,
+        url,
         renderer: Some(renderer),
         styles,
         early: Vec::new(),
         styles_failed,
         layout,
         gate,
-    })
+    }
 }
 
 /// Prestarted pages by web contents id. The UI thread and the forwarder share it.
@@ -229,26 +276,29 @@ impl Prestarter {
                 if !url.starts_with("file://") {
                     return;
                 }
-                // No lock is held while the page is read and its renderer spawned.
-                let Ok(page) = prepare_page(
-                    *wc,
-                    url,
-                    preload.as_deref(),
-                    *viewport,
-                    self.parts.ipc_tap.clone(),
-                    Arc::clone(&self.parts.deliver),
-                ) else {
+                // One page waits per web contents: it is for the oldest load the UI has not
+                // handled, and a later one must not replace it.
+                if self.parts.map.lock().unwrap().contains_key(wc) {
+                    return;
+                }
+                // No lock is held while the page is read. An error is reported by the UI's
+                // own attempt.
+                let Ok(files) = read_page(*wc, url, preload.as_deref()) else {
                     return;
                 };
                 if std::env::var_os("KARUI_TRACE").is_some() {
                     eprintln!("prestart: wc={wc} {url}");
                 }
-                // Only the first load of a web contents is prestarted. A later load (a reload)
-                // takes the ordinary path: a prestarted page's output could otherwise reach the
-                // old page's still-installed tree. TODO(M2): tag output with a page generation
-                // so reloads can be prestarted too.
-                self.windows.remove(wc);
-                self.parts.map.lock().unwrap().insert(*wc, page);
+                // The page is in the map before the UI can look for its renderer's output.
+                let mut map = self.parts.map.lock().unwrap();
+                let page = start_page(
+                    PageKey::next(*wc),
+                    files,
+                    *viewport,
+                    self.parts.ipc_tap.clone(),
+                    Arc::clone(&self.parts.deliver),
+                );
+                map.insert(*wc, page);
             }
             UiCommand::WindowOp { id, op: WindowOp::Destroy | WindowOp::Close } => {
                 // A window's id and its web contents id are separate; forget the window's.

@@ -68,7 +68,7 @@ impl Rig {
     /// requests in it go to the view, as the real backend does.
     fn batch(&self, json: &str) -> Vec<NodeFocus> {
         let mut backend = NoWindows::default();
-        self.core.borrow_mut().on_renderer_output(1, RendererOutput::Batch(json.into()), &mut backend);
+        self.core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
         backend.0
     }
 }
@@ -795,12 +795,12 @@ fn link_click_requests_open_external() {
     core.attach_static_page(1, 1, Tree::new(), styles());
     let mut backend = Recorder::default();
     for url in ["https://example.com/a?b=c", "http://example.com", "mailto:me@example.com", "HTTPS://EXAMPLE.COM"] {
-        core.on_renderer_output(1, RendererOutput::OpenExternal(url.into()), &mut backend);
+        core.on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::OpenExternal(url.into()), &mut backend);
     }
     assert_eq!(backend.opened.len(), 4, "{:?}", backend.opened);
     // Nothing happens for any other scheme: the page cannot make the host start a program.
     for url in ["file:///etc/passwd", "javascript:alert(1)", "ftp://example.com", "app://x", "/usr/bin/xterm", ""] {
-        core.on_renderer_output(1, RendererOutput::OpenExternal(url.into()), &mut backend);
+        core.on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::OpenExternal(url.into()), &mut backend);
     }
     assert_eq!(backend.opened.len(), 4, "{:?}", backend.opened);
 }

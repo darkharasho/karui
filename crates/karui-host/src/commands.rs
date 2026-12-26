@@ -3,12 +3,14 @@
 //!
 //! Everything here runs on the host's UI thread. Renderers run on their own threads; their
 //! output comes back through the `deliver` function given to [`HostCore::new`], which the host
-//! must route to [`HostCore::on_renderer_output`] on the UI thread.
+//! must route to [`HostCore::on_renderer_output`] on the UI thread. A page that was not
+//! prestarted is read on a thread of its own; the host routes what that produces
+//! ([`HostCore::set_prepared_sink`]) to [`HostCore::page_prepared`] the same way.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -102,7 +104,7 @@ pub trait WindowBackend {
 /// Who asked for a protocol request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asker {
-    Renderer { wc: u32, local_id: u32 },
+    Renderer { key: PageKey, local_id: u32 },
     Image,
 }
 
@@ -142,6 +144,7 @@ pub struct ImageResponse {
 }
 
 struct Page {
+    key: PageKey,
     renderer: Option<RendererHandle>,
     tree: Tree,
     /// Tailwind classes -> decls, from `karui-styles.json` next to the page's `index.html`.
@@ -225,6 +228,8 @@ struct Contents {
     window_id: u32,
     preload: Option<String>,
     page: Option<Page>,
+    /// The load being prepared on its own thread; `page` stays shown until it arrives.
+    pending: Option<Pending>,
     /// `IpcSend` payloads that arrived before the renderer existed, oldest first.
     queue: Vec<String>,
 }
@@ -239,7 +244,41 @@ struct Window {
     full_screen: bool,
 }
 
-pub type Deliver = Arc<dyn Fn(u32, RendererOutput) + Send + Sync>;
+/// One load of one web contents: what tells its renderer's output from that of the page it
+/// replaces, or was replaced by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PageKey {
+    pub wc: u32,
+    pub page: u64,
+}
+
+impl PageKey {
+    /// The key of a new load of `wc`. Numbers only go up, and none is 0.
+    pub fn next(wc: u32) -> PageKey {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        PageKey { wc, page: NEXT.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    /// The key of the page [`HostCore::attach_static_page`] gives `wc`.
+    pub const fn static_page(wc: u32) -> PageKey {
+        PageKey { wc, page: 0 }
+    }
+}
+
+pub type Deliver = Arc<dyn Fn(PageKey, RendererOutput) + Send + Sync>;
+
+/// Where a load thread puts what it prepared (see [`HostCore::set_prepared_sink`]).
+pub type PreparedSink = Arc<dyn Fn(PageKey, Result<PreparedPage, PageError>) + Send + Sync>;
+
+struct Pending {
+    key: PageKey,
+    url: String,
+    /// Output of its renderer that came before the page did.
+    early: Vec<RendererOutput>,
+}
+
+/// `net::ERR_FILE_NOT_FOUND`, what `did-fail-load` reports for a page that can't be read.
+const ERR_FILE_NOT_FOUND: i32 = -6;
 
 pub struct HostCore {
     events: UnboundedSender<UiEvent>,
@@ -264,6 +303,12 @@ pub struct HostCore {
     prestarted: Option<Prestarted>,
     /// Renderers this core started itself (not adopted from a prestart).
     spawned: usize,
+    prepared: PreparedSink,
+    /// What the default sink collected, for [`HostCore::finish_loads`].
+    #[cfg(feature = "test-support")]
+    prepared_inbox: std::sync::mpsc::Receiver<(PageKey, Result<PreparedPage, PageError>)>,
+    /// Load threads whose result has not come back to [`HostCore::page_prepared`].
+    loading: usize,
 }
 
 impl HostCore {
@@ -290,7 +335,19 @@ impl HostCore {
                 }
             })
             .expect("spawning the IPC tap thread");
+        // Until the host sets its own sink, results wait here; without test support they are
+        // dropped, which retires their renderers.
+        let (inbox_tx, inbox) = std::sync::mpsc::channel();
+        #[cfg(not(feature = "test-support"))]
+        drop(inbox);
+        let inbox_tx = Mutex::new(inbox_tx);
         HostCore {
+            prepared: Arc::new(move |key, result| {
+                let _ = inbox_tx.lock().unwrap().send((key, result));
+            }),
+            #[cfg(feature = "test-support")]
+            prepared_inbox: inbox,
+            loading: 0,
             events,
             deliver,
             ipc_tap,
@@ -315,6 +372,33 @@ impl HostCore {
         let map = Prestarted::default();
         self.prestarted = Some(Arc::clone(&map));
         PrestartParts { ipc_tap: self.ipc_tap.clone(), deliver: Arc::clone(&self.deliver), map }
+    }
+
+    /// Sets where load threads put their results; the host passes each to
+    /// [`HostCore::page_prepared`] on the UI thread.
+    pub fn set_prepared_sink(&mut self, sink: PreparedSink) {
+        self.prepared = sink;
+    }
+
+    /// How many load threads have yet to be heard from.
+    pub fn loads_outstanding(&self) -> usize {
+        self.loading
+    }
+
+    /// Waits for every load thread and takes in what it prepared, as a host's loop would.
+    #[cfg(feature = "test-support")]
+    pub fn finish_loads(&mut self, ui: &mut dyn WindowBackend) -> Vec<UiEvent> {
+        let mut events = Vec::new();
+        while self.loading > 0 {
+            let (key, result) = self.prepared_inbox.recv_timeout(Duration::from_secs(20)).expect("a page load");
+            events.extend(self.page_prepared(key, result, ui));
+        }
+        events
+    }
+
+    /// The load whose page `wc` shows.
+    pub fn page_key(&self, wc: u32) -> Option<PageKey> {
+        self.contents.get(&wc)?.page.as_ref().map(|p| p.key)
     }
 
     /// How many renderers this core started itself (adopted prestarts don't count).
@@ -379,7 +463,8 @@ impl HostCore {
             Contents {
                 window_id,
                 preload: None,
-                page: Some(Page { renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0, dir: None }),
+                pending: None,
+                page: Some(Page { key: PageKey::static_page(wc), renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0, dir: None }),
                 queue: Vec::new(),
             },
         );
@@ -524,6 +609,7 @@ impl HostCore {
                         window_id: id,
                         preload,
                         page: None,
+                        pending: None,
                         queue: Vec::new(),
                     },
                 );
@@ -630,8 +716,10 @@ impl HostCore {
             } => {
                 let asker = self.requests.lock().unwrap().remove(&request_id);
                 match asker {
-                    Some(Asker::Renderer { wc, local_id }) => {
-                        if let Some(page) = self.contents.get(&wc).and_then(|c| c.page.as_ref()) {
+                    Some(Asker::Renderer { key, local_id }) => {
+                        // A later page numbers its requests from the start again.
+                        let page = self.contents.get(&key.wc).and_then(|c| c.page.as_ref());
+                        if let Some(page) = page.filter(|p| p.key == key) {
                             page.send(RendererInput::Protocol {
                                 local_id,
                                 status,
@@ -707,6 +795,10 @@ impl HostCore {
             ]);
         };
         let prestarted = self.take_prestarted(wc);
+        // This load supersedes one still being prepared, whatever becomes of it.
+        if let Some(c) = self.contents.get_mut(&wc) {
+            c.pending = None;
+        }
         if file_url_path(url).is_none() || self.no_renderer {
             loaded_without_page(&mut events);
             return events;
@@ -715,37 +807,75 @@ impl HostCore {
             loaded_without_page(&mut events);
             return events;
         };
-        let mut prepared = match prestarted {
-            Some(page) if page.url == url => page,
+        match prestarted {
+            Some(page) if page.url == url => self.install(page, Vec::new(), ui),
             other => {
                 // A prestart for another URL is dropped (and its renderer retired).
                 drop(other);
                 let viewport = self.windows.get(&c.window_id).map_or((1280.0, 720.0), |w| {
                     (w.bounds.width as f32, w.bounds.height as f32)
                 });
-                match prepare_page(
-                    wc,
-                    url,
-                    c.preload.as_deref(),
-                    viewport,
-                    self.ipc_tap.clone(),
-                    Arc::clone(&self.deliver),
-                ) {
-                    Ok(page) => {
-                        self.spawned += 1;
-                        page
-                    }
-                    Err(PageError::NotAFile) => {
-                        loaded_without_page(&mut events);
-                        return events;
-                    }
-                    Err(PageError::Read(err) | PageError::Scripts(err)) => {
-                        eprintln!("karui: loading {err}");
-                        self.errors += 1;
-                        return events;
-                    }
-                }
+                let key = PageKey::next(wc);
+                c.pending = Some(Pending { key, url: url.to_owned(), early: Vec::new() });
+                let (url, preload) = (url.to_owned(), c.preload.clone());
+                let (ipc_tap, deliver) = (self.ipc_tap.clone(), Arc::clone(&self.deliver));
+                let prepared = Arc::clone(&self.prepared);
+                self.loading += 1;
+                std::thread::Builder::new()
+                    .name(format!("karui-load-{wc}"))
+                    .spawn(move || {
+                        let result = prepare_page(key, &url, preload.as_deref(), viewport, ipc_tap, deliver);
+                        prepared(key, result);
+                    })
+                    .expect("spawning a page load thread");
             }
+        }
+        events
+    }
+
+    /// Takes in what the load thread of `key` prepared: the page replaces the one shown, unless
+    /// a later load or the window's closing superseded it (its renderer is then retired).
+    /// Returns the events to send back.
+    pub fn page_prepared(
+        &mut self,
+        key: PageKey,
+        result: Result<PreparedPage, PageError>,
+        ui: &mut dyn WindowBackend,
+    ) -> Vec<UiEvent> {
+        self.loading = self.loading.saturating_sub(1);
+        if result.is_ok() {
+            self.spawned += 1;
+        }
+        let wanted = self.contents.get_mut(&key.wc).and_then(|c| c.pending.take_if(|p| p.key == key));
+        let Some(pending) = wanted else {
+            return Vec::new();
+        };
+        match result {
+            Ok(page) => {
+                self.install(page, pending.early, ui);
+                Vec::new()
+            }
+            // `load_url` only starts a thread for a `file://` URL.
+            Err(PageError::NotAFile) => Vec::new(),
+            Err(PageError::Read(err) | PageError::Scripts(err)) => {
+                eprintln!("karui: loading {err}");
+                self.errors += 1;
+                vec![UiEvent::DidFailLoad {
+                    web_contents_id: key.wc,
+                    error_code: ERR_FILE_NOT_FOUND,
+                    error_description: "ERR_FILE_NOT_FOUND".to_owned(),
+                    url: pending.url,
+                }]
+            }
+        }
+    }
+
+    /// Shows `prepared` in its web contents. `held` is output of its renderer that arrived
+    /// before it did.
+    fn install(&mut self, mut prepared: PreparedPage, held: Vec<RendererOutput>, ui: &mut dyn WindowBackend) {
+        let key = prepared.key;
+        let Some(c) = self.contents.get_mut(&key.wc) else {
+            return;
         };
         if prepared.styles_failed {
             self.errors += 1;
@@ -757,51 +887,50 @@ impl HostCore {
         }
         // The page has started loading as far as the main process knows: its held IPC follows.
         prepared.open_ipc();
-        let early = std::mem::take(&mut prepared.early);
+        let mut early = std::mem::take(&mut prepared.early);
+        early.extend(held);
         let styles = std::mem::replace(&mut prepared.styles, empty_styles());
         // A new page replaces the old one.
         c.page = Some(Page {
+            key,
             renderer: Some(renderer),
             tree: Tree::new(),
             styles,
             layout: prepared.layout.clone(),
             generation: 0,
-            dir: file_url_path(url).and_then(|p| p.parent().map(Path::to_path_buf)),
+            dir: file_url_path(&prepared.url).and_then(|p| p.parent().map(Path::to_path_buf)),
         });
         // Output that beat the adoption is handled now, in the order it arrived.
         for out in early {
-            self.on_renderer_output(wc, out, ui);
-        }
-        events
-    }
-
-    /// Keeps `out` with the prestarted page of `wc` that no window has adopted yet. Hands it
-    /// back when there is no such page.
-    fn hold_early(&self, wc: u32, out: RendererOutput) -> Option<RendererOutput> {
-        let Some(map) = &self.prestarted else { return Some(out) };
-        match map.lock().unwrap().get_mut(&wc) {
-            Some(page) => {
-                page.early.push(out);
-                None
-            }
-            None => Some(out),
+            self.on_renderer_output(key, out, ui);
         }
     }
 
-    /// Handles what renderer `wc` reported. Events for the main process go out directly.
-    pub fn on_renderer_output(&mut self, wc: u32, out: RendererOutput, ui: &mut dyn WindowBackend) {
-        // (On a reload, a page still installed keeps receiving, so output of the new page that
-        // comes before its adoption reaches the old tree. Reloads are not prestarted, so the
-        // new page's renderer only starts once it is adopted. TODO(M2): tag output with a page
-        // generation to close this for good.)
-        let installed = self.contents.get(&wc).is_some_and(|c| c.page.is_some());
-        let out = if installed { out } else {
-            // A prestarted renderer can report before its page is adopted; its output waits.
-            match self.hold_early(wc, out) {
-                Some(out) => out,
-                None => return,
-            }
-        };
+    /// Keeps `out` with the page of `key` that is not shown yet: the one being prepared, or the
+    /// prestarted one. Output of any other page is dropped.
+    fn hold_early(&mut self, key: PageKey, out: RendererOutput) {
+        let pending = self.contents.get_mut(&key.wc).and_then(|c| c.pending.as_mut());
+        if let Some(pending) = pending.filter(|p| p.key == key) {
+            pending.early.push(out);
+        } else if let Some(map) = &self.prestarted
+            && let Some(page) = map.lock().unwrap().get_mut(&key.wc).filter(|p| p.key == key)
+        {
+            page.early.push(out);
+        }
+    }
+
+    /// Handles what the renderer of `key` reported. Events for the main process go out directly.
+    pub fn on_renderer_output(&mut self, key: PageKey, out: RendererOutput, ui: &mut dyn WindowBackend) {
+        let wc = key.wc;
+        let contents = self.contents.get(&wc);
+        if contents.and_then(|c| c.page.as_ref()).is_none_or(|p| p.key != key) {
+            self.hold_early(key, out);
+            return;
+        }
+        // A page being replaced does not finish the load that replaces it.
+        if matches!(out, RendererOutput::Loaded) && contents.is_some_and(|c| c.pending.is_some()) {
+            return;
+        }
         let send = |event: UiEvent| {
             let _ = self.events.send(event);
         };
@@ -894,7 +1023,7 @@ impl HostCore {
                 url,
                 method,
             } => {
-                let request_id = self.new_request(Asker::Renderer { wc, local_id });
+                let request_id = self.new_request(Asker::Renderer { key, local_id });
                 let _ = self.events.send(UiEvent::ProtocolRequest {
                     request_id,
                     url,
