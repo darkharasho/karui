@@ -1498,3 +1498,38 @@ before. Where the commit lands decides it:
 the half-gap line 41.7). Median HALF-GAP in both; scroll, long frames, launch and memory pass.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 15 on Titan (before the drive fix)
+
+`BENCH_TITAN t15` at 0f0ce34: the typing trace, before fix round 1 (`4c833c9`, which made KarUI's drive focus
+two frames before the first key, as probe.js does; `c50d311`, which stopped the keyboard-modality switch from
+drawing before the key is routed). 6 warm runs per engine with the A0 Titan baseline; all runs completed.
+
+| Measure | KarUI | Electron | Result |
+|---|---|---|---|
+| launch to first screen (ms) | 689.5 | 695.0 | PASS (0.992) |
+| memory (MB) | 165.3 | 352.7 | PASS (0.469) |
+| scroll frame median (ms) | 16.8 | 16.7 | HALF-GAP (line 27.9) |
+| long frames (of 360) | 0 | 0 | PASS |
+| typing median (ms) | 37.2 | 24.0 | HALF-GAP (line 43.7) |
+| typing p95 (ms) | 58.5 | 32.9 | HALF-GAP (line 77.5) |
+
+**Verdict (warm, gating): HALF-GAP.**
+
+Typing trace (KarUI, medians, ms):
+
+| Stage | First key (6) | Later keys (36) |
+|---|---|---|
+| key to `input` sent (host) | 7.6 | 0.1 |
+| queued until the renderer takes it | 0.6 | 0.3 |
+| page: handlers, React, commit | 20.4 | 6.8 |
+| batch transfer to the UI thread | 2.5 | 1.2 |
+| batch apply | 0.2 | 0.0 |
+| wait for the drawing frame | 8.3 | 6.3 |
+| drawing frame to the next (sample end) | 15.5 | 16.9 |
+| sample | 55.8 | 36.6 |
+
+The first key's 7.6 ms before `input` is sent is the old drive's focus draw plus the modality redraw. Both
+are gone after fix round 1; Titan is re-measured at close-out. What remains on Titan is page time: React takes
+6.8 ms per later key and 20.4 ms for the first letter, which hides two sections, against Electron's whole
+sample of 24 ms. That is JS-engine speed, not frame or round-trip cost.
