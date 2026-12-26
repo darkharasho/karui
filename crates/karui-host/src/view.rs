@@ -117,6 +117,8 @@ pub struct WindowView {
     pub(crate) last_bounds: SharedBounds,
     /// The nodes laid out in the frame being drawn (their bounds in `last_bounds` are current).
     pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
+    /// The page install `Shared::entered` is about (cleared when another page is put in).
+    entered_page: Option<u64>,
     /// Scroll containers' handles, by node: their offsets, for the layout store and `scrollTop`.
     pub(crate) scroll: ScrollHandles,
     /// The text system's family names, read once.
@@ -162,6 +164,7 @@ impl WindowView {
             wc,
             last_bounds: Rc::default(),
             drawn: Rc::default(),
+            entered_page: None,
             scroll: Rc::default(),
             fonts: None,
             background: None,
@@ -619,6 +622,7 @@ impl Render for WindowView {
         let core_layout_store = core.layout_store(self.wc);
         let core_generation = core.layout_generation(self.wc).unwrap_or(0);
         let page_key = core.page_key(self.wc);
+        let page_install = core.page_install(self.wc);
         let Some((tree, styles)) = core.page_mut(self.wc) else {
             self.fonts = Some(fonts);
             return div().id(ElementId::Name("karui-window".into())).size_full().into_any_element();
@@ -676,7 +680,26 @@ impl Render for WindowView {
             self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
             self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.entered.borrow_mut().retain(|id| tree.node(*id).is_some());
+            self.shared.left_unsent.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
+        }
+        // `entered` holds only nodes hovered now: drawn last frame and under the pointer. A node
+        // hidden, moved away or on another page is dropped without a `mouseleave`, so its next
+        // hover sends `mouseenter` again.
+        if self.entered_page != page_install {
+            self.entered_page = page_install;
+            self.shared.entered.borrow_mut().clear();
+            self.shared.left_unsent.borrow_mut().clear();
+        } else {
+            let (drawn, bounds, at) = (self.drawn.borrow(), self.last_bounds.borrow(), window.mouse_position());
+            let mut left_unsent = self.shared.left_unsent.borrow_mut();
+            self.shared.entered.borrow_mut().retain(|id| {
+                let hovered = drawn.contains(id) && bounds.get(id).is_some_and(|b| b.contains(&at));
+                if !hovered {
+                    left_unsent.insert(*id);
+                }
+                hovered
+            });
         }
         self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();
@@ -1827,7 +1850,8 @@ impl Builder<'_, '_> {
         // change draws the pieces that use it again (see `piece::Marker::mark_group_users`).
         let group_watch = (own_group.is_some() && self.pieces.active()).then(|| (self.pieces.marker(), self.view_id));
         if !pointer_none && (styled_hover || enter || leave || group_watch.is_some()) {
-            let (hovered, entered, sink) = (self.shared.hovered.clone(), self.shared.entered.clone(), self.sink.clone());
+            let (hovered, sink) = (self.shared.hovered.clone(), self.sink.clone());
+            let (entered, left_unsent) = (self.shared.entered.clone(), self.shared.left_unsent.clone());
             el = el.on_hover(move |on, window, cx| {
                 if let Some((marker, view)) = &group_watch
                     && marker.mark_group_users(id)
@@ -1842,7 +1866,14 @@ impl Builder<'_, '_> {
                     }
                 }
                 // Once per hover, by node: a re-identified element reports it again.
-                let changed = if *on { entered.borrow_mut().insert(id) } else { entered.borrow_mut().remove(&id) };
+                // A node dropped from `entered` (hidden or moved away) whose element GPUI still
+                // counts as hovered sends its `mouseleave` when GPUI reports it.
+                let changed = if *on {
+                    left_unsent.borrow_mut().remove(&id);
+                    entered.borrow_mut().insert(id)
+                } else {
+                    entered.borrow_mut().remove(&id) || left_unsent.borrow_mut().remove(&id)
+                };
                 if changed && ((*on && enter) || (!*on && leave)) {
                     let kind = if *on { "mouseenter" } else { "mouseleave" };
                     sink(events::hover_json(kind, id, window.mouse_position(), &window.modifiers()));

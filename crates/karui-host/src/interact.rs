@@ -96,10 +96,15 @@ pub(crate) struct Shared {
     /// The node that has focus (reported by the focus listeners); key events go to it.
     pub(crate) focused: Rc<Cell<Option<u64>>>,
     pub(crate) hovered: Rc<RefCell<HashSet<u64>>>,
-    /// The nodes the page was last sent `mouseenter` for (and no `mouseleave` since), by node id:
-    /// a node whose element changes GPUI identity (a piece made or undone, Task 13) gets a fresh
-    /// hover state, and GPUI reports the hover again; the page hears it once.
+    /// The nodes hovered now that the page was sent `mouseenter` for, by node id: a node whose
+    /// element changes GPUI identity (a piece made or undone, Task 13) gets a fresh hover state,
+    /// and GPUI reports the hover again; the page hears it once. Each frame drops the nodes not
+    /// drawn or not under the pointer (see `left_unsent`), and a new page empties it.
     pub(crate) entered: Rc<RefCell<HashSet<u64>>>,
+    /// Nodes dropped from `entered` without a `mouseleave` (drawn no more, or not under the
+    /// pointer, at a frame's start): if GPUI still counts their element as hovered, its leave
+    /// is sent when it comes.
+    pub(crate) left_unsent: Rc<RefCell<HashSet<u64>>>,
     pub(crate) hover_built: Rc<RefCell<HashMap<u64, StyleRefinement>>>,
     /// The topmost node under the pointer for the `mousemove` being routed.
     pub(crate) moved: Rc<Pointer>,

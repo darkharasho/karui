@@ -32,7 +32,9 @@ fn styles() -> StyleTable {
             "bar":{"variant":"base","order":40,"decl":{"position":"relative","zIndex":60,"height":{"px":40}}},
             "menu":{"variant":"base","order":41,"decl":{"position":"absolute","zIndex":20,"top":{"px":30},"left":{"px":0},"width":{"px":120},"height":{"px":80}}},
             "badge":{"variant":"base","order":42,"decl":{"position":"absolute","top":{"px":50},"left":{"px":0},"width":{"px":120},"height":{"px":40}}},
-            "backdrop":{"variant":"base","order":43,"decl":{"position":"fixed","zIndex":55,"top":{"px":0},"left":{"px":0},"right":{"px":0},"bottom":{"px":0}}}
+            "backdrop":{"variant":"base","order":43,"decl":{"position":"fixed","zIndex":55,"top":{"px":0},"left":{"px":0},"right":{"px":0},"bottom":{"px":0}}},
+            "hidden":{"variant":"base","order":44,"decl":{"display":"none"}},
+            "spacer":{"variant":"base","order":45,"decl":{"width":{"px":120},"height":{"px":200}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -1416,4 +1418,71 @@ fn topmost_at_skips_clipped_and_pointerless_nodes(cx: &mut TestAppContext) {
         // Node 5 covers the scroller's top, but takes no pointer.
         assert_eq!(v.topmost_at(scroller.origin + gpui::point(gpui::px(5.), gpui::px(5.))), Some(4));
     });
+}
+
+/// Node 3 (enter and leave listeners) in wrapper 2 at the top; a 200 px spacer (5); wrapper 4 below.
+const MOVABLE: &str = r#"[["c",2,"div",{}],["c",3,"div",{"className":"box","onMouseEnter":true,"onMouseLeave":true}],["a",2,3],
+    ["c",5,"div",{"className":"spacer"}],["c",4,"div",{}],["a",0,2],["a",0,5],["a",0,4]]"#;
+
+/// Puts the pointer on node 3 from outside, with the events so far cleared.
+fn hover_node_3(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, rig: &Rig) -> gpui::Point<gpui::Pixels> {
+    cx.simulate_mouse_move(off_the_node(), None, Modifiers::none());
+    rig.sent.borrow_mut().clear();
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 1, "{:?}", rig.sent.borrow());
+    at
+}
+
+#[gpui::test]
+fn hover_after_a_hidden_parent_shows_again_sends_mouseenter(cx: &mut TestAppContext) {
+    // GPUI keeps a hidden element's hover state: shown again under the still pointer it is
+    // hovered as before (no event), and the crossings after it pair up as usual, though the frame
+    // drops the hidden node from what counts as hovered.
+    let (view, cx, rig) = open(cx, MOVABLE);
+    let at = hover_node_3(&view, cx, &rig);
+    rig.batch(r#"[["p",2,{"className":"hidden"},[]]]"#);
+    redraw(cx);
+    redraw(cx);
+    rig.batch(r#"[["p",2,{"className":""},[]]]"#);
+    redraw(cx);
+    redraw(cx);
+    assert_eq!(rig.events("mouseenter").len(), 1, "{:?}", rig.sent.borrow());
+    cx.simulate_mouse_move(off_the_node(), None, Modifiers::none());
+    assert_eq!(rig.events("mouseleave").len(), 1, "the leave still comes: {:?}", rig.sent.borrow());
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 2, "exactly one new mouseenter: {:?}", rig.sent.borrow());
+    assert_eq!(rig.events("mouseleave").len(), 1);
+}
+
+#[gpui::test]
+fn hover_after_a_move_away_and_back_sends_mouseenter(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, MOVABLE);
+    let at = hover_node_3(&view, cx, &rig);
+    rig.batch(r#"[["a",4,3]]"#);
+    redraw(cx);
+    let moved = view.read_with(cx, |v, _| (v.bounds_of(3), v.bounds_of(4), v.bounds_of(5)));
+    assert!(!moved.0.unwrap().contains(&at), "moved away from the pointer: {moved:?} at {at:?}");
+    rig.batch(r#"[["a",2,3]]"#);
+    redraw(cx);
+    cx.simulate_mouse_move(at + gpui::point(gpui::px(2.), gpui::px(1.)), None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 2, "{:?}", rig.sent.borrow());
+}
+
+#[gpui::test]
+fn first_hover_after_a_reload_reusing_ids_sends_mouseenter(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, MOVABLE);
+    hover_node_3(&view, cx, &rig);
+    // The new page has the same ids, node 3 below the spacer, away from the pointer.
+    let mut tree = Tree::new();
+    tree.apply(
+        decode_batch(r#"[["c",5,"div",{"className":"spacer"}],["c",3,"div",{"className":"box","onMouseEnter":true,"onMouseLeave":true}],["a",0,5],["a",0,3]]"#).unwrap(),
+    )
+    .unwrap();
+    rig.core.borrow_mut().attach_static_page(1, 1, tree, styles());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    assert_eq!(rig.events("mouseenter").len(), 2, "{:?}", rig.sent.borrow());
 }

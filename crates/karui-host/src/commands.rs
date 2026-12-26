@@ -159,6 +159,14 @@ struct Page {
     generation: u64,
     /// The folder of the page's `index.html`: what `<img src>` paths resolve against.
     dir: Option<PathBuf>,
+    /// Which install this is (see [`HostCore::page_install`]).
+    install: u64,
+}
+
+/// A number for a page install: each install gets a new one (static pages reuse their key).
+fn next_install() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A table with no classes: pages without a `karui-styles.json` draw unstyled.
@@ -401,6 +409,12 @@ impl HostCore {
     }
 
     /// The load whose page `wc` shows.
+    /// Which install `wc`'s page is: a new number each time a page is put in (a load, or
+    /// [`HostCore::attach_static_page`] again), unlike the static page's key.
+    pub fn page_install(&self, wc: u32) -> Option<u64> {
+        self.contents.get(&wc)?.page.as_ref().map(|p| p.install)
+    }
+
     pub fn page_key(&self, wc: u32) -> Option<PageKey> {
         self.contents.get(&wc)?.page.as_ref().map(|p| p.key)
     }
@@ -468,7 +482,7 @@ impl HostCore {
                 window_id,
                 preload: None,
                 pending: None,
-                page: Some(Page { key: PageKey::static_page(wc), renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0, dir: None }),
+                page: Some(Page { key: PageKey::static_page(wc), renderer: None, tree, styles, layout: LayoutStore::new(), generation: 0, dir: None, install: next_install() }),
                 queue: Vec::new(),
             },
         );
@@ -910,6 +924,7 @@ impl HostCore {
             layout: prepared.layout.clone(),
             generation: 0,
             dir: file_url_path(&prepared.url).and_then(|p| p.parent().map(Path::to_path_buf)),
+            install: next_install(),
         });
         // Output that beat the adoption is handled now, in the order it arrived.
         for out in early {

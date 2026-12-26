@@ -33,7 +33,9 @@ button is down (`Window::karui_pointer_pressed`), and goes back inline only afte
 run (`animate::DEMOTE_AFTER`) with the pointer off it and no button down. Either change gives its
 elements new GPUI ids, which would drop a click pressed but not yet released; GPUI also reports a
 hovered element as hovered again, so `mouseenter`/`mouseleave` go to the page once per hover by
-node id (`Shared::entered`). A node under `display: none`
+node id (`Shared::entered`). That set holds only nodes hovered now: each frame drops the ones not
+drawn or not under the pointer, with no `mouseleave` (a leave GPUI still sends for them later goes
+through, `Shared::left_unsent`), and a new page empties it. A node under `display: none`
 doesn't animate. Pieces placed by fixed boxes (an animated dialog panel) count as kept for the
 frame's prunes (`keep_pieces` runs again after the overlay).
 
