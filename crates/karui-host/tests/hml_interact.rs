@@ -119,6 +119,8 @@ fn run_child(name: &str) -> Outcome {
         .env("XDG_CONFIG_HOME", &data)
         .env("APPDATA", &data)
         .env("LOCALAPPDATA", &data)
+        // HML notifies about mod updates: never through the desktop's session bus (Linux).
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/karui-test-bus")
         // Covers are https URLs the host's own image loader would fetch: fail them at once.
         .env(karui_host::images::OFFLINE_ENV, "1")
         .stdout(Stdio::piped())

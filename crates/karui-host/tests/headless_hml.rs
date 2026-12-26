@@ -62,6 +62,8 @@ fn run_karui(stage: &Path, profile: &Path, flag: &str) -> Run {
         // runner's real one, and HML's single-instance lock makes the second one quit at once.
         .env("APPDATA", profile)
         .env("LOCALAPPDATA", profile)
+        // HML notifies about mod updates: never through the desktop's session bus (Linux).
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/karui-test-bus")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

@@ -48,6 +48,7 @@ pub fn extension() -> Extension {
     ops::single_instance::register(&mut registry);
     ops::deep_link::register(&mut registry);
     ops::native_image::register(&mut registry);
+    ops::notification::register(&mut registry);
     Extension {
         ops: registry,
         sources: JS_SOURCES,

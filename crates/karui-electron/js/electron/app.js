@@ -225,9 +225,11 @@ class App extends EventEmitter {
     return [exe ? String(exe) : info.execPath, list];
   }
 
-  // Windows: the id taskbar grouping and notifications use. Stored; elsewhere nothing happens.
+  // Windows: the id taskbar grouping and notifications use. Elsewhere nothing happens.
   setAppUserModelId(id) {
-    if (info.windows) this._appUserModelId = String(id);
+    if (!info.windows) return;
+    this._appUserModelId = String(id);
+    ops.notificationSetAppId(this._appUserModelId);
   }
 }
 

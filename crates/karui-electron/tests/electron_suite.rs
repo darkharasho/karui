@@ -50,6 +50,7 @@ areas! {
     dialog,
     instance,
     preload,
+    notification,
 }
 
 #[derive(Debug, Default)]
