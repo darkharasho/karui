@@ -39,14 +39,22 @@ outside the piece reaches the screen.
   (`Record::content`). A row that grows or shrinks because of a sibling therefore resizes the
   piece in the same layout, and GPUI's cache key (its bounds) redraws it at the new size. This also
   covers changes inside a sibling piece, which do not re-measure the pieces beside it.
-- **A sibling's own height, not its box.** A measured piece whose size changed re-measures the
-  pieces beside it in the next frame (`begin_frame`, `resized_parents`) only when its own height
-  changed: the probe's unsnapped intrinsic height (`Record::own`), or, for a piece without a
-  probe, its box by more than a pixel. A box that changed only because the row stretched it, or
-  because it snapped to whole pixels at a new place, does not. Before Task 11's review, it did:
-  in HML's search, filtered cards that moved between rows came out a pixel taller or shorter,
-  each such card re-measured every card in the grid, and they flipped back and forth for
-  hundreds of re-renders per key.
+- **A sibling's own height and width, not its box.** A measured piece whose size changed re-measures
+  the pieces beside it in the next frame (`begin_frame`, `resized_parents`). Two changes count. A
+  width change of more than a pixel counts, and it marks every sibling: in a flex row, or a grid
+  with content-sized columns, the siblings get new widths and so new wrapped heights. A change in
+  its own height counts too: above half a pixel in the probe's unsnapped intrinsic height
+  (`Record::own`), or, for a piece without a probe, above a pixel in its box. A box that changed
+  only because the row stretched it, or because it snapped to whole pixels at a new place, doesn't
+  count. Before Task 11's review it did: in HML's search, filtered cards that moved between rows
+  came out a pixel taller or shorter, and each such card re-measured every card in the grid. They
+  flipped back and forth, hundreds of re-renders per key.
+- **The cached box takes the unsnapped size.** Each measured piece's root is wrapped in a `Probe`.
+  The probe records the root's size before snapping (`Window::unsnapped_layout_size`,
+  `Record::exact`), and the cached box takes it through GPUI's exact lengths (`exact_width`,
+  `exact_height`, `exact_min_height`; see `docs/notes/vendor-gpui.md`). A box snapped to device
+  pixels would move the layout after it by a fraction of a pixel. In HML that put every card
+  below on another pixel, and each one rendered again, one frame after a card was measured.
 - **The intrinsic height is measured, not guessed.** When such a piece is measured, a `Probe`
   wraps its root. After the root's subtree is prepainted, the probe lays the subtree out again on
   its own: the root keeps the width it was drawn at (also a flex or grid root, which Taffy would

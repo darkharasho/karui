@@ -226,6 +226,11 @@ pub(crate) struct Record {
     pub(crate) inline: bool,
     /// The root's intrinsic height at its last probe (see [`Probe`]), unsnapped.
     pub(crate) own: Option<f32>,
+    /// The root's size when last measured, before GPUI snapped it to device pixels (see
+    /// [`Probe`]). The cached box takes it, so the layout around the box is the one the measured
+    /// piece gave: a snapped box would move what follows it by a fraction of a pixel, enough to
+    /// move pieces below it to another pixel and render them again.
+    pub(crate) exact: Option<Size<Pixels>>,
     /// The origin its nodes' bounds were last put back at by [`Fixup`], and its render count then.
     pub(crate) restored: Option<(gpui::Point<Pixels>, u64)>,
     /// How many times it rendered (tests), and how many of those were measured.
@@ -280,8 +285,9 @@ pub(crate) struct Pieces {
     page_state: Option<PageState>,
     pub(crate) page_state_gen: u64,
     viewport: Option<(f32, f32)>,
-    /// Each probed piece root's intrinsic height, written by its [`Probe`] in prepaint.
-    pub(crate) intrinsic: Rc<RefCell<HashMap<u64, f32>>>,
+    /// Each measured piece root's unsnapped size and, if probed, its intrinsic height, written by
+    /// its [`Probe`] in prepaint.
+    pub(crate) intrinsic: Rc<RefCell<HashMap<u64, Probed>>>,
     /// The last two inherited text styles found equal or not (see [`TextMemo`]).
     text_memo: TextMemo,
     /// Bumped whenever a record's nodes may have changed (a piece rendered, or pieces dropped).
@@ -434,7 +440,7 @@ impl Pieces {
         let mut intrinsic = self.intrinsic.borrow_mut();
         let mut resized_parents = Vec::new();
         for (root, rec) in self.records.borrow_mut().iter_mut() {
-            let measured = intrinsic.remove(root);
+            let (exact, measured) = intrinsic.remove(root).map_or((None, None), |p| (Some(p.exact), p.own));
             if !std::mem::take(&mut rec.finalize) {
                 continue;
             }
@@ -452,45 +458,48 @@ impl Pieces {
             if rec.mode == Mode::Measure {
                 let old = rec.size.replace(origin.size);
                 rec.parent_size = tree.parent(*root).and_then(|p| bounds.get(&p)).map(|b| b.size);
-                let height = f32::from(origin.size.height);
-                // Within a pixel of the measured height: not stretched (pixel snapping).
-                rec.content = measured
-                    .filter(|_| rec.watch_height && rec.free)
-                    .map(|own| if height - own < 1. { height } else { own.min(height) });
+                rec.exact = exact;
+                // Its own height, unless its box is shorter (a `max-height`).
+                let height = exact.map_or(f32::from(origin.size.height), |e| f32::from(e.height));
+                rec.content = measured.filter(|_| rec.watch_height && rec.free).map(|own| own.min(height));
                 // Its size snaps to whole pixels at its position, so a piece that moved can come
-                // out a pixel taller or shorter with nothing in it changed: with a probe, only a
-                // change in its unsnapped height counts (its siblings' boxes follow the row's
-                // stretch either way); without one, more than a pixel.
+                // out a pixel taller or shorter with nothing in it changed. What counts: a width
+                // change of more than a pixel (it changes its row siblings' share of a flex row or
+                // a content-sized grid row, so their wrapped heights), and a height change: with
+                // a probe, of its unsnapped height by more than half a pixel (its siblings' boxes
+                // follow the row's stretch either way); without one, of its box by more than a
+                // pixel.
                 let prev_own = std::mem::replace(&mut rec.own, measured.filter(|_| rec.watch_height));
-                let resized = match (old, prev_own, rec.own) {
-                    (None, _, _) => false,
-                    (Some(_), Some(a), Some(b)) => a != b,
-                    (Some(old), _, _) => {
-                        old != origin.size
-                            && ((old.width - origin.size.width).abs() > px(1.) || (old.height - origin.size.height).abs() > px(1.))
-                    }
-                };
-                if resized && rec.watch_height {
-                    resized_parents.extend(rec.parent_node.map(|p| (p, *root)));
+                let wider = old.is_some_and(|old| (old.width - origin.size.width).abs() > px(1.));
+                let taller = old.is_some_and(|old| match (prev_own, rec.own) {
+                    (Some(a), Some(b)) => (a - b).abs() > 0.5,
+                    _ => (old.height - origin.size.height).abs() > px(1.),
+                });
+                if (wider || taller) && rec.watch_height {
+                    resized_parents.extend(rec.parent_node.map(|p| (p, *root, wider)));
                 }
             }
         }
         drop(intrinsic);
-        // A piece that changed size in a flex row may change its siblings' share of the row, and
-        // one in a grid row the height of siblings whose box keeps its measured height.
+        // A piece that changed size in a flex row may change its siblings' share of the row, one
+        // that changed width in a grid may change its siblings' widths (content-sized columns),
+        // and one in a grid row the height of siblings whose box keeps its measured height.
         if !resized_parents.is_empty() {
             let siblings: Vec<u64> = self
                 .records
                 .borrow()
                 .iter()
-                .filter(|(root, rec)| rec.watch_height && resized_parents.iter().any(|(p, r)| rec.parent_node == Some(*p) && r != *root))
-                .filter(|(_, rec)| {
-                    let row = rec.input.as_ref().is_some_and(|i| matches!(i.parent_flex, Some(gpui::FlexDirection::Row | gpui::FlexDirection::RowReverse)));
-                    let pinned = match (rec.content, rec.size) {
-                        (Some(c), Some(size)) => c >= f32::from(size.height) - 0.5,
-                        _ => true,
-                    };
-                    row || pinned
+                .filter(|(root, rec)| {
+                    let mut beside = resized_parents.iter().filter(|(p, r, _)| rec.parent_node == Some(*p) && r != *root).peekable();
+                    if !rec.watch_height || beside.peek().is_none() {
+                        return false;
+                    }
+                    beside.any(|(_, _, wider)| *wider)
+                        || rec.input.as_ref().is_some_and(|i| matches!(i.parent_flex, Some(gpui::FlexDirection::Row | gpui::FlexDirection::RowReverse)))
+                        || match (rec.content, rec.size) {
+                            (Some(c), Some(size)) => c >= f32::from(size.height) - 0.5,
+                            _ => true,
+                        }
                 })
                 .map(|(root, _)| *root)
                 .collect();
@@ -613,11 +622,19 @@ impl Pieces {
         match (measure, rec.size, rec.outer.clone()) {
             (false, Some(size), Some(mut style)) => {
                 rec.mode = Mode::Cached;
+                // The unsnapped sizes, where known (see `Record::exact`).
                 style.size.width = Some(size.width.into());
+                style.exact_width = rec.exact.map(|e| e.width);
                 // Where the row stretches it, the box sizes from the content and the row's stretch.
                 match rec.content.filter(|_| watch_height) {
-                    Some(content) => style.min_size.height = Some(px(content).into()),
-                    None => style.size.height = Some(size.height.into()),
+                    Some(content) => {
+                        style.min_size.height = Some(px(content).into());
+                        style.exact_min_height = Some(px(content));
+                    }
+                    None => {
+                        style.size.height = Some(size.height.into());
+                        style.exact_height = rec.exact.map(|e| e.height);
+                    }
                 }
                 entity.cached(style).into_any_element()
             }
@@ -892,7 +909,17 @@ impl Pieces {
 struct Probe {
     child: AnyElement,
     root: u64,
-    sink: Rc<RefCell<HashMap<u64, f32>>>,
+    /// Lays the subtree out again for its intrinsic height (else only reads its size).
+    measure: bool,
+    sink: Rc<RefCell<HashMap<u64, Probed>>>,
+}
+
+/// What a [`Probe`] read in prepaint.
+pub(crate) struct Probed {
+    /// The root's size as laid out, before snapping.
+    exact: Size<Pixels>,
+    /// Its intrinsic height at that width, if measured.
+    own: Option<f32>,
 }
 
 impl Element for Probe {
@@ -922,9 +949,13 @@ impl Element for Probe {
         cx: &mut App,
     ) {
         self.child.prepaint(window, cx);
-        let space = gpui::size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::MinContent);
-        let own = window.measure_subtree(*layout, space, cx);
-        self.sink.borrow_mut().insert(self.root, f32::from(own.height));
+        // Before `measure_subtree`, which lays the subtree out again.
+        let exact = window.unsnapped_layout_size(*layout);
+        let own = self.measure.then(|| {
+            let space = gpui::size(AvailableSpace::Definite(exact.width), AvailableSpace::MinContent);
+            f32::from(window.measure_subtree(*layout, space, cx).height)
+        });
+        self.sink.borrow_mut().insert(self.root, Probed { exact, own });
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut LayoutId, _: &mut (), window: &mut Window, cx: &mut App) {
@@ -1124,8 +1155,9 @@ impl WindowView {
         }
         self.profiles.add_piece(start.elapsed(), out.counters);
         let el = el.unwrap_or_else(|| div().into_any_element());
-        if free && self.pieces.probes(root) {
-            return Probe { child: el, root, sink: self.pieces.intrinsic.clone() }.into_any_element();
+        if mode == Mode::Measure {
+            let measure = free && self.pieces.probes(root);
+            return Probe { child: el, root, measure, sink: self.pieces.intrinsic.clone() }.into_any_element();
         }
         el
     }

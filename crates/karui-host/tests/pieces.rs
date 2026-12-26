@@ -71,7 +71,8 @@ fn styles() -> StyleTable {
             "has-[:focus-visible]:wide":{"variant":"has-focus-visible","order":60,"decl":{"width":{"px":50}}},
             "group-focus-visible:wide":{"variant":"group-focus-visible","order":61,"decl":{"width":{"px":50}}},
             "focus:wide":{"variant":"focus","order":62,"decl":{"width":{"px":50}}},
-            "focus-visible:wide":{"variant":"focus-visible","order":63,"decl":{"width":{"px":50}}}
+            "focus-visible:wide":{"variant":"focus-visible","order":63,"decl":{"width":{"px":50}}},
+            "grid-cols-3":{"variant":"base","order":64,"decl":{"gridCols":{"repeat":3}}}
         },"root":{"fontSize":14}}"##,
     )
     .unwrap()
@@ -1252,4 +1253,54 @@ fn card_stretched_by_its_row_does_not_remeasure_the_grid_again(cx: &mut TestAppC
     assert_eq!(height(rig.bounds(101)), 30.0, "the next row keeps its height");
     let renders: Vec<u64> = (100..129).zip(&before).map(|(r, b)| rig.renders(r) - b).collect();
     assert!(renders.iter().all(|n| *n <= 2), "no card measured again after the box's frame (renders per card): {renders:?}");
+}
+
+#[gpui::test]
+fn flex_row_piece_narrowed_by_a_sibling_piece_wraps_to_its_new_height_in_the_next_frame(cx: &mut TestAppContext, reference: &mut TestAppContext) {
+    // A 200 px flex row: piece 10 as wide as its one-word text, piece 20 (`flex-1`) with text that
+    // wraps. Piece 10's word grows: 10 widens without getting taller, and 20, narrower, wraps to
+    // more lines. 20's height must be what a fresh build gives, once 10's new size is known.
+    let page = |word: &str| {
+        format!(
+            r#"[["c",5,"div",{{"className":"flex w-200"}}],["c",10,"div",{{}}],["t",11,"{word}"],["a",10,11],
+            ["c",20,"div",{{"className":"flex-1"}}],["t",21,"one two three four five six seven eight nine ten"],["a",20,21],["a",5,10],["a",5,20],["a",0,5]]"#
+        )
+    };
+    let wide = "wwwwwwwwwwwwwwww";
+    let want = {
+        let mut rig = open(reference, &page(wide), &[10, 20]);
+        (height(rig.bounds(20)), width(rig.bounds(20)))
+    };
+    let mut rig = open(cx, &page("w"), &[10, 20]);
+    let (h, w) = (height(rig.bounds(20)), width(rig.bounds(20)));
+    assert!(w > want.1 && h < want.0, "the reference page has 20 narrower and taller: {h}x{w} -> {want:?}");
+    rig.batch(&format!(r#"[["x",11,"{wide}"]]"#));
+    rig.frame();
+    assert_eq!((height(rig.bounds(20)), width(rig.bounds(20))), want, "20 at its new width and wrapped height");
+    rig.settle();
+    assert_eq!((height(rig.bounds(20)), width(rig.bounds(20))), want, "and it stays there");
+}
+
+#[gpui::test]
+fn measured_card_cached_again_moves_no_card_after_it(cx: &mut TestAppContext) {
+    // A three-column grid 200 px wide (66.67 px tracks) of 30 cards, each a 3:4 box and a word:
+    // card and row heights are fractions of a pixel. Card 100's word changes: it is measured, then
+    // cached again. Its cached box takes the size it was measured at, fraction included, so the
+    // rows after it stay where they were and no other card renders.
+    let mut batch = String::from(r#"[["c",5,"ul",{"className":"grid grid-cols-3 w-200"}],["a",0,5]"#);
+    for i in 0..30u64 {
+        let (id, cover, text) = (100 + i, 200 + i, 300 + i);
+        batch += &format!(r#",["c",{id},"li",{{}}],["c",{cover},"div",{{"className":"aspect-[3/4]"}}],["a",{id},{cover}],["t",{text},"card"],["a",{id},{text}],["a",5,{id}]"#);
+    }
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    assert_eq!(roots_of(&mut rig).len(), 30);
+    let tops = |rig: &mut Rig| (100..130).map(|r| rig.bounds(r).origin.y).collect::<Vec<_>>();
+    let before_tops = tops(&mut rig);
+    let before: Vec<u64> = (101..130).map(|r| rig.renders(r)).collect();
+    rig.batch(r#"[["x",300,"word"]]"#);
+    rig.settle();
+    assert_eq!(tops(&mut rig), before_tops, "no card moved");
+    let after: Vec<u64> = (101..130).map(|r| rig.renders(r)).collect();
+    assert_eq!(after, before, "no other card rendered");
 }

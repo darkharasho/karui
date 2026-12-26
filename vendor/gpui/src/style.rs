@@ -318,6 +318,16 @@ pub struct Style {
     /// grid's width in the same layout.
     pub grid_cols_auto_fill: Option<Pixels>,
 
+    /// KarUI: a width, height and minimum height taken as given, not snapped to device pixels as
+    /// `size` and `min_size` are. When set they replace those. A cached box that must take the
+    /// exact size its content laid out at (a fraction of a pixel included) uses them, so the
+    /// layout around it is the one its content gave.
+    pub exact_width: Option<Pixels>,
+    /// KarUI: see `exact_width`.
+    pub exact_height: Option<Pixels>,
+    /// KarUI: see `exact_width`.
+    pub exact_min_height: Option<Pixels>,
+
     /// The row span of this element
     /// Equivalent to the Tailwind `grid-rows-<number>`
     pub grid_rows: Option<GridTemplate>,
@@ -831,6 +841,9 @@ impl Default for Style {
             grid_rows: None,
             grid_cols: None,
             grid_cols_auto_fill: None,
+            exact_width: None,
+            exact_height: None,
+            exact_min_height: None,
             grid_location: None,
 
             #[cfg(debug_assertions)]

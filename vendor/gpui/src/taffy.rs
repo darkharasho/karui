@@ -538,8 +538,7 @@ impl TaffyLayoutEngine {
             AvailableSpace::Definite(width) => {
                 let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
                 let mut own = style.clone();
-                own.size.width =
-                    taffy::style::Dimension::length(round_to_device_pixel(width.0, scale_factor));
+                own.size.width = taffy::style::Dimension::length(width.0 * scale_factor);
                 self.taffy.set_style(id.0, own).expect(EXPECT_MESSAGE);
                 Some(style)
             }
@@ -706,6 +705,15 @@ impl TaffyLayoutEngine {
     // edges will still close globally, and painted border widths are still
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
+
+    /// KarUI: `id`'s border-box size as laid out, before snapping to device pixels.
+    pub(crate) fn unsnapped_size(&self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let size = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
+        Size {
+            width: Pixels(size.width / scale_factor),
+            height: Pixels(size.height / scale_factor),
+        }
+    }
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
@@ -892,6 +900,9 @@ layout_style! {
     grid_rows: Option<GridTemplate>,
     grid_cols: Option<GridTemplate>,
     grid_cols_auto_fill: Option<Pixels>,
+    exact_width: Option<Pixels>,
+    exact_height: Option<Pixels>,
+    exact_min_height: Option<Pixels>,
     grid_location: Option<crate::GridLocation>,
 }
 
@@ -942,14 +953,27 @@ impl LayoutStyle {
             .unwrap_or_default()
         }
 
+        // KarUI: exact lengths replace the snapped ones (see `Style::exact_width`).
+        let mut size: taffy::geometry::Size<taffy::style::Dimension> = self.size.to_taffy(rem_size, scale_factor);
+        let mut min_size: taffy::geometry::Size<taffy::style::LengthPercentageAuto> = self.min_size.to_taffy(rem_size, scale_factor);
+        if let Some(width) = self.exact_width {
+            size.width = taffy::style::Dimension::length(width.0 * scale_factor);
+        }
+        if let Some(height) = self.exact_height {
+            size.height = taffy::style::Dimension::length(height.0 * scale_factor);
+        }
+        if let Some(height) = self.exact_min_height {
+            min_size.height = taffy::style::LengthPercentageAuto::length(height.0 * scale_factor);
+        }
+
         taffy::style::Style {
             display: self.display.into(),
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
             position: self.position.into(),
             inset: self.inset.to_taffy(rem_size, scale_factor),
-            size: self.size.to_taffy(rem_size, scale_factor),
-            min_size: self.min_size.to_taffy(rem_size, scale_factor),
+            size,
+            min_size,
             max_size: self.max_size.to_taffy(rem_size, scale_factor),
             aspect_ratio: self.aspect_ratio,
             margin: self.margin.to_taffy(rem_size, scale_factor),

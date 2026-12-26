@@ -6381,6 +6381,15 @@ impl Window {
         size
     }
 
+    /// KarUI: `layout_id`'s size as this frame laid it out, before it was snapped to device
+    /// pixels (its bounds are snapped). Read it before `measure_subtree`, which lays the subtree
+    /// out again.
+    pub fn unsnapped_layout_size(&mut self, layout_id: LayoutId) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+        let scale_factor = self.scale_factor();
+        self.layout_engine.as_ref().unwrap().unsnapped_size(layout_id, scale_factor)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
