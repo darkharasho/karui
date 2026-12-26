@@ -282,3 +282,61 @@ MB and 0.66 ms style: each element's kept style was 1128 bytes, almost all of it
 own decl. `468a8a6` boxes that decl.
 
 Titan: pending (controller).
+
+## 2026-12-26: Task 6, whole-tree passes only when their inputs change; layout deltas (Linux)
+
+KarUI `ddfacb7` (on `ec1836d`): the view reuses last frame's element list, node states, scroll
+wants, shown-open map and event mask while its `FrameInputs` (tree generation, focus, keyboard,
+the controls' and disclosures' shown-state generations, viewport) are unchanged; the tree keeps
+its event mask and element count incrementally; the layout store takes deltas after the first
+frame. HML `c6b247d`, Electron 44.8.0, same staged apps as A0.
+
+**Conditions.** As A0: headless cage session, `BENCH_LINUX t6` (6 warm runs per engine, `--baseline
+bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3. Load average at start / end: 2.10 / 1.37.
+Out: `results/m3-linux-t6`. 6 of 6 runs completed on both engines. A repeat followed at once (load
+0.49 / 0.38, `results/m3-linux-t6-repeat`), to check the typing change below.
+
+| Measure | Before (Task 5) | Task 6 | Task 6 repeat | Electron (Task 6 run) | Speed gate (Task 6 run) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 475.5 | 474.0 | 472.0 | 468.0 | PASS 1.013 |
+| memory (MB, PSS) | 166.6 | 165.7 | 166.1 | 352.8 | PASS 0.470 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 6 | 1 | 0 | 0 | PASS (bar 5) |
+| typing median (ms) | 30.9 | 22.4 | 23.0 | 27.4 | PASS (bar 27.4) |
+| typing p95 (ms) | 70.6 | 52.6 | 53.0 | 33.0 | **FAIL** (bar 41.2, half-gap 41.7) |
+
+(Task 5's repeat: long frames 0, typing 30.2 / 53.3.)
+
+**Verdict (warm, against the A0 baseline): NO-GO** (typing p95 only). The typing median row now
+passes, in both runs.
+
+KarUI's typing samples fall in two groups: about 21-24 ms (the page's answer drawn in the next
+frame) and 29 ms or more (a frame later). Task 6 moved keys into the first group: 25 and 22 of 42
+in the two runs, against 17 in each of Task 5's runs and 8 in its pre-task control. The cause was not
+traced; the frame's own CPU time fell by the walk (0.5 ms) and the publish no longer rebuilds the
+store's map under its lock, so a page answer that arrives late in a frame more often makes the
+next one. The p95 is set by three samples of about 53 ms in each run (Task 5 repeat: 53-54 too).
+
+### Frame profile (KarUI, medians per frame, `m3-linux-t6`)
+
+| Part | Scroll before (Task 5) | Scroll | Typing before (Task 5) | Typing |
+|---|---|---|---|---|
+| frames | 363 | 360 | 164 | 173 |
+| walk (ms) | 0.52 | 0.00 | 0.50 | 0.00 |
+| style (ms) | 0.54 | 0.56 | 0.53 | 0.55 |
+| build (ms) | 3.21 | 3.22 | 3.17 | 3.20 |
+| layout (ms) | 2.78 | 2.89 | 2.75 | 2.77 |
+| paint (ms) | 1.51 | 1.51 | 1.48 | 1.47 |
+| present (ms) | 1.20 | 1.18 | 1.15 | 1.14 |
+| nodes built | 3051 | 3051 | 3011 | 3011 |
+| styles computed | 2304 | 2304 | 2269 | 2269 |
+| whole-tree passes | 5 | 0 | 5 | 0 |
+| elements | 2304 | 2304 | 2269 | 2269 |
+
+Every scroll frame made no whole-tree pass (360 of 360). Of 173 typing frames, 48 made passes:
+the frames that drew a page answer (one per key, 42 keys) and a few more; the rest reuse. Layout
+(which includes the publish, run after prepaint) is 0.1 ms higher on scroll frames (2.91 in the
+repeat): a grid scroll moves almost every element, so the delta is nearly the whole map and saves
+nothing there. The deltas pay off on frames where little moves.
+
+Titan: pending (controller).
