@@ -879,3 +879,32 @@ switch and the grid moving all re-render every card; fix round 1 targets that. S
 wheel step moves every card, so each card misses GPUI's cache (ruling F4), and a missed piece costs more
 than building it in place. Task 12's moved-origin replay is the fix. Titan after fix round 1 is measured
 with Task 12's run.
+
+## 2026-12-26: Task 11 fix round 1 on Titan
+
+`BENCH_TITAN t11b` at 0a9c25f, which has fix round 1 (`6bdb290`: focus and modality keep cached pieces, cheaper per-piece work, a sibling re-measures only when a card's own height changes). It doesn't have round 2 (`3540b64`). 6 warm runs per engine with the A0 Titan baseline; all runs completed.
+
+| Measure | KarUI | Electron | Result | t11 KarUI |
+|---|---|---|---|---|
+| launch to first screen (ms) | 694.0 | 715.0 | PASS (0.971) | 700.0 |
+| memory (MB) | 162.9 | 351.8 | PASS (0.463) | 163.0 |
+| scroll frame median (ms) | 36.5 | 16.7 | FAIL (half-gap line 27.9) | 41.2 |
+| long frames (of 360) | 354 | 0 | FAIL (half-gap line 179.5) | 354 |
+| typing median (ms) | 36.2 | 28.5 | HALF-GAP (line 43.7) | 35.3 |
+| typing p95 (ms) | 88.6 | 33.0 | FAIL (half-gap line 77.5) | 124.2 |
+
+Frame profile (medians per frame):
+
+| | Scroll | Typing |
+|---|---|---|
+| style (ms) | 1.44 | 0.30 |
+| build (ms) | 11.50 | 2.21 |
+| layout (ms) | 10.05 | 3.12 |
+| paint (ms) | 6.28 | 0.65 |
+| present (ms) | 0.65 | 0.56 |
+| pieces rendered | 369 | 2 |
+| nodes built | 3051 | 55 |
+
+The p95 fell by 36 ms once focus and the modality switch stopped re-rendering every card. What remains is the
+first key: hiding two sections moves the grid, so all 369 cards render again. Cheaper per-piece work cut 4.7 ms
+off the scroll median. Both the first key and scroll need moved pieces to be replayed (Task 12).
