@@ -217,3 +217,68 @@ triple style computation matters less on Titan than how many elements are built 
 frame. That points at Phase B (rebuilding and laying out only what changed) more than at Phase A's
 trims. Typing frames cost about the same, so typing pays the same rebuild cost, plus the page's
 round trip.
+
+## 2026-12-26: Task 5, style each element once per frame (Linux)
+
+KarUI `468a8a6` (`e1754dc`, the per-frame style and `divide-y` memos, plus `468a8a6`, which boxes a
+node's own decl). HML `c6b247d`, Electron 44.8.0, same staged apps as A0.
+
+**Conditions.** As A0: headless cage session, `BENCH_LINUX t5` (6 warm runs per engine, `--baseline
+bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3. Load average at start / end: 1.54 / 0.61.
+Out: `results/m3-linux-t5`. 6 of 6 runs completed on both engines.
+
+| Measure | Before (A0) | Task 5 | Electron (Task 5 run) | Speed gate |
+|---|---|---|---|---|
+| launch to first screen (ms) | 484.5 | 475.5 | 470.0 | PASS 1.012 |
+| memory (MB, PSS) | 165.9 | 166.6 | 353.3 | PASS 0.472 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 2 | 6 | 2 | **FAIL** (bar 5) |
+| typing median (ms) | 32.4 | 30.9 | 27.6 | FAIL (bar 27.6) |
+| typing p95 (ms) | 41.9 | 70.6 | 33.1 | FAIL (bar 41.4) |
+
+**Verdict (warm, against the A0 baseline): NO-GO.**
+
+The long frames and the p95 come from one KarUI run of the six: it has all 6 long frames (27-47 ms)
+and typing samples of 71, 90 and 100 ms; the other five have no long frame and no sample over 47 ms.
+Electron was not disturbed, so outside load is not shown. Two more 6-run benches followed in the
+same session to tell noise from a regression (load 0.40-0.46 at start), the first with the pre-task
+binary (`1d5b9c5`), the second with `468a8a6` again:
+
+| KarUI | pre-task control | Task 5 repeat |
+|---|---|---|
+| memory (MB) | 165.7 | 167.2 |
+| scroll frame median (ms) | 16.0 | 16.0 |
+| long frames (of 360) | 1 | 0 |
+| typing median (ms) | 33.6 | 30.2 |
+| typing p95 (ms) | 55.0 | 53.3 |
+| style, scroll / typing (ms) | 1.30 / 1.29 | 0.54 / 0.54 |
+
+Out: `results/m3-linux-t5-control`, `results/m3-linux-t5-repeat`. The control's p95 (55.0 ms) is as
+far over A0's 41.9 ms as the repeat's, so it is not from this task. Typing median is 0.6-3 ms lower
+in the two boxed Task 5 runs than in the control; that is within what typing moves between runs, so
+no typing gain is claimed.
+
+### Frame profile (KarUI, medians per frame, `m3-linux-t5`)
+
+| Part | Scroll before (A0) | Scroll | Typing before (A0) | Typing |
+|---|---|---|---|---|
+| frames | 362 | 363 | 176 | 164 |
+| walk (ms) | 0.51 | 0.52 | 0.50 | 0.50 |
+| style (ms) | 1.32 | 0.54 | 1.30 | 0.53 |
+| build (ms) | 3.34 | 3.21 | 3.32 | 3.17 |
+| layout (ms) | 2.70 | 2.78 | 2.67 | 2.75 |
+| paint (ms) | 1.50 | 1.51 | 1.46 | 1.48 |
+| present (ms) | 1.09 | 1.20 | 1.10 | 1.15 |
+| nodes built | 3051 | 3051 | 3011 | 3011 |
+| styles computed | 5356 | 2304 | 5276 | 2269 |
+| whole-tree passes | 5 | 5 | 5 | 5 |
+| elements | 2304 | 2304 | 2269 | 2269 |
+
+Style fell by about 0.8 ms a frame and build did not grow. Styles computed now equals the element
+count (text nodes are built but not styled).
+
+**Memory note.** The first version (`e1754dc` alone, `results/m3-linux-t5-unboxed`) measured 168.3
+MB and 0.66 ms style: each element's kept style was 1128 bytes, almost all of it the rarely used
+own decl. `468a8a6` boxes that decl.
+
+Titan: pending (controller).
