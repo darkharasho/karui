@@ -34,7 +34,7 @@ use gpui::{
     WindowControlArea, canvas, div, point, px,
 };
 use karui_tree::{
-    AppRegion, BODY, Decl, Display, EventMask, Node, NodeKind, NodeState, Position, ROOT, StyleTable,
+    AppRegion, BODY, Decl, Display, EventMask, Node, NodeKind, NodeState, Position, Props, ROOT, StyleTable,
     Tag, Tree,
 };
 
@@ -133,6 +133,9 @@ pub struct WindowView {
     pub(crate) hits: Vec<HitSlot>,
     /// Page subtrees drawn as cached views (see [`crate::piece`]).
     pub(crate) pieces: Pieces,
+    /// The frame's resolved styles, shared by the root's builder and the pieces rendered in the
+    /// same draw (see [`StyleMemo`]).
+    pub(crate) memo: StyleMemo,
     /// File-drag listeners the last frame put up (see [`crate::drag`]).
     drag_listeners: usize,
     /// The last frames' profiles (see [`crate::frame_profile`]).
@@ -168,7 +171,8 @@ impl WindowView {
             images: ImageState::default(),
             animator: Default::default(),
             hits: Vec::new(),
-            pieces: Pieces::default(),
+            pieces: Pieces::new(crate::piece::PiecePolicy::initial()),
+            memo: StyleMemo::default(),
             drag_listeners: 0,
             profiles: Profiles::default(),
             frame_cache: FrameCache::default(),
@@ -503,6 +507,14 @@ impl WindowView {
         let viewport_width = f32::from(viewport.width);
         let view_id = cx.entity_id();
         let marker = piece.map(|p| (p.root, self.pieces.marker()));
+        // The root's builder starts the frame's styles; a piece's, rendered later in the same
+        // draw, reads and adds to them.
+        let mut memo = std::mem::take(&mut self.memo);
+        if piece.is_none() || memo.frame != self.pieces.frame {
+            memo.styled.clear();
+            memo.divides.clear();
+            memo.frame = self.pieces.frame;
+        }
         Builder {
             tree,
             styles,
@@ -550,8 +562,8 @@ impl WindowView {
             parent_flex: None,
             select: None,
             stack: Default::default(),
-            styled: HashMap::new(),
-            divides: HashMap::new(),
+            styled: memo.styled,
+            divides: memo.divides,
             counters: BuildCounters::default(),
             pieces: &mut self.pieces,
             piece,
@@ -724,8 +736,9 @@ impl Render for WindowView {
         for class in builder.styles.take_unknown() {
             warn_once(format!("class {class}"), format!("karui: unknown class {class}"));
         }
-        let BuildOut { fonts, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
+        let BuildOut { memo, fonts, seen_scroll, seen_inputs, seen_focus, frame_images, counters, placed, .. } = builder.finish();
         drop(core);
+        self.memo = memo;
         self.hits = hits;
         let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), view_id));
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id));
@@ -970,8 +983,20 @@ pub(crate) struct Builder<'a, 'c> {
     pub(crate) volatile: bool,
 }
 
+/// Each node's style and each parent's divider, resolved once per frame: nothing they read (the
+/// tree, the node states, the window width) changes between the root's render and the pieces'
+/// renders of the same draw (GPUI renders the root on every draw, before any piece).
+#[derive(Default)]
+pub(crate) struct StyleMemo {
+    /// The frame (`Pieces::frame`) they were resolved in.
+    pub(crate) frame: u64,
+    pub(crate) styled: HashMap<u64, Rc<NodeStyle>>,
+    pub(crate) divides: HashMap<u64, Divide>,
+}
+
 /// What a builder leaves when it is done.
 pub(crate) struct BuildOut {
+    pub(crate) memo: StyleMemo,
     pub(crate) fonts: Vec<String>,
     pub(crate) seen_scroll: HashSet<u64>,
     pub(crate) seen_inputs: HashSet<u64>,
@@ -992,6 +1017,7 @@ pub(crate) struct BuildOut {
 impl Builder<'_, '_> {
     pub(crate) fn finish(self) -> BuildOut {
         BuildOut {
+            memo: StyleMemo { frame: self.pieces.frame, styled: self.styled, divides: self.divides },
             fonts: self.ctx.font_fallback,
             seen_scroll: self.seen_scroll,
             seen_inputs: self.seen_inputs,
@@ -1024,6 +1050,18 @@ impl Builder<'_, '_> {
         self.seen_scroll.extend(&kept);
         self.frame_images.seen_images.extend(&kept);
         self.frame_images.seen_svgs.extend(&kept);
+    }
+
+    /// Whether element `id` roots a piece (see [`crate::piece::is_piece_root`]). Its style is
+    /// resolved here once for the frame; the build reads it from the same cache.
+    fn piece_root(&mut self, id: u64, props: &Props) -> bool {
+        let auto = matches!(self.pieces.policy, crate::piece::PiecePolicy::Auto)
+            && self.tree.parent(id).is_some_and(|p| self.tree.children(p).len() >= crate::piece::LIST_MIN)
+            && {
+                let styled = self.styled_decl(id, props);
+                crate::piece::is_piece_root(self.tree, id, styled.decl())
+            };
+        self.pieces.is_root(id, || auto)
     }
 
     /// Hands node `id` to its piece (see `piece`): the element that draws it, cached or not.
@@ -1282,11 +1320,11 @@ impl Builder<'_, '_> {
         let tree = self.tree;
         let Node { kind, .. } = tree.node(id)?;
         if !in_overlay
-            && self.pieces.is_root(id)
+            && let NodeKind::Element { tag, props } = kind
             && self.piece.is_none_or(|p| p.root != id)
             && !self.pending_marker
             && self.select.is_none()
-            && let NodeKind::Element { tag, .. } = kind
+            && self.piece_root(id, props)
             && !self.dialog_closed(tag, id)
             && self.flow(id) != Flow::Skip
         {

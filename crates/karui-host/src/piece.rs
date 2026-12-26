@@ -1,7 +1,9 @@
 //! Cached pieces: page subtrees drawn as GPUI cached views (`Entity::cached`), so a frame reuses
 //! what an untouched subtree drew instead of building it again.
 //!
-//! Which nodes root a piece is the [`PiecePolicy`]'s call (`None` until Task 11). The builder
+//! Which nodes root a piece is the [`PiecePolicy`]'s call: by default ([`PiecePolicy::Auto`])
+//! each element child of an element with [`LIST_MIN`] or more element children
+//! ([`is_piece_root`]), the boundary Task 8's checkpoint chose. The builder
 //! hands such a node to [`Pieces::element`] instead of building it, with what the node inherits
 //! from its ancestors ([`PieceInput`]). A piece is drawn:
 //! - uncached (measured in its parent's layout, R11) when it is dirty, has no size yet, its input
@@ -47,7 +49,7 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, DefiniteLength, Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId,
     LayoutId, Length, Pixels, Size, StyleRefinement, WeakEntity, Window, div, px, relative,
 };
-use karui_tree::{Cascade, EventMask, Tree};
+use karui_tree::{Cascade, Decl, EventMask, Node, NodeKind, Overflow, Position, Tree};
 
 use crate::commands::PageKey;
 use crate::stacking::HitSlot;
@@ -61,9 +63,46 @@ pub(crate) enum PiecePolicy {
     None,
     /// These nodes (tests).
     Roots(HashSet<u64>),
-    /// Chosen by the view (Task 11). Nothing yet.
-    #[allow(dead_code)]
+    /// The items of long lists ([`is_piece_root`]); `WindowView::new`'s default.
     Auto,
+}
+
+impl PiecePolicy {
+    /// The policy a new window starts with: `Auto`. Test builds can set `KARUI_PIECES` to `none`
+    /// or `auto` (ruling F19).
+    pub(crate) fn initial() -> PiecePolicy {
+        #[cfg(feature = "test-support")]
+        if let Ok(value) = std::env::var("KARUI_PIECES") {
+            match value.as_str() {
+                "none" => return PiecePolicy::None,
+                "auto" => return PiecePolicy::Auto,
+                other => panic!("KARUI_PIECES is none or auto, not {other:?}"),
+            }
+        }
+        PiecePolicy::Auto
+    }
+}
+
+/// How many element children make an element's children pieces (Task 8, decision 3: HML's game
+/// grid, whose cards are about 97% of the nodes a frame builds).
+pub(crate) const LIST_MIN: usize = 24;
+
+/// Whether element `id`, whose style is `decl`, roots a piece under [`PiecePolicy::Auto`]: an
+/// element child of an element with at least [`LIST_MIN`] element children (text children do not
+/// count). Not a text field (already its own entity), a scroll container (its content moves on
+/// every scroll, so it would never be reused), a hidden node or a fixed box (drawn by the
+/// overlay): those are built in place. A list inside a piece makes its own items pieces.
+pub(crate) fn is_piece_root(tree: &Tree, id: u64, decl: &Decl) -> bool {
+    let Some(Node { kind: NodeKind::Element { tag, props }, .. }) = tree.node(id) else { return false };
+    if props.hidden || crate::controls::text_mode(tag, props).is_some() {
+        return false;
+    }
+    if decl.position == Some(Position::Fixed) || decl.overflow_x == Some(Overflow::Scroll) || decl.overflow_y == Some(Overflow::Scroll) {
+        return false;
+    }
+    let Some(parent) = tree.parent(id) else { return false };
+    let element = |child: &&u64| matches!(tree.node(**child), Some(Node { kind: NodeKind::Element { .. }, .. }));
+    tree.children(parent).iter().filter(element).take(LIST_MIN).count() >= LIST_MIN
 }
 
 /// What a piece's render reads from outside its subtree: when it differs from the last render's,
@@ -202,16 +241,22 @@ pub(crate) struct Pieces {
 }
 
 impl Pieces {
+    pub(crate) fn new(policy: PiecePolicy) -> Pieces {
+        Pieces { policy, ..Pieces::default() }
+    }
+
     /// Whether pieces are in use at all (with none, the view builds as it always did).
     pub(crate) fn active(&self) -> bool {
         !matches!(self.policy, PiecePolicy::None) || !self.by_root.is_empty()
     }
 
-    /// Whether node `id` roots a piece (built inline when its last render asked to be).
-    pub(crate) fn is_root(&self, id: u64) -> bool {
+    /// Whether node `id` roots a piece (built inline when its last render asked to be). `auto`
+    /// answers for [`PiecePolicy::Auto`].
+    pub(crate) fn is_root(&self, id: u64, auto: impl FnOnce() -> bool) -> bool {
         let chosen = match &self.policy {
-            PiecePolicy::None | PiecePolicy::Auto => false,
+            PiecePolicy::None => false,
             PiecePolicy::Roots(roots) => roots.contains(&id),
+            PiecePolicy::Auto => auto(),
         };
         chosen && !self.records.borrow().get(&id).is_some_and(|r| r.inline)
     }
@@ -428,9 +473,19 @@ impl Pieces {
         }
     }
 
-    /// Drops the pieces whose root is gone from `tree`.
+    /// Drops the pieces whose root is gone from `tree`, and those the last frame did not place
+    /// (a list that fell under [`LIST_MIN`] items builds them in place; placed again, a piece is
+    /// measured anyway).
     pub(crate) fn prune(&mut self, tree: &Tree) {
-        let gone: Vec<u64> = self.by_root.keys().copied().filter(|id| tree.node(*id).is_none()).collect();
+        let frame = self.frame;
+        let records = self.records.borrow();
+        let gone: Vec<u64> = self
+            .by_root
+            .keys()
+            .copied()
+            .filter(|id| tree.node(*id).is_none() || records.get(id).is_some_and(|r| r.placed.is_some_and(|p| p + 1 < frame)))
+            .collect();
+        drop(records);
         if gone.is_empty() {
             return;
         }
@@ -859,7 +914,7 @@ impl Fixup {
 }
 
 impl WindowView {
-    /// Draws pieces at these roots (tests; the default policy draws none).
+    /// Draws pieces at these roots, and only there (tests; the default policy is `Auto`).
     pub fn with_piece_roots(mut self, ids: impl IntoIterator<Item = u64>) -> WindowView {
         self.pieces.policy = PiecePolicy::Roots(ids.into_iter().collect());
         self
@@ -934,6 +989,7 @@ impl WindowView {
             (el, builder.finish())
         };
         drop(core);
+        self.memo = out.memo;
         self.fonts = Some(out.fonts);
         self.start_images(out.frame_images.wanted, out.frame_images.events, window, cx);
         // The per-frame prunes ran in the root render; they count this piece's nodes through its

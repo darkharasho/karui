@@ -529,8 +529,27 @@ impl TaffyLayoutEngine {
             );
         }
         self.layout_bounds_scratch_space = stack;
+        // KarUI: given a definite width, the root takes it as its own for the pass, as in its
+        // parent's layout. Taffy stretches only a block root to a definite available width: a
+        // flex or grid root would shrink to its content (fit-content), and a percentage width
+        // would resolve against it, so a child sized from the root's width (an aspect-ratio
+        // cover, `w-full`) would measure smaller than it draws.
+        let restore = match available_space.width {
+            AvailableSpace::Definite(width) => {
+                let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
+                let mut own = style.clone();
+                own.size.width =
+                    taffy::style::Dimension::length(round_to_device_pixel(width.0, scale_factor));
+                self.taffy.set_style(id.0, own).expect(EXPECT_MESSAGE);
+                Some(style)
+            }
+            _ => None,
+        };
         self.run_taffy(id, available_space, true, window, cx);
         let size = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
+        if let Some(style) = restore {
+            self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        }
         self.taffy.mark_dirty(id.0).expect(EXPECT_MESSAGE);
         Size {
             width: Pixels(size.width / scale_factor),

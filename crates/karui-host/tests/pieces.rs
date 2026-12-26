@@ -64,7 +64,10 @@ fn styles() -> StyleTable {
             "text-12":{"variant":"base","order":51,"decl":{"fontSize":12}},
             "autofill-148":{"variant":"base","order":54,"decl":{"gridCols":{"autoFill":{"minPx":148}}}},
             "gap-4":{"variant":"base","order":55,"decl":{"rowGap":{"px":16},"columnGap":{"px":16}}},
-            "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}}
+            "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}},
+            "scroller":{"variant":"base","order":56,"decl":{"height":{"px":100},"overflowY":"scroll"}},
+            "aspect-[3/4]":{"variant":"base","order":57,"decl":{"aspectRatio":0.75}},
+            "w-300":{"variant":"base","order":58,"decl":{"width":{"px":300}}}
         },"root":{"fontSize":14}}"##,
     )
     .unwrap()
@@ -101,6 +104,15 @@ fn open<'a>(cx: &'a mut TestAppContext, batch: &str, roots: &[u64]) -> Rig<'a> {
 }
 
 fn open_with<'a>(cx: &'a mut TestAppContext, batch: &str, roots: &[u64], setup: impl FnOnce(HostCore) -> HostCore) -> Rig<'a> {
+    open_view(cx, batch, Some(roots.to_vec()), setup)
+}
+
+/// A rig on the default policy (`Auto`: the items of lists with 24 or more element children).
+fn open_auto<'a>(cx: &'a mut TestAppContext, batch: &str) -> Rig<'a> {
+    open_view(cx, batch, None, |core| core)
+}
+
+fn open_view<'a>(cx: &'a mut TestAppContext, batch: &str, roots: Option<Vec<u64>>, setup: impl FnOnce(HostCore) -> HostCore) -> Rig<'a> {
     let (events, _rx) = unbounded_channel();
     let mut core = HostCore::new(events, Arc::new(|_, _| {}));
     let mut tree = Tree::new();
@@ -114,9 +126,11 @@ fn open_with<'a>(cx: &'a mut TestAppContext, batch: &str, roots: &[u64], setup: 
         Rc::new(move |json| sent.borrow_mut().push(serde_json::from_str(&json).unwrap()))
     };
     cx.update(karui_host::text_input::bind_keys);
-    let roots = roots.to_vec();
     let (view, cx) = cx.add_window_view(move |window, cx| {
-        let mut view = WindowView::new(core, 1).with_sink(sink).with_polled_images().with_piece_roots(roots);
+        let mut view = WindowView::new(core, 1).with_sink(sink).with_polled_images();
+        if let Some(roots) = roots {
+            view = view.with_piece_roots(roots);
+        }
         view.attach(window, cx);
         view
     });
@@ -437,7 +451,7 @@ fn topmost_at_finds_node_in_reused_piece(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn no_pieces_by_default(cx: &mut TestAppContext) {
+fn no_pieces_on_a_page_without_a_long_list(cx: &mut TestAppContext) {
     let (events, _rx) = unbounded_channel();
     let mut core = HostCore::new(events, Arc::new(|_, _| {}));
     let mut tree = Tree::new();
@@ -949,4 +963,170 @@ fn autofill_grid_of_cached_pieces_reflows_when_the_window_widens(cx: &mut TestAp
     assert_columns(&mut rig, 1200., 7, "the 1200 resize frame");
     assert_eq!(next_frame(&mut rig), 0, "no correction frame");
     assert_columns(&mut rig, 1200., 7, "after it");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The default policy (`Auto`): each element child of an element with 24 or more element
+// children roots a piece (Task 8's checkpoint, decision 3).
+// ---------------------------------------------------------------------------------------------
+
+/// `n` list items `first..first + n` under `list`, each a `row` with a text child (`first + 1000 + i`).
+fn items(list: u64, first: u64, n: u64, class: &str) -> String {
+    (0..n)
+        .map(|i| {
+            let (id, text) = (first + i, first + 1000 + i);
+            format!(r#",["c",{id},"li",{{"className":"{class}"}}],["t",{text},"item {i}"],["a",{id},{text}],["a",{list},{id}]"#)
+        })
+        .collect()
+}
+
+fn roots_of(rig: &mut Rig) -> Vec<u64> {
+    rig.view.read_with(rig.cx, |v, _| v.piece_roots())
+}
+
+#[gpui::test]
+fn auto_policy_makes_chosen_boundaries_pieces(cx: &mut TestAppContext) {
+    // A scroller holding a 30-item list (4) and a 23-item list (5).
+    let mut batch = String::from(r#"[["c",3,"div",{"className":"scroller"}],["a",0,3],["c",4,"ul",{}],["a",3,4],["c",5,"ul",{}],["a",3,5]"#);
+    batch += &items(4, 100, 30, "row");
+    batch += &items(5, 200, 23, "row");
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    assert_eq!(roots_of(&mut rig), (100..130).collect::<Vec<_>>(), "exactly the 30 items; not the 23-item list, the lists or the scroller");
+    // Every item is drawn where an uncached build puts it.
+    assert_eq!(height(rig.bounds(129)), 30.0);
+    assert_eq!(f32::from(rig.bounds(101).origin.y) - f32::from(rig.bounds(100).origin.y), 30.0);
+}
+
+#[gpui::test]
+fn auto_policy_skips_text_fields_and_nests_lists(cx: &mut TestAppContext) {
+    // List 6: 29 items and a text field (30 element children). Item 300 holds list 7 of 24 items.
+    let mut batch = String::from(r#"[["c",6,"ul",{}],["a",0,6]"#);
+    batch += &items(6, 300, 29, "");
+    batch += r#",["c",340,"input",{"className":"box","value":"","onChange":true}],["a",6,340],["c",7,"ul",{}],["a",300,7]"#;
+    batch += &items(7, 400, 24, "row");
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    let want: Vec<u64> = (300..329).chain(400..424).collect();
+    assert_eq!(roots_of(&mut rig), want, "the items and the nested list's items; not the text field");
+    let nested = rig.view.read_with(rig.cx, |v, _| v.piece_nodes(300));
+    assert!(nested.contains(&7) && !nested.contains(&400), "the nested items are pieces of their own: {nested:?}");
+}
+
+#[gpui::test]
+fn scroll_frame_rebuilds_less(cx: &mut TestAppContext) {
+    // A 100 px scroller holding a 30-item list (4), and beside it a 30-item list (6).
+    let mut batch = String::from(r#"[["c",3,"div",{"className":"scroller"}],["a",0,3],["c",4,"ul",{}],["a",3,4],["c",6,"ul",{}],["a",0,6]"#);
+    batch += &items(4, 100, 30, "row");
+    batch += &items(6, 300, 30, "row");
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    assert_eq!(roots_of(&mut rig).len(), 60);
+    let outside = |rig: &mut Rig| (300..330).map(|r| rig.renders(r)).sum::<u64>();
+    let before = outside(&mut rig);
+    let top = rig.bounds(100).origin.y;
+    let at = rig.bounds(3).center();
+    rig.profiles();
+    for _ in 0..3 {
+        rig.cx.update(|window, app| {
+            let event = gpui::ScrollEvent {
+                source: Default::default(),
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-40.))),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+            };
+            window.dispatch_event(gpui::PlatformInput::Scroll(event), app);
+        });
+        rig.cx.run_until_parked();
+    }
+    let profiles = rig.profiles();
+    assert!(!profiles.is_empty(), "the wheel frames were profiled");
+    assert!(rig.bounds(100).origin.y < top, "the scroller scrolled");
+    assert_eq!(outside(&mut rig), before, "the outside list's items (which did not move) were reused");
+    // The page's 123 nodes less the outside list's 60 (30 items and their text). The scrolled
+    // items re-render (their bounds moved, ruling F4), but none is invalidated, so none renders
+    // twice (Task 9 M1).
+    for p in &profiles {
+        assert!(p.nodes_built <= 123 - 60, "a wheel frame built none of the outside list's nodes: {profiles:?}");
+    }
+}
+
+#[gpui::test]
+fn typing_frame_reuses_every_list_item(cx: &mut TestAppContext) {
+    // A controlled text field (5) and a 30-item list (6) beside it.
+    let mut batch = String::from(r#"[["c",5,"input",{"className":"box","value":"","onChange":true,"autoFocus":true}],["a",0,5],["c",6,"ul",{}],["a",0,6]"#);
+    batch += &items(6, 300, 30, "row");
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    rig.frame();
+    // The first key turns the input modality to the keyboard (`:focus-visible`), a page-wide
+    // input that draws every piece again once; the keys after it are the typing being measured.
+    rig.cx.simulate_input("a");
+    rig.batch(r#"[["p",5,{"className":"box","value":"a","onChange":true,"autoFocus":true},[]]]"#);
+    rig.settle();
+    let renders = |rig: &mut Rig| (300..330).map(|r| rig.renders(r)).sum::<u64>();
+    let before = renders(&mut rig);
+    rig.profiles();
+    rig.cx.simulate_input("b");
+    rig.cx.run_until_parked();
+    assert_eq!(rig.events("input").last().map(|e| e["value"].clone()), Some(Value::from("ab")), "the keystroke was sent");
+    // The page's answer touches only the field.
+    rig.batch(r#"[["p",5,{"className":"box","value":"ab","onChange":true,"autoFocus":true},[]]]"#);
+    rig.cx.run_until_parked();
+    let profiles = rig.profiles();
+    assert!(!profiles.is_empty(), "the keystroke and answer frames were profiled");
+    assert_eq!(renders(&mut rig), before, "no list item rendered");
+    // Outside the items: the field and the list (2 of the page's 62 nodes). No piece was
+    // invalidated, so none renders twice (Task 9 M1).
+    for p in &profiles {
+        assert!(p.nodes_built <= 2, "a typing frame built only what is outside the items: {profiles:?}");
+    }
+    assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(5, cx)).as_deref(), Some("ab"));
+}
+
+/// A grid of two `flex flex-col` cards (10, 20), 150 px tracks: a 3/4 cover (11, 21) and a name
+/// (12, 22) that wraps in the second card. HML's game cards have this shape.
+const CARDS: &str = r#"[["c",5,"ul",{"className":"grid grid-cols-2 w-300"}],["a",0,5],
+    ["c",10,"li",{"className":"flex flex-col"}],["c",11,"div",{"className":"aspect-[3/4]"}],["c",12,"span",{}],["t",13,"ab"],["a",12,13],["a",10,11],["a",10,12],["a",5,10],
+    ["c",20,"li",{"className":"flex flex-col"}],["c",21,"div",{"className":"aspect-[3/4]"}],["c",22,"span",{}],["t",23,"a name long enough to wrap at the track"],["a",22,23],["a",20,21],["a",20,22],["a",5,20]]"#;
+
+#[gpui::test]
+fn flex_col_card_piece_in_a_grid_measures_at_its_track_width(cx: &mut TestAppContext) {
+    let ids = [10u64, 11, 12, 20, 21, 22];
+    let uncached: Vec<Bounds<Pixels>> = {
+        let mut rig = open(cx, CARDS, &[]);
+        ids.iter().map(|id| rig.bounds(*id)).collect()
+    };
+    assert_eq!(width(uncached[0]), 150.0, "the tracks are 150 px");
+    assert_eq!(height(uncached[1]), 200.0, "a 3/4 cover at the track width");
+    assert!(height(uncached[5]) > height(uncached[2]) * 1.5, "the long name wraps: {uncached:?}");
+    let mut rig = open(cx, CARDS, &[10, 20]);
+    for root in [10, 20] {
+        assert_cached(&mut rig, root);
+    }
+    rig.frame();
+    for (id, want) in ids.iter().zip(&uncached) {
+        let got = rig.bounds(*id);
+        assert!(
+            (width(got) - width(*want)).abs() < 0.5 && (height(got) - height(*want)).abs() < 0.5,
+            "cached node {id} is {got:?}, uncached {want:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn list_that_falls_under_24_items_builds_them_in_place(cx: &mut TestAppContext) {
+    let mut batch = String::from(r#"[["c",4,"ul",{}],["a",0,4]"#);
+    batch += &items(4, 100, 24, "row");
+    batch.push(']');
+    let mut rig = open_auto(cx, &batch);
+    assert_eq!(roots_of(&mut rig).len(), 24);
+    // The page removes the first item: the 23 left are built in place, where they now sit.
+    rig.batch(r#"[["r",4,100]]"#);
+    rig.frame();
+    rig.frame();
+    assert!(roots_of(&mut rig).is_empty(), "no pieces are left: {:?}", roots_of(&mut rig));
+    assert_eq!(f32::from(rig.bounds(101).origin.y), f32::from(rig.bounds(4).origin.y), "the new first item is at the top");
+    assert_eq!(f32::from(rig.bounds(123).origin.y) - f32::from(rig.bounds(4).origin.y), 22.0 * 30.0, "and the last 22 rows below it");
 }

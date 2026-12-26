@@ -759,12 +759,37 @@ fn ctrl_f_body(rig: &mut Rig) {
     rig.click(heading);
     assert_ne!(rig.focused(), Some(search), "the search box already had focus");
     let before = rig.tree(games_count).unwrap();
+    // The grid's cards are cached pieces: the default policy makes each item of a list of 24 or
+    // more elements one (Task 11).
+    let cards: Vec<u64> = rig.tree(|t| {
+        elements(t)
+            .into_iter()
+            .filter(|&id| matches!(element_of(t, id), Some((Tag::Li, _))) && t.parent(id).is_some_and(|p| t.children(p).len() >= 24))
+            .collect()
+    });
+    let pieces = rig.view(|v, _, _| v.piece_roots());
+    assert!(cards.len() >= 24, "a grid of at least 24 cards: {}", cards.len());
+    let missing: Vec<&u64> = cards.iter().filter(|c| pieces.binary_search(c).is_err()).collect();
+    assert!(missing.is_empty(), "cards that are not pieces: {missing:?}");
     rig.ctrl("f");
     rig.wait_until("Ctrl+F to focus the game search", |rig| rig.focused() == Some(search));
     rig.type_text("lethal");
     rig.wait_for("the grid to filter", |t| games_count(t).is_some_and(|n| n < before) && find_exact(t, "R.E.P.O.").is_none());
     let after = rig.tree(games_count).unwrap();
     assert!(rig.tree(|t| find_exact(t, "Lethal Company").is_some()), "Lethal Company was filtered out");
+    // The card left in the filtered grid (no longer a piece: its list is short now) is drawn in
+    // the grid's first cell, not where it was cached.
+    let (card, grid, first) = rig.tree(|t| {
+        let name = find_exact(t, "Lethal Company").unwrap();
+        let card = ancestor(t, name, |tag, _| *tag == Tag::Li).expect("its card");
+        let grid = t.parent(card).unwrap();
+        (card, grid, t.children(grid).first() == Some(&card))
+    });
+    if first {
+        let (card_at, grid_at) = (rig.bounds(card).expect("the card is drawn"), rig.bounds(grid).expect("the grid is drawn"));
+        assert_eq!(card_at.origin, grid_at.origin, "the card sits in the grid's first cell");
+        assert!(f32::from(card_at.size.height) > 0.0, "and has its height: {card_at:?}");
+    }
     println!("games before {before}, after typing lethal {after}");
     rig.shot("1-filtered");
 }

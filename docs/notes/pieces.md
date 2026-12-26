@@ -1,5 +1,21 @@
 # Cached pieces: when a size change shows
 
+## Where pieces are (Task 11)
+
+By default (`PiecePolicy::Auto`) each element child of an element with 24 or more element children
+is a piece (`piece::is_piece_root`, Task 8's checkpoint): HML's game cards, about 97% of the nodes
+a frame used to build. Text children don't count towards the 24. A text field, a scroll container,
+a hidden node and a fixed box are built in place, and a list inside a piece makes its own items
+pieces. A list that falls under 24 items builds them in place from the next frame on; pieces the
+last frame did not place are dropped. Test builds can set `KARUI_PIECES=none` or `auto`.
+
+Each node's style is resolved once per frame: the root's builder and the pieces rendered in the
+same draw share it (`view::StyleMemo`).
+
+A piece whose bounds moved is rendered again by stock GPUI (ruling F4), so items inside a scroller
+re-render on every wheel step until Task 12. The first key typed after mouse input re-renders every
+piece once: the input modality is a page-wide input (`:focus-visible`).
+
 A piece is a page subtree drawn as a GPUI cached view (`crates/karui-host/src/piece.rs`). A cached
 piece keeps the width it was last measured at. This note covers when a size change that comes from
 outside the piece reaches the screen.
@@ -25,7 +41,8 @@ outside the piece reaches the screen.
   covers changes inside a sibling piece, which do not re-measure the pieces beside it.
 - **The intrinsic height is measured, not guessed.** When such a piece is measured, a `Probe`
   wraps its root. After the root's subtree is prepainted, the probe lays the subtree out again on
-  its own: its width is known, its height is unconstrained (`MinContent`) and the row's stretch
+  its own: the root keeps the width it was drawn at (also a flex or grid root, which Taffy would
+  otherwise shrink to its content), its height is unconstrained (`MinContent`) and the row's stretch
   is ignored (`Window::measure_subtree`, a vendored GPUI addition, see `vendor-gpui.md`). That
   covers what a guess from the children's bottoms got wrong, such as `flex-1` and `mt-auto`
   children, a flex row root, `absolute inset-0` children and the last child's margin.
