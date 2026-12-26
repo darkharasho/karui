@@ -675,25 +675,105 @@ long frames, launch and memory pass. Warm memory is 2.7 MB above Task 7 (169.3 a
 The repeat reads the same within 0.1 ms (scroll build 5.22, layout 4.22; typing 2.12 / 1.96, 703
 nodes).
 
-**Where it went.** Typing frames that only type now build 695 nodes, not 3011: the chrome and the
-cards of HML's short lists ("Favorites", "Your games", under 24 cards each, built in place). Their
-CPU fell from 7.7 to 4.8 ms. But the typing samples got slower, and scroll frames got more
-expensive:
+**Where it went.** (Corrected after review with a per-key Linux trace; the first version of this
+paragraph named the wrong causes.) Typing frames build a median of 695 nodes, not 3011, but that
+is not "the chrome and the short lists": HML hides Favorites and Your games from the first key on,
+and HML debounces its search by 150 ms while the keys come every 120 ms, so no search answer that
+filters the grid lands in a sample at all. The 695 nodes are card pieces rendered again for no
+reason (below). Scroll frames got more expensive too:
 
 - **Scroll frames.** Every card piece moves on a wheel step, so stock GPUI renders it again (ruling
   F4). As a cache miss, a piece costs more than building it in place: its own builder and record,
   and its own Taffy layout (GPUI lays out a cached view on its own). Build went up 2.2 ms and layout
   1.2 ms for the same 3051 nodes. Linux still makes the 16.0 ms frame. On Titan, where CPU per node
   is about 3×, this would be worse until Task 12 lets a moved piece be replayed.
-- **Typing samples.** Each run's samples alternate 24 and 32 ms (keys every 120 ms against 16 ms
-  frames), where Task 7's were mostly 22. The first key is 48 ms, against 38. Frames that
-  re-render every card land in the typing phase: focusing the search box and the first key's switch
-  to keyboard input both make GPUI refresh the window, which replays no cached view, and the search
-  answers that filter the grid re-measure the cards left in it (each invalidated piece renders twice,
-  Task 9 M1). Those frames now take 9 to 16 ms of CPU, where a whole build took 7.7.
-- **Tried and dropped.** Leaving the input modality out of the pieces' page-wide inputs (so a
-  switch to keyboard input marks only the focused node's piece) did less work. But in an A/B in one
-  session (3 + 3 runs each) the first key got slower (57 to 65 ms against 48), so it is not in this
-  commit.
+- **Typing samples, per key** (trace of one warm run: key time, answer arrival, frame start and
+  end, nodes built and pieces rendered per frame). The page's answer to each key (the input's new
+  value) arrives 3.3 to 5 ms after the key. A sample then waits for the next frame tick and one more
+  frame, so it is quantised to the 16.0 ms ticks. Keys every 120 ms are 7.5 frames apart, so they
+  land at two alternating phases half a frame apart: samples alternate two classes 8 ms apart
+  (24/32 here, 25/33 after the fixes below). The median of the keys after the first is whichever
+  class holds 4 of the 7 keys in most runs, which the start phase decides. A key whose answer
+  misses the tick by a millisecond or so pays a whole frame; frame CPU barely matters once it is
+  under the gap to the next tick.
+- **What the frames did.** The first key hides Favorites and Your games, so the grid moves up and
+  all 369 card pieces render again (F4): frames of 1000 to 3000 nodes, 225 to 369 pieces each. The
+  first key also switched the input modality, which made GPUI refresh the window and replay no
+  cached view. On the keys after it, about 90 pieces rendered again in every frame (the 695-node
+  median): a card that moved between grid rows came out a pixel taller or shorter (its box
+  stretched to a different row, snapped to whole pixels), and a piece whose size changed
+  re-measured every card beside it in the grid, which flipped others back. Up to 600 such marks
+  per key; none was a real change.
+- **Tried and dropped (first round).** Leaving the input modality out of the pieces' page-wide
+  inputs was slower in a 3 + 3 run A/B (first key 57 to 65 ms against 48). That A/B is not
+  meaningful: GPUI's refresh on the modality switch replayed no cached view either way. It is in
+  the review fixes below, together with the GPUI change that makes it count.
+
+### Review fixes (Linux, `m3-linux-t11b`)
+
+KarUI `6bdb290` (the review fixes, on `e8563a9`; benched from that tree before the commit):
+
+- The vendored GPUI no longer refreshes the window on focus, blur or an input-modality switch; it
+  only redraws, so cached views are replayed (`docs/notes/vendor-gpui.md`). The host redraws what
+  those change itself: the pieces holding the old and new focused nodes, the hovered node's
+  ancestors on a modality switch, and the pieces whose `group-` styles follow them. The input
+  modality is no longer a page-wide piece input.
+- A piece re-measures its grid or flex siblings only when its own unsnapped height changed (the
+  probe's intrinsic height), not when its box changed by a snapped pixel or a row stretch.
+- The frame profile times the per-frame piece work (`pieces`: begin-frame marking, keeping
+  reused pieces' state, placing pieces, the bounds fix-up) and counts pieces rendered. Keeping
+  reused pieces' state no longer copies their node sets each frame (one shared set, rebuilt only
+  when a piece records), and the bounds fix-up skips a piece put back at the same place with no
+  render since.
+
+**Conditions.** As above, `BENCH_LINUX t11b`, then a repeat. Load average at start / end: 1.78 /
+0.57 (`results/m3-linux-t11b`); repeat 0.58 / 0.66 (`results/m3-linux-t11b-repeat`). 6 of 6
+runs completed on both engines in both.
+
+| Measure | Task 11 | Task 11 repeat | Review fixes | Review fixes repeat | Electron (fixes run) | Speed gate (fixes run) |
+|---|---|---|---|---|---|---|
+| launch to first screen (ms) | 475.5 | 473.5 | 474.0 | 470.5 | 469.5 | PASS 1.010 |
+| memory (MB, PSS, warm) | 169.3 | 168.9 | 170.1 | 170.3 | 352.1 | PASS 0.483 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 2 | 4 | 0 | 0 | 0 | PASS (bar 5) |
+| typing median (ms) | 32.6 | 32.4 | 33.5 | 31.4 | 27.6 | **FAIL** (bar 27.6, half-gap line 30.2) |
+| typing p95 (ms) | 48.7 | 48.3 | 42.2 | 57.8 | 33.2 | **FAIL** (bar 41.5, half-gap line 41.7) |
+| first key (ms, 6 runs) | 48 to 65 | 48 to 49 | 41 to 58 | 37 to 58 | | |
+| later keys: median (ms) | 32.2 | 32.3 | 33.2 | 28.3 | | |
+
+| Part (medians per frame) | Scroll, Task 11 | Scroll, fixes | Typing, Task 11 | Typing, fixes |
+|---|---|---|---|---|
+| frames | 360 | 360 | 184 | 180 |
+| style (ms) | 0.54 | 0.54 | 0.19 | 0.10 |
+| build (ms) | 5.23 | 4.77 | 2.09 | 0.78 |
+| layout (ms) | 4.14 | 3.51 | 1.97 | 0.97 |
+| paint (ms) | 1.50 | 1.50 | 0.53 | 0.22 |
+| present (ms) | 1.16 | 1.19 | 1.16 | 1.16 |
+| of which pieces (ms) | | 0.56 | | 0.40 |
+| pieces rendered | | 369 | | 2 |
+| nodes built | 3051 | 3051 | 695 | 61 |
+
+The repeat's profile reads the same within 0.02 ms (typing 61 nodes, 3 pieces).
+
+**Verdict (warm, against the A0 baseline): NO-GO** (typing median and p95, both runs).
+
+- **Typing frames now do almost nothing.** A typing frame builds 61 nodes (the search field and
+  its chrome) and renders 2 pieces, with 2.1 ms of CPU against 4.8 at `t11` and 7.7 at Task 7. The
+  samples did not follow, because they are tick-quantised (above): the later keys still split into
+  ~25 and ~33 ms classes, and the median moves between 28.3 and 33.2 with the run's start phase.
+  Electron's samples drift across the frame instead (its keys are 7.2 frames apart), from 33 down
+  to 18 ms within a run, so its median sits near the middle (27.6). The mean of the later keys,
+  which does not depend on which class wins, is 30.6 ms (`t11b`) and 29.5 ms (repeat), against
+  Electron's 25.7 and 25.5.
+- **The first key** still re-renders all 369 cards: hiding Favorites and Your games moves the grid
+  (F4), a 3011-node frame with 9.6 ms of layout. When that frame misses its tick the key takes 57
+  to 58 ms, otherwise 41 to 42 ms; that is the p95 (42.2 against 57.8 between the two runs).
+  Only a moved piece that can be replayed (Task 12) removes it.
+- **Per-piece overhead.** With all 369 pieces rendered in every scroll frame, the piece machinery
+  costs 0.56 ms per frame on Linux (it was about 0.65 ms on a 369-card test page before the fixes,
+  measured with a scratch timer). Scroll build fell 0.46 ms and layout 0.63 ms. So at about 3× per
+  node on Titan, the overhead is roughly 1.7 ms of the ~8 ms by which Titan's cache-missing scroll
+  frames grew (32 against 24 ms); the rest is the cache miss itself: each piece's own builder,
+  record and Taffy layout, and the probe's second layout of each measured card.
 
 Titan: pending (controller).
