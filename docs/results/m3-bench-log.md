@@ -178,6 +178,16 @@ profile has present > 0.
 Verdict (warm, gating): NO-GO. The cold runs, reported beside the warm ones: scroll 39.1 / 16.7 ms
 and typing median 66.7 / 29.1 ms.
 
+Half-gap lines (ruling F18): a row that still misses at the close only counts as half-closed at or
+below these. Each is shown from A0 and from M2's published numbers.
+
+| Row | From A0 | From M2 |
+|---|---|---|
+| scroll frame median (ms) | 27.9 | 27.7 |
+| long frames (of 360) | 179.5 | 179.5 |
+| typing median (ms) | 43.7 | 44.9 (M2's Electron typing used the old, unfair endpoint) |
+| typing p95 (ms) | 77.5 | 78.8 |
+
 Two earlier Titan A0 runs aren't used:
 - the run at 60e0a2f had Electron's one-frame-early typing endpoint (Electron median 12.1 ms);
 - the run at 39a5e8c came before KarUI's drive kept its frames running.
