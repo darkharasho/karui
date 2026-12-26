@@ -396,3 +396,49 @@ Frame profile (median per scroll frame):
 On Titan, Task 6 removes the walk, about 1.3 ms a frame. The typing-median gain seen on Linux
 (30.9 → 22.4 ms) doesn't show up here: 60.1 → 58.8 ms is within noise. Titan's typing is still
 bounded by the ~27 ms per-frame rebuild (build + layout + paint), which Phase B targets.
+
+## 2026-12-26: Task 7, one file-drag listener; covers decoded at drawn size (Linux)
+
+KarUI `fc7fcfa` (on `58d8f3e`): no node carries file-drag listeners (one on the root container and
+the window's mouse up serve them all, resolving the target with `WindowView::topmost_at`); a
+`cover` picture is decoded in 64 px steps in the box's shape, never larger than its source. HML
+`c6b247d`, Electron 44.8.0, same staged apps as A0.
+
+**Conditions.** As A0: headless cage session, `BENCH_LINUX t7` (6 warm runs per engine, `--baseline
+bench/baselines/m3-a0-linux.json`), pinned to CPUs 0-3. Load average at start / end: 1.30 / 0.57.
+Out: `results/m3-linux-t7`. 6 of 6 runs completed on both engines. A repeat followed at once (load
+0.53 / 0.18, `results/m3-linux-t7-repeat`), to check the typing change.
+
+| Measure | Before (Task 6) | Task 7 | Task 7 repeat | Electron (Task 7 run) | Speed gate (Task 7 run) |
+|---|---|---|---|---|---|
+| launch to first screen (ms) | 474.0 | 473.5 | 475.0 | 461.0 | PASS 1.027 |
+| memory (MB, PSS) | 165.7 | 166.6 | 165.2 | 351.0 | PASS 0.475 |
+| scroll frame median (ms) | 16.0 | 16.0 | 16.0 | 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 1 | 0 | 0 | 0 | PASS (bar 5) |
+| typing median (ms) | 22.4 | 27.2 | 29.4 | 27.6 | PASS (bar 27.6); repeat HALF-GAP (bar 27.5) |
+| typing p95 (ms) | 52.6 | 38.3 | 46.9 | 32.8 | PASS (bar 41.0); repeat **FAIL** (bar 41.4) |
+
+(Task 6's repeat: typing 23.0 / 53.0.)
+
+**Verdict (warm, against the A0 baseline): GO, then NO-GO in the repeat** (typing p95). Typing does
+not clear the bar reliably. Between the two Task 6 runs and the two Task 7 runs the typing median
+rose (22-23 to 27-29) and the p95 fell (53 to 38-47); the cause was not traced, and this change
+touches no typing path beyond a slightly cheaper frame. Memory did not move measurably.
+
+### Frame profile (KarUI, medians per frame, `m3-linux-t7`)
+
+| Part | Scroll before (Task 6) | Scroll | Typing before (Task 6) | Typing |
+|---|---|---|---|---|
+| frames | 360 | 360 | 173 | 176 |
+| walk (ms) | 0.00 | 0.00 | 0.00 | 0.00 |
+| style (ms) | 0.56 | 0.56 | 0.55 | 0.55 |
+| build (ms) | 3.22 | 3.01 | 3.20 | 2.98 |
+| layout (ms) | 2.89 | 2.90 | 2.77 | 2.78 |
+| paint (ms) | 1.51 | 1.44 | 1.47 | 1.40 |
+| present (ms) | 1.18 | 1.19 | 1.14 | 1.15 |
+| nodes built | 3051 | 3051 | 3011 | 3011 |
+
+Build is 0.2 ms lower and paint 0.07 ms lower (HML listens for drags, so every node used to get
+three listeners). The repeat reads the same within 0.04 ms.
+
+Titan: pending (controller).
