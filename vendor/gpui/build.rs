@@ -3,6 +3,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+    // KarUI: never set; gates tests that need the Zed repository's fonts (`svg_renderer`).
+    println!("cargo::rustc-check-cfg=cfg(gpui_zed_fonts)");
 
     // Leak detection does bookkeeping on every entity handle, so `test-support`
     // does not enable it: that feature must stay cheap enough to compile into

@@ -213,6 +213,13 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-host --test style_map --test view --test layout --test pieces
 
+      # The vendored GPUI's view unit tests, KarUI's cached-view replay at a moved origin among
+      # them (M3 Task 12): a re-vendor that drops the patch fails here. The crate is kept out of
+      # the workspace (`exclude` in Cargo.toml), so it builds from its own manifest and lockfile.
+      - name: Test vendored gpui view (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --release --manifest-path vendor/gpui/Cargo.toml --features test-support --lib view
+
       # Blur drawn by the real renderer and read back offscreen (Task 24): wgpu on Linux,
       # Direct3D 11 (WARP on the hosted runner) on Windows.
       - name: Test karui-host blur (Linux)

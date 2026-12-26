@@ -1,8 +1,8 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
     Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
-    StyleRefinement, TextStyle, WeakEntity,
+    LayoutId, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce, ScaledPixels,
+    Size, Style, StyleRefinement, TextStyle, WeakEntity, point, scene::PaintExtent,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
@@ -319,6 +319,15 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// KarUI (M3 Task 12): what its painting covered, at `cache_key.bounds`.
+    extent: PaintExtent,
+    /// KarUI (M3 Task 12): the union of its hitboxes, and whether its prepaint state can be
+    /// moved (no deferred draws), at `cache_key.bounds`.
+    hitboxes: Option<Bounds<Pixels>>,
+    prepaint_movable: bool,
+    /// KarUI (M3 Task 12): set when this frame's prepaint replayed it at a new origin, for its
+    /// paint to replay at the same.
+    moved: Option<ReplayOffset>,
 }
 
 struct ViewElementCacheKey {
@@ -326,6 +335,129 @@ struct ViewElementCacheKey {
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
     opacity: f32,
+    /// KarUI (M3 Task 12): the scale factor the device-pixel extents are in.
+    scale_factor: f32,
+}
+
+/// KarUI (M3 Task 12): how far a cached view moved since it was drawn: logical, and the same in
+/// whole device pixels.
+#[derive(Clone, Copy, Debug)]
+struct ReplayOffset {
+    logical: Point<Pixels>,
+    device: Point<ScaledPixels>,
+}
+
+/// The part of `bounds` that `mask` shows, if any.
+fn shown(bounds: Bounds<f32>, mask: Bounds<f32>) -> Option<Bounds<f32>> {
+    let shown = bounds.intersect(&mask);
+    (!shown.is_empty()).then_some(shown)
+}
+
+fn moved(bounds: Bounds<f32>, by: Point<f32>) -> Bounds<f32> {
+    Bounds {
+        origin: point(bounds.origin.x + by.x, bounds.origin.y + by.y),
+        size: bounds.size,
+    }
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+fn same_bounds(a: Option<Bounds<f32>>, b: Option<Bounds<f32>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            near(a.origin.x, b.origin.x)
+                && near(a.origin.y, b.origin.y)
+                && near(a.size.width, b.size.width)
+                && near(a.size.height, b.size.height)
+        }
+        _ => false,
+    }
+}
+
+fn scaled_f32(bounds: Bounds<ScaledPixels>) -> Bounds<f32> {
+    bounds.map(|v| v.0)
+}
+
+fn pixels_f32(bounds: Bounds<Pixels>) -> Bounds<f32> {
+    bounds.map(f32::from)
+}
+
+impl ViewElementState {
+    /// KarUI (M3 Task 12): whether the cached output can be replayed at `bounds` under
+    /// `content_mask`, and the offset to replay it at (`None`: where it was).
+    ///
+    /// Stock GPUI replays only at the same bounds and content mask. A view that moved can be
+    /// replayed moved when a fresh render at the new origin would draw the same thing moved:
+    /// - its size is the same (its contents lay out the same; the text style, opacity and
+    ///   dirtiness are checked by the caller);
+    /// - the move is a whole number of device pixels, so snapped edges and glyphs land where a
+    ///   fresh paint puts them, and the content masks are on whole device pixels;
+    /// - what of it the content mask shows is the same relative to its origin, both for its
+    ///   primitives (their bounds before clipping, including those clipped away, see
+    ///   [`PaintExtent`]) and its hitboxes. Each primitive is then clipped the same after the
+    ///   move, and nothing it moved shows outside the new mask;
+    /// - nothing in it holds an absolute position that the move can't update: an input handler,
+    ///   a deferred draw, or a primitive that isn't [`PaintExtent::movable`].
+    fn replay_offset(
+        &self,
+        bounds: Bounds<Pixels>,
+        content_mask: &ContentMask<Pixels>,
+        paint_movable: bool,
+        scale_factor: f32,
+    ) -> Option<Option<ReplayOffset>> {
+        let key = &self.cache_key;
+        if key.bounds == bounds && key.content_mask == *content_mask {
+            return Some(None);
+        }
+        if key.bounds.size != bounds.size
+            || key.scale_factor.to_bits() != scale_factor.to_bits()
+            || !self.prepaint_movable
+            || !self.extent.movable
+            || !paint_movable
+        {
+            return None;
+        }
+        let logical = bounds.origin - key.bounds.origin;
+        let logical_f32 = point(f32::from(logical.x), f32::from(logical.y));
+        let device = point(logical_f32.x * scale_factor, logical_f32.y * scale_factor);
+        let rounded = point(device.x.round(), device.y.round());
+        if !near(device.x, rounded.x) || !near(device.y, rounded.y) {
+            return None;
+        }
+        let to_device = |mask: &ContentMask<Pixels>| {
+            let scaled = scaled_f32(mask.bounds.scale(scale_factor));
+            let aligned = scaled.map(f32::round);
+            same_bounds(Some(scaled), Some(aligned)).then_some(aligned)
+        };
+        let (Some(old_mask), Some(new_mask)) =
+            (to_device(&key.content_mask), to_device(content_mask))
+        else {
+            return None;
+        };
+        if let Some(extent) = self.extent.bounds.map(scaled_f32) {
+            let before = shown(extent, old_mask).map(|b| moved(b, rounded));
+            let after = shown(moved(extent, rounded), new_mask);
+            if !same_bounds(before, after) {
+                return None;
+            }
+        }
+        if let Some(hitboxes) = self.hitboxes.map(pixels_f32) {
+            let (old_mask, new_mask) =
+                (pixels_f32(key.content_mask.bounds), pixels_f32(content_mask.bounds));
+            let before = shown(hitboxes, old_mask).map(|b| moved(b, logical_f32));
+            let after = shown(moved(hitboxes, logical_f32), new_mask);
+            if !same_bounds(before, after) {
+                return None;
+            }
+        }
+        Some(Some(ReplayOffset {
+            logical,
+            device: point(ScaledPixels(rounded.x), ScaledPixels(rounded.y)),
+        }))
+    }
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -541,20 +673,37 @@ fn prepaint_view(
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
+                let scale_factor = window.scale_factor();
+                // KarUI (M3 Task 12): a view that moved is replayed moved when it would draw the
+                // same (`replay_offset`).
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && let Some(offset) = element_state.replay_offset(
+                        bounds,
+                        &content_mask,
+                        window.paint_range_movable(&element_state.paint_range),
+                        scale_factor,
+                    )
                 {
                     let prepaint_start = window.prepaint_index();
-                    window.reuse_prepaint(element_state.prepaint_range.clone());
+                    window.reuse_prepaint(
+                        element_state.prepaint_range.clone(),
+                        offset.map(|offset| offset.logical),
+                    );
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    if let Some(offset) = offset {
+                        element_state.cache_key.bounds = bounds;
+                        element_state.cache_key.content_mask = content_mask;
+                        element_state.hitboxes =
+                            element_state.hitboxes.map(|hitboxes| hitboxes + offset.logical);
+                    }
+                    element_state.moved = offset;
 
                     return (None, element_state);
                 }
@@ -570,19 +719,26 @@ fn prepaint_view(
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
+                let prepaint_range = prepaint_start..prepaint_end;
+                let (prepaint_movable, hitboxes) = window.prepaint_range_extent(&prepaint_range);
 
                 (
                     Some(element),
                     ViewElementState {
                         accessed_entities,
-                        prepaint_range: prepaint_start..prepaint_end,
+                        prepaint_range,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key: ViewElementCacheKey {
                             bounds,
                             content_mask,
                             text_style,
                             opacity,
+                            scale_factor,
                         },
+                        extent: PaintExtent::default(),
+                        hitboxes,
+                        prepaint_movable,
+                        moved: None,
                     },
                 )
             },
@@ -628,6 +784,8 @@ fn paint_view(
                     // isn't known until prepaint finishes. The key records what was
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
+                    // KarUI (M3 Task 12): what it paints is collected for a moved replay.
+                    let outer = window.begin_paint_extent();
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
@@ -635,8 +793,19 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.extent = window.end_paint_extent(outer, None);
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                        let moved = element_state.moved.take();
+                        window.reuse_paint(
+                            element_state.paint_range.clone(),
+                            moved.map(|offset| (offset.logical, offset.device)),
+                        );
+                        if let Some(offset) = moved {
+                            element_state.extent = element_state.extent.translated(offset.device);
+                        }
+                        // The replay re-inserts only what was kept; the stored extent also
+                        // covers what was clipped away.
+                        window.end_paint_extent(outer, Some(&element_state.extent));
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
                             window.request_animation_frame();
                         }
@@ -664,4 +833,187 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Quad, Render,
+        StatefulInteractiveElement, Styled, TestAppContext, Window, WindowHandle, div, point, px,
+        size,
+    };
+
+    // KarUI (M3 Task 12): a cached view replayed at a new origin.
+
+    struct Child {
+        renders: usize,
+    }
+
+    impl Render for Child {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let mut frosted = div().size(px(20.));
+            frosted.style().backdrop_blur = Some(px(4.));
+            div()
+                .id("child")
+                .size_full()
+                .bg(crate::rgb(0xff0000))
+                .on_click(|_, _, _| {})
+                .child(div().size(px(10.)).bg(crate::rgb(0x00ff00)))
+                .child(frosted)
+        }
+    }
+
+    /// The child (100 px square, cached) below a spacer `top` tall, in a clip `clip` tall.
+    struct Root {
+        top: Pixels,
+        clip: Pixels,
+        child: Entity<Child>,
+    }
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(300.))
+                .h(self.clip)
+                .overflow_hidden()
+                .child(div().w(px(300.)).h(self.top).flex_shrink_0())
+                .child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, top: f32, clip: f32) -> (WindowHandle<Root>, Entity<Child>) {
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window({
+            let child = child.clone();
+            move |_, _| Root {
+                top: px(top),
+                clip: px(clip),
+                child,
+            }
+        });
+        draw(window, cx, |_| {});
+        (window, child)
+    }
+
+    /// Updates the root, draws, and returns how many times the child has rendered.
+    fn draw(
+        window: WindowHandle<Root>,
+        cx: &mut TestAppContext,
+        update: impl FnOnce(&mut Root),
+    ) -> usize {
+        let child = window
+            .update(cx, |root, _, cx| {
+                update(root);
+                cx.notify();
+                root.child.clone()
+            })
+            .expect("update root");
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("draw");
+        child.read_with(cx, |child, _| child.renders)
+    }
+
+    /// The painted quads, each clipped to its mask (what is drawn), in paint order.
+    fn drawn_quads(window: WindowHandle<Root>, cx: &mut TestAppContext) -> Vec<Quad> {
+        window
+            .update(cx, |_, window, _| {
+                let mut quads = window.painted_quads();
+                quads.sort_by_key(|quad| quad.order);
+                quads
+                    .into_iter()
+                    .map(|mut quad| {
+                        quad.content_mask.bounds = quad.bounds.intersect(&quad.content_mask.bounds);
+                        quad.order = 0;
+                        quad
+                    })
+                    .collect()
+            })
+            .expect("quads")
+    }
+
+    /// The painted backdrop blurs' bounds and masks.
+    fn blurs(window: WindowHandle<Root>, cx: &mut TestAppContext) -> String {
+        window
+            .update(cx, |_, window, _| {
+                let blurs = &window.rendered_frame.scene.backdrop_blurs;
+                format!(
+                    "{:?}",
+                    blurs
+                        .iter()
+                        .map(|blur| (blur.bounds, blur.bounds.intersect(&blur.content_mask.bounds)))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .expect("blurs")
+    }
+
+    fn child_hitbox(window: WindowHandle<Root>, cx: &mut TestAppContext) -> crate::Bounds<Pixels> {
+        window
+            .update(cx, |_, window, _| {
+                window
+                    .rendered_frame
+                    .hitboxes
+                    .iter()
+                    .find(|hitbox| hitbox.size == size(px(100.), px(100.)))
+                    .map(|hitbox| hitbox.bounds)
+                    .expect("the child's hitbox")
+            })
+            .expect("hitboxes")
+    }
+
+    #[gpui::test]
+    fn cached_view_reused_after_origin_moves(cx: &mut TestAppContext) {
+        let (window, child) = open(cx, 0., 500.);
+        assert_eq!(draw(window, cx, |_| {}), 1, "drawn once, then reused in place");
+        assert_eq!(child_hitbox(window, cx).origin, point(px(0.), px(0.)));
+
+        // Moved down 20 px (40 device pixels), still fully inside the clip.
+        assert_eq!(draw(window, cx, |root| root.top = px(20.)), 1, "replayed, not rendered");
+        assert_eq!(child_hitbox(window, cx).origin, point(px(0.), px(20.)), "the hitbox moved");
+        let replayed = drawn_quads(window, cx);
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].bounds.origin.y.0, 40., "the quads moved: {replayed:?}");
+        assert_eq!(replayed[1].bounds.origin.y.0, 40.);
+        let replayed_blurs = blurs(window, cx);
+        // Below the 10 px square: 30 px, 60 device pixels.
+        assert!(replayed_blurs.contains("y: 60px"), "the blur moved: {replayed_blurs}");
+
+        // A fresh render at the same place paints the same.
+        child.update(cx, |_, cx| cx.notify());
+        assert_eq!(draw(window, cx, |_| {}), 2);
+        assert_eq!(
+            format!("{:?}", drawn_quads(window, cx)),
+            format!("{replayed:?}"),
+            "the replay draws what a render would"
+        );
+        assert_eq!(blurs(window, cx), replayed_blurs, "and blurs what a render would");
+        assert_eq!(child_hitbox(window, cx).origin, point(px(0.), px(20.)));
+
+        // Moved again by a replay of a replay.
+        assert_eq!(draw(window, cx, |root| root.top = px(60.5)), 2);
+        assert_eq!(child_hitbox(window, cx).origin, point(px(0.), px(60.5)));
+        assert_eq!(drawn_quads(window, cx)[0].bounds.origin.y.0, 121.);
+    }
+
+    #[gpui::test]
+    fn cached_view_rerendered_when_clipping_changes(cx: &mut TestAppContext) {
+        // A 150 px clip: at 0 the child is inside it; at 100 the clip cuts it.
+        let (window, _) = open(cx, 0., 150.);
+        assert_eq!(draw(window, cx, |_| {}), 1);
+        assert_eq!(draw(window, cx, |root| root.top = px(100.)), 2, "cut by the clip: rendered");
+        let cut = drawn_quads(window, cx);
+        assert_eq!(cut[0].content_mask.bounds.size.height.0, 100., "half of it shows: {cut:?}");
+        // Out of the clip entirely: what shows changed again.
+        assert_eq!(draw(window, cx, |root| root.top = px(200.)), 3);
+        // Moved while out of it: nothing shows before or after, so it is replayed.
+        assert_eq!(draw(window, cx, |root| root.top = px(220.)), 3);
+        // Back in view: rendered, though nothing of it was painted while it was out.
+        assert_eq!(draw(window, cx, |root| root.top = px(20.)), 4);
+        assert_eq!(drawn_quads(window, cx).len(), 2, "both quads are drawn again");
+    }
 }

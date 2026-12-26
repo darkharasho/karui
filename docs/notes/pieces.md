@@ -12,9 +12,13 @@ last frame did not place are dropped. Test builds can set `KARUI_PIECES=none` or
 Each node's style is resolved once per frame: the root's builder and the pieces rendered in the
 same draw share it (`view::StyleMemo`).
 
-A piece whose bounds moved is rendered again by stock GPUI (ruling F4), so items inside a scroller
-re-render on every wheel step until Task 12. The first key typed after mouse input re-renders every
-piece once: the input modality is a page-wide input (`:focus-visible`).
+A piece whose bounds moved is replayed at its new origin when what of it shows is the same relative
+to it (Task 12, vendored GPUI: `vendor-gpui.md`). A wheel step renders only the items cut by the
+scroller's edge or coming into or leaving view, and a grid moved up by a search renders no card
+that stays fully in view. The nodes of a replayed piece are put at its new origin by `Fixup`, which
+also asks for a frame when a lazy image in it came into or left its range (its own recorder did not
+run). The first key typed after mouse input re-renders every piece once: the input modality is a
+page-wide input (`:focus-visible`).
 
 A piece is a page subtree drawn as a GPUI cached view (`crates/karui-host/src/piece.rs`). A cached
 piece keeps the width it was last measured at. This note covers when a size change that comes from

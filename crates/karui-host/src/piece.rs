@@ -770,9 +770,10 @@ impl Pieces {
         placed: Vec<u64>,
         bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
         drawn: Rc<RefCell<HashSet<u64>>>,
+        images: crate::images::SharedWatch,
         view: EntityId,
     ) -> Fixup {
-        Fixup { records: self.records.clone(), marker: self.marker(), placed, frame: self.frame, bounds, drawn, view, time: self.fixup_time.clone() }
+        Fixup { records: self.records.clone(), marker: self.marker(), placed, frame: self.frame, bounds, drawn, images, view, time: self.fixup_time.clone() }
     }
 }
 
@@ -980,6 +981,9 @@ pub(crate) struct Fixup {
     frame: u64,
     bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     drawn: Rc<RefCell<HashSet<u64>>>,
+    /// The images' watches (see `WindowView::recorder`), checked for a piece GPUI replayed at a
+    /// new origin (Task 12), whose recorders did not run.
+    images: crate::images::SharedWatch,
     time: Rc<std::cell::Cell<std::time::Duration>>,
 }
 
@@ -994,6 +998,8 @@ impl Fixup {
         let mut records = self.records.borrow_mut();
         let mut stale = Vec::new();
         let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
+        let images = self.images.borrow();
+        let (viewport, scale) = (window.viewport_size(), window.scale_factor());
         // Parents first: a reused piece puts its children pieces' roots in place.
         let mut queue: std::collections::VecDeque<u64> = self.placed.iter().copied().collect();
         let mut seen = HashSet::new();
@@ -1024,11 +1030,19 @@ impl Fixup {
             // Put back at this origin by the last frame, with no render since: the bounds are
             // still there; only `drawn` (cleared each frame) needs its nodes.
             let restored = rec.restored == Some((origin, rec.renders));
+            let mut image_moved = false;
             for (id, b) in &rec.bounds {
                 if !restored {
-                    bounds.insert(*id, Bounds { origin: origin + b.origin, size: b.size });
+                    let now = Bounds { origin: origin + b.origin, size: b.size };
+                    bounds.insert(*id, now);
+                    // GPUI replays a piece that moved (Task 12): an image in it that came into
+                    // or left the lazy range needs the piece drawn again, as its recorder would.
+                    image_moved |= images.get(id).is_some_and(|w| w.changed(now, viewport, scale));
                 }
                 drawn.insert(*id);
+            }
+            if image_moved {
+                stale.push(root);
             }
             rec.restored = Some((origin, rec.renders));
         }

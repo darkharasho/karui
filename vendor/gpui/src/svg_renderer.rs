@@ -544,7 +544,9 @@ fn fix_generic_font_families(db: &mut usvg::fontdb::Database) {
     }
 }
 
-#[cfg(test)]
+// KarUI: these tests embed fonts from the Zed repository (`assets/fonts`), which the vendored
+// copy doesn't have, so they are left out of the vendored crate's unit tests.
+#[cfg(all(test, gpui_zed_fonts))]
 mod tests {
     use super::*;
     use std::{borrow::Cow, cell::Cell};

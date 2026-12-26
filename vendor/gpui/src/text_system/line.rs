@@ -725,7 +725,11 @@ fn paint_line(
                 };
 
                 let content_mask = window.content_mask();
-                if max_glyph_bounds.intersects(&content_mask.bounds) {
+                if !max_glyph_bounds.intersects(&content_mask.bounds) {
+                    // KarUI (M3 Task 12): a glyph skipped here still counts towards what a
+                    // cached view covers, as a clipped-away primitive does.
+                    window.note_unpainted(max_glyph_bounds);
+                } else {
                     let vertical_offset = point(px(0.0), glyph.position.y);
                     if glyph.is_emoji {
                         window.paint_emoji(

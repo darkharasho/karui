@@ -72,7 +72,9 @@ fn styles() -> StyleTable {
             "group-focus-visible:wide":{"variant":"group-focus-visible","order":61,"decl":{"width":{"px":50}}},
             "focus:wide":{"variant":"focus","order":62,"decl":{"width":{"px":50}}},
             "focus-visible:wide":{"variant":"focus-visible","order":63,"decl":{"width":{"px":50}}},
-            "grid-cols-3":{"variant":"base","order":64,"decl":{"gridCols":{"repeat":3}}}
+            "grid-cols-3":{"variant":"base","order":64,"decl":{"gridCols":{"repeat":3}}},
+            "h-1200":{"variant":"base","order":65,"decl":{"height":{"px":1200}}},
+            "h-1800":{"variant":"base","order":66,"decl":{"height":{"px":1800}}}
         },"root":{"fontSize":14}}"##,
     )
     .unwrap()
@@ -1303,4 +1305,204 @@ fn measured_card_cached_again_moves_no_card_after_it(cx: &mut TestAppContext) {
     assert_eq!(tops(&mut rig), before_tops, "no card moved");
     let after: Vec<u64> = (101..130).map(|r| rig.renders(r)).collect();
     assert_eq!(after, before, "no other card rendered");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task 12: a cached piece that moved is replayed at its new origin (vendored GPUI), so a wheel
+// step renders only the items whose visible part changed.
+// ---------------------------------------------------------------------------------------------
+
+/// A 100 px `scroller` (3) holding a 3-column grid (4, 300 px wide) of `n` items `100..`. Each
+/// item is a clickable 30 px `row` li with a background, holding a span (`2000 + i`) and its text
+/// (`3000 + i`): 3 nodes an item, 2 nodes outside the items.
+fn scrolled_grid(n: u64) -> String {
+    let mut batch = String::from(r#"[["c",3,"div",{"className":"scroller"}],["a",0,3],["c",4,"ul",{"className":"grid grid-cols-3 w-300"}],["a",3,4]"#);
+    for i in 0..n {
+        let (id, span, text) = (100 + i, 2000 + i, 3000 + i);
+        batch += &format!(
+            r#",["c",{id},"li",{{"className":"row bg-accent","onClick":true}}],["c",{span},"span",{{}}],["t",{text},"item {i}"],["a",{span},{text}],["a",{id},{span}],["a",4,{id}]"#
+        );
+    }
+    batch.push(']');
+    batch
+}
+
+/// One wheel step of `dy` px over the scroller.
+fn wheel(rig: &mut Rig, dy: f32) {
+    let at = rig.bounds(3).center();
+    rig.cx.update(|window, app| {
+        let event = gpui::ScrollEvent {
+            source: Default::default(),
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        };
+        window.dispatch_event(gpui::PlatformInput::Scroll(event), app);
+    });
+    rig.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn scroll_frame_rebuilds_no_list_item(cx: &mut TestAppContext) {
+    let mut rig = open_auto(cx, &scrolled_grid(369));
+    assert_eq!(roots_of(&mut rig).len(), 369);
+    let top = f32::from(rig.bounds(100).origin.y);
+    rig.profiles();
+    let steps = 60;
+    for _ in 0..steps {
+        wheel(&mut rig, -40.0);
+    }
+    let profiles = rig.profiles();
+    assert!(profiles.len() >= steps, "every wheel step drew a frame: {}", profiles.len());
+    assert_eq!(f32::from(rig.bounds(100).origin.y), top - 40.0 * steps as f32, "the grid scrolled 2400 px");
+    // A 40 px step in a 100 px viewport over 30 px rows: the rows whose visible part changed are
+    // those cut by an edge, coming into view or leaving it, at most 2 × (⌈40 / 30⌉ + 1) = 6. Every
+    // other row is fully in view on both frames, or out of it on both, and is replayed. Each row
+    // is 3 items of 3 nodes; the scroller and the grid are built on every frame.
+    let (rows, per_row, outside) = (6, 3 * 3, 2);
+    let built: u32 = profiles.iter().map(|p| p.nodes_built).sum();
+    let bound = steps as u32 * (rows * per_row + outside);
+    assert!(built <= bound, "the wheel frames built {built} nodes; at most {bound} (all items: {})", steps * 369 * 3);
+}
+
+#[gpui::test]
+fn layout_read_after_scroll_matches_drawn_position(cx: &mut TestAppContext) {
+    let mut rig = open_auto(cx, &scrolled_grid(369));
+    let store = rig.core.borrow().layout_store(1).unwrap();
+    // Item 106 (third row) is 60..90 in the scroller, then 20..50: in view on both frames.
+    let (before, renders) = (rig.bounds(2006), rig.renders(106));
+    wheel(&mut rig, -40.0);
+    assert_eq!(rig.renders(106), renders, "the item was replayed at its new place");
+    let drawn = rig.bounds(2006);
+    assert_eq!(f32::from(drawn.origin.y), f32::from(before.origin.y) - 40.0, "drawn 40 px higher");
+    let generation = rig.core.borrow().layout_generation(1).unwrap();
+    let read = store.read(2006, generation, Duration::from_millis(500)).expect("the item's span is published");
+    assert!(read.visible, "{read:?}");
+    assert_eq!((read.x, read.y, read.w, read.h), (f32::from(drawn.origin.x), f32::from(drawn.origin.y), width(drawn), height(drawn)), "the layout store has the drawn position");
+}
+
+#[gpui::test]
+fn layout_read_of_node_in_reused_piece_is_current_after_origin_moves(cx: &mut TestAppContext) {
+    // Piece 10 sits below node 5, which grows from 40 to 80 px and moves the piece down 40 px.
+    let batch = r#"[["c",5,"div",{"className":"h-40"}],["c",10,"div",{"className":"w-200"}],["c",11,"div",{"className":"box"}],["a",10,11],
+        ["c",20,"div",{"className":"box"}],["a",0,5],["a",0,10],["a",0,20]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let store = rig.core.borrow().layout_store(1).unwrap();
+    assert_eq!(f32::from(rig.bounds(11).origin.y), 40.0);
+    let renders = rig.renders(10);
+    rig.profiles();
+    rig.batch(r#"[["p",5,{"className":"h-80"},[]]]"#);
+    rig.frame();
+    assert_eq!(rig.renders(10), renders, "the piece was replayed");
+    let built: Vec<u32> = rig.profiles().iter().map(|p| p.nodes_built).collect();
+    assert!(built.iter().all(|n| *n <= 2), "no frame built the piece's nodes, only 5 and 20: {built:?}");
+    let generation = rig.core.borrow().layout_generation(1).unwrap();
+    let read = store.read(11, generation, Duration::from_millis(500)).expect("node 11 is published");
+    assert!(read.visible, "{read:?}");
+    assert_eq!(read.y, 80.0, "the read follows the moved piece: {read:?}");
+    assert_eq!(f32::from(rig.bounds(11).origin.y), 80.0);
+}
+
+#[gpui::test]
+fn click_in_replayed_piece_after_scroll_hits_moved_item(cx: &mut TestAppContext) {
+    let mut rig = open_auto(cx, &scrolled_grid(369));
+    let renders = rig.renders(106);
+    wheel(&mut rig, -40.0);
+    assert_eq!(rig.renders(106), renders, "the item was replayed at its new place");
+    // Right of its text, inside the item and away from its span.
+    let b = rig.bounds(106);
+    let at = gpui::point(b.right() - gpui::px(5.), b.center().y);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.topmost_at(at)), Some(106));
+    rig.cx.simulate_click(at, Modifiers::none());
+    let clicks = rig.events("click");
+    assert_eq!(clicks.len(), 1, "{:?}", rig.sent.borrow());
+    assert_eq!(clicks[0]["target"], 106, "the click reached the item drawn there");
+}
+
+/// What the frame drew inside `clip`: its quads and glyphs, each with its mask narrowed to what
+/// of it shows (a replayed primitive keeps its mask moved with it; a fresh one gets the
+/// scroller's, which clips it the same), sorted by place.
+fn drawn_in(rig: &mut Rig, clip: Bounds<Pixels>) -> (Vec<String>, Vec<String>) {
+    rig.cx.update(|window, _| {
+        let s = window.scale_factor();
+        let clip = Bounds::new(gpui::point(gpui::ScaledPixels(f32::from(clip.origin.x) * s), gpui::ScaledPixels(f32::from(clip.origin.y) * s)), gpui::size(gpui::ScaledPixels(width(clip) * s), gpui::ScaledPixels(height(clip) * s)));
+        let key = |b: &Bounds<gpui::ScaledPixels>| (b.origin.y.0, b.origin.x.0);
+        let mut quads: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .map(|mut q| {
+                q.content_mask.bounds = q.bounds.intersect(&q.content_mask.bounds);
+                q.order = 0;
+                q
+            })
+            .filter(|q| !q.content_mask.bounds.is_empty() && clip.contains(&q.content_mask.bounds.center()))
+            .collect();
+        quads.sort_by(|a, b| key(&a.bounds).partial_cmp(&key(&b.bounds)).unwrap());
+        let mut glyphs: Vec<_> = window
+            .painted_monochrome_sprites()
+            .into_iter()
+            .map(|mut g| {
+                g.content_mask.bounds = g.bounds.intersect(&g.content_mask.bounds);
+                g.order = 0;
+                g
+            })
+            .filter(|g| !g.content_mask.bounds.is_empty() && clip.contains(&g.content_mask.bounds.center()))
+            .collect();
+        glyphs.sort_by(|a, b| key(&a.bounds).partial_cmp(&key(&b.bounds)).unwrap());
+        (quads.iter().map(|q| format!("{q:?}")).collect(), glyphs.iter().map(|g| format!("{g:?}")).collect())
+    })
+}
+
+#[gpui::test]
+fn replayed_list_items_draw_what_a_fresh_render_draws(cx: &mut TestAppContext) {
+    let mut rig = open_auto(cx, &scrolled_grid(369));
+    let clip = rig.bounds(3);
+    wheel(&mut rig, -40.0);
+    let renders = rig.total_renders();
+    wheel(&mut rig, -60.0);
+    assert!(rig.total_renders() - renders < 369, "most items were replayed");
+    let replayed = drawn_in(&mut rig, clip);
+    // The test platform's text system draws no glyphs, so the comparison rests on the quads.
+    assert!(replayed.0.len() >= 9, "items are drawn in the scroller: {replayed:?}");
+    // The same frame drawn with every piece rendered afresh (a refresh renders every cached view).
+    let before = rig.total_renders();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.total_renders() >= before + 369, "every item rendered again");
+    let fresh = drawn_in(&mut rig, clip);
+    assert_eq!(replayed.0, fresh.0, "the replayed quads are the fresh render's");
+    assert_eq!(replayed.1, fresh.1, "the replayed glyphs are the fresh render's");
+}
+
+#[gpui::test]
+fn lazy_image_in_replayed_piece_loads_when_moved_near_the_viewport(cx: &mut TestAppContext) {
+    use karui_host::images::ImageStatus;
+    let register = |mut core: HostCore| {
+        let scheme = karui_electron::Scheme {
+            scheme: "hml-art".into(),
+            standard: true,
+            secure: true,
+            support_fetch_api: true,
+            cors_enabled: true,
+        };
+        core.handle(karui_electron::UiCommand::RegisterSchemes { schemes: vec![scheme] }, &mut Backend::default());
+        core
+    };
+    // Piece 10, a lazy image, sits 1800 px down, far out of range of the viewport.
+    let batch = r#"[["c",5,"div",{"className":"h-1800"}],["c",10,"div",{}],["c",11,"img",{"src":"hml-art://steam/1","loading":"lazy","className":"cover"}],["a",10,11],["a",0,5],["a",0,10]]"#;
+    let mut rig = open_with(cx, batch, &[10], register);
+    let viewport = rig.cx.update(|window, _| window.viewport_size().height);
+    assert!(f32::from(rig.bounds(11).origin.y) > f32::from(viewport) + 600.0, "{:?} in {viewport:?}", rig.bounds(11));
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.image_status(11)), ImageStatus::Idle);
+    // The spacer shrinks: the piece moves to 1200 px, still out of view (nothing of it shows on
+    // either frame, so GPUI replays it moved), but within the lazy margin.
+    let renders = rig.renders(10);
+    rig.batch(r#"[["p",5,{"className":"h-1200"},[]]]"#);
+    assert_eq!(rig.renders(10), renders, "the batch's frame replayed the piece at its new place");
+    // It asked for the frame that draws it again, as its own recorder would have.
+    rig.frame();
+    assert!(rig.renders(10) > renders, "the piece was drawn again for its image");
+    assert_eq!(f32::from(rig.bounds(11).origin.y), 1200.0);
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.image_status(11)), ImageStatus::Loading, "the image near the viewport is requested");
 }

@@ -3610,6 +3610,13 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
+    /// KarUI: returns the monochrome sprites (glyphs and monochrome icons) in the most recently
+    /// rendered frame's scene, like [`Self::painted_quads`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_monochrome_sprites(&self) -> Vec<crate::MonochromeSprite> {
+        self.rendered_frame.scene.monochrome_sprites.clone()
+    }
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
@@ -4785,7 +4792,7 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    self.reuse_prepaint(prepaint_range);
+                    self.reuse_prepaint(prepaint_range, None);
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -4831,7 +4838,7 @@ impl Window {
                 });
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
+                self.reuse_paint(deferred_draw.paint_range.clone(), None);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -4858,12 +4865,34 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
-        self.next_frame.hitboxes.extend(
-            self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
-                .iter()
-                .cloned(),
-        );
+    /// Copies the prepaint state of a cached element drawn last frame. KarUI (M3 Task 12): with an
+    /// `offset`, the element moved by it since (see `view.rs`), and its hitboxes and their content
+    /// masks move with it. Such a range has no deferred draws ([`Self::prepaint_range_extent`]).
+    pub(crate) fn reuse_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        offset: Option<Point<Pixels>>,
+    ) {
+        let hitboxes =
+            &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
+        match offset {
+            None => self.next_frame.hitboxes.extend(hitboxes.iter().cloned()),
+            Some(offset) => {
+                debug_assert_eq!(
+                    range.start.deferred_draws_index, range.end.deferred_draws_index,
+                    "a moved replay has no deferred draws"
+                );
+                self.next_frame
+                    .hitboxes
+                    .extend(hitboxes.iter().map(|hitbox| Hitbox {
+                        bounds: hitbox.bounds + offset,
+                        content_mask: ContentMask {
+                            bounds: hitbox.content_mask.bounds + offset,
+                        },
+                        ..hitbox.clone()
+                    }));
+            }
+        }
         self.next_frame.tooltip_requests.extend(
             self.rendered_frame.tooltip_requests
                 [range.start.tooltips_index..range.end.tooltips_index]
@@ -4910,6 +4939,62 @@ impl Window {
         );
     }
 
+    /// KarUI (M3 Task 12): whether the prepaint state just recorded in `range` (this frame's)
+    /// can be replayed at another origin: it has no deferred draws (they are prepainted and
+    /// painted outside the range, at their own absolute offset). Also the union of its hitboxes.
+    pub(crate) fn prepaint_range_extent(
+        &self,
+        range: &Range<PrepaintStateIndex>,
+    ) -> (bool, Option<Bounds<Pixels>>) {
+        let movable = range.start.deferred_draws_index == range.end.deferred_draws_index;
+        let hitboxes = self.next_frame.hitboxes
+            [range.start.hitboxes_index..range.end.hitboxes_index]
+            .iter()
+            .map(|hitbox| hitbox.bounds)
+            .reduce(|a, b| a.union(&b));
+        (movable, hitboxes)
+    }
+
+    /// KarUI (M3 Task 12): whether last frame's paint output in `range` can be replayed at another
+    /// origin: it has no input handler (`ElementInputHandler` holds absolute bounds).
+    pub(crate) fn paint_range_movable(&self, range: &Range<PaintIndex>) -> bool {
+        range.start.input_handlers_index == range.end.input_handlers_index
+    }
+
+    /// KarUI (M3 Task 12): counts `bounds`, which a paint skipped because the content mask hides
+    /// it, towards what the cached view being painted covers ([`crate::scene::PaintExtent`]).
+    /// Text skips glyphs outside the mask; without this, a view whose hidden lines come into
+    /// view would compare as unchanged.
+    pub(crate) fn note_unpainted(&mut self, bounds: Bounds<Pixels>) {
+        let scaled = bounds.scale(self.scale_factor());
+        self.next_frame.scene.note_unpainted(scaled);
+    }
+
+    /// KarUI (M3 Task 12): starts collecting what a cached view paints (see
+    /// [`crate::scene::PaintExtent`]); returns what was being collected, for
+    /// [`Self::end_paint_extent`].
+    pub(crate) fn begin_paint_extent(&mut self) -> crate::scene::PaintExtent {
+        self.next_frame.scene.take_extent()
+    }
+
+    /// KarUI (M3 Task 12): what the view painted since [`Self::begin_paint_extent`] (plus
+    /// `replayed`, the extent of output it replayed rather than painted), which also counts
+    /// towards what the enclosing view paints.
+    pub(crate) fn end_paint_extent(
+        &mut self,
+        outer: crate::scene::PaintExtent,
+        replayed: Option<&crate::scene::PaintExtent>,
+    ) -> crate::scene::PaintExtent {
+        let mut extent = self.next_frame.scene.take_extent();
+        if let Some(replayed) = replayed {
+            extent.join(replayed);
+        }
+        let mut outer = outer;
+        outer.join(&extent);
+        self.next_frame.scene.set_extent(outer);
+        extent
+    }
+
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),
@@ -4925,15 +5010,30 @@ impl Window {
         }
     }
 
-    pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+    /// Copies the paint output of a cached element painted last frame. KarUI (M3 Task 12): with an
+    /// `offset` (logical, and the same in whole device pixels), the element moved by it since
+    /// (see `view.rs`): its primitives move with it. Such a range has no input handlers
+    /// ([`Self::paint_range_movable`]).
+    pub(crate) fn reuse_paint(
+        &mut self,
+        range: Range<PaintIndex>,
+        offset: Option<(Point<Pixels>, Point<ScaledPixels>)>,
+    ) {
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
-            self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+            let bounds = match offset {
+                Some((offset, _)) => *bounds + offset,
+                None => *bounds,
+            };
+            self.next_frame.record_debug_bounds(selector.clone(), bounds);
         }
+        debug_assert!(
+            offset.is_none() || range.start.input_handlers_index == range.end.input_handlers_index,
+            "a moved replay has no input handlers"
+        );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
@@ -4968,6 +5068,7 @@ impl Window {
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
+            offset.map(|(_, device)| device),
         );
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The vendored gpui stays out of the workspace (as a member its optional dependencies would
+# change the lockfile); its unit tests run with --manifest-path vendor/gpui/Cargo.toml.
+exclude = ["vendor/gpui"]
 
 [workspace.package]
 license = "MIT"

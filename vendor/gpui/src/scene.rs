@@ -84,6 +84,59 @@ pub struct Scene {
     open_blur_layers: Vec<OpenBlurLayer>,
     /// KarUI: the union of the kept primitives' clipped bounds (a blur layer's extent).
     painted_bounds: Option<Bounds<ScaledPixels>>,
+    /// KarUI (M3 Task 12): what the primitives inserted since the last
+    /// [`Self::take_extent`] cover before any content mask, kept or clipped away.
+    extent: PaintExtent,
+}
+
+/// KarUI (M3 Task 12): what a range of painting covers, for replaying a cached view at another
+/// origin (`view.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PaintExtent {
+    /// The union of the primitives' bounds before their content masks clipped them, including
+    /// the primitives that were clipped away entirely (and so were never recorded). Comparing
+    /// what of it a content mask shows tells whether a moved replay would show the same.
+    pub(crate) bounds: Option<Bounds<ScaledPixels>>,
+    /// Whether every primitive can be moved by translating its bounds and content mask: not a
+    /// path, surface, native view, blur layer, or animated or transformed sprite.
+    pub(crate) movable: bool,
+}
+
+impl Default for PaintExtent {
+    fn default() -> Self {
+        PaintExtent {
+            bounds: None,
+            movable: true,
+        }
+    }
+}
+
+impl PaintExtent {
+    /// Adds what `other` covers.
+    pub(crate) fn join(&mut self, other: &PaintExtent) {
+        self.movable &= other.movable;
+        if let Some(bounds) = other.bounds {
+            self.add_bounds(bounds);
+        }
+    }
+
+    fn add_bounds(&mut self, bounds: Bounds<ScaledPixels>) {
+        self.bounds = Some(match self.bounds {
+            Some(extent) => extent.union(&bounds),
+            None => bounds,
+        });
+    }
+
+    /// The same extent moved by `offset`.
+    pub(crate) fn translated(&self, offset: Point<ScaledPixels>) -> PaintExtent {
+        PaintExtent {
+            bounds: self.bounds.map(|bounds| Bounds {
+                origin: bounds.origin + offset,
+                size: bounds.size,
+            }),
+            movable: self.movable,
+        }
+    }
 }
 
 #[expect(missing_docs)]
@@ -108,6 +161,23 @@ impl Scene {
         self.animations.clear();
         self.open_blur_layers.clear();
         self.painted_bounds = None;
+        self.extent = PaintExtent::default();
+    }
+
+    /// KarUI (M3 Task 12): what was painted since the last call, which starts a new extent.
+    pub(crate) fn take_extent(&mut self) -> PaintExtent {
+        std::mem::take(&mut self.extent)
+    }
+
+    /// KarUI (M3 Task 12): counts `bounds` towards the extent: something a paint skipped because
+    /// its content mask hides it, which a primitive would otherwise have covered.
+    pub(crate) fn note_unpainted(&mut self, bounds: Bounds<ScaledPixels>) {
+        self.extent.add_bounds(bounds);
+    }
+
+    /// KarUI (M3 Task 12): puts `extent` back as what is being painted (see [`Self::take_extent`]).
+    pub(crate) fn set_extent(&mut self, extent: PaintExtent) {
+        self.extent = extent;
     }
 
     /// Whether the scene, or a blur layer's scene in it, has a blur to draw.
@@ -120,6 +190,8 @@ impl Scene {
     /// draws offscreen, blurs with standard deviation `sigma` and composites
     /// within `content_mask` as one primitive.
     pub fn push_blur_layer(&mut self, sigma: ScaledPixels, content_mask: ContentMask<ScaledPixels>) {
+        // KarUI (M3 Task 12): a blur spreads what is drawn past it; it is not moved.
+        self.extent.movable = false;
         self.paint_operations.push(PaintOperation::StartBlurLayer {
             sigma,
             content_mask: content_mask.clone(),
@@ -188,6 +260,8 @@ impl Scene {
             self.try_insert_primitive(sprite.into());
             return;
         }
+        // KarUI (M3 Task 12): the animation's center is absolute; it is not moved.
+        self.extent.movable = false;
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
         if self.try_insert_primitive(sprite.into()) {
@@ -328,6 +402,9 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        // KarUI (M3 Task 12): every primitive offered counts, the clipped-away ones too.
+        self.extent.movable &= primitive.movable();
+        self.extent.add_bounds(primitive.transformation().transform_bounds(*primitive.bounds()));
         if let Some(open) = self.open_blur_layers.last_mut() {
             let kept = open.scene.try_insert_primitive(primitive.clone());
             if kept {
@@ -402,7 +479,33 @@ impl Scene {
         }
     }
 
-    pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+    /// Paints `prev_scene`'s operations in `range` again. KarUI (M3 Task 12): with an `offset`,
+    /// each primitive's bounds and content mask are moved by it (a cached view replayed at a new
+    /// origin); the range then holds only movable primitives (see [`PaintExtent::movable`]).
+    pub fn replay(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        offset: Option<Point<ScaledPixels>>,
+    ) {
+        if let Some(offset) = offset {
+            for operation in &prev_scene.paint_operations[range] {
+                match operation {
+                    PaintOperation::Primitive(primitive) => {
+                        debug_assert!(primitive.movable(), "moved replay of a {:?}", primitive.kind());
+                        let mut primitive = primitive.clone();
+                        primitive.translate(offset);
+                        self.insert_primitive(primitive);
+                    }
+                    PaintOperation::StartLayer => self.push_layer(),
+                    PaintOperation::EndLayer => self.pop_layer(),
+                    PaintOperation::StartBlurLayer { .. } | PaintOperation::EndBlurLayer => {
+                        debug_assert!(false, "moved replay of a blur layer");
+                    }
+                }
+            }
+            return;
+        }
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 // `EndBlurLayer` inserts the layer again.
@@ -683,6 +786,73 @@ impl Primitive {
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::BackdropBlur(blur) => &blur.bounds,
             Primitive::BlurLayer(layer) => &layer.bounds,
+        }
+    }
+
+    /// KarUI (M3 Task 12): whether moving the primitive's bounds and content mask moves all of
+    /// it (see [`PaintExtent::movable`]).
+    pub(crate) fn movable(&self) -> bool {
+        match self {
+            // A backdrop blur reads what is drawn around it when it is drawn, so moved it reads
+            // what a fresh paint at the new place would.
+            Primitive::Shadow(_)
+            | Primitive::Quad(_)
+            | Primitive::Underline(_)
+            | Primitive::PolychromeSprite(_)
+            | Primitive::BackdropBlur(_) => true,
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.animation == SpriteAnimationId::NONE
+                    && sprite.transformation == TransformationMatrix::unit()
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.transformation == TransformationMatrix::unit()
+            }
+            Primitive::Path(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_)
+            | Primitive::BlurLayer(_) => false,
+        }
+    }
+
+    /// KarUI (M3 Task 12): moves a movable primitive by `offset` (see [`Self::movable`]).
+    fn translate(&mut self, offset: Point<ScaledPixels>) {
+        fn shift(bounds: &mut Bounds<ScaledPixels>, offset: Point<ScaledPixels>) {
+            bounds.origin = bounds.origin + offset;
+        }
+        match self {
+            Primitive::Shadow(shadow) => {
+                shift(&mut shadow.bounds, offset);
+                shift(&mut shadow.shape_bounds, offset);
+                shift(&mut shadow.content_mask.bounds, offset);
+            }
+            Primitive::Quad(quad) => {
+                shift(&mut quad.bounds, offset);
+                shift(&mut quad.content_mask.bounds, offset);
+            }
+            Primitive::Underline(underline) => {
+                shift(&mut underline.bounds, offset);
+                shift(&mut underline.content_mask.bounds, offset);
+            }
+            Primitive::MonochromeSprite(sprite) => {
+                shift(&mut sprite.bounds, offset);
+                shift(&mut sprite.content_mask.bounds, offset);
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                shift(&mut sprite.bounds, offset);
+                shift(&mut sprite.content_mask.bounds, offset);
+            }
+            Primitive::PolychromeSprite(sprite) => {
+                shift(&mut sprite.bounds, offset);
+                shift(&mut sprite.content_mask.bounds, offset);
+            }
+            Primitive::BackdropBlur(blur) => {
+                shift(&mut blur.bounds, offset);
+                shift(&mut blur.content_mask.bounds, offset);
+            }
+            Primitive::Path(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_)
+            | Primitive::BlurLayer(_) => debug_assert!(false, "not movable"),
         }
     }
 
