@@ -62,7 +62,7 @@ jobs:
             libxcb-randr0-dev libxcb-xkb-dev libxcb1-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev \
             mesa-vulkan-drivers vulkan-tools libgl1-mesa-dri libegl1 \
-            cage dbus-x11 xvfb
+            cage xwayland dbus-x11 xvfb
 
       - name: Install LLVM and Clang (Windows)
         if: runner.os == 'Windows'
@@ -334,6 +334,17 @@ jobs:
         env:
           KARUI_REQUIRE_STAGE: "1"
         run: cargo test --release -p karui-host --test hml_handcheck
+
+      # Layout parity with Chromium on six screens: the Electron build of the same stage (HML's
+      # own Electron, installed by its npm ci) runs in a headless cage with a private D-Bus
+      # (karui-bench's Headless), KarUI on the headless host. The runner has no GPU, so cage
+      # draws with pixman.
+      - name: Test karui-host layout parity with Chromium (Linux)
+        if: runner.os == 'Linux'
+        env:
+          KARUI_REQUIRE_STAGE: "1"
+          WLR_RENDERER: pixman
+        run: cargo test --release -p karui-host --test parity -- --nocapture
 
       - name: Build release (Linux)
         if: runner.os == 'Linux'

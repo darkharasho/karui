@@ -200,6 +200,11 @@ impl Outcomes {
         })
     }
 
+    /// What the scenario printed, running it first if no test has.
+    pub fn output(&self, name: &'static str) -> &str {
+        &self.outcome(name).output
+    }
+
     /// The test of scenario `name`: runs it in a child process and fails if it failed.
     pub fn scenario(&self, name: &'static str) {
         if std::env::var_os(CHILD_ENV).is_some() || stage().is_none() {
@@ -328,6 +333,11 @@ pub fn find_title(tree: &Tree, title: &str) -> Option<u64> {
 
 pub fn find_placeholder(tree: &Tree, placeholder: &str) -> Option<u64> {
     find_where(tree, |_, p| p.placeholder.as_deref() == Some(placeholder))
+}
+
+/// The first element with `data-bench` set to `name`.
+pub fn find_bench(tree: &Tree, name: &str) -> Option<u64> {
+    find_where(tree, |_, p| p.bench.as_deref() == Some(name))
 }
 
 /// The nearest ancestor (or `id` itself) matching `pred`.

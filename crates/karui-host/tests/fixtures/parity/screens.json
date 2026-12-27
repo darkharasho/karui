@@ -1,0 +1,119 @@
+[
+  {
+    "name": "library",
+    "steps": [
+      {"wait": {"placeholder": "Search games"}},
+      {"wait": {"exact": "Lethal Company"}}
+    ],
+    "elements": [
+      {"name": "title_bar", "find": {"tag": "header", "classHas": "z-[60]"}},
+      {"name": "window_close", "find": {"title": "Close"}},
+      {"name": "heading", "find": {"exact": "Choose a game"}, "tol": 7},
+      {"name": "search", "find": {"placeholder": "Search games"}, "tol": 7},
+      {"name": "add_by_folder", "find": {"exact": "Add a game by folder…"}},
+      {"name": "settings_button", "find": {"title": "Settings"}},
+      {"name": "grid_scroll", "find": {"bench": "grid-scroll"}},
+      {"name": "favorites_heading", "find": {"exact": "Favorites"}},
+      {"name": "first_card", "find": {"tag": "button", "classHas": "aspect-[3/4]"}},
+      {"name": "favorite_badge", "find": {"title": "Favorite"}}
+    ]
+  },
+  {
+    "name": "game_mods",
+    "steps": [
+      {"click": {"tag": "button", "classHas": "aspect-[3/4]"}},
+      {"wait": {"exact": "TableMod"}}
+    ],
+    "elements": [
+      {"name": "title_bar", "find": {"tag": "header", "classHas": "z-[60]"}},
+      {"name": "sidebar", "find": {"tag": "aside", "classHas": "w-60"}},
+      {"name": "game_name", "find": {"tag": "h1", "classHas": "line-clamp-2"}, "tol": 7},
+      {"name": "new_profile", "find": {"title": "New profile"}},
+      {"name": "launch_bar", "find": {"tag": "header", "classHas": "bg-panel/60"}},
+      {"name": "start_modded", "find": {"exact": "Start modded"}},
+      {"name": "tabs", "find": {"tag": "div", "classHas": "gap-6"}},
+      {"name": "mod_filter", "find": {"placeholder": "Filter mods"}},
+      {"name": "add_from_github", "find": {"exact": "Add from GitHub"}},
+      {"name": "first_row_name", "find": {"exact": "TableMod"}}
+    ]
+  },
+  {
+    "name": "browse_thunderstore",
+    "steps": [
+      {"click": {"tag": "button", "classHas": "aspect-[3/4]"}},
+      {"wait": {"exact": "TableMod"}},
+      {"click": {"exact": "Online"}},
+      {"click": {"exact": "Thunderstore"}},
+      {"wait": {"placeholder": "Search mods"}},
+      {"wait": {"text": "A test package with a README table."}}
+    ],
+    "elements": [
+      {"name": "sidebar", "find": {"tag": "aside", "classHas": "w-60"}},
+      {"name": "tabs", "find": {"tag": "div", "classHas": "gap-6"}},
+      {"name": "source_switch", "find": {"tag": "div", "classHas": "h-9 rounded-md border"}},
+      {"name": "search", "find": {"placeholder": "Search mods"}},
+      {"name": "sort", "find": {"tag": "select", "classHas": "h-9"}},
+      {"name": "refresh", "find": {"title": "Download the latest package list from Thunderstore"}},
+      {"name": "first_row", "find": {"tag": "li", "classHas": "cursor-pointer"}},
+      {"name": "first_row_description", "find": {"exact": "A test package with a README table."}}
+    ]
+  },
+  {
+    "name": "settings_modal",
+    "steps": [
+      {"click": {"title": "Settings"}},
+      {"wait": {"exact": "Game colors"}}
+    ],
+    "elements": [
+      {"name": "backdrop", "find": {"tag": "div", "classHas": "backdrop-blur-[2px]"}},
+      {"name": "dialog", "find": {"tag": "dialog", "classHas": "rounded-xl"}},
+      {"name": "title", "find": {"tag": "h2", "classHas": "border-b"}},
+      {"name": "close", "find": {"tag": "button", "classHas": "right-3.5"}},
+      {"name": "body", "find": {"tag": "div", "classHas": "overscroll-contain"}},
+      {"name": "game_colors", "find": {"exact": "Game colors"}},
+      {"name": "game_colors_switch", "find": {"tag": "button", "classHas": "rounded-full"}},
+      {"name": "update_notifications", "find": {"exact": "Update notifications"}}
+    ]
+  },
+  {
+    "name": "config_editor",
+    "steps": [
+      {"click": {"tag": "button", "classHas": "aspect-[3/4]"}},
+      {"wait": {"exact": "TableMod"}},
+      {"click": {"exact": "Config"}},
+      {"click": {"text": "KaruiTest.TableMod"}},
+      {"wait": {"exact": "Glow"}}
+    ],
+    "elements": [
+      {"name": "tabs", "find": {"tag": "div", "classHas": "gap-6"}},
+      {"name": "file_column", "find": {"tag": "div", "classHas": "w-72"}},
+      {"name": "file_filter", "find": {"placeholder": "Filter files"}},
+      {"name": "rescan", "find": {"title": "Look for config files again"}},
+      {"name": "file_row", "find": {"tag": "button", "classHas": "w-full truncate rounded-md"}},
+      {"name": "toolbar", "find": {"tag": "div", "classHas": "px-5 py-2.5"}},
+      {"name": "mode_switch", "find": {"tag": "div", "classHas": "p-0.5 text-xs"}},
+      {"name": "save", "find": {"title": "Ctrl+S"}},
+      {"name": "section", "find": {"tag": "ul", "classHas": "divide-y"}},
+      {"name": "setting_name", "find": {"exact": "Glow"}}
+    ]
+  },
+  {
+    "name": "log_viewer",
+    "steps": [
+      {"click": {"tag": "button", "classHas": "aspect-[3/4]"}},
+      {"wait": {"exact": "TableMod"}},
+      {"click": {"exact": "Log"}},
+      {"wait": {"exact": "log line 150"}}
+    ],
+    "elements": [
+      {"name": "sidebar", "find": {"tag": "aside", "classHas": "w-60"}},
+      {"name": "toolbar", "find": {"tag": "div", "classHas": "px-6 py-2.5"}},
+      {"name": "level_switch", "find": {"tag": "div", "classHas": "p-0.5 text-xs"}},
+      {"name": "search", "find": {"placeholder": "Search the log"}},
+      {"name": "follow", "find": {"tag": "input", "classHas": "accent-ember"}},
+      {"name": "open_log", "find": {"tag": "button", "classHas": "ml-auto"}},
+      {"name": "log_list", "find": {"tag": "div", "classHas": "font-mono"}},
+      {"name": "last_line", "find": {"exact": "log line 150"}}
+    ]
+  }
+]

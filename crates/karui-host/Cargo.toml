@@ -55,3 +55,5 @@ gpui_renderer_d3d11 = { version = "=0.3.0", features = ["test-support"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "test-support"] }
 gpui_renderer_wgpu = "=0.3.0"
+# The headless cage session Electron runs in (tests/parity.rs).
+karui-bench = { path = "../karui-bench" }

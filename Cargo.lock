@@ -3683,6 +3683,7 @@ dependencies = [
  "gpui_renderer_d3d11",
  "gpui_renderer_wgpu",
  "image",
+ "karui-bench",
  "karui-electron",
  "karui-host",
  "karui-js",
