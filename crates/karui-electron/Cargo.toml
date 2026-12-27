@@ -17,12 +17,14 @@ test-support = []
 anyhow = "1"
 karui-js = { path = "../karui-js" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `raw_value` keeps the rest of Windows' `Local State` as it was written.
+serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1.54", features = ["sync", "net", "io-util", "time", "rt", "macros"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
-# Chromium's encrypted value formats (`safeStorage`).
+# Chromium's encrypted value formats and stored keys (`safeStorage`).
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+base64 = "0.22"
 cbc = { version = "0.2", features = ["alloc"] }
 getrandom = "0.3"
 pbkdf2 = "0.13"
@@ -33,13 +35,16 @@ notify-rust = "=4.19.0"
 # The connection notifications are sent and listened on (both already in the tree).
 zbus = "6.8"
 futures-lite = "2.6"
-# New `safeStorage` passwords, in Chromium's form.
-base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "=0.8.1"
-# Whether the holder of the single-instance lock still runs.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+# Whether the holder of the single-instance lock still runs, and `safeStorage`'s key (DPAPI).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Fake wallets on a private bus, for `tests/safe_storage_linux.rs`.

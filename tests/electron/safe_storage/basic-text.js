@@ -1,13 +1,11 @@
-// karui-only: Electron says "ciphertext" in the last error
+// linux-only: Windows has one key store, which works (safe_storage_windows.rs)
 // env: XDG_CURRENT_DESKTOP=LXQt
 // env: DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 const { app, safeStorage } = require('electron');
 
 app.whenReady().then(() => {
   console.log('available:', safeStorage.isEncryptionAvailable());
-  // Electron documents getSelectedStorageBackend() as Linux-only (`@platform linux`), so the other
-  // platforms don't call it; they print what the recorded Linux output has.
-  console.log('backend:', process.platform === 'linux' ? safeStorage.getSelectedStorageBackend() : 'basic_text');
+  console.log('backend:', safeStorage.getSelectedStorageBackend());
   try {
     safeStorage.encryptString('secret');
   } catch (err) {

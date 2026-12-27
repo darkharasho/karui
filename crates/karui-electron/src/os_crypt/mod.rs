@@ -5,6 +5,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
 
 use std::fmt;
 use std::path::Path;
@@ -29,18 +31,18 @@ pub(crate) enum Key {
     LinuxKeyring([u8; 16]),
     /// From [`linux_key`] of the fixed password, for when there is no wallet.
     LinuxFixed([u8; 16]),
-    // Until `find_key` reads Windows' (Task 3 of the M4 plan).
-    #[allow(dead_code)]
+    /// The bytes in `Local State`.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Windows([u8; 32]),
 }
 
 /// What a platform's key store answered.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) enum KeyState {
     Ready(Key),
     /// The store is open and has no key yet. Only [`find_key`] with `create` makes one.
     Missing,
-    /// Locked, refused, not running or failing: there may be a key, so none is ever created.
+    /// Locked, refused, not running, unreadable or failing: there may be a key, so none is ever created.
     Unavailable,
 }
 
@@ -68,8 +70,13 @@ pub(crate) fn find_key(app_name: &str, _user_data: &Path, create: bool) -> Found
     linux::find_key(app_name, create)
 }
 
-/// Windows' key comes with Task 3 of the M4 plan.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(crate) fn find_key(_app_name: &str, user_data: &Path, create: bool) -> Found {
+    Found { backend: backend(), state: windows::find_key(user_data, create) }
+}
+
+/// No other system has a key store here.
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn find_key(_app_name: &str, _user_data: &Path, _create: bool) -> Found {
     Found { backend: "unknown", state: KeyState::Unavailable }
 }
@@ -91,6 +98,11 @@ impl fmt::Display for CryptError {
 }
 
 impl std::error::Error for CryptError {}
+
+/// Whether `data` can only have been encrypted with a key from this system's store.
+pub(crate) fn needs_stored_key(data: &[u8]) -> bool {
+    data.starts_with(if cfg!(target_os = "linux") { b"v11" } else { b"v10" })
+}
 
 /// The key of `v10` values on Linux, which reads them when there is no other.
 pub(crate) fn fixed_key() -> Key {
@@ -122,7 +134,8 @@ pub(crate) fn encrypt(key: &Key, plain: &str) -> Vec<u8> {
 }
 
 pub(crate) fn decrypt(key: &Key, data: &[u8]) -> Result<String, CryptError> {
-    if data.is_empty() && matches!(key, Key::LinuxKeyring(_) | Key::LinuxFixed(_)) {
+    // As Chromium, also on Windows, where it never writes one.
+    if data.is_empty() {
         return Ok(String::new());
     }
     let (version, body) = data.split_at_checked(3).ok_or(CryptError::UnknownFormat)?;
@@ -245,7 +258,8 @@ mod tests {
     fn a_wrong_key_short_or_unprefixed_value_is_an_error() {
         let data = encrypt(&Key::Windows([7; 32]), "secret");
         assert!(matches!(decrypt(&Key::Windows([8; 32]), &data), Err(CryptError::WrongKey)));
-        assert!(matches!(decrypt(&Key::Windows([7; 32]), b""), Err(CryptError::UnknownFormat)));
+        // Not an error: Electron 44.8.0 on Windows reads an empty buffer as an empty string too.
+        assert_eq!(decrypt(&Key::Windows([7; 32]), b"").unwrap(), "");
         for bad in [&b"v1"[..], b"v10", b"v11abc", b"plain text"] {
             for key in [Key::Windows([7; 32]), Key::LinuxKeyring([7; 16])] {
                 assert!(matches!(decrypt(&key, bad), Err(CryptError::UnknownFormat)));

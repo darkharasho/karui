@@ -21,6 +21,11 @@ struct Storage {
     key: Key,
 }
 
+/// A value was met that needs a stored key, while the store said it had none. One of the two is
+/// wrong, and an app that is told "available" may take the value for lost and delete it. So until
+/// a lookup finds the key, encryption counts as unavailable and no key is created.
+struct KeyExpected;
+
 fn text(args: &[OpValue], i: usize) -> &str {
     match args.get(i) {
         Some(OpValue::String(s)) => s,
@@ -34,9 +39,15 @@ fn find(state: &mut OpState, args: &[OpValue], first: usize, create: bool) -> Fo
     if let Some(Storage { backend, key }) = state.extra::<Storage>() {
         return Found { backend, state: KeyState::Ready(key.clone()) };
     }
-    let found = os_crypt::find_key(text(args, first), Path::new(text(args, first + 1)), create);
-    if let KeyState::Ready(key) = &found.state {
-        state.put_extra(Storage { backend: found.backend, key: key.clone() });
+    let expected = state.extra::<KeyExpected>().is_some();
+    let user_data = Path::new(text(args, first + 1));
+    let mut found = os_crypt::find_key(text(args, first), user_data, create && !expected);
+    match &found.state {
+        KeyState::Ready(key) => {
+            state.put_extra(Storage { backend: found.backend, key: key.clone() });
+        }
+        KeyState::Missing if expected => found.state = KeyState::Unavailable,
+        KeyState::Missing | KeyState::Unavailable => {}
     }
     found
 }
@@ -71,15 +82,19 @@ fn encrypt(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> 
 
 /// `safeStorageDecrypt(bytes, name, userData)`: the text.
 fn decrypt(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    let key = match find(state, &args, 1, false).state {
-        KeyState::Ready(key) => key,
-        // Nothing is encrypted with a key that was never made, only with the fixed one.
-        KeyState::Missing => os_crypt::fixed_key(),
-        KeyState::Unavailable => return Err(unavailable()),
-    };
     let data = match args.first() {
         Some(OpValue::Bytes(data)) => &data[..],
         _ => &[],
+    };
+    let key = match find(state, &args, 1, false).state {
+        KeyState::Ready(key) => key,
+        KeyState::Missing if os_crypt::needs_stored_key(data) => {
+            state.put_extra(KeyExpected);
+            return Err(unavailable());
+        }
+        // What is left was not encrypted, or with the fixed key.
+        KeyState::Missing => os_crypt::fixed_key(),
+        KeyState::Unavailable => return Err(unavailable()),
     };
     let plain = os_crypt::decrypt(&key, data)
         .map_err(|err: CryptError| OpError::with_code("ERR_KARUI_DECRYPT", err.to_string()))?;

@@ -38,7 +38,7 @@ const safeStorage = {
       return ops.safeStorageDecrypt(encrypted, ...owner());
     } catch (err) {
       if (err.code === 'ERR_KARUI_NO_KEY') {
-        throw new Error('Error while decrypting the text provided to safeStorage.decryptString. Decryption is not available.');
+        throw new Error(`${DECRYPT} Decryption is not available.`);
       }
       const prefix = Buffer.from(encrypted.subarray(0, 3)).toString('latin1');
       if (prefix === 'v10' || prefix === 'v11') throw new Error(DECRYPT);

@@ -1,4 +1,6 @@
-# `safeStorage` on Linux: what Electron 44.8.0 does
+# `safeStorage`: what Electron 44.8.0 does
+
+Linux first, then [Windows](#windows).
 
 Recorded 2026-12-27 by running HML's Electron 44.8.0 against `crates/karui-secret-fakes`, on a
 private bus with no service activation, in headless cage, with temporary home folders and an app
@@ -99,6 +101,14 @@ item was there keeps its own until it restarts.
 
 After a refused prompt, KWallet counts as unlocked again once some app has opened it.
 
+## A value that needs the missing entry
+When `decryptString` gets a `v11` value while the store says it has no entry, one of the two is wrong.
+Electron says "available" and gives the ordinary error, or creates a new key. An app may take that for
+a lost key and delete what it cannot read (HML does). So KarUI answers "Decryption is not available.",
+and for the rest of the run `isEncryptionAvailable()` is `false` and `encryptString` creates nothing,
+until a lookup finds the entry. An empty buffer or a `v10` value does not set this off. Windows does the
+same for a `v10` value.
+
 ## Running it again
 `karui-secret-fakes --address <bus> --kwallet|--secret-service [--locked|--refuse|--accept]
 [--fail <method>] [--state <json>]` serves on the bus at that address, and does not run without one.
@@ -106,3 +116,49 @@ Never give it, Electron or KarUI the
 desktop's own bus for this, nor a private one started with the stock session config: that one
 starts the real KWallet. `KARUI_ELECTRON=<electron> cargo test -p karui-electron --test
 safe_storage_linux` checks that Electron reads what KarUI wrote.
+
+# Windows
+Recorded 2026-12-27 on Windows 11 with HML's Electron 44.8.0, `--user-data-dir` and an app not named
+`hml`: Electron need not take its folders from `APPDATA`, so a temporary one is not enough to keep it
+away from real data. `crates/karui-electron/tests/safe_storage_windows.rs` holds KarUI to it.
+
+## The format
+- `v10`, a random 12-byte nonce, then AES-256-GCM's ciphertext and 16-byte tag. `probe` is 36 bytes.
+- `encryptString('')` is a whole value, 31 bytes. An empty buffer still decrypts to `''`, but only
+  while encryption is available.
+- `v10` with fewer than 12 bytes after it crashes Electron. KarUI gives the ordinary error.
+- `getSelectedStorageBackend` does not exist. KarUI's answers `unknown`.
+
+## The key
+`os_crypt.encrypted_key` in `<userData>\Local State`: base64 of `DPAPI` and the 32-byte key protected
+with `CryptProtectData` for the Windows user. Electron writes `audit_enabled: true` beside it. KarUI
+does not; Electron then protects the same key again and adds it, so the text changes but not the key.
+
+Electron makes a key at the first call, even `isEncryptionAvailable()`, but saves it later: it was not in
+the file right after the first value, was there 12 s later, and `app.quit()` also saves it. After an
+`app.exit()` right away the value is lost. KarUI makes a key only in `encryptString`, and the
+value is returned once the key is on the disk and read back.
+
+| `Local State` | Electron 44.8.0 | KarUI |
+|---|---|---|
+| missing, or an object without `encrypted_key` | adds a key, keeps the other fields | the same |
+| `CryptUnprotectData` fails | **replaces the key** | unavailable; file untouched |
+| not JSON, or empty | **moves it to `Local State.bad`**, new key | unavailable; file untouched |
+| cannot be opened (another program holds it) | uses a new key | unavailable; file untouched |
+| an array, or `os_crypt` is not an object | "available", with a key it does not save | unavailable; file untouched |
+| `encrypted_key` has no `DPAPI`, or is not base64, empty or a number | unavailable; key untouched | the same |
+
+## Adding a key without losing one
+KarUI writes the new text to a file of its own beside `Local State`, flushes it, looks at `Local State`
+again, and moves its file there only if nothing changed. If there was no `Local State`, the move
+does not replace one that has turned up. Then it reads the file again and uses the key it finds. What
+is left:
+
+- Another program changes an existing `Local State` between that last look and the move. Windows has
+  no move that checks this.
+- An Electron that is still running, with a key it has not saved yet, writes the whole file from memory
+  and puts its own key over another program's (seen). The app must have quit before KarUI stores its first secret.
+- If KarUI is killed while writing, a `Local State.karui-<16 hex digits>.tmp` stays. Nothing uses it.
+
+`KARUI_ELECTRON=<electron.exe> cargo test -p karui-electron --test safe_storage_windows` checks both ways
+against Electron. It works over ssh too.

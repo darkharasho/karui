@@ -23,6 +23,8 @@ const WRITES: [&str; 5] = ["createFolder", "writePassword", "renameEntry", "remo
 
 const UNAVAILABLE: &str = "Error while encrypting the text provided to safeStorage.encryptString. Encryption is not available.";
 
+const UNREADABLE: &str = "Error while decrypting the ciphertext provided to safeStorage.decryptString. Decryption is not available.";
+
 /// Runs the steps in its arguments and prints each result; `wait:<file>` waits for the file.
 const SCRIPT: &str = r#"
 const { app, safeStorage } = require('electron');
@@ -325,7 +327,7 @@ fn an_error_from_the_store_is_not_read_as_no_entry() {
         let fake = desktop.fake(service, upset(&[(method, Upset::Fail)]), state.clone());
         let results = desktop.karui(&["available", "encrypt:probe", &format!("decrypt:{probe}")]);
         assert_eq!(results[..2], ["false", UNAVAILABLE], "{method}");
-        assert!(results[2].ends_with("Decryption is not available."), "{method}");
+        assert_eq!(results[2], UNREADABLE, "{method}");
         assert_untouched(&fake, &state);
     }
 }
@@ -370,6 +372,65 @@ fn a_read_that_fails_quietly_never_costs_the_entry() {
         let fake = desktop.fake(Service::KWallet, saying_no(methods), state.clone());
         assert_eq!(desktop.karui(&["encrypt:probe"]), [encrypted], "{methods:?}");
         assert_eq!(fake.state().entries, state.entries, "{methods:?}");
+    }
+}
+
+/// An app may delete a value it cannot read while encryption is available. So once a `v11` value
+/// shows that there should be an entry, "no entry" means "unavailable".
+#[test]
+fn a_value_that_needs_the_missing_entry_makes_encryption_unavailable() {
+    let (kwallet, probe) = recorded(Service::KWallet);
+    let quiet = saying_no(&["hasEntry"]);
+    for (service, env, options, state, probe) in [
+        (Service::KWallet, KDE, quiet, kwallet, &probe),
+        (Service::KWallet, KDE, Options::default(), State::default(), &probe),
+        (Service::SecretService, GNOME, Options::default(), State::default(), &recorded(Service::SecretService).1),
+    ] {
+        let desktop = Desktop::new(env);
+        let fake = desktop.fake(service, options, state.clone());
+        let decrypt = format!("decrypt:{probe}");
+        let results = desktop.karui(&["available", &decrypt, "available", "encrypt:probe", &decrypt]);
+        assert_eq!(results, ["true", UNREADABLE, "false", UNAVAILABLE, UNREADABLE], "{service:?}");
+        assert_untouched(&fake, &state);
+    }
+}
+
+/// The same run goes on as usual once a lookup finds the entry.
+#[test]
+fn an_entry_found_later_makes_encryption_available_again() {
+    let desktop = Desktop::new(KDE);
+    let (state, probe) = recorded(Service::KWallet);
+    let fake = desktop.fake(Service::KWallet, saying_no(&["hasEntry"]), state.clone());
+    let working = desktop.dir.join("working");
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            let (decrypt, wait) = (format!("decrypt:{probe}"), format!("wait:{}", working.display()));
+            desktop.karui(&[&decrypt, "available", &wait, "available", &decrypt, "encrypt:probe"])
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while desktop.results().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(fake);
+        let fake = desktop.fake(Service::KWallet, Options::default(), state.clone());
+        std::fs::write(&working, "").unwrap();
+        let results = run.join().unwrap();
+        assert_eq!(results, [UNREADABLE, "false", "ok", "true", "\"probe\"", &probe]);
+        assert_untouched(&fake, &state);
+    });
+}
+
+/// Values that say nothing about an entry do not stop a first run from creating it.
+#[test]
+fn a_first_run_can_store_a_secret_after_reading_other_values() {
+    const FIXED: &str = "decrypt:7631306633ee6870567f4b154025812c858a43";
+    for (service, env) in BOTH {
+        let desktop = Desktop::new(env);
+        let fake = desktop.fake(service, Options::default(), State::default());
+        let results = desktop.karui(&["decrypt:", FIXED, "decrypt:78", "available", "encrypt:probe"]);
+        assert_eq!((&*results[0], &*results[1], &*results[3]), ("\"\"", "\"probe\"", "true"), "{service:?}");
+        assert!(results[4].starts_with("763131"), "{service:?}: {results:?}");
+        assert_eq!(fake.state().entries.len(), 1, "{service:?}");
     }
 }
 

@@ -191,6 +191,13 @@ jobs:
           (cd hml && npm ci)
           node scripts/stage-hml.mjs --hml hml --ref "$HML_SHA"
 
+      # The karui-electron step above ran these without Electron; HML's own reads what KarUI wrote.
+      - name: Test safeStorage with HML's Electron (Linux)
+        if: runner.os == 'Linux'
+        env:
+          KARUI_ELECTRON: ${{ github.workspace }}/hml/node_modules/electron/dist/electron
+        run: cargo test -p karui-electron --release --test safe_storage_linux
+
       # HML's real main and renderer on the headless host. Windows has no stage in this job, so
       # the tests print SKIPPED there; bench-windows runs them with HML.
       - name: Test karui-host headless HML (Linux)
@@ -483,6 +490,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npx vitest run --maxWorkers=2 packages/vite-plugin
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # The build job ran these without Electron; HML's own reads what KarUI wrote, and the reverse.
+      - name: Test safeStorage with HML's Electron
+        env:
+          KARUI_ELECTRON: ${{ github.workspace }}/hml/node_modules/electron/dist/electron.exe
+        run: cargo test -p karui-electron --release --test safe_storage_windows
 
       - name: Smoke test
         shell: pwsh
