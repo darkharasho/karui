@@ -23,6 +23,8 @@ fn styles() -> StyleTable {
         r##"{"classes":{
             "box":{"variant":"base","order":1,"decl":{"width":{"px":100},"height":{"px":40}}},
             "m-20":{"variant":"base","order":71,"decl":{"marginTop":{"px":20},"marginLeft":{"px":20}}},
+            "transition-colors":{"variant":"base","order":72,"decl":{"transition":{"props":["color","backgroundColor","borderColor"],"ms":150,"ease":"linear"}}},
+            "bg-on":{"variant":"base","order":73,"decl":{"background":{"color":[0,1,0,1]}}},
             "focus-visible:ring-2":{"variant":"focus-visible","order":70,"decl":{"ringWidth":2,"ringColor":[1,0,0,1]}},
             "row":{"variant":"base","order":2,"decl":{"height":{"px":30}}},
             "w-100":{"variant":"base","order":3,"decl":{"width":{"px":100}}},
@@ -1819,6 +1821,55 @@ fn red_rect(window: &gpui::Window) -> Option<(f32, f32, f32, f32)> {
         .filter(|b| !b.is_empty())
         .reduce(|a, b| a.union(&b))
         .map(|b| (b.origin.x.0 / scale, b.origin.y.0 / scale, b.size.width.0 / scale, b.size.height.0 / scale))
+}
+
+/// The common HML keyboard case (M3 final review M7): Tab onto a `transition-colors
+/// focus-visible:ring-2` button, then Space toggles it, so its background transitions and it
+/// becomes an animated piece root (Task 13). Its ring is painted outside its own piece's bounds,
+/// in the paint-only frames that splice the root, and must stay in place over them.
+#[gpui::test]
+fn focus_ring_on_an_animated_piece_root_holds_over_splice_frames(cx: &mut TestAppContext) {
+    let batch = r#"[["c",11,"button",{"className":"box m-20 bg-accent transition-colors focus-visible:ring-2"}],
+        ["c",20,"div",{"className":"box"}],["c",5,"div",{}],["a",5,11],["a",5,20],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[]);
+    let ringed = |rig: &mut Rig| rig.cx.update(|window, _| red_rect(window));
+    let tick = |rig: &mut Rig| {
+        rig.cx.executor().advance_clock(Duration::from_millis(16));
+        let n = rig.cx.update(|window, cx| window.simulate_next_frame(cx));
+        rig.cx.run_until_parked();
+        n
+    };
+    assert_eq!(ringed(&mut rig), None);
+    rig.cx.simulate_keystrokes("tab");
+    rig.settle();
+    rig.batch(r#"[["p",0,{"__focusNext":1},[]]]"#);
+    rig.frame();
+    let focused = {
+        let view = rig.view.clone();
+        rig.cx.update(|window, app| view.read(app).focused(window, app))
+    };
+    assert_eq!(focused, Some(11), "Tab focused the button");
+    let button = rig.bounds(11);
+    let around = Some((f32::from(button.origin.x) - 2.0, f32::from(button.origin.y) - 2.0, width(button) + 4.0, height(button) + 4.0));
+    assert_eq!(ringed(&mut rig), around, "the ring shows on the next frame");
+    // Space: the page toggles the button on, and its background starts to transition.
+    rig.batch(r#"[["p",11,{"className":"box m-20 bg-accent transition-colors focus-visible:ring-2 bg-on"},[]]]"#);
+    rig.frame();
+    assert_eq!(ringed(&mut rig), around, "the ring holds in the frame the transition starts");
+    let (_, splices_before) = rig.cx.update(|window, _| window.karui_draws());
+    let mut frames = 0;
+    while tick(&mut rig) > 0 {
+        frames += 1;
+        assert!(frames < 30, "the transition never ended");
+        assert_eq!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()), [11], "the animating button is a piece");
+        assert_eq!(ringed(&mut rig), around, "the ring holds in animation frame {frames}");
+    }
+    let (_, splices) = rig.cx.update(|window, _| window.karui_draws());
+    assert!(frames >= 5, "the background transition ran: {frames} frames");
+    assert!(splices > splices_before, "the animation frames spliced the root");
+    rig.settle();
+    rig.frame();
+    assert_eq!(ringed(&mut rig), around, "and stays once the piece is cached");
 }
 
 #[gpui::test]
