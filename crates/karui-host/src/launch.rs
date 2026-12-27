@@ -88,6 +88,25 @@ fn retry_unpinned() {
     eprintln!("karui: couldn't restart without the GPU pin: {err}");
 }
 
+/// Linux: on a pinned launch, clears the failed-adapter marker once `window` has presented its
+/// first frame. Asked for once per process; other launches and later windows do nothing.
+#[cfg(target_os = "linux")]
+fn clear_failed_marker_after_first_frame(window: &mut Window) {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if std::env::var("KARUI_GPU_PINNED").as_deref() != Ok("1") || ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // Next-frame callbacks run before that frame is presented, so the second one is the first to
+    // run after a present.
+    window.on_next_frame(|window, _| {
+        window.on_next_frame(|_, _| {
+            if let Some(hint) = crate::gpu_pin::current_hint_path() {
+                crate::gpu_pin::pinned_launch_drew(&hint);
+            }
+        });
+    });
+}
+
 /// Ends the process at once, with no exit handlers and no CRT/DLL teardown. `std::process::exit`
 /// runs SpiderMonkey's static destructors, which crash (`MutexImpl::~MutexImpl`) while the main
 /// process's runtime (or a prestarted renderer's) is alive on another thread: exit 139, not 3.
@@ -588,6 +607,8 @@ impl Ui {
                 view.attach(window, cx);
                 view
             });
+            #[cfg(target_os = "linux")]
+            clear_failed_marker_after_first_frame(window);
             shown.borrow_mut().insert(wc, Shown { window_id: id, handle: window.window_handle(), view: view.clone() });
             view
         });

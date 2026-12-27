@@ -88,6 +88,23 @@ pub fn failed_path(hint: &Path) -> PathBuf {
     hint.with_file_name("gpu-adapter.failed")
 }
 
+/// Removes the failed marker once the hint names another adapter, so a swapped-back GPU pins
+/// again. No hint says nothing changed (the retry after a stale pin starts without one, and
+/// removing the marker there would make the next launch pin and fail again), so it stays.
+pub fn clear_stale_failed(hint_path: &Path, hint: Option<&str>) {
+    let Some(hint) = hint else { return };
+    let path = failed_path(hint_path);
+    let Ok(failed) = std::fs::read_to_string(&path) else { return };
+    if !is_known_bad(hint, Some(&failed)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Removes the failed marker once a pinned launch has drawn: the pin works.
+pub fn pinned_launch_drew(hint_path: &Path) {
+    let _ = std::fs::remove_file(failed_path(hint_path));
+}
+
 /// Where the chosen adapter is remembered.
 pub fn hint_path(xdg_cache: &Path) -> PathBuf {
     xdg_cache.join("karui").join("gpu-adapter")
@@ -119,6 +136,7 @@ pub unsafe fn apply_at_startup() {
         let _ = std::fs::create_dir_all(dir);
     }
     let hint = std::fs::read_to_string(&path).ok();
+    clear_stale_failed(&path, hint.as_deref());
     let failed = std::fs::read_to_string(failed_path(&path)).ok();
     let hint = hint.filter(|h| !is_known_bad(h, failed.as_deref()));
     let get = |k: &str| std::env::var(k).ok();

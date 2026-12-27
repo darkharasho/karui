@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use karui_host::gpu_pin::{child_env_scrub, uses_hint, driver_glob, hint_path, is_known_bad, pin_env};
+use karui_host::gpu_pin::{
+    child_env_scrub, clear_stale_failed, driver_glob, failed_path, hint_path, is_known_bad, pin_env,
+    pinned_launch_drew, uses_hint,
+};
 
 const GOOD_HINT: &str = "0x10de 0x2782 DiscreteGpu NVIDIA";
 
@@ -116,4 +119,47 @@ fn a_user_gpu_choice_neither_reads_nor_records_the_hint() {
     }
     // The retry after a stale pin is not the user's choice: it records the adapter it found.
     assert!(uses_hint(&env(&[("KARUI_GPU_UNPINNED", "1")])));
+}
+
+/// A temp cache dir holding the failed marker; returns the dir and the hint path.
+fn with_marker(name: &str, failed: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("karui-gpu-pin-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let hint = hint_path(&dir);
+    std::fs::create_dir_all(hint.parent().unwrap()).unwrap();
+    std::fs::write(failed_path(&hint), failed).unwrap();
+    (dir, hint)
+}
+
+#[test]
+fn failed_marker_is_removed_when_the_hint_changes() {
+    let (dir, hint) = with_marker("changed", GOOD_HINT);
+    clear_stale_failed(&hint, Some("0x1002 0x73bf IntegratedGpu radv\n"));
+    assert!(!failed_path(&hint).exists());
+    // No marker is fine.
+    clear_stale_failed(&hint, Some(GOOD_HINT));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_marker_kept_while_the_hint_matches() {
+    let (dir, hint) = with_marker("kept", &format!("{GOOD_HINT}\n"));
+    clear_stale_failed(&hint, Some(GOOD_HINT));
+    assert!(failed_path(&hint).exists());
+    // No hint says nothing changed: the retry after a stale pin starts without one.
+    clear_stale_failed(&hint, None);
+    assert!(failed_path(&hint).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_marker_is_removed_after_a_pinned_launch_draws() {
+    let (dir, hint) = with_marker("drew", GOOD_HINT);
+    std::fs::write(&hint, GOOD_HINT).unwrap();
+    pinned_launch_drew(&hint);
+    assert!(!failed_path(&hint).exists());
+    assert!(hint.exists(), "only the marker goes");
+    // No marker is fine.
+    pinned_launch_drew(&hint);
+    let _ = std::fs::remove_dir_all(dir);
 }
