@@ -19,7 +19,9 @@ class WebContents extends EventEmitter {
     super();
     this.id = nextId++;
     this._url = '';
+    // What getTitle() returns, and the title the page gave itself ('' for none).
     this._title = '';
+    this._pageTitle = '';
     this._loading = false;
     this._destroyed = false;
     this._openHandler = null;
@@ -159,13 +161,33 @@ function navigationEvent(url) {
   return event;
 }
 
+const fileName = (url) => url.replace(/[?#].*$/, '').split('/').pop();
+
+// What a page with no title of its own is called: a file's name, or the URL.
+function titleFromUrl(url) {
+  if (!url.startsWith('file:')) return url;
+  const name = fileName(url);
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
 pump.on('didStartLoading', (e) => {
   const wc = registry.get(e.webContentsId);
   if (!wc) return;
   wc._loading = true;
+  wc._pageTitle = '';
   wc.emit('did-start-loading');
 });
-pump.on('domReady', (e) => registry.get(e.webContentsId)?.emit('dom-ready'));
+pump.on('domReady', (e) => {
+  const wc = registry.get(e.webContentsId);
+  if (!wc) return;
+  // No event: the window keeps its title.
+  if (wc._pageTitle === '') wc._title = titleFromUrl(wc._url);
+  wc.emit('dom-ready');
+});
 pump.on('didFinishLoad', (e) => {
   const wc = registry.get(e.webContentsId);
   if (!wc) return;
@@ -181,11 +203,18 @@ pump.on('didFailLoad', (e) => {
 pump.on('titleChanged', (e) => {
   const wc = registry.get(e.webContentsId);
   if (!wc) return;
+  // As document.title reads: no white space around it, single spaces in it.
+  const title = e.title.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
+  if (title === wc._pageTitle) return;
+  wc._pageTitle = title;
+  wc._title = title || titleFromUrl(wc._url);
+  // Only a file that loses its title is reported by its name (still escaped), as not explicitly set.
+  const explicitSet = title !== '' || !wc._url.startsWith('file:');
+  const reported = explicitSet ? title : fileName(wc._url);
   // Electron's page-title-updated is emitted on the window first (browser_window.js listens to
   // this event); it sets the title unless prevented.
-  const event = makeEvent();
-  wc.emit('-title-changed', event, e.title);
-  wc._title = e.title;
+  wc.emit('-title-changed', makeEvent(), reported, explicitSet);
+  wc.emit('page-title-updated', makeEvent(), reported, explicitSet);
 });
 pump.on('consoleMessage', (e) => {
   const wc = registry.get(e.webContentsId);

@@ -1,0 +1,54 @@
+static: new "Electron" "" true
+static: window event "Electron" "The page" "The page" true
+static: contents event "The page" "The page" "The page" true
+static: dom-ready "The page" "The page"
+static: end "The page" "The page"
+setTitle: Set The page
+static: dom-ready "Set" "no title.html"
+then a page without a title: Set no title.html
+option: new "Option" "" false
+option: window event "Option" "Page" "Page" true
+option: contents event "Page" "Page" "Page" true
+option: dom-ready "Page" "Page"
+option: end "Page" "Page"
+empty option: new "" "" false
+empty option: window event "" "Page" "Page" true
+empty option: contents event "Page" "Page" "Page" true
+empty option: dom-ready "Page" "Page"
+empty option: end "Page" "Page"
+prevented: new "Option" "" false
+prevented: window event "Option" "Page" "Page" true
+prevented: contents event "Option" "Page" "Page" true
+prevented: dom-ready "Option" "Page"
+prevented: end "Option" "Page"
+no title: new "Electron" "" true
+no title: dom-ready "Electron" "no title.html"
+no title: end "Electron" "no title.html"
+no title, option: new "Option" "" false
+no title, option: dom-ready "Option" "no title.html"
+no title, option: end "Option" "no title.html"
+no title, data: new "Electron" "" true
+no title, data: dom-ready "Electron" <url>
+no title, data: end "Electron" <url>
+empty title: new "Electron" "" true
+empty title: dom-ready "Electron" <url>
+empty title: end "Electron" <url>
+script: new "Electron" "" true
+script: window event "Electron" "Static" "Static" true
+script: contents event "Static" "Static" "Static" true
+script: window event "Static" "Script" "Script" true
+script: contents event "Script" "Script" "Script" true
+script: dom-ready "Script" "Script"
+script: end "Script" "Script"
+same again: new "Electron" "" true
+same again: window event "Electron" "Page" "Page" true
+same again: contents event "Page" "Page" "Page" true
+same again: dom-ready "Page" "Page"
+same again: end "Page" "Page"
+cleared: new "Electron" "" true
+cleared: window event "Electron" "Page" "Page" true
+cleared: contents event "Page" "Page" "Page" true
+cleared: dom-ready "Page" "Page"
+cleared: window event "Page" <url> "" true
+cleared: contents event "" <url> "" true
+cleared: end "" <url>

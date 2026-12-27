@@ -98,6 +98,13 @@ pub(super) fn spawn(boot: Boot, events: UnboundedSender<UiEvent>) -> Renderer {
                 cwd: std::env::current_dir().unwrap_or_default(),
                 errors: ErrorPolicy::Electron,
             };
+            // Before the page's scripts, which may set another.
+            if let Some(title) = &boot.title {
+                let _ = events.send(UiEvent::TitleChanged {
+                    web_contents_id: boot.web_contents_id,
+                    title: title.clone(),
+                });
+            }
             let result = Runtime::with_extensions(options, vec![extension()]).and_then(|mut rt| {
                 rt.put_state(Link {
                     boot,
@@ -195,12 +202,6 @@ fn console(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> 
 fn loaded(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
     let link = link(state)?;
     let web_contents_id = link.boot.web_contents_id;
-    if let Some(title) = &link.boot.title {
-        let _ = link.events.send(UiEvent::TitleChanged {
-            web_contents_id,
-            title: title.clone(),
-        });
-    }
     for event in [
         UiEvent::DomReady { web_contents_id },
         UiEvent::DidFinishLoad { web_contents_id },

@@ -1037,8 +1037,8 @@ fn html_attr(attrs: &str, name: &str) -> Option<String> {
     parse_attrs(attrs).into_iter().find(|(n, _)| n == name).and_then(|(_, v)| v)
 }
 
-/// Decodes the HTML entities READMEs use: the named basics and numeric ones.
-fn decode_entities(s: &str) -> String {
+/// Decodes the HTML entities READMEs and page titles use: the named basics and numeric ones.
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }

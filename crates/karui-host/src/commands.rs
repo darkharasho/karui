@@ -74,6 +74,8 @@ pub trait WindowBackend {
     /// A window was created (`options` are the `BrowserWindow` options).
     fn create(&mut self, id: u32, wc: u32, options: &Value);
     fn op(&mut self, id: u32, op: WindowOp);
+    /// The title of window `id` changed.
+    fn set_title(&mut self, _id: u32, _title: String) {}
     /// The tree of web contents `wc` changed: the nodes in `touched` (see [`Applied::touched`])
     /// and the page-wide inputs in `cascade` (see [`Applied::cascade`]).
     ///
@@ -788,8 +790,11 @@ impl HostCore {
                 }
                 Vec::new()
             }
-            UiCommand::SetTitle { .. }
-            | UiCommand::SetMinimumSize { .. }
+            UiCommand::SetTitle { id, title } => {
+                ui.set_title(id, title);
+                Vec::new()
+            }
+            UiCommand::SetMinimumSize { .. }
             | UiCommand::NavigationReply { .. }
             | UiCommand::WindowOpenReply { .. } => Vec::new(),
         }

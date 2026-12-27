@@ -35,7 +35,6 @@ const PASS_THROUGH = [
   'frame',
   'titleBarStyle',
   'backgroundColor',
-  'title',
   'icon',
   'resizable',
   'autoHideMenuBar',
@@ -66,13 +65,13 @@ class BrowserWindow extends EventEmitter {
     this._ui = { bounds, visible: false, focused: false, maximized: false, minimized: false, fullScreen: false };
     this._state = { ...this._ui, bounds: { ...bounds } };
     this.webContents = new WebContents();
-    this.webContents.on('-title-changed', (event, title) => this._titleChanged(event, title));
+    this.webContents.on('-title-changed', (event, title, explicitSet) => this._titleChanged(event, title, explicitSet));
     this.webContents.on('did-finish-load', () => {
       // Review Focus 1: at the latest right after did-finish-load.
       setImmediate(() => this._readyToShow());
     });
     windows.set(this.id, this);
-    const sent = {};
+    const sent = { title: this._title };
     for (const key of PASS_THROUGH) if (options[key] !== undefined) sent[key] = options[key];
     if (options.parent && !options.parent.isDestroyed()) sent.parentId = options.parent.id;
     pump.send({
@@ -98,10 +97,10 @@ class BrowserWindow extends EventEmitter {
     this.emit('ready-to-show');
   }
 
-  _titleChanged(event, title) {
+  _titleChanged(event, title, explicitSet) {
     // page-title-updated(event, title, explicitSet): the window title follows unless prevented.
-    this.emit('page-title-updated', event, title, true);
-    if (!event.defaultPrevented) this._title = title;
+    this.emit('page-title-updated', event, title, explicitSet);
+    if (!event.defaultPrevented && !this._destroyed) this.setTitle(title);
   }
 
   // The UI's report of the window: raise the events for what changed.

@@ -165,6 +165,7 @@ fn read_page(wc: u32, url: &str, preload: Option<&str>) -> Result<PageFiles, Pag
     let base = path.parent().unwrap_or(Path::new("."));
     let (page_scripts, title) = page_scripts_from_html(&html, base)
         .map_err(|err| PageError::Scripts(format!("{}: {err:#}", path.display())))?;
+    let title = title.map(|t| crate::markdown::decode_entities(&t));
     let preload = preload.and_then(read_preload);
     let styles_path = base.join("karui-styles.json");
     let mut styles_failed = false;

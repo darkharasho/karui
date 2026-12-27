@@ -231,6 +231,10 @@ pub fn spawn(
             // run the runtime can still reach the host.
             let sink: Rc<dyn Fn(RendererOutput)> = Rc::from(sink as Box<dyn Fn(RendererOutput)>);
             let link_sink = Rc::clone(&sink);
+            // Before the page's scripts, which may set another.
+            if let Some(title) = &boot.title {
+                sink(RendererOutput::Title(title.clone()));
+            }
             let result = Runtime::with_extensions(options, vec![extension()]).and_then(|mut rt| {
                 rt.put_state(Link {
                     boot,
@@ -343,11 +347,7 @@ fn console(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> 
 
 /// `rendererLoaded()`: the page's scripts have run.
 fn loaded(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
-    let link = link(state)?;
-    if let Some(title) = &link.boot.title {
-        (link.sink)(RendererOutput::Title(title.clone()));
-    }
-    (link.sink)(RendererOutput::Loaded);
+    (link(state)?.sink)(RendererOutput::Loaded);
     Ok(OpValue::Undefined)
 }
 

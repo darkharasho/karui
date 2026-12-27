@@ -304,6 +304,7 @@ enum Msg {
 struct Effects {
     create: Vec<(u32, u32, Value)>,
     ops: Vec<(u32, WindowOp)>,
+    titles: Vec<(u32, String)>,
     dirty: HashSet<u32>,
     /// What the batches applied this turn touched, by web contents (for the cached pieces).
     touched: HashMap<u32, (Vec<u64>, Cascade)>,
@@ -320,6 +321,9 @@ impl WindowBackend for Effects {
     }
     fn op(&mut self, id: u32, op: WindowOp) {
         self.ops.push((id, op));
+    }
+    fn set_title(&mut self, id: u32, title: String) {
+        self.titles.push((id, title));
     }
     fn batch_applied(&mut self, wc: u32, touched: &[u64], cascade: Cascade) {
         self.dirty.insert(wc);
@@ -364,6 +368,8 @@ struct Ui {
     shown: Rc<RefCell<HashMap<u32, Shown>>>,
     /// Windows closed before they finished opening.
     closed: Rc<RefCell<HashSet<u32>>>,
+    /// Titles set on windows (by id) that are still opening.
+    titles: Rc<RefCell<HashMap<u32, String>>>,
     /// What desktops match every window to the app by.
     app_id: String,
     /// Where file dialogs are shown.
@@ -520,6 +526,16 @@ impl Ui {
                 let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.edit(command, window, cx)));
             }
         }
+        for (id, title) in effects.titles {
+            match self.handle_of(id) {
+                Some(handle) => {
+                    let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
+                }
+                None => {
+                    self.titles.borrow_mut().insert(id, title);
+                }
+            }
+        }
         for (id, op) in effects.ops {
             if crate::interact::RECORD_DIAGNOSTICS {
                 self.ops_seen.borrow_mut().push((id, op));
@@ -614,7 +630,11 @@ impl Ui {
     fn open(&self, id: u32, wc: u32, options: &Value, cx: &mut App) {
         let background = options.get("backgroundColor").and_then(Value::as_str).and_then(hex_color);
         let (core, shown, events) = (self.core.clone(), self.shown.clone(), self.events.clone());
+        let titles = self.titles.clone();
         let opening = cx.open_window(window_options(options, &self.app_id, cx), move |window, cx| {
+            if let Some(title) = titles.borrow_mut().remove(&id) {
+                window.set_window_title(&title);
+            }
             // A close request asks the main process; it decides, as in Electron.
             window.on_window_should_close(cx, move |_, _| {
                 let _ = events.send(UiEvent::CloseRequested { id });
@@ -646,11 +666,14 @@ impl Ui {
         .detach();
     }
 
+    fn handle_of(&self, id: u32) -> Option<AnyWindowHandle> {
+        self.shown.borrow().values().find(|s| s.window_id == id).map(|s| s.handle)
+    }
+
     /// What the main process asked a window to do (the core already counted it; the window's
     /// real state comes back through the view's `sync_window`).
     fn window_op(&self, id: u32, op: WindowOp, cx: &mut App) {
-        let handle = self.shown.borrow().values().find(|s| s.window_id == id).map(|s| s.handle);
-        let Some(handle) = handle else { return };
+        let Some(handle) = self.handle_of(id) else { return };
         let _ = handle.update(cx, |_, window, _| match op {
             WindowOp::Minimize => window.minimize_window(),
             WindowOp::Maximize if !window.is_maximized() => window.zoom_window(),
@@ -661,6 +684,7 @@ impl Ui {
     }
 
     fn close(&self, id: u32, cx: &mut App) {
+        self.titles.borrow_mut().remove(&id);
         let found = {
             let mut shown = self.shown.borrow_mut();
             let wc = shown.iter().find(|(_, s)| s.window_id == id).map(|(wc, _)| *wc);
@@ -750,6 +774,7 @@ impl Host {
             commands,
             shown: Rc::default(),
             closed: Rc::default(),
+            titles: Rc::default(),
             app_id,
             dialogs: options.dialogs.unwrap_or_else(|| Arc::new(GpuiPicker)),
             exit: exit.clone(),
