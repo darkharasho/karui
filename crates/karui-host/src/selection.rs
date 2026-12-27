@@ -1,7 +1,8 @@
 //! Text selection in selection blocks (Tailwind `select-text`; `select-all` too): drag,
 //! double-click (word), triple-click (line) and Shift+click select within one block's text,
 //! nested text nodes included, never across blocks. Copy (Ctrl/Cmd+C, `webContents.copy()`) takes
-//! the selected text, and a left press anywhere else clears it.
+//! the selected text, and a left press anywhere else clears it (unless the page prevents the
+//! `mousedown`, as a menu item does: then the selection is put back).
 //!
 //! The selection is (block, anchor, head): UTF-8 offsets into the block's text, which is its text
 //! nodes' drawn text in tree order, with a line break between the runs that sit in different
@@ -368,6 +369,16 @@ pub(crate) struct Selection {
     sent: Option<(u64, Range<usize>)>,
     /// Highlighted rows painted in the last frame (for tests).
     painted: Rc<Cell<usize>>,
+    /// What was selected when the last press began: what a prevented `mousedown` keeps.
+    before_press: Option<Held>,
+}
+
+/// A selection as it was: its block, its ends and the texts it was made in.
+struct Held {
+    block: u64,
+    anchor: usize,
+    head: usize,
+    sources: Vec<Source>,
 }
 
 impl Selection {
@@ -407,6 +418,20 @@ impl Selection {
         self.sources = self.blocks.get(&block).map(|b| b.pieces.iter().map(|p| p.source).collect()).unwrap_or_default();
         self.block = Some(block);
         (self.anchor, self.head, self.dragging) = (anchor, head, dragging);
+    }
+
+    /// A press begins: keeps what is selected now.
+    fn hold(&mut self) {
+        let (anchor, head) = (self.anchor, self.head);
+        self.before_press = self.block.map(|block| Held { block, anchor, head, sources: self.sources.clone() });
+    }
+
+    /// Puts back what was selected when the last press began, unless there was nothing.
+    fn restore(&mut self) -> bool {
+        let Some(held) = self.before_press.take() else { return false };
+        (self.block, self.anchor, self.head, self.dragging) = (Some(held.block), held.anchor, held.head, false);
+        self.sources = held.sources;
+        true
     }
 
     fn clear(&mut self) {
@@ -631,6 +656,14 @@ impl WindowView {
         }
     }
 
+    /// The page prevented the last `mousedown`: as in a browser, the press changed no selection.
+    pub(crate) fn keep_selection(&mut self, cx: &mut Context<Self>) {
+        if self.shared.selection.borrow_mut().restore() {
+            self.send_selection_change();
+            cx.notify();
+        }
+    }
+
     /// Clears the selection (a press outside the block, or the block is gone).
     fn select_clear(&mut self, cx: &mut Context<Self>) {
         self.shared.selection.borrow_mut().clear();
@@ -734,6 +767,7 @@ pub(crate) fn paint_listeners(selection: &Rc<RefCell<Selection>>, view: WeakEnti
         if phase.capture() {
             let mut s = sel.borrow_mut();
             (s.claimed, s.excluded_press) = (false, false);
+            s.hold();
             return;
         }
         // Registered first, so this bubble listener runs after every node's.

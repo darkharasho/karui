@@ -184,6 +184,38 @@ fn drag_selects_within_block_only(cx: &mut TestAppContext) {
     assert!(!part.is_empty() && "selectable words here".starts_with(&part) && part.len() < 21, "{part:?}");
 }
 
+/// A menu's `Copy`: the page prevents the menu item's `mousedown`, which in a browser keeps the
+/// selection (and the focus). The host has cleared it by the time the page's `__refocus` arrives.
+#[gpui::test]
+fn a_prevented_mousedown_keeps_the_selection(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, PAGE);
+    let first = bounds(&view, cx, 3);
+    let outside = bounds(&view, cx, 9).center();
+    let refocus = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(NodeFocus::Refocus(0), window, cx)));
+        redraw(cx);
+    };
+    clicks(cx, point(first.left() + px(2.), first.center().y), 3, Modifiers::none());
+    assert_eq!(rig.last_selection().as_deref(), Some("selectable words here"));
+    // On a node in no block, and on the second block's text (which would start its own selection).
+    let second = bounds(&view, cx, 5).center();
+    for at in [outside, second] {
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        redraw(cx);
+        refocus(&view, cx);
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        redraw(cx);
+        assert_eq!(rig.last_selection().as_deref(), Some("selectable words here"), "after a press at {at:?}");
+        assert_eq!(view.read_with(cx, |v, _| v.selection_rows_painted()), 1, "highlighted");
+        set_clipboard(cx, "other");
+        edit(&view, cx, &rig, EditCommand::Copy);
+        assert_eq!(clipboard(cx).as_deref(), Some("selectable words here"));
+    }
+    // A press the page does not prevent still clears.
+    clicks(cx, outside, 1, Modifiers::none());
+    assert_eq!(rig.last_selection().as_deref(), Some(""));
+}
+
 #[gpui::test]
 fn double_click_selects_word(cx: &mut TestAppContext) {
     let (view, cx, rig) = open(cx, PAGE);

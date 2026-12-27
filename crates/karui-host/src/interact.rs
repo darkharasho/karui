@@ -189,6 +189,7 @@ impl WindowView {
                 }
             }
             NodeFocus::Refocus(id) => {
+                self.keep_selection(cx);
                 // The node may be gone, or none was focused: either way nothing keeps focus.
                 match (id != 0).then(|| self.handle_for(id, window, cx)).flatten() {
                     Some(handle) if self.shared.focused.get() != Some(id) => {
