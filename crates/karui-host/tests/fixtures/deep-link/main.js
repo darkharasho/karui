@@ -16,7 +16,7 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
   });
   app.whenReady().then(() => {
-    const ok = app.setAsDefaultProtocolClient(scheme);
+    const ok = app.setAsDefaultProtocolClient(scheme) && app.isDefaultProtocolClient(scheme);
     fs.writeFileSync(path.join(out, 'ready.txt'), String(ok));
   });
 }

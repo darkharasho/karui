@@ -213,11 +213,15 @@ class App extends EventEmitter {
   }
 
   isDefaultProtocolClient(scheme, exe, args) {
-    return ops.deepLinkIsSet(String(scheme), this._protocolCommand(exe, args)[0], name);
+    const [command, list] = this._protocolCommand(exe, args);
+    return ops.deepLinkIsSet(String(scheme), command, list, name);
   }
 
-  removeAsDefaultProtocolClient(scheme) {
-    return ops.deepLinkRemove(String(scheme), name);
+  // Takes the scheme away only when it opens this app (Windows: the stored command is exactly
+  // the one setAsDefaultProtocolClient writes for `exe` and `args`), as Electron does.
+  removeAsDefaultProtocolClient(scheme, exe, args) {
+    const [command, list] = this._protocolCommand(exe, args);
+    return ops.deepLinkRemove(String(scheme), command, list, name);
   }
 
   _protocolCommand(exe, args) {

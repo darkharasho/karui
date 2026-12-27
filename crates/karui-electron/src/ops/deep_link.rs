@@ -27,7 +27,7 @@ fn list(args: &[OpValue], i: usize) -> Vec<String> {
 }
 
 /// Whether an argument of the registered command can stand unquoted: a plain flag.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn is_bare(arg: &str) -> bool {
     arg.starts_with('-')
         && arg
@@ -45,40 +45,36 @@ fn deep_link_set(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError
     )))
 }
 
-/// `deepLinkIsSet(scheme, exe, appName)`: whether the scheme opens `exe` (on Linux, through this
-/// app's own registration).
+/// `deepLinkIsSet(scheme, exe, args, appName)`: whether the scheme opens this app. Windows: the
+/// stored command is exactly the one `set` writes for `exe` and `args`. Linux: the scheme's
+/// default is this app's own desktop file and it starts `exe`.
 fn deep_link_is_set(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     Ok(OpValue::Bool(imp::is_set(
         &text(&args, 0),
         &text(&args, 1),
-        &text(&args, 2),
+        &list(&args, 2),
+        &text(&args, 3),
     )))
 }
 
-/// `deepLinkRemove(scheme, appName)`.
+/// `deepLinkRemove(scheme, exe, args, appName)`: takes the scheme away only from this app, as
+/// Electron does (on Windows, when the stored command is exactly this app's).
 fn deep_link_remove(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    Ok(OpValue::Bool(imp::remove(&text(&args, 0), &text(&args, 1))))
+    Ok(OpValue::Bool(imp::remove(
+        &text(&args, 0),
+        &text(&args, 1),
+        &list(&args, 2),
+        &text(&args, 3),
+    )))
 }
 
-#[cfg(windows)]
-mod imp {
-    use std::process::Command;
-
+/// The Windows registry command, kept free of the registry so that every OS tests it.
+#[cfg(any(windows, test))]
+mod win_command {
     use super::is_bare;
 
-    fn key(scheme: &str) -> String {
-        format!(r"HKCU\Software\Classes\{scheme}")
-    }
-
-    fn reg(args: &[&str]) -> bool {
-        Command::new("reg")
-            .args(args)
-            .output()
-            .is_ok_and(|out| out.status.success())
-    }
-
     /// `arg` in quotes, as the C runtime reads it back.
-    fn quote(arg: &str) -> String {
+    pub(super) fn quote(arg: &str) -> String {
         let mut out = String::from("\"");
         let mut backslashes = 0;
         for c in arg.chars() {
@@ -94,12 +90,8 @@ mod imp {
         out
     }
 
-    pub(super) fn set(scheme: &str, exe: &str, args: &[String], _: &str) -> bool {
-        if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
-            return false;
-        }
-        let key = key(scheme);
-        let command_key = format!(r"{key}\shell\open\command");
+    /// The command `set` stores: `"<exe>" <args> "%1"`.
+    pub(super) fn command(exe: &str, args: &[String]) -> String {
         let mut value = quote(exe);
         for arg in args {
             value.push(' ');
@@ -110,13 +102,59 @@ mod imp {
             }
         }
         value.push_str(" \"%1\"");
+        value
+    }
+
+    /// The default value in `reg query <key> /ve` output.
+    pub(super) fn stored(reg_output: &str) -> Option<&str> {
+        reg_output.lines().find_map(|line| {
+            let (_, rest) = line.split_once(" REG_SZ")?;
+            Some(rest.strip_prefix("    ")?.trim_end_matches(['\r', '\n']))
+        })
+    }
+
+    /// Whether the stored command is this app's: exactly what `set` writes, as Electron
+    /// compares it (`browser_win.cc`). Another app, or another KarUI app on the same binary
+    /// with its own `--app-dir`, is not this one.
+    pub(super) fn is_this_app(reg_output: &str, exe: &str, args: &[String]) -> bool {
+        stored(reg_output) == Some(command(exe, args).as_str())
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::process::Command;
+
+    use super::win_command::{command, is_this_app};
+
+    fn key(scheme: &str) -> String {
+        format!(r"HKCU\Software\Classes\{scheme}")
+    }
+
+    fn reg(args: &[&str]) -> bool {
+        Command::new("reg")
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    pub(super) fn set(scheme: &str, exe: &str, args: &[String], _: &str) -> bool {
+        if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
+            return false;
+        }
+        let key = key(scheme);
+        let command_key = format!(r"{key}\shell\open\command");
+        let value = command(exe, args);
         // std escapes the value's own quotes the way reg.exe reads them.
         reg(&["add", &key, "/ve", "/d", &format!("URL:{scheme}"), "/f"])
             && reg(&["add", &key, "/v", "URL Protocol", "/d", "", "/f"])
             && reg(&["add", &command_key, "/ve", "/d", &value, "/f"])
     }
 
-    pub(super) fn is_set(scheme: &str, exe: &str, _: &str) -> bool {
+    pub(super) fn is_set(scheme: &str, exe: &str, args: &[String], _: &str) -> bool {
+        if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
+            return false;
+        }
         let output = Command::new("reg")
             .args([
                 "query",
@@ -125,15 +163,21 @@ mod imp {
             ])
             .output();
         match output {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-                .to_lowercase()
-                .contains(&exe.to_lowercase()),
+            Ok(out) if out.status.success() => {
+                is_this_app(&String::from_utf8_lossy(&out.stdout), exe, args)
+            }
             _ => false,
         }
     }
 
-    pub(super) fn remove(scheme: &str, _: &str) -> bool {
-        !scheme.is_empty() && reg(&["delete", &key(scheme), "/f"])
+    /// Deletes the scheme's key only when it opens this app, so another app's handler is left
+    /// alone. As in Electron, a scheme that isn't this app's is a success: there is nothing to
+    /// remove.
+    pub(super) fn remove(scheme: &str, exe: &str, args: &[String], app: &str) -> bool {
+        if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
+            return false;
+        }
+        !is_set(scheme, exe, args, app) || reg(&["delete", &key(scheme), "/f"])
     }
 }
 
@@ -372,7 +416,7 @@ mod imp {
             && write_list(&list_path, &with_default(&list, &key, &file)).is_ok()
     }
 
-    pub(super) fn is_set(scheme: &str, exe: &str, app: &str) -> bool {
+    pub(super) fn is_set(scheme: &str, exe: &str, _: &[String], app: &str) -> bool {
         match (applications(), mimeapps()) {
             (Some(applications), Some(list)) => is_set_in(&applications, &list, scheme, exe, app),
             _ => false,
@@ -395,7 +439,7 @@ mod imp {
         is_scheme(scheme) && handles().unwrap_or(false)
     }
 
-    pub(super) fn remove(scheme: &str, app: &str) -> bool {
+    pub(super) fn remove(scheme: &str, _: &str, _: &[String], app: &str) -> bool {
         match (applications(), mimeapps()) {
             (Some(applications), Some(list)) => remove_in(&applications, &list, scheme, app),
             _ => false,
@@ -511,11 +555,78 @@ mod imp {
         false
     }
 
-    pub(super) fn is_set(_: &str, _: &str, _: &str) -> bool {
+    pub(super) fn is_set(_: &str, _: &str, _: &[String], _: &str) -> bool {
         false
     }
 
-    pub(super) fn remove(_: &str, _: &str) -> bool {
+    pub(super) fn remove(_: &str, _: &str, _: &[String], _: &str) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod win_command_tests {
+    use super::win_command::{command, is_this_app, stored};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    /// `reg query <key> /ve` output holding `value`.
+    fn reg_output(value: &str) -> String {
+        format!(
+            "\r\nHKEY_CURRENT_USER\\Software\\Classes\\nxm\\shell\\open\\command\r\n    (Default)    REG_SZ    {value}\r\n\r\n"
+        )
+    }
+
+    const EXE: &str = r"C:\Program Files\KarUI\karui.exe";
+
+    #[test]
+    fn the_command_set_writes() {
+        assert_eq!(
+            command(EXE, &args(&["--app-dir", r"C:\apps\hml"])),
+            r#""C:\Program Files\KarUI\karui.exe" --app-dir "C:\apps\hml" "%1""#
+        );
+        assert_eq!(
+            command(EXE, &args(&[r#"a "b"\"#])),
+            r#""C:\Program Files\KarUI\karui.exe" "a \"b\"\\" "%1""#
+        );
+    }
+
+    #[test]
+    fn the_stored_value_is_read_from_reg_output() {
+        let value = r#""C:\x y\karui.exe" "%1""#;
+        assert_eq!(stored(&reg_output(value)), Some(value));
+        assert_eq!(stored("ERROR: The system was unable to find the specified registry key"), None);
+    }
+
+    #[test]
+    fn this_apps_own_command_matches() {
+        let list = args(&["--app-dir", r"C:\apps\hml"]);
+        assert!(is_this_app(&reg_output(&command(EXE, &list)), EXE, &list));
+    }
+
+    #[test]
+    fn another_app_on_the_same_binary_is_not_this_one() {
+        let ours = args(&["--app-dir", r"C:\apps\hml"]);
+        let theirs = args(&["--app-dir", r"C:\apps\other"]);
+        assert!(!is_this_app(&reg_output(&command(EXE, &theirs)), EXE, &ours));
+    }
+
+    #[test]
+    fn a_command_that_only_mentions_the_exe_is_not_this_one() {
+        let list = args(&["--app-dir", r"C:\apps\hml"]);
+        // Electron HML's own handler, and a wrapper that names our path.
+        let electron = r#""C:\Users\me\AppData\Local\Programs\HML\HML.exe" "%1""#;
+        let wrapper = format!(r#""C:\wrap.exe" {} "%1""#, command(EXE, &list));
+        assert!(!is_this_app(&reg_output(electron), EXE, &list));
+        assert!(!is_this_app(&reg_output(&wrapper), EXE, &list));
+    }
+
+    #[test]
+    fn the_match_is_exact_not_case_folded() {
+        let list = args(&["--app-dir", r"C:\apps\hml"]);
+        let upper = command(&EXE.to_uppercase(), &list);
+        assert!(!is_this_app(&reg_output(&upper), EXE, &list));
     }
 }
