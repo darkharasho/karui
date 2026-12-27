@@ -1543,6 +1543,22 @@ fn first_hover_after_a_reload_reusing_ids_sends_mouseenter(cx: &mut TestAppConte
     assert_eq!(rig.events("mouseenter").len(), 2, "{:?}", rig.sent.borrow());
 }
 
+#[gpui::test]
+fn a_reloaded_page_does_not_inherit_an_uncontrolled_inputs_text(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"input",{"className":"box","autoFocus":true}],["a",0,3]]"#;
+    let (view, cx, rig) = open(cx, batch);
+    cx.simulate_input("old");
+    assert_eq!(view.read_with(cx, |v, cx| v.input_text(3, cx)).as_deref(), Some("old"));
+    // The reloaded page numbers its nodes from the start again: its own uncontrolled input is
+    // node 3 too, and starts empty, as in a browser.
+    let mut tree = Tree::new();
+    tree.apply(decode_batch(r#"[["c",3,"input",{"className":"box"}],["a",0,3]]"#).unwrap()).unwrap();
+    rig.core.borrow_mut().attach_static_page(1, 1, tree, styles());
+    redraw(cx);
+    assert_eq!(view.read_with(cx, |v, cx| v.input_text(3, cx)).as_deref(), Some(""));
+    assert_eq!(focused(&view, cx), None, "the old page's focus is gone");
+}
+
 fn focused(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext) -> Option<u64> {
     cx.update(|window, app| view.read(app).focused(window, app))
 }

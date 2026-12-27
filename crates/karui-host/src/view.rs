@@ -681,6 +681,15 @@ impl Render for WindowView {
             store.begin_frame();
         }
         let view_id = cx.entity_id();
+        // A reloaded page numbers its nodes from the start again, so what the view keeps by
+        // node id (fields' text, focus handles, controls, scroll offsets, the frame's cached
+        // passes) belongs to the old page even where an id is reused: it starts again, as in a
+        // browser. (Only on a change of page; the first page keeps what was asked before it.)
+        if self.entered_page.is_some() && self.entered_page != page_install {
+            self.interact = Interact::default();
+            self.scroll.borrow_mut().clear();
+            self.frame_cache.inputs = None;
+        }
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         if self.frame_cache.inputs.is_none_or(|l| l.tree_generation != tree.generation()) {
