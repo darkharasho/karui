@@ -3,7 +3,11 @@
 //! Linux values are `v10` (a fixed password) or `v11` (a password kept in a wallet), then
 //! AES-128-CBC. Windows values are `v10`, a nonce, then AES-256-GCM's ciphertext and tag.
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 use std::fmt;
+use std::path::Path;
 
 use aes::Aes128;
 use aes_gcm::aead::Aead;
@@ -18,12 +22,45 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 
 /// No `Debug`: a key must not end up in a log.
+#[derive(Clone)]
 pub(crate) enum Key {
     /// From [`linux_key`] of the wallet's password.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     LinuxKeyring([u8; 16]),
     /// From [`linux_key`] of the fixed password, for when there is no wallet.
     LinuxFixed([u8; 16]),
+    // Until `find_key` reads Windows' (Task 3 of the M4 plan).
+    #[allow(dead_code)]
     Windows([u8; 32]),
+}
+
+/// What a platform's key store answered.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum KeyState {
+    Ready(Key),
+    /// The store is open and has no key yet. Only [`find_key`] with `create` makes one.
+    Missing,
+    /// Locked, refused, not running or failing: there may be a key, so none is ever created.
+    Unavailable,
+}
+
+pub(crate) struct Found {
+    /// What `getSelectedStorageBackend()` calls the store.
+    pub backend: &'static str,
+    pub state: KeyState,
+}
+
+/// Looks up the key the app named `app_name` encrypts with. It may wait for the user to unlock
+/// the store.
+#[cfg(target_os = "linux")]
+pub(crate) fn find_key(app_name: &str, _user_data: &Path, create: bool) -> Found {
+    linux::find_key(app_name, create)
+}
+
+/// Windows' key comes with Task 3 of the M4 plan.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn find_key(_app_name: &str, _user_data: &Path, _create: bool) -> Found {
+    Found { backend: "unknown", state: KeyState::Unavailable }
 }
 
 /// Says nothing about the value or the key.
@@ -44,6 +81,11 @@ impl fmt::Display for CryptError {
 
 impl std::error::Error for CryptError {}
 
+/// The key of `v10` values on Linux, which reads them when there is no other.
+pub(crate) fn fixed_key() -> Key {
+    Key::LinuxFixed(linux_key(FIXED_PASSWORD))
+}
+
 /// Chromium's Linux key derivation: one round of PBKDF2-HMAC-SHA1.
 pub(crate) fn linux_key(password: &[u8]) -> [u8; 16] {
     let mut key = [0; 16];
@@ -53,6 +95,8 @@ pub(crate) fn linux_key(password: &[u8]) -> [u8; 16] {
 
 pub(crate) fn encrypt(key: &Key, plain: &str) -> Vec<u8> {
     match key {
+        // As Chromium: an empty string is not encrypted.
+        Key::LinuxKeyring(_) | Key::LinuxFixed(_) if plain.is_empty() => Vec::new(),
         Key::LinuxKeyring(key) => encrypt_cbc(b"v11", key, plain),
         Key::LinuxFixed(key) => encrypt_cbc(b"v10", key, plain),
         Key::Windows(key) => {
@@ -67,27 +111,44 @@ pub(crate) fn encrypt(key: &Key, plain: &str) -> Vec<u8> {
 }
 
 pub(crate) fn decrypt(key: &Key, data: &[u8]) -> Result<String, CryptError> {
+    if data.is_empty() && matches!(key, Key::LinuxKeyring(_) | Key::LinuxFixed(_)) {
+        return Ok(String::new());
+    }
     let (version, body) = data.split_at_checked(3).ok_or(CryptError::UnknownFormat)?;
-    let plain = match (key, version) {
+    match (key, version) {
         // As Chromium: `v10` means the fixed password, whatever key this session encrypts with.
         (Key::LinuxKeyring(_) | Key::LinuxFixed(_), b"v10") => {
-            decrypt_cbc(&linux_key(FIXED_PASSWORD), body)?
+            decrypt_linux(&linux_key(FIXED_PASSWORD), body)
         }
-        (Key::LinuxKeyring(key), b"v11") => decrypt_cbc(key, body)?,
-        (Key::LinuxFixed(_), b"v11") => return Err(CryptError::WrongKey),
+        (Key::LinuxKeyring(key), b"v11") => decrypt_linux(key, body),
+        (Key::LinuxFixed(_), b"v11") => Err(CryptError::WrongKey),
         (Key::Windows(key), b"v10") => {
             if body.len() < NONCE_LEN + TAG_LEN {
                 return Err(CryptError::UnknownFormat);
             }
             let (nonce, sealed) = body.split_at(NONCE_LEN);
             let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at the nonce's length");
-            Aes256Gcm::new(key.into())
+            let plain = Aes256Gcm::new(key.into())
                 .decrypt(&nonce.into(), sealed)
-                .map_err(|_| CryptError::WrongKey)?
+                .map_err(|_| CryptError::WrongKey)?;
+            text(plain)
         }
-        _ => return Err(CryptError::UnknownFormat),
-    };
+        _ => Err(CryptError::UnknownFormat),
+    }
+}
+
+fn text(plain: Vec<u8>) -> Result<String, CryptError> {
     String::from_utf8(plain).map_err(|_| CryptError::WrongKey)
+}
+
+/// As Chromium, a value the key does not open is tried with an empty password's: some versions
+/// wrote those when the wallet failed.
+fn decrypt_linux(key: &[u8; 16], body: &[u8]) -> Result<String, CryptError> {
+    let open = |key: &[u8; 16]| decrypt_cbc(key, body).and_then(text);
+    open(key).or_else(|err| match err {
+        CryptError::WrongKey => open(&linux_key(b"")),
+        CryptError::UnknownFormat => Err(err),
+    })
 }
 
 fn encrypt_cbc(version: &[u8; 3], key: &[u8; 16], plain: &str) -> Vec<u8> {
@@ -173,9 +234,32 @@ mod tests {
     fn a_wrong_key_short_or_unprefixed_value_is_an_error() {
         let data = encrypt(&Key::Windows([7; 32]), "secret");
         assert!(matches!(decrypt(&Key::Windows([8; 32]), &data), Err(CryptError::WrongKey)));
-        for bad in [&b""[..], b"v1", b"v10", b"v11abc", b"plain text"] {
-            assert!(decrypt(&Key::Windows([7; 32]), bad).is_err());
-            assert!(decrypt(&Key::LinuxKeyring([7; 16]), bad).is_err());
+        assert!(matches!(decrypt(&Key::Windows([7; 32]), b""), Err(CryptError::UnknownFormat)));
+        for bad in [&b"v1"[..], b"v10", b"v11abc", b"plain text"] {
+            for key in [Key::Windows([7; 32]), Key::LinuxKeyring([7; 16])] {
+                assert!(matches!(decrypt(&key, bad), Err(CryptError::UnknownFormat)));
+            }
+        }
+        let data = encrypt(&Key::LinuxKeyring(linux_key(b"one")), "secret");
+        let other = Key::LinuxKeyring(linux_key(b"another"));
+        assert!(matches!(decrypt(&other, &data), Err(CryptError::WrongKey)));
+    }
+
+    #[test]
+    fn linux_leaves_an_empty_string_empty() {
+        for key in [Key::LinuxKeyring([7; 16]), fixed_key()] {
+            assert_eq!(encrypt(&key, ""), b"");
+            assert_eq!(decrypt(&key, b"").unwrap(), "");
+        }
+    }
+
+    /// `probe` with an empty password's key; Electron 44.8.0 reads both with another key in use.
+    #[test]
+    fn linux_falls_back_to_an_empty_password() {
+        const PROBE: [u8; 16] = 0x8a22bcd597906e341f00ce757ff9d7e6_u128.to_be_bytes();
+        let key = Key::LinuxKeyring(linux_key(b"from the wallet"));
+        for version in [b"v10", b"v11"] {
+            assert_eq!(decrypt(&key, &[&version[..], &PROBE].concat()).unwrap(), "probe");
         }
     }
 }

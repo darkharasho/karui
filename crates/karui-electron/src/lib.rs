@@ -8,8 +8,6 @@
 
 pub mod fake;
 mod ops;
-// Task 2 of the M4 plan (finding the key, `safeStorage`) uses it.
-#[cfg_attr(not(test), allow(dead_code))]
 mod os_crypt;
 mod port;
 mod protocol;
@@ -54,6 +52,7 @@ pub fn extension() -> Extension {
     ops::deep_link::register(&mut registry);
     ops::native_image::register(&mut registry);
     ops::notification::register(&mut registry);
+    ops::safe_storage::register(&mut registry);
     Extension {
         ops: registry,
         sources: JS_SOURCES,

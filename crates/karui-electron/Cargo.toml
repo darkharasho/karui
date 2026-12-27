@@ -33,11 +33,17 @@ notify-rust = "=4.19.0"
 # The connection notifications are sent and listened on (both already in the tree).
 zbus = "6.8"
 futures-lite = "2.6"
+# New `safeStorage` passwords, in Chromium's form.
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "=0.8.1"
 # Whether the holder of the single-instance lock still runs.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Fake wallets on a private bus, for `tests/safe_storage_linux.rs`.
+karui-secret-fakes = { path = "../karui-secret-fakes" }
 
 # Reads the toast history in `tests/notification.rs` (the version tauri-winrt-notification uses).
 [target.'cfg(windows)'.dev-dependencies]

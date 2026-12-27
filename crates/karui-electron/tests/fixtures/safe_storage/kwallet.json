@@ -1,0 +1,26 @@
+{
+  "probe": "7631318904f5e3413862e63e88fa48a2f21954",
+  "state": {
+    "folders": [
+      "Chromium Keys"
+    ],
+    "entries": [
+      {
+        "folder": "Chromium Keys",
+        "name": "Chromium Safe Storage",
+        "attributes": {},
+        "password": "MBfe+D0diTqCPFfLCi6fjQ=="
+      }
+    ],
+    "calls": [
+      "isEnabled()",
+      "networkWallet()",
+      "open(kdewallet, hml)",
+      "hasFolder(Chromium Keys, hml)",
+      "createFolder(Chromium Keys, hml)",
+      "hasEntry(Chromium Keys, Chromium Safe Storage, hml)",
+      "writePassword(Chromium Keys, Chromium Safe Storage, hml)",
+      "close(hml)"
+    ]
+  }
+}

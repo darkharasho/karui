@@ -1,4 +1,6 @@
-// karui-only: D10, safeStorage reports unavailable until M5
+// karui-only: Electron says "ciphertext" in the last error
+// env: XDG_CURRENT_DESKTOP=LXQt
+// env: DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 const { app, safeStorage } = require('electron');
 
 app.whenReady().then(() => {

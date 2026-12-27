@@ -46,7 +46,7 @@ areas! {
     session,
     shell,
     image,
-    stubs,
+    safe_storage,
     dialog,
     instance,
     preload,

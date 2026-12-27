@@ -1,0 +1,18 @@
+[package]
+name = "karui-secret-fakes"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Fake KWallet and Secret Service for tests, on a private bus only"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = "6.8"
+# The Secret Service's encrypted sessions, which Electron's libsecret asks for.
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+hkdf = "0.13"
+num-bigint = "0.4"
+sha2 = "0.11"
