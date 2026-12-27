@@ -25,14 +25,19 @@ const UNAVAILABLE: &str = "Error while encrypting the text provided to safeStora
 
 const UNREADABLE: &str = "Error while decrypting the ciphertext provided to safeStorage.decryptString. Decryption is not available.";
 
-/// Runs the steps in its arguments and prints each result; `wait:<file>` waits for the file.
+const BAD: &str = "Error while decrypting the ciphertext provided to safeStorage.decryptString.";
+
+/// Runs the steps in its arguments and prints each result; `wait:<file>` waits for the file, and
+/// `reread` decrypts the value encrypted last.
 const SCRIPT: &str = r#"
 const { app, safeStorage } = require('electron');
 const fs = require('fs');
+let last;
 const steps = {
   available: () => safeStorage.isEncryptionAvailable(),
   backend: () => safeStorage.getSelectedStorageBackend(),
-  encrypt: (text) => safeStorage.encryptString(text).toString('hex'),
+  encrypt: (text) => (last = safeStorage.encryptString(text)).toString('hex'),
+  reread: () => JSON.stringify(safeStorage.decryptString(last)),
   decrypt: (hex) => JSON.stringify(safeStorage.decryptString(Buffer.from(hex, 'hex'))),
   wait: async (file) => { while (!fs.existsSync(file)) await new Promise((r) => setTimeout(r, 10)); return 'ok'; },
 };
@@ -375,23 +380,68 @@ fn a_read_that_fails_quietly_never_costs_the_entry() {
     }
 }
 
-/// An app may delete a value it cannot read while encryption is available. So once a `v11` value
-/// shows that there should be an entry, "no entry" means "unavailable".
+/// The key an old value needs is gone for good, say after a wallet reset. New values still work,
+/// in this run and the next.
 #[test]
-fn a_value_that_needs_the_missing_entry_makes_encryption_unavailable() {
-    let (kwallet, probe) = recorded(Service::KWallet);
-    let quiet = saying_no(&["hasEntry"]);
-    for (service, env, options, state, probe) in [
-        (Service::KWallet, KDE, quiet, kwallet, &probe),
-        (Service::KWallet, KDE, Options::default(), State::default(), &probe),
-        (Service::SecretService, GNOME, Options::default(), State::default(), &recorded(Service::SecretService).1),
-    ] {
-        let desktop = Desktop::new(env);
-        let fake = desktop.fake(service, options, state.clone());
+fn after_the_key_is_removed_new_secrets_can_be_stored() {
+    for (service, env) in BOTH {
+        let (recorded, probe) = recorded(service);
         let decrypt = format!("decrypt:{probe}");
+        // The entry is gone, or KWallet's folder with it.
+        for state in [State { entries: Vec::new(), ..recorded }, State::default()] {
+            let desktop = Desktop::new(env);
+            let fake = desktop.fake(service, Options::default(), state);
+            let results = desktop.karui(&[&decrypt, "available", &decrypt, "encrypt:probe", "reread", &decrypt]);
+            assert_eq!(results[..3], [BAD, "true", BAD], "{service:?}");
+            assert!(results[3].starts_with("763131") && results[3] != probe, "{service:?}");
+            assert_eq!(results[4..], ["\"probe\"", BAD], "{service:?}");
+
+            let next = desktop.karui(&[&decrypt, "available", &format!("decrypt:{}", results[3]), "encrypt:probe"]);
+            assert_eq!(next, [BAD, "true", "\"probe\"", &results[3]], "{service:?}");
+            assert_eq!(fake.state().entries.len(), 1, "{service:?}");
+        }
+    }
+}
+
+/// Reading alone creates no entry, and asks for the proof once a run.
+#[test]
+fn an_unreadable_value_is_proof_tested_once_and_leaves_no_entry() {
+    let decrypt = format!("decrypt:{}", recorded(Service::KWallet).1);
+    let desktop = Desktop::new(KDE);
+    let fake = desktop.fake(Service::KWallet, Options::default(), State::default());
+    assert_eq!(desktop.karui(&[&decrypt, &decrypt, "available"]), [BAD, BAD, "true"]);
+    let state = fake.state();
+    assert_eq!(state.entries, []);
+    assert_eq!(state.calls.iter().filter(|call| call.starts_with("writePassword")).count(), 1);
+}
+
+/// An app may delete a value it cannot read while encryption is available. So when the wallet
+/// cannot prove that it has no entry, encryption is unavailable instead.
+#[test]
+fn an_entry_that_may_be_there_makes_encryption_unavailable() {
+    let (state, probe) = recorded(Service::KWallet);
+    let decrypt = format!("decrypt:{probe}");
+    // The list shows the entry that the search missed.
+    let desktop = Desktop::new(KDE);
+    let fake = desktop.fake(Service::KWallet, saying_no(&["hasEntry"]), state.clone());
+    assert_eq!(desktop.karui(&[&decrypt, "available", "encrypt:probe"]), ["\"probe\"", "true", &probe]);
+    assert_eq!(fake.state().entries, state.entries);
+
+    for (methods, state) in [
+        (&["hasEntry", "entryList"][..], &state),
+        (&["hasEntry", "readPassword"], &state),
+        (&["hasEntry", "writePassword"], &state),
+        (&["hasFolder", "hasEntry", "entryList", "readPassword"], &state),
+        (&["entryList"], &State::default()),
+        (&["createFolder"], &State::default()),
+    ] {
+        let desktop = Desktop::new(KDE);
+        let fake = desktop.fake(Service::KWallet, saying_no(methods), state.clone());
         let results = desktop.karui(&["available", &decrypt, "available", "encrypt:probe", &decrypt]);
-        assert_eq!(results, ["true", UNREADABLE, "false", UNAVAILABLE, UNREADABLE], "{service:?}");
-        assert_untouched(&fake, &state);
+        assert_eq!(results, ["true", UNREADABLE, "false", UNAVAILABLE, UNREADABLE], "{methods:?}");
+        let after = fake.state();
+        assert_eq!(after.entries, state.entries, "{methods:?}");
+        assert!(after.calls.iter().filter(|call| call.starts_with("writePassword")).count() <= 1, "{methods:?}");
     }
 }
 
@@ -400,7 +450,7 @@ fn a_value_that_needs_the_missing_entry_makes_encryption_unavailable() {
 fn an_entry_found_later_makes_encryption_available_again() {
     let desktop = Desktop::new(KDE);
     let (state, probe) = recorded(Service::KWallet);
-    let fake = desktop.fake(Service::KWallet, saying_no(&["hasEntry"]), state.clone());
+    let fake = desktop.fake(Service::KWallet, saying_no(&["hasEntry", "entryList"]), state.clone());
     let working = desktop.dir.join("working");
     std::thread::scope(|scope| {
         let run = scope.spawn(|| {
@@ -418,6 +468,43 @@ fn an_entry_found_later_makes_encryption_available_again() {
         assert_eq!(results, [UNREADABLE, "false", "ok", "true", "\"probe\"", &probe]);
         assert_untouched(&fake, &state);
     });
+}
+
+/// A temporary entry stays when it cannot be removed. The next proof removes it, whether it is
+/// for reading or for writing, and nothing else of a similar name.
+#[test]
+fn leftover_temporary_entries_are_removed_by_a_later_proof() {
+    let named = |folder: &str, name: &str| Entry { folder: folder.into(), name: name.into(), ..Entry::default() };
+    let leftover = "KarUI 0123456789abcdef0123456789abcdef";
+    let others = [
+        named("Chromium Keys", "KarUI notes"),
+        named("Chromium Keys", "KarUI 0123456789abcdef"),
+        named("Passwords", leftover),
+    ];
+    let mut entries = others.to_vec();
+    entries.push(named("Chromium Keys", leftover));
+    let state = State { folders: vec!["Chromium Keys".into(), "Passwords".into()], entries, calls: Vec::new() };
+    let decrypt = format!("decrypt:{}", recorded(Service::KWallet).1);
+
+    let desktop = Desktop::new(KDE);
+    let fake = desktop.fake(Service::KWallet, saying_no(&["removeEntry"]), state);
+    desktop.karui(&[&decrypt]);
+    let left = fake.state();
+    assert_eq!(left.entries.len(), others.len() + 2);
+    drop(fake);
+
+    // Without proof, nothing is removed but this run's own.
+    let fake = desktop.fake(Service::KWallet, saying_no(&["entryList"]), left.clone());
+    desktop.karui(&[&decrypt]);
+    assert_eq!(fake.state().entries, left.entries);
+    drop(fake);
+
+    for (step, created) in [(&*decrypt, 0), ("encrypt:probe", 1)] {
+        let fake = desktop.fake(Service::KWallet, Options::default(), left.clone());
+        desktop.karui(&[step]);
+        let after = fake.state().entries;
+        assert_eq!((&after[..others.len()], after.len()), (&others[..], others.len() + created), "{step}");
+    }
 }
 
 /// Values that say nothing about an entry do not stop a first run from creating it.
@@ -662,7 +749,7 @@ fn the_password_store_switch_chooses_the_store() {
 fn odd_values_get_electrons_answers() {
     let desktop = Desktop::new(KDE);
     let _fake = desktop.fake(Service::KWallet, Options::default(), recorded(Service::KWallet).0);
-    let bad = "Error while decrypting the ciphertext provided to safeStorage.decryptString.";
+    let bad = BAD;
     let unprefixed = format!("{bad} Ciphertext does not appear to be encrypted.");
     let results = desktop.karui(&[
         "encrypt:",

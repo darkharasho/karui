@@ -24,14 +24,19 @@ const APP: &str = "karui-safe-storage-test";
 const UNAVAILABLE: &str = "Error while encrypting the text provided to safeStorage.encryptString. Encryption is not available.";
 const UNREADABLE: &str = "Error while decrypting the ciphertext provided to safeStorage.decryptString. Decryption is not available.";
 
-/// Runs the steps in its arguments and prints each result. `app.quit()`, unlike `app.exit()`,
+const BAD: &str = "Error while decrypting the ciphertext provided to safeStorage.decryptString.";
+
+/// Runs the steps in its arguments and prints each result; `reread` decrypts the value encrypted
+/// last. `app.quit()`, unlike `app.exit()`,
 /// lets Electron save `Local State`.
 const SCRIPT: &str = r#"
 const { app, safeStorage } = require('electron');
 const fs = require('fs');
+let last;
 const steps = {
   available: () => safeStorage.isEncryptionAvailable(),
-  encrypt: (text) => safeStorage.encryptString(text).toString('hex'),
+  encrypt: (text) => (last = safeStorage.encryptString(text)).toString('hex'),
+  reread: () => JSON.stringify(safeStorage.decryptString(last)),
   decrypt: (hex) => JSON.stringify(safeStorage.decryptString(Buffer.from(hex, 'hex'))),
   wait: async (file) => { while (!fs.existsSync(file)) await new Promise((r) => setTimeout(r, 2)); return 'ok'; },
   hang: () => { for (;;); },
@@ -355,33 +360,29 @@ fn first_runs_at_the_same_time_agree_on_one_key() {
     desktop.assert_no_leftovers();
 }
 
-/// An app may delete a value it cannot read while encryption is available. So a value whose key
-/// is missing makes encryption unavailable, until a lookup finds the key.
+/// The key an old value needs is gone for good, and Windows has no doubt about it. New values
+/// still work, in this run and the next.
 #[test]
-fn a_value_that_needs_the_missing_key_makes_encryption_unavailable() {
-    let made = Desktop::with_local_state(local_state(encrypted_key(&[7; 32])));
-    let decrypt = format!("decrypt:{}", made.karui(&["encrypt:probe"])[0]);
-
-    let desktop = Desktop::with_local_state("{}");
-    let back = desktop.dir.join("back");
-    let steps = ["available", &decrypt, "available", "encrypt:probe", &format!("wait:{}", back.display()), &decrypt];
-    let child = desktop.start_karui("karui", &steps);
-    let deadline = Instant::now() + TIMEOUT;
-    while desktop.results("karui").len() < 4 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+fn after_the_key_is_removed_new_secrets_can_be_stored() {
+    let old = Desktop::with_local_state(local_state(encrypted_key(&[7; 32])));
+    let old = old.karui(&["encrypt:probe", "encrypt:text"]);
+    // Of 4 bytes, `text` makes a value whose length would also suit AES-CBC.
+    let (probe, text) = (format!("decrypt:{}", old[0]), format!("decrypt:{}", old[1]));
+    for desktop in [Desktop::new(), Desktop::with_local_state(r#"{"a":1}"#)] {
+        let results = desktop.karui(&[&probe, &text, "available", "encrypt:probe", "reread", &probe]);
+        assert_eq!(results[..3], [BAD, BAD, "true"]);
+        assert!(results[3].starts_with("763130"));
+        assert_eq!(results[4..], ["\"probe\"", BAD]);
+        let next = desktop.karui(&[&probe, "available", &format!("decrypt:{}", results[3])]);
+        assert_eq!(next, [BAD, "true", "\"probe\""]);
     }
-    assert_eq!(std::fs::read_to_string(desktop.local_state()).unwrap(), "{}");
-    std::fs::copy(made.local_state(), desktop.local_state()).unwrap();
-    std::fs::write(&back, "").unwrap();
-    let results = desktop.finish(child, "karui", steps.len());
-    assert_eq!(results, ["true", UNREADABLE, "false", UNAVAILABLE, "ok", "\"probe\""]);
 }
 
 /// Electron 44.8.0's answers, but for `v10` alone, which crashes it.
 #[test]
 fn odd_values_get_electrons_answers() {
     let desktop = Desktop::with_local_state(local_state(encrypted_key(&[7; 32])));
-    let bad = "Error while decrypting the ciphertext provided to safeStorage.decryptString.";
+    let bad = BAD;
     let unprefixed = format!("{bad} Ciphertext does not appear to be encrypted.");
     let wrong = format!("decrypt:763130{}", "00".repeat(40));
     let steps = ["decrypt:", "decrypt:763130", "decrypt:763131", "decrypt:78", "decrypt:706c61696e2074657874", &wrong];

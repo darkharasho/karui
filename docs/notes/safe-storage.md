@@ -89,8 +89,9 @@ Both stores can say "no entry" when there is one. Read in the source of KWallet 
 
 So KarUI writes a new password under a name of its own (`KarUI <32 hex digits>`), and renames it
 only if one `entryList` answer has that name and not the real one. Then it reads the entry back and
-uses what it reads. On any failure it removes the temporary entry. If KarUI is killed in between, that
-entry stays; nothing uses it. What is left: another app creates the entry after the list was
+uses what it reads. On any failure it asks KWallet to remove the temporary entry. That can fail too, and
+KarUI may be killed in between: then the entry stays, and nothing uses it. The next time such a list
+proves that there is no entry, KarUI also removes every `KarUI <32 hex digits>` in it. What is left: another app creates the entry after the list was
 read, and `renameEntry`'s own search fails too. KarUI also cannot stop another Chromium app
 from replacing KarUI's new entry, as they write without these checks.
 
@@ -102,12 +103,22 @@ item was there keeps its own until it restarts.
 After a refused prompt, KWallet counts as unlocked again once some app has opened it.
 
 ## A value that needs the missing entry
-When `decryptString` gets a `v11` value while the store says it has no entry, one of the two is wrong.
-Electron says "available" and gives the ordinary error, or creates a new key. An app may take that for
-a lost key and delete what it cannot read (HML does). So KarUI answers "Decryption is not available.",
-and for the rest of the run `isEncryptionAvailable()` is `false` and `encryptString` creates nothing,
-until a lookup finds the entry. An empty buffer or a `v10` value does not set this off. Windows does the
-same for a `v10` value.
+An app may take a value it cannot read for lost, and delete it, while encryption is available (HML
+does). So when `decryptString` gets a `v11` value and the store shows no entry, KarUI asks for the
+proof that creating one needs, once in a run:
+
+- KWallet: a temporary entry is written, `entryList` has to have it and not the real one, and it
+  is removed. This may create the folder `Chromium Keys`, which stays.
+- Secret Service: the search is done again, with every collection seen unlocked.
+
+| | `decryptString` | `isEncryptionAvailable()` | `encryptString` |
+|---|---|---|---|
+| The entry turns up | the text | `true` | uses it |
+| Proven missing (a wallet reset) | the ordinary error | `true` | creates one |
+| Not proven | "Decryption is not available." | `false` | creates nothing |
+
+"Not proven" lasts for the rest of the run, unless a later lookup finds the entry. Electron always does
+as in the second row. An empty buffer or a `v10` value needs no entry, so it does not start this.
 
 ## Running it again
 `karui-secret-fakes --address <bus> --kwallet|--secret-service [--locked|--refuse|--accept]
@@ -126,6 +137,8 @@ away from real data. `crates/karui-electron/tests/safe_storage_windows.rs` holds
 - `v10`, a random 12-byte nonce, then AES-256-GCM's ciphertext and 16-byte tag. `probe` is 36 bytes.
 - `encryptString('')` is a whole value, 31 bytes. An empty buffer still decrypts to `''`, but only
   while encryption is available.
+- With no key in `Local State`, an old value gives the ordinary error, and a new one can be stored.
+  The file is proof enough, so there is nothing more to ask, unlike on Linux.
 - `v10` with fewer than 12 bytes after it crashes Electron. KarUI gives the ordinary error.
 - `getSelectedStorageBackend` does not exist. KarUI's answers `unknown`.
 
@@ -149,6 +162,9 @@ value is returned once the key is on the disk and read back.
 | `encrypted_key` has no `DPAPI`, or is not base64, empty or a number | unavailable; key untouched | the same |
 
 ## Adding a key without losing one
+While Electron replaces the file (`ReplaceFile`), it is gone for a moment: up to 17 ms when replaced over
+and over on Windows 11. So KarUI looks for 50 ms before it takes the file for missing.
+
 KarUI writes the new text to a file of its own beside `Local State`, flushes it, looks at `Local State`
 again, and moves its file there only if nothing changed. If there was no `Local State`, the move
 does not replace one that has turned up. Then it reads the file again and uses the key it finds. What

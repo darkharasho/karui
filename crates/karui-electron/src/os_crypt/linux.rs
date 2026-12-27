@@ -17,10 +17,12 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use zbus::{Connection, DBusError, DynamicType, OwnedObjectPath, OwnedVariant, Proxy, Type, Variant};
 
-use super::{linux_key, Found, Key, KeyState};
+use super::{linux_key, Found, Key, KeyState, Lookup};
 
 const FOLDER: &str = "Chromium Keys";
 const ENTRY: &str = "Chromium Safe Storage";
+/// What the names of KarUI's own temporary entries start with, before 32 hex digits.
+const TEMPORARY: &str = "KarUI ";
 const SCHEMA: &str = "chrome_libsecret_os_crypt_password_v2";
 
 /// How long a call may go unanswered, unless it waits for the user (D-Bus's usual timeout).
@@ -116,12 +118,12 @@ pub(super) fn backend() -> &'static str {
     selected().name()
 }
 
-pub(super) fn find_key(app: &str, create: bool) -> Found {
+pub(super) fn find_key(app: &str, lookup: Lookup) -> Found {
     let backend = selected();
     let state = match backend {
         // Chromium would use its fixed password only if the app opted into plain text.
         Backend::BasicText => KeyState::Unavailable,
-        _ => match password(backend, app, create) {
+        _ => match password(backend, app, lookup) {
             Ok(Some(password)) => KeyState::Ready(Key::LinuxKeyring(linux_key(password.as_bytes()))),
             Ok(None) => KeyState::Missing,
             Err(Unusable(why)) => {
@@ -142,8 +144,8 @@ fn unusable<T>(why: &str) -> Result<T, Unusable> {
     Err(Unusable(why.to_owned()))
 }
 
-/// The entry's password, or `None` when the store is open and has no entry.
-fn password(backend: Backend, app: &str, create: bool) -> Result<Option<String>, Unusable> {
+/// The entry's password, or `None` when the store is open and shows no entry.
+fn password(backend: Backend, app: &str, lookup: Lookup) -> Result<Option<String>, Unusable> {
     if HUNG.lock().unwrap().is_some_and(|since| since.elapsed() < BACK_OFF) {
         return unusable("it did not answer a moment ago");
     }
@@ -157,10 +159,10 @@ fn password(backend: Backend, app: &str, create: bool) -> Result<Option<String>,
             runtime.block_on(async {
                 let bus = answer("connecting to the session bus", Connection::session()).await?;
                 match backend {
-                    Backend::KWallet => kwallet(&bus, "kwalletd", app, create).await,
-                    Backend::KWallet5 => kwallet(&bus, "kwalletd5", app, create).await,
-                    Backend::KWallet6 => kwallet(&bus, "kwalletd6", app, create).await,
-                    Backend::SecretService => secret_service(&bus, app, create).await,
+                    Backend::KWallet => kwallet(&bus, "kwalletd", app, lookup).await,
+                    Backend::KWallet5 => kwallet(&bus, "kwalletd5", app, lookup).await,
+                    Backend::KWallet6 => kwallet(&bus, "kwalletd6", app, lookup).await,
+                    Backend::SecretService => secret_service(&bus, app, lookup).await,
                     Backend::BasicText => Ok(None),
                 }
             })
@@ -217,7 +219,7 @@ fn new_password() -> Result<String, Unusable> {
     Ok(base64::engine::general_purpose::STANDARD.encode(random()?))
 }
 
-async fn kwallet(bus: &Connection, daemon: &str, app: &str, create: bool) -> Result<Option<String>, Unusable> {
+async fn kwallet(bus: &Connection, daemon: &str, app: &str, lookup: Lookup) -> Result<Option<String>, Unusable> {
     let (name, path) = (format!("org.kde.{daemon}"), format!("/modules/{daemon}"));
     let kwallet = answer("KWallet", Proxy::new(bus, name, path, "org.kde.KWallet")).await?;
     if !call::<_, bool>(&kwallet, "isEnabled", &()).await? {
@@ -236,7 +238,7 @@ async fn kwallet(bus: &Connection, daemon: &str, app: &str, create: bool) -> Res
         REFUSED.store(true, Ordering::Relaxed);
         return unusable("the wallet was not unlocked");
     }
-    let found = kwallet_entry(&kwallet, &wallet, handle, app, create).await;
+    let found = kwallet_entry(&kwallet, &wallet, handle, app, lookup).await;
     release(&kwallet, &wallet, handle, app).await;
     found
 }
@@ -262,7 +264,7 @@ async fn kwallet_entry(
     wallet: &str,
     handle: i32,
     app: &str,
-    create: bool,
+    lookup: Lookup,
 ) -> Result<Option<String>, Unusable> {
     let entry = (handle, FOLDER, ENTRY, app);
     let has_folder: bool = call(kwallet, "hasFolder", &(handle, FOLDER, app)).await?;
@@ -272,13 +274,17 @@ async fn kwallet_entry(
         if !call::<_, bool>(kwallet, "isOpen", &wallet).await? {
             return unusable("the wallet was closed");
         }
-        if !create {
+        if lookup == Lookup::Look {
             return Ok(None);
         }
         if !has_folder && !call::<_, bool>(kwallet, "createFolder", &(handle, FOLDER, app)).await? {
             return unusable("the wallet's folder could not be created");
         }
-        create_kwallet_entry(kwallet, handle, app).await?;
+        let create = lookup == Lookup::Create;
+        let absent = prove_absent(kwallet, handle, app, create).await?;
+        if absent && !create {
+            return Ok(None);
+        }
     }
     // Also after writing: only a password that was really kept may encrypt anything.
     let password: String = call(kwallet, "readPassword", &entry).await?;
@@ -289,28 +295,31 @@ async fn kwallet_entry(
     Ok(Some(password))
 }
 
-/// Creates the entry, unless it turns out to be there. The caller reads whichever it is.
-async fn create_kwallet_entry(kwallet: &Proxy<'_>, handle: i32, app: &str) -> Result<(), Unusable> {
-    let temporary = format!("KarUI {:032x}", u128::from_ne_bytes(random()?));
-    let created = move_into_place(kwallet, handle, app, &temporary).await;
-    if !matches!(created, Ok(true)) {
-        let _: Option<i32> = tidy(kwallet, "removeEntry", &(handle, FOLDER, &temporary, app)).await;
+/// Whether the wallet has proved that it had no entry. With `create`, it then has a new one. When
+/// this is `false` the entry is there.
+async fn prove_absent(kwallet: &Proxy<'_>, handle: i32, app: &str, create: bool) -> Result<bool, Unusable> {
+    let temporary = format!("{TEMPORARY}{:032x}", u128::from_ne_bytes(random()?));
+    let absent = try_temporary(kwallet, handle, app, &temporary, create).await;
+    if !(create && matches!(absent, Ok(true))) {
+        remove_entry(kwallet, handle, app, &temporary).await;
     }
-    created.map(drop)
+    absent
 }
 
-/// Whether a new password, written as `temporary` first, is now the entry's.
+/// `prove_absent`, by writing a new password as `temporary`, which is the entry's on success with
+/// `create` and otherwise left for the caller to remove.
 ///
 /// `writePassword` replaces an entry that is there, and `hasEntry` also says no when its search
 /// failed. `renameEntry` does not replace one, but KWallet 6.33.0 does not notice when its search
 /// for one fails. So the entry has to be missing from a list that shows the temporary one, which
 /// a failed search cannot give. Only another app creating the entry since that list, together with
 /// a failed search in `renameEntry`, could still have it replaced; KWallet offers nothing better.
-async fn move_into_place(
+async fn try_temporary(
     kwallet: &Proxy<'_>,
     handle: i32,
     app: &str,
     temporary: &str,
+    create: bool,
 ) -> Result<bool, Unusable> {
     let password = (handle, FOLDER, temporary, new_password()?, app);
     if call::<_, i32>(kwallet, "writePassword", &password).await? != 0 {
@@ -324,7 +333,27 @@ async fn move_into_place(
         return Ok(false);
     }
     // Refused when another app has just created the entry.
-    Ok(call::<_, i32>(kwallet, "renameEntry", &(handle, FOLDER, temporary, ENTRY, app)).await? == 0)
+    let absent = !create
+        || call::<_, i32>(kwallet, "renameEntry", &(handle, FOLDER, temporary, ENTRY, app)).await? == 0;
+    // Earlier runs' that could not be removed then.
+    for leftover in entries.iter().filter(|entry| *entry != temporary && is_temporary(entry)) {
+        if !remove_entry(kwallet, handle, app, leftover).await {
+            break;
+        }
+    }
+    Ok(absent)
+}
+
+/// Whether KarUI gave an entry this name.
+fn is_temporary(entry: &str) -> bool {
+    entry.strip_prefix(TEMPORARY).is_some_and(|digits| {
+        digits.len() == 32 && digits.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Whether the wallet says it removed one of KarUI's temporary entries.
+async fn remove_entry(kwallet: &Proxy<'_>, handle: i32, app: &str, temporary: &str) -> bool {
+    tidy::<_, i32>(kwallet, "removeEntry", &(handle, FOLDER, temporary, app)).await == Some(0)
 }
 
 const SECRETS: &str = "org.freedesktop.secrets";
@@ -351,7 +380,7 @@ enum Item {
     None,
 }
 
-async fn secret_service(bus: &Connection, app: &str, create: bool) -> Result<Option<String>, Unusable> {
+async fn secret_service(bus: &Connection, app: &str, lookup: Lookup) -> Result<Option<String>, Unusable> {
     let path = OwnedObjectPath::try_from("/org/freedesktop/secrets").expect("a valid path");
     let service = secrets(bus, path, "org.freedesktop.Secret.Service").await?;
     // Secrets cross the bus unencrypted, readable by this user's programs only, which can ask for
@@ -385,7 +414,8 @@ async fn secret_service(bus: &Connection, app: &str, create: bool) -> Result<Opt
         // Whoever unlocked them, it may have been after the first search.
         item = store.find().await?;
         if let Item::None = item {
-            if !create {
+            // Proof enough: every collection was seen unlocked before this search.
+            if lookup != Lookup::Create {
                 return Ok(None);
             }
             store.create(collection, &session).await?;
@@ -530,6 +560,22 @@ mod tests {
         }
         let vars = [("XDG_CURRENT_DESKTOP", "Hyprland:KDE:GNOME"), ("KDE_SESSION_VERSION", "6")];
         assert_eq!(chosen(&[], &vars), "kwallet6");
+    }
+
+    #[test]
+    fn only_karuis_own_temporary_entries_are_recognised() {
+        assert!(is_temporary("KarUI 0123456789abcdef0123456789abcdef"));
+        for name in [
+            ENTRY,
+            "KarUI ",
+            "KarUI notes",
+            "KarUI 0123456789abcdef0123456789abcde",
+            "KarUI 0123456789abcdef0123456789abcdef0",
+            "KarUI 0123456789ABCDEF0123456789ABCDEF",
+            "My KarUI 0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!is_temporary(name), "{name}");
+        }
     }
 
     #[test]

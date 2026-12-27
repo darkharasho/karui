@@ -74,19 +74,23 @@ fn key(user_data: &Path, create: bool) -> Result<Option<[u8; 32]>, Unusable> {
     unusable("it did not keep the new key")
 }
 
+/// How often to look before the file counts as missing, 10 ms apart. Electron replaces it with
+/// `ReplaceFile`, during which it is gone: for up to 17 ms, measured on a busy machine.
+const LOOKS: usize = 6;
+
 /// The file's bytes, or `None` when it is not there.
 fn read(file: &Path) -> Result<Option<Vec<u8>>, Unusable> {
-    let read = || match fs::read(file) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(failed("reading it", &err)),
-    };
-    if let Some(bytes) = read()? {
-        return Ok(Some(bytes));
+    for look in 0..LOOKS {
+        if look > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        match fs::read(file) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(failed("reading it", &err)),
+        }
     }
-    // Electron replaces the file with `ReplaceFile`, which is not atomic: it may be gone briefly.
-    std::thread::sleep(Duration::from_millis(20));
-    read()
+    Ok(None)
 }
 
 /// `err` without its text, which may hold a path.
@@ -160,9 +164,12 @@ fn write(file: &Path, text: &[u8]) -> Result<(), Unusable> {
     write().map_err(|err| failed("writing beside it", &err))
 }
 
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
 /// A file that turns up at `to` while `replace` is false is kept, and is no error.
 fn rename(from: &Path, to: &Path, replace: bool) -> Result<(), Unusable> {
-    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
     let (from, to) = (wide(from), wide(to));
     let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
     // SAFETY: both are NUL-terminated and outlive the call.
@@ -221,14 +228,54 @@ fn dpapi(how: Dpapi, data: &[u8]) -> Result<Vec<u8>, Unusable> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
     use super::*;
+
+    /// A folder of the test's own, empty.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("karui-local-state-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// As Electron replaces it. It may be impossible to open meanwhile, but it is never "missing".
+    #[test]
+    fn a_file_that_is_being_replaced_is_not_missing() {
+        let dir = folder("replaced");
+        let (file, new) = (dir.join("Local State"), dir.join("new"));
+        fs::write(&file, "{}").unwrap();
+        let done = AtomicBool::new(false);
+        let missing = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    fs::write(&new, "{}").unwrap();
+                    // SAFETY: both names are NUL-terminated and outlive the call.
+                    unsafe {
+                        let (to, from) = (wide(&file), wide(&new));
+                        ReplaceFileW(to.as_ptr(), from.as_ptr(), ptr::null(), 0, ptr::null(), ptr::null());
+                    }
+                }
+            });
+            let start = std::time::Instant::now();
+            let mut missing = 0;
+            while start.elapsed() < Duration::from_secs(1) {
+                missing += usize::from(matches!(read(&file), Ok(None)));
+            }
+            done.store(true, Ordering::Relaxed);
+            missing
+        });
+        assert_eq!(missing, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// What Electron writes between KarUI's look and its own write is kept, and nothing is left over.
     #[test]
     fn a_file_that_changed_meanwhile_is_kept() {
-        let dir = std::env::temp_dir().join(format!("karui-local-state-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = folder("changed");
         let file = dir.join("Local State");
         fs::write(&file, "theirs").unwrap();
         for before in [None, Some(&b"older"[..])] {

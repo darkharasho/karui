@@ -5,7 +5,7 @@ use std::path::Path;
 
 use karui_js::{OpError, OpRegistry, OpState, OpValue};
 
-use crate::os_crypt::{self, CryptError, Found, Key, KeyState};
+use crate::os_crypt::{self, CryptError, Found, Key, KeyState, Lookup};
 
 pub(crate) fn register(registry: &mut OpRegistry) {
     registry.sync("safeStorageBackend", backend);
@@ -21,10 +21,14 @@ struct Storage {
     key: Key,
 }
 
-/// A value was met that needs a stored key, while the store said it had none. One of the two is
-/// wrong, and an app that is told "available" may take the value for lost and delete it. So until
-/// a lookup finds the key, encryption counts as unavailable and no key is created.
-struct KeyExpected;
+/// What came of asking for proof that there is no key, once in a run: when a value needed the key
+/// that the store did not show. An app that is told "available" may take such a value for lost and
+/// delete it.
+enum Absence {
+    Proven,
+    /// Until a lookup finds the key, encryption counts as unavailable and no key is created.
+    Unproven,
+}
 
 fn text(args: &[OpValue], i: usize) -> &str {
     match args.get(i) {
@@ -35,18 +39,19 @@ fn text(args: &[OpValue], i: usize) -> &str {
 
 /// The key; `args[first]` and the next are the app's name and its `userData` folder, which only
 /// JS knows (the app can change them).
-fn find(state: &mut OpState, args: &[OpValue], first: usize, create: bool) -> Found {
+fn find(state: &mut OpState, args: &[OpValue], first: usize, lookup: Lookup) -> Found {
     if let Some(Storage { backend, key }) = state.extra::<Storage>() {
         return Found { backend, state: KeyState::Ready(key.clone()) };
     }
-    let expected = state.extra::<KeyExpected>().is_some();
+    let unproven = matches!(state.extra::<Absence>(), Some(Absence::Unproven));
+    let lookup = if unproven { Lookup::Look } else { lookup };
     let user_data = Path::new(text(args, first + 1));
-    let mut found = os_crypt::find_key(text(args, first), user_data, create && !expected);
+    let mut found = os_crypt::find_key(text(args, first), user_data, lookup);
     match &found.state {
         KeyState::Ready(key) => {
             state.put_extra(Storage { backend: found.backend, key: key.clone() });
         }
-        KeyState::Missing if expected => found.state = KeyState::Unavailable,
+        KeyState::Missing if unproven => found.state = KeyState::Unavailable,
         KeyState::Missing | KeyState::Unavailable => {}
     }
     found
@@ -64,7 +69,7 @@ fn backend(_: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
 /// `safeStorageStatus(name, userData)`: `{ available, backend }`. A store with no key yet is
 /// available: `safeStorageEncrypt` will create it.
 fn status(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    let found = find(state, &args, 0, false);
+    let found = find(state, &args, 0, Lookup::Look);
     let available = !matches!(found.state, KeyState::Unavailable);
     Ok(OpValue::Object(vec![
         ("available".into(), OpValue::Bool(available)),
@@ -74,7 +79,7 @@ fn status(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
 
 /// `safeStorageEncrypt(text, name, userData)`: the encrypted bytes.
 fn encrypt(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    match find(state, &args, 1, true).state {
+    match find(state, &args, 1, Lookup::Create).state {
         KeyState::Ready(key) => Ok(OpValue::Bytes(os_crypt::encrypt(&key, text(&args, 0)))),
         KeyState::Missing | KeyState::Unavailable => Err(unavailable()),
     }
@@ -86,17 +91,22 @@ fn decrypt(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> 
         Some(OpValue::Bytes(data)) => &data[..],
         _ => &[],
     };
-    let key = match find(state, &args, 1, false).state {
-        KeyState::Ready(key) => key,
-        KeyState::Missing if os_crypt::needs_stored_key(data) => {
-            state.put_extra(KeyExpected);
-            return Err(unavailable());
+    let mut found = find(state, &args, 1, Lookup::Look).state;
+    let doubtful = matches!(found, KeyState::Missing) && os_crypt::casts_doubt_on_missing(data);
+    if doubtful && state.extra::<Absence>().is_none() {
+        found = find(state, &args, 1, Lookup::Prove).state;
+        match found {
+            KeyState::Ready(_) => {}
+            KeyState::Missing => state.put_extra(Absence::Proven),
+            KeyState::Unavailable => state.put_extra(Absence::Unproven),
         }
-        // What is left was not encrypted, or with the fixed key.
-        KeyState::Missing => os_crypt::fixed_key(),
+    }
+    let plain = match found {
+        KeyState::Ready(key) => os_crypt::decrypt(&key, data),
+        KeyState::Missing => os_crypt::decrypt_without_key(data),
         KeyState::Unavailable => return Err(unavailable()),
     };
-    let plain = os_crypt::decrypt(&key, data)
+    let plain = plain
         .map_err(|err: CryptError| OpError::with_code("ERR_KARUI_DECRYPT", err.to_string()))?;
     Ok(OpValue::String(plain))
 }

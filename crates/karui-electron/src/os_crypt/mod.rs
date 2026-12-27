@@ -40,10 +40,22 @@ pub(crate) enum Key {
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) enum KeyState {
     Ready(Key),
-    /// The store is open and has no key yet. Only [`find_key`] with `create` makes one.
+    /// The store is open and shows no key. Only [`Lookup::Create`] makes one.
     Missing,
     /// Locked, refused, not running, unreadable or failing: there may be a key, so none is ever created.
     Unavailable,
+}
+
+/// How far [`find_key`] goes when the store shows no key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// It believes the store, which may also say so when it could not look.
+    Look,
+    /// It answers `Missing` only if the store has proved that there is no key.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Prove,
+    /// It creates a key, after the same proof.
+    Create,
 }
 
 pub(crate) struct Found {
@@ -66,18 +78,19 @@ pub(crate) fn backend() -> &'static str {
 /// Looks up the key the app named `app_name` encrypts with. It may wait for the user to unlock
 /// the store.
 #[cfg(target_os = "linux")]
-pub(crate) fn find_key(app_name: &str, _user_data: &Path, create: bool) -> Found {
-    linux::find_key(app_name, create)
+pub(crate) fn find_key(app_name: &str, _user_data: &Path, lookup: Lookup) -> Found {
+    linux::find_key(app_name, lookup)
 }
 
 #[cfg(windows)]
-pub(crate) fn find_key(_app_name: &str, user_data: &Path, create: bool) -> Found {
-    Found { backend: backend(), state: windows::find_key(user_data, create) }
+pub(crate) fn find_key(_app_name: &str, user_data: &Path, lookup: Lookup) -> Found {
+    // A `Local State` that can be read is proof enough.
+    Found { backend: backend(), state: windows::find_key(user_data, lookup == Lookup::Create) }
 }
 
 /// No other system has a key store here.
 #[cfg(not(any(target_os = "linux", windows)))]
-pub(crate) fn find_key(_app_name: &str, _user_data: &Path, _create: bool) -> Found {
+pub(crate) fn find_key(_app_name: &str, _user_data: &Path, _lookup: Lookup) -> Found {
     Found { backend: "unknown", state: KeyState::Unavailable }
 }
 
@@ -99,13 +112,21 @@ impl fmt::Display for CryptError {
 
 impl std::error::Error for CryptError {}
 
-/// Whether `data` can only have been encrypted with a key from this system's store.
-pub(crate) fn needs_stored_key(data: &[u8]) -> bool {
-    data.starts_with(if cfg!(target_os = "linux") { b"v11" } else { b"v10" })
+/// Whether `data` was encrypted with a key from a store that can say "none" when it has one.
+pub(crate) fn casts_doubt_on_missing(data: &[u8]) -> bool {
+    cfg!(target_os = "linux") && data.starts_with(b"v11")
+}
+
+/// Reads what needs no stored key: an empty value and, on Linux, `v10`.
+pub(crate) fn decrypt_without_key(data: &[u8]) -> Result<String, CryptError> {
+    if !cfg!(target_os = "linux") && data.starts_with(b"v10") {
+        return Err(CryptError::WrongKey);
+    }
+    decrypt(&fixed_key(), data)
 }
 
 /// The key of `v10` values on Linux, which reads them when there is no other.
-pub(crate) fn fixed_key() -> Key {
+fn fixed_key() -> Key {
     Key::LinuxFixed(linux_key(FIXED_PASSWORD))
 }
 
