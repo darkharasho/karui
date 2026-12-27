@@ -8,6 +8,7 @@ use karui_js::{OpError, OpRegistry, OpState, OpValue};
 use crate::os_crypt::{self, CryptError, Found, Key, KeyState};
 
 pub(crate) fn register(registry: &mut OpRegistry) {
+    registry.sync("safeStorageBackend", backend);
     registry.sync("safeStorageStatus", status);
     registry.sync("safeStorageEncrypt", encrypt);
     registry.sync("safeStorageDecrypt", decrypt);
@@ -42,6 +43,11 @@ fn find(state: &mut OpState, args: &[OpValue], first: usize, create: bool) -> Fo
 
 fn unavailable() -> OpError {
     OpError::with_code("ERR_KARUI_NO_KEY", "the key store is not available")
+}
+
+/// `safeStorageBackend()`: the store's name. Never looks anything up.
+fn backend(_: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    Ok(OpValue::String(os_crypt::backend().into()))
 }
 
 /// `safeStorageStatus(name, userData)`: `{ available, backend }`. A store with no key yet is

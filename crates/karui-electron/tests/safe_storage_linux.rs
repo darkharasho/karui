@@ -10,16 +10,16 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use karui_secret_fakes::{Fake, Lock, Options, PrivateBus, Service, State};
+use karui_secret_fakes::{Entry, Fake, Lock, Options, PrivateBus, Service, State, Upset, OTHER};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 const KDE: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "KDE"), ("KDE_SESSION_VERSION", "6")];
 const GNOME: &[(&str, &str)] = &[("XDG_CURRENT_DESKTOP", "GNOME")];
 const BOTH: [(Service, &[(&str, &str)]); 2] = [(Service::KWallet, KDE), (Service::SecretService, GNOME)];
 
 /// Every call that changes a store.
-const WRITES: [&str; 3] = ["createFolder", "writePassword", "CreateItem"];
+const WRITES: [&str; 5] = ["createFolder", "writePassword", "renameEntry", "removeEntry", "CreateItem"];
 
 const UNAVAILABLE: &str = "Error while encrypting the text provided to safeStorage.encryptString. Encryption is not available.";
 
@@ -179,6 +179,16 @@ fn locked(lock: Lock) -> Options {
     Options { lock, ..Options::default() }
 }
 
+fn upset(upsets: &[(&str, Upset)]) -> Options {
+    let upsets = upsets.iter().map(|(method, upset)| ((*method).to_owned(), upset.clone())).collect();
+    Options { upsets, ..Options::default() }
+}
+
+/// These methods answer "no", as kwalletd's do when it cannot reach its own store.
+fn saying_no(methods: &[&str]) -> Options {
+    upset(&methods.iter().map(|method| (*method, Upset::SayNo)).collect::<Vec<_>>())
+}
+
 fn writes(state: &State) -> Vec<&String> {
     state.calls.iter().filter(|call| WRITES.iter().any(|w| call.starts_with(w))).collect()
 }
@@ -312,8 +322,7 @@ fn an_error_from_the_store_is_not_read_as_no_entry() {
     for (service, env, method) in cases.chain(secret_service.map(|m| (Service::SecretService, GNOME, m))) {
         let desktop = Desktop::new(env);
         let (state, probe) = recorded(service);
-        let options = Options { fail: Some(method.to_owned()), ..Options::default() };
-        let fake = desktop.fake(service, options, state.clone());
+        let fake = desktop.fake(service, upset(&[(method, Upset::Fail)]), state.clone());
         let results = desktop.karui(&["available", "encrypt:probe", &format!("decrypt:{probe}")]);
         assert_eq!(results[..2], ["false", UNAVAILABLE], "{method}");
         assert!(results[2].ends_with("Decryption is not available."), "{method}");
@@ -327,7 +336,7 @@ fn an_error_from_the_store_is_not_read_as_no_entry() {
 fn a_doubtful_answer_creates_nothing() {
     let mut empty = recorded(Service::KWallet).0;
     empty.entries[0].password.clear();
-    let failing = |method: &str| Options { fail: Some(method.to_owned()), ..Options::default() };
+    let failing = |method: &str| upset(&[(method, Upset::Fail)]);
     let cases = [
         (Service::KWallet, KDE, Options::default(), empty),
         (Service::KWallet, KDE, failing("hasFolder"), State::default()),
@@ -338,8 +347,176 @@ fn a_doubtful_answer_creates_nothing() {
     for (service, env, options, state) in cases {
         let desktop = Desktop::new(env);
         let fake = desktop.fake(service, options.clone(), state.clone());
-        assert_eq!(desktop.karui(&["available", "encrypt:probe"]), ["false", UNAVAILABLE], "{:?}", options.fail);
+        assert_eq!(desktop.karui(&["available", "encrypt:probe"]), ["false", UNAVAILABLE], "{:?}", options.upsets);
         assert_untouched(&fake, &state);
+    }
+}
+
+/// KWallet 6.33.0 answers a read it could not do as if there were nothing. The entry stays, and is
+/// used when any other answer shows it.
+#[test]
+fn a_read_that_fails_quietly_never_costs_the_entry() {
+    let (state, probe) = recorded(Service::KWallet);
+    for (methods, encrypted) in [
+        (&["hasFolder"][..], &*probe),
+        (&["hasEntry"], &probe),
+        (&["hasFolder", "hasEntry"], &probe),
+        (&["readPassword"], UNAVAILABLE),
+        (&["hasEntry", "entryList"], UNAVAILABLE),
+        (&["hasEntry", "readPassword"], UNAVAILABLE),
+        (&["hasFolder", "hasEntry", "entryList", "readPassword"], UNAVAILABLE),
+    ] {
+        let desktop = Desktop::new(KDE);
+        let fake = desktop.fake(Service::KWallet, saying_no(methods), state.clone());
+        assert_eq!(desktop.karui(&["encrypt:probe"]), [encrypted], "{methods:?}");
+        assert_eq!(fake.state().entries, state.entries, "{methods:?}");
+    }
+}
+
+/// Another Chromium app creates the shared entry while KarUI does: its password is the one kept
+/// and used.
+#[test]
+fn an_entry_that_appears_meanwhile_is_kept_and_used() {
+    let (state, probe) = recorded(Service::KWallet);
+    let theirs = &state.entries[0];
+    for method in ["createFolder", "writePassword", "entryList", "renameEntry"] {
+        let desktop = Desktop::new(KDE);
+        let options = upset(&[(method, Upset::Appear(theirs.clone()))]);
+        let fake = desktop.fake(Service::KWallet, options, State::default());
+        assert_eq!(desktop.karui(&["encrypt:probe"]), [&*probe], "{method}");
+        assert_eq!(fake.state().entries, state.entries, "{method}");
+    }
+
+    // The Secret Service keeps both, and everyone uses the first one found.
+    let (state, probe) = recorded(Service::SecretService);
+    let theirs = item(&state);
+    let desktop = Desktop::new(GNOME);
+    let options = upset(&[("CreateItem", Upset::Appear(theirs.clone()))]);
+    let fake = desktop.fake(Service::SecretService, options, State::default());
+    assert_eq!(desktop.karui(&["encrypt:probe"]), [&*probe]);
+    let after = fake.state().entries;
+    assert_eq!((after.len(), &after[0]), (2, &theirs));
+}
+
+/// Electron's item for the app, without the one it writes to test the keyring.
+fn item(state: &State) -> Entry {
+    state.entries.iter().find(|entry| entry.attributes.contains_key("application")).unwrap().clone()
+}
+
+#[test]
+fn a_failed_write_leaves_no_entry_behind() {
+    let kwallet = ["createFolder", "writePassword", "entryList", "renameEntry"];
+    let mut cases = vec![(Service::SecretService, GNOME, "CreateItem", Upset::Fail)];
+    for method in kwallet {
+        cases.push((Service::KWallet, KDE, method, Upset::Fail));
+        cases.push((Service::KWallet, KDE, method, Upset::SayNo));
+    }
+    for (service, env, method, how) in cases {
+        let desktop = Desktop::new(env);
+        let fake = desktop.fake(service, upset(&[(method, how.clone())]), State::default());
+        assert_eq!(desktop.karui(&["encrypt:probe"]), [UNAVAILABLE], "{method} {how:?}");
+        assert_eq!(fake.state().entries, [], "{method} {how:?}");
+    }
+}
+
+/// KarUI gives its handle back whatever comes of the lookup, and other apps keep theirs.
+#[test]
+fn the_wallet_is_released_but_not_closed_for_others() {
+    for old_kwallet in [false, true] {
+        for upsets in [Vec::new(), vec![("readPassword".to_owned(), Upset::SayNo)]] {
+            let desktop = Desktop::new(KDE);
+            let options = Options { old_kwallet, upsets, ..Options::default() };
+            let fake = desktop.fake(Service::KWallet, options, recorded(Service::KWallet).0);
+            let theirs = fake.open_for("another-app");
+            desktop.karui(&["encrypt:probe", "encrypt:probe"]);
+            assert_eq!(fake.handles(), [(theirs, "another-app".to_owned())], "old: {old_kwallet}");
+        }
+    }
+}
+
+/// The keyring is unlocked between the search, which does not show it, and the check.
+#[test]
+fn an_item_hidden_while_the_keyring_was_locked_is_found() {
+    let (state, probe) = recorded(Service::SecretService);
+    let desktop = Desktop::new(GNOME);
+    let options = Options { lock: Lock::Refuse, hide_locked: true, ..upset(&[("ReadAlias", Upset::Unlock)]) };
+    let fake = desktop.fake(Service::SecretService, options, state.clone());
+    assert_eq!(desktop.karui(&["encrypt:probe"]), [&*probe]);
+    assert_untouched(&fake, &state);
+
+    // Or by the user, at KarUI's prompt.
+    let desktop = Desktop::new(GNOME);
+    let options = Options { hide_locked: true, ..locked(Lock::Accept) };
+    let fake = desktop.fake(Service::SecretService, options, state.clone());
+    assert_eq!(desktop.karui(&["encrypt:probe"]), [&*probe]);
+    assert_untouched(&fake, &state);
+}
+
+#[test]
+fn an_item_may_be_in_another_collection() {
+    let (mut state, probe) = recorded(Service::SecretService);
+    state.entries.iter_mut().for_each(|entry| entry.folder = OTHER.into());
+    let options = |other| Options { hide_locked: true, other: Some(other), ..Options::default() };
+
+    let desktop = Desktop::new(GNOME);
+    let fake = desktop.fake(Service::SecretService, options(Lock::Unlocked), state.clone());
+    assert_eq!(desktop.karui(&["encrypt:probe"]), [&*probe]);
+    assert_untouched(&fake, &state);
+
+    // Locked, it may hold the item without showing it.
+    let desktop = Desktop::new(GNOME);
+    let fake = desktop.fake(Service::SecretService, options(Lock::Locked), state.clone());
+    assert_eq!(desktop.karui(&["available", "encrypt:probe"]), ["false", UNAVAILABLE]);
+    assert_untouched(&fake, &state);
+
+    // Unlocked and without the item, it is no reason not to create one.
+    let desktop = Desktop::new(GNOME);
+    let fake = desktop.fake(Service::SecretService, options(Lock::Unlocked), State::default());
+    assert!(desktop.karui(&["encrypt:probe"])[0].starts_with("763131"));
+    assert_eq!(fake.state().entries.len(), 1);
+}
+
+/// It costs one call's wait, not one for every call of the app's.
+#[test]
+fn a_store_that_hangs_is_given_up_on_and_left_alone_for_a_while() {
+    std::thread::scope(|scope| {
+        for (service, env, method) in
+            [(Service::KWallet, KDE, "hasEntry"), (Service::SecretService, GNOME, "SearchItems")]
+        {
+            scope.spawn(move || {
+                let desktop = Desktop::new(env);
+                let state = recorded(service).0;
+                let fake = desktop.fake(service, upset(&[(method, Upset::Hang)]), state.clone());
+                let start = Instant::now();
+                let results = desktop.karui(&["available", "available", "encrypt:probe"]);
+                assert_eq!(results, ["false", "false", UNAVAILABLE], "{service:?}");
+                assert!(start.elapsed() < Duration::from_secs(40), "{service:?}: {:?}", start.elapsed());
+                assert_untouched(&fake, &state);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_service_that_goes_away_while_the_user_is_asked_is_unavailable() {
+    for (service, env, method) in [(Service::KWallet, KDE, "open"), (Service::SecretService, GNOME, "Prompt")] {
+        let desktop = Desktop::new(env);
+        let (state, _) = recorded(service);
+        let options = Options { lock: Lock::Accept, ..upset(&[(method, Upset::Vanish)]) };
+        let fake = desktop.fake(service, options, state.clone());
+        assert_eq!(desktop.karui(&["available", "encrypt:probe"]), ["false", UNAVAILABLE], "{service:?}");
+        assert_untouched(&fake, &state);
+    }
+}
+
+/// As Electron: it is only the desktop's choice, so asking never prompts.
+#[test]
+fn asking_for_the_backend_does_not_touch_the_store() {
+    for (service, env) in BOTH {
+        let desktop = Desktop::new(env);
+        let fake = desktop.fake(service, locked(Lock::Accept), recorded(service).0);
+        desktop.karui(&["backend"]);
+        assert_eq!(fake.state().calls, Vec::<String>::new());
     }
 }
 
@@ -360,6 +537,8 @@ fn unlocking_later_in_the_same_run_works() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             fake.set_lock(Lock::Unlocked);
+            // Unlocking KWallet is another app opening it.
+            fake.open_for("another-app");
             std::fs::write(&unlocked, "").unwrap();
             assert_eq!(run.join().unwrap(), ["false", "ok", "true", "\"probe\""], "{service:?}");
         });

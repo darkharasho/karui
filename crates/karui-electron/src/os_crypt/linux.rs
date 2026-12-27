@@ -2,13 +2,14 @@
 //! 44.8.0 uses (`docs/notes/safe-storage.md`).
 //!
 //! Other apps share these stores, and what a replaced password encrypted is lost for good. So an
-//! entry is created only when the store is open and says that it has none, and never replaced.
+//! entry is never replaced, and one is created only when the store has shown that it has none:
+//! both stores also answer "none" when they could not look.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
-use std::time::Duration;
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use futures_lite::{future, StreamExt};
@@ -24,6 +25,11 @@ const SCHEMA: &str = "chrome_libsecret_os_crypt_password_v2";
 
 /// How long a call may go unanswered, unless it waits for the user (D-Bus's usual timeout).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long a store that let a call time out is left alone. The app's thread waits for the
+/// lookup, so asking again each time would freeze it over and over.
+const BACK_OFF: Duration = Duration::from_secs(60);
+static HUNG: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The user was asked to unlock the store and did not. They are not asked again in this run, but
 /// unlocking it some other way still counts.
@@ -101,9 +107,17 @@ impl Backend {
     }
 }
 
-pub(super) fn find_key(app: &str, create: bool) -> Found {
+fn selected() -> Backend {
     let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
-    let backend = Backend::choose(args, |name| std::env::var(name).ok());
+    Backend::choose(args, |name| std::env::var(name).ok())
+}
+
+pub(super) fn backend() -> &'static str {
+    selected().name()
+}
+
+pub(super) fn find_key(app: &str, create: bool) -> Found {
+    let backend = selected();
     let state = match backend {
         // Chromium would use its fixed password only if the app opted into plain text.
         Backend::BasicText => KeyState::Unavailable,
@@ -130,6 +144,9 @@ fn unusable<T>(why: &str) -> Result<T, Unusable> {
 
 /// The entry's password, or `None` when the store is open and has no entry.
 fn password(backend: Backend, app: &str, create: bool) -> Result<Option<String>, Unusable> {
+    if HUNG.lock().unwrap().is_some_and(|since| since.elapsed() < BACK_OFF) {
+        return unusable("it did not answer a moment ago");
+    }
     // On a thread of its own: the caller's already runs the app's event loop.
     std::thread::scope(|scope| {
         let lookup = scope.spawn(|| {
@@ -156,7 +173,10 @@ fn password(backend: Backend, app: &str, create: bool) -> Result<Option<String>,
 async fn answer<T>(what: &str, call: impl Future<Output = zbus::Result<T>>) -> Result<T, Unusable> {
     match tokio::time::timeout(REPLY_TIMEOUT, call).await {
         Ok(answer) => answer.map_err(|err| failed(what, &err)),
-        Err(_) => unusable(&format!("{what}: no answer")),
+        Err(_) => {
+            *HUNG.lock().unwrap() = Some(Instant::now());
+            unusable(&format!("{what}: no answer"))
+        }
     }
 }
 
@@ -176,11 +196,25 @@ where
     answer(method, proxy.call(method, args)).await
 }
 
-/// A new password as Chromium makes them.
-fn new_password() -> Result<String, Unusable> {
+/// A call that cleans up. It is sent even to a store that stopped answering, but not waited for
+/// much longer.
+async fn tidy<B, R>(proxy: &Proxy<'_>, method: &'static str, args: &B) -> Option<R>
+where
+    B: Serialize + DynamicType,
+    R: DeserializeOwned + Type,
+{
+    tokio::time::timeout(Duration::from_secs(1), proxy.call(method, args)).await.ok()?.ok()
+}
+
+fn random() -> Result<[u8; 16], Unusable> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| Unusable("no random numbers".into()))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    Ok(bytes)
+}
+
+/// A new password as Chromium makes them.
+fn new_password() -> Result<String, Unusable> {
+    Ok(base64::engine::general_purpose::STANDARD.encode(random()?))
 }
 
 async fn kwallet(bus: &Connection, daemon: &str, app: &str, create: bool) -> Result<Option<String>, Unusable> {
@@ -203,8 +237,24 @@ async fn kwallet(bus: &Connection, daemon: &str, app: &str, create: bool) -> Res
         return unusable("the wallet was not unlocked");
     }
     let found = kwallet_entry(&kwallet, &wallet, handle, app, create).await;
-    let _: Result<i32, _> = call(&kwallet, "close", &(handle, false, app)).await;
+    release(&kwallet, &wallet, handle, app).await;
     found
+}
+
+/// Gives `handle` back without closing the wallet for other apps.
+///
+/// Only a forced `close` does that in KWallet 6.33.0, where every `open` gets a handle of its own.
+/// Older ones give a wallet one handle, shared by all apps, and a forced `close` closes it for
+/// them all. Opening the wallet again tells which it is; no prompt comes, as it is still open.
+async fn release(kwallet: &Proxy<'_>, wallet: &str, handle: i32, app: &str) {
+    if tidy::<_, bool>(kwallet, "isOpen", &wallet).await != Some(true) {
+        return;
+    }
+    let again: Option<i32> = tidy(kwallet, "open", &(wallet, 0i64, app)).await;
+    let own = again.is_some_and(|again| again >= 0 && again != handle);
+    for handle in [Some(handle), again].into_iter().flatten() {
+        let _: Option<i32> = tidy(kwallet, "close", &(handle, own, app)).await;
+    }
 }
 
 async fn kwallet_entry(
@@ -216,7 +266,8 @@ async fn kwallet_entry(
 ) -> Result<Option<String>, Unusable> {
     let entry = (handle, FOLDER, ENTRY, app);
     let has_folder: bool = call(kwallet, "hasFolder", &(handle, FOLDER, app)).await?;
-    if !has_folder || !call::<_, bool>(kwallet, "hasEntry", &entry).await? {
+    // Asked even without the folder, whose list kwalletd keeps and may not have brought up to date.
+    if !call::<_, bool>(kwallet, "hasEntry", &entry).await? {
         // KWallet also says no when the wallet was closed meanwhile.
         if !call::<_, bool>(kwallet, "isOpen", &wallet).await? {
             return unusable("the wallet was closed");
@@ -227,10 +278,7 @@ async fn kwallet_entry(
         if !has_folder && !call::<_, bool>(kwallet, "createFolder", &(handle, FOLDER, app)).await? {
             return unusable("the wallet's folder could not be created");
         }
-        let written: i32 = call(kwallet, "writePassword", &(handle, FOLDER, ENTRY, new_password()?, app)).await?;
-        if written != 0 {
-            return unusable("the wallet's entry could not be written");
-        }
+        create_kwallet_entry(kwallet, handle, app).await?;
     }
     // Also after writing: only a password that was really kept may encrypt anything.
     let password: String = call(kwallet, "readPassword", &entry).await?;
@@ -239,6 +287,44 @@ async fn kwallet_entry(
         return unusable("the wallet's entry could not be read");
     }
     Ok(Some(password))
+}
+
+/// Creates the entry, unless it turns out to be there. The caller reads whichever it is.
+async fn create_kwallet_entry(kwallet: &Proxy<'_>, handle: i32, app: &str) -> Result<(), Unusable> {
+    let temporary = format!("KarUI {:032x}", u128::from_ne_bytes(random()?));
+    let created = move_into_place(kwallet, handle, app, &temporary).await;
+    if !matches!(created, Ok(true)) {
+        let _: Option<i32> = tidy(kwallet, "removeEntry", &(handle, FOLDER, &temporary, app)).await;
+    }
+    created.map(drop)
+}
+
+/// Whether a new password, written as `temporary` first, is now the entry's.
+///
+/// `writePassword` replaces an entry that is there, and `hasEntry` also says no when its search
+/// failed. `renameEntry` does not replace one, but KWallet 6.33.0 does not notice when its search
+/// for one fails. So the entry has to be missing from a list that shows the temporary one, which
+/// a failed search cannot give. Only another app creating the entry since that list, together with
+/// a failed search in `renameEntry`, could still have it replaced; KWallet offers nothing better.
+async fn move_into_place(
+    kwallet: &Proxy<'_>,
+    handle: i32,
+    app: &str,
+    temporary: &str,
+) -> Result<bool, Unusable> {
+    let password = (handle, FOLDER, temporary, new_password()?, app);
+    if call::<_, i32>(kwallet, "writePassword", &password).await? != 0 {
+        return unusable("the wallet cannot be written to");
+    }
+    let entries: Vec<String> = call(kwallet, "entryList", &(handle, FOLDER, app)).await?;
+    if !entries.iter().any(|entry| entry == temporary) {
+        return unusable("the wallet's entries could not be listed");
+    }
+    if entries.iter().any(|entry| entry == ENTRY) {
+        return Ok(false);
+    }
+    // Refused when another app has just created the entry.
+    Ok(call::<_, i32>(kwallet, "renameEntry", &(handle, FOLDER, temporary, ENTRY, app)).await? == 0)
 }
 
 const SECRETS: &str = "org.freedesktop.secrets";
@@ -280,7 +366,7 @@ async fn secret_service(bus: &Connection, app: &str, create: bool) -> Result<Opt
         item = store.find().await?;
     }
     if let Item::None = item {
-        // A locked collection may not show its items, so it has to be open for "none" to count.
+        // A locked collection may not show its items, so "none" counts only once all are open.
         let collection: OwnedObjectPath = call(&store.service, "ReadAlias", &"default").await?;
         if collection.as_str() == NOTHING {
             return unusable("there is no default keyring");
@@ -290,14 +376,23 @@ async fn secret_service(bus: &Connection, app: &str, create: bool) -> Result<Opt
             if store.locked(&collection).await? {
                 return unusable("the keyring is locked");
             }
-            item = store.find().await?;
         }
+        for collection in store.collections().await? {
+            if store.locked(&collection).await? {
+                return unusable("another keyring is locked, and may have the item");
+            }
+        }
+        // Whoever unlocked them, it may have been after the first search.
+        item = store.find().await?;
         if let Item::None = item {
             if !create {
                 return Ok(None);
             }
             store.create(collection, &session).await?;
-            // Not the password just made: another run may have been faster, and both must agree.
+            // Not the password just made: another app may have created an item too. This takes the
+            // one that later lookups take, so both agree if both items were there for both
+            // searches. Nothing can make sure of that: an app that searched before this item was
+            // there, in a store that lists this one first, goes on with its own until it restarts.
             item = store.find().await?;
         }
     }
@@ -321,11 +416,20 @@ impl SecretService<'_> {
         })
     }
 
+    async fn collections(&self) -> Result<Vec<OwnedObjectPath>, Unusable> {
+        let service = self.service.path().to_owned().into();
+        let collections = self.property(service, "org.freedesktop.Secret.Service", "Collections").await?;
+        collections.try_into().map_err(|_| Unusable("Collections is not a list of paths".into()))
+    }
+
     async fn locked(&self, collection: &OwnedObjectPath) -> Result<bool, Unusable> {
-        let properties = secrets(self.bus, collection.clone(), "org.freedesktop.DBus.Properties").await?;
-        let locked: OwnedVariant =
-            call(&properties, "Get", &("org.freedesktop.Secret.Collection", "Locked")).await?;
-        bool::try_from(&*locked).map_err(|_| Unusable("Locked is not a boolean".into()))
+        let locked = self.property(collection.clone(), "org.freedesktop.Secret.Collection", "Locked").await?;
+        locked.try_into().map_err(|_| Unusable("Locked is not a boolean".into()))
+    }
+
+    async fn property(&self, object: OwnedObjectPath, interface: &str, name: &str) -> Result<OwnedVariant, Unusable> {
+        let properties = secrets(self.bus, object, "org.freedesktop.DBus.Properties").await?;
+        call(&properties, "Get", &(interface, name)).await
     }
 
     /// Asks for `object` to be unlocked. The caller checks whether it was.

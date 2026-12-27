@@ -50,6 +50,17 @@ pub(crate) struct Found {
     pub state: KeyState,
 }
 
+/// What `getSelectedStorageBackend()` answers, without touching the store.
+#[cfg(target_os = "linux")]
+pub(crate) fn backend() -> &'static str {
+    linux::backend()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn backend() -> &'static str {
+    "unknown"
+}
+
 /// Looks up the key the app named `app_name` encrypts with. It may wait for the user to unlock
 /// the store.
 #[cfg(target_os = "linux")]

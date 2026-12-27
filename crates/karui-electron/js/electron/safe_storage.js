@@ -17,7 +17,7 @@ function requireReady() {
 
 const safeStorage = {
   isEncryptionAvailable: () => app.isReady() && ops.safeStorageStatus(...owner()).available,
-  getSelectedStorageBackend: () => (app.isReady() ? ops.safeStorageStatus(...owner()).backend : 'unknown'),
+  getSelectedStorageBackend: () => (app.isReady() ? ops.safeStorageBackend() : 'unknown'),
   encryptString(plainText) {
     requireReady();
     if (typeof plainText !== 'string') {

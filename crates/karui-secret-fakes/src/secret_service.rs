@@ -1,5 +1,5 @@
-//! `org.freedesktop.secrets`: one collection, `login`, which is also the default one. Both
-//! session algorithms: libsecret (what Electron loads) crashes on a service with only `plain`.
+//! `org.freedesktop.secrets`: the collection `login`, which is also the default one, and
+//! `other` if the options ask for it. Both session algorithms: libsecret (what Electron loads) crashes on a service with only `plain`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -7,10 +7,11 @@ use zbus::object_server::ObjectServer;
 use zbus::{fdo, interface, Connection, DBusError, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::session::SessionKey;
-use crate::{Entry, Lock, Shared};
+use crate::{Entry, Lock, Shared, OTHER};
 
 const SERVICE: &str = "/org/freedesktop/secrets";
 const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
+const OTHER_COLLECTION: &str = "/org/freedesktop/secrets/collection/other";
 const DEFAULT_ALIAS: &str = "/org/freedesktop/secrets/aliases/default";
 const SESSIONS: &str = "/org/freedesktop/secrets/session";
 const PROMPT: &str = "/org/freedesktop/secrets/prompt/p1";
@@ -47,20 +48,31 @@ pub(crate) async fn serve(address: &str, shared: Shared) -> zbus::Result<Connect
     let entries = shared.lock().state.entries.len();
     let mut builder = zbus::connection::Builder::address(address)
         .serve_at(SERVICE, Service(shared.clone()))
-        .serve_at(COLLECTION, Collection(shared.clone()))
-        .serve_at(DEFAULT_ALIAS, Collection(shared.clone()))
+        .serve_at(COLLECTION, Collection { shared: shared.clone(), other: false })
+        .serve_at(DEFAULT_ALIAS, Collection { shared: shared.clone(), other: false })
         .serve_at(PROMPT, Prompt(shared.clone()));
+    if shared.lock().options.other.is_some() {
+        builder = builder.serve_at(OTHER_COLLECTION, Collection { shared: shared.clone(), other: true });
+    }
     for index in 0..entries {
         builder = builder.serve_at(item_path(index), Item { shared: shared.clone(), index });
     }
     builder.name("org.freedesktop.secrets").build().await
 }
 
-fn matching(shared: &Shared, wanted: &Attributes) -> Vec<OwnedObjectPath> {
+/// The items with these attributes in one collection. All paths are `login`'s; no client minds.
+fn matching(shared: &Shared, other: bool, wanted: &Attributes) -> Vec<OwnedObjectPath> {
     let inner = shared.lock();
     let matches = |e: &Entry| wanted.iter().all(|(k, v)| e.attributes.get(k) == Some(v));
-    let found = inner.state.entries.iter().enumerate().filter(|(_, e)| matches(e));
+    let entries = inner.state.entries.iter().enumerate();
+    let found = entries.filter(|(_, e)| (e.folder == OTHER) == other && matches(e));
     found.map(|(index, _)| item_path(index)).collect()
+}
+
+fn is_locked(shared: &Shared, other: bool) -> bool {
+    let options = &shared.lock().options;
+    let lock = if other { options.other.unwrap_or_default() } else { options.lock };
+    lock != Lock::Unlocked
 }
 
 fn describe(attributes: &Attributes) -> String {
@@ -93,8 +105,16 @@ impl Service {
     /// The items found, unlocked and locked.
     fn search_items(&self, attributes: Attributes) -> fdo::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
         self.0.call("SearchItems", &[&describe(&attributes)])?;
-        let found = matching(&self.0, &attributes);
-        Ok(if self.0.locked() { (Vec::new(), found) } else { (found, Vec::new()) })
+        let (mut unlocked, mut locked) = (Vec::new(), Vec::new());
+        for other in [false, true] {
+            let found = matching(&self.0, other, &attributes);
+            if !is_locked(&self.0, other) {
+                unlocked.extend(found);
+            } else if !self.0.lock().options.hide_locked {
+                locked.extend(found);
+            }
+        }
+        Ok((unlocked, locked))
     }
 
     /// What is unlocked now, and the prompt for the rest.
@@ -129,7 +149,8 @@ impl Service {
 
     #[zbus(property)]
     fn collections(&self) -> Vec<OwnedObjectPath> {
-        vec![path(COLLECTION)]
+        let other = self.0.lock().options.other.map(|_| path(OTHER_COLLECTION));
+        std::iter::once(path(COLLECTION)).chain(other).collect()
     }
 }
 
@@ -144,13 +165,16 @@ fn secret(session: &OwnedObjectPath, key: &SessionKey, entry: &Entry) -> Secret 
     (session.clone(), parameters, value, "text/plain".into())
 }
 
-struct Collection(Shared);
+struct Collection {
+    shared: Shared,
+    other: bool,
+}
 
 #[interface(name = "org.freedesktop.Secret.Collection")]
 impl Collection {
     fn search_items(&self, attributes: Attributes) -> fdo::Result<Vec<OwnedObjectPath>> {
-        self.0.call("Collection.SearchItems", &[&describe(&attributes)])?;
-        Ok(matching(&self.0, &attributes))
+        self.shared.call("Collection.SearchItems", &[&describe(&attributes)])?;
+        Ok(matching(&self.shared, self.other, &attributes))
     }
 
     /// The item, and the prompt to finish creating it (never needed here).
@@ -164,19 +188,19 @@ impl Collection {
         let label: String = property(&properties, "Label").unwrap_or_default();
         let attributes: HashMap<String, String> = property(&properties, "Attributes").unwrap_or_default();
         let attributes: Attributes = attributes.into_iter().collect();
-        self.0.call("CreateItem", &[&label, &describe(&attributes), &format!("replace={replace}")])?;
-        if self.0.locked() {
+        self.shared.call("CreateItem", &[&label, &describe(&attributes), &format!("replace={replace}")])?;
+        if is_locked(&self.shared, self.other) {
             return Err(Error::IsLocked("the collection is locked".into()));
         }
-        let password = session_key(&self.0, &secret.0)?.open(&secret.1, &secret.2);
+        let password = session_key(&self.shared, &secret.0)?.open(&secret.1, &secret.2);
         let entry = Entry {
-            folder: "login".into(),
+            folder: if self.other { OTHER } else { "login" }.into(),
             name: label,
             attributes,
             password: String::from_utf8(password).expect("Chromium's passwords are text"),
         };
         let index = {
-            let mut inner = self.0.lock();
+            let mut inner = self.shared.lock();
             let entries = &mut inner.state.entries;
             let same = entries.iter().position(|e| e.attributes == entry.attributes);
             let index = match same.filter(|_| replace) {
@@ -193,23 +217,23 @@ impl Collection {
             index
         };
         // Already there when it replaced one.
-        server.at(item_path(index), Item { shared: self.0.clone(), index }).await?;
+        server.at(item_path(index), Item { shared: self.shared.clone(), index }).await?;
         Ok((item_path(index), path(NO_PROMPT)))
     }
 
     #[zbus(property)]
     fn items(&self) -> Vec<OwnedObjectPath> {
-        matching(&self.0, &Attributes::new())
+        matching(&self.shared, self.other, &Attributes::new())
     }
 
     #[zbus(property)]
     fn label(&self) -> String {
-        "Login".into()
+        if self.other { "Other" } else { "Login" }.into()
     }
 
     #[zbus(property)]
     fn locked(&self) -> bool {
-        self.0.locked()
+        is_locked(&self.shared, self.other)
     }
 
     #[zbus(property)]
@@ -283,7 +307,9 @@ struct Prompt(Shared);
 impl Prompt {
     /// Answers for the user at once.
     async fn prompt(&self, _window: &str, #[zbus(connection)] connection: &Connection) -> fdo::Result<()> {
-        self.0.call("Prompt", &[])?;
+        if !self.0.call("Prompt", &[])? {
+            return Ok(());
+        }
         let unlocked = self.0.prompt();
         let paths = if unlocked { vec![path(COLLECTION)] } else { Vec::new() };
         connection
@@ -299,6 +325,7 @@ impl Prompt {
     }
 
     fn dismiss(&self) -> fdo::Result<()> {
-        self.0.call("Dismiss", &[])
+        self.0.call("Dismiss", &[])?;
+        Ok(())
     }
 }

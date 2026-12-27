@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zbus::fdo;
@@ -26,6 +27,9 @@ pub enum Service {
     SecretService,
 }
 
+/// The [`Entry::folder`] of the second collection's items.
+pub const OTHER: &str = "other";
+
 /// What a store does when it is asked to unlock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Lock {
@@ -39,11 +43,36 @@ pub enum Lock {
     Accept,
 }
 
+/// What goes wrong, or changes, when a method is called. All but `Appear` do so on every call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Upset {
+    /// It answers with an error.
+    Fail,
+    /// KWallet only: it answers what kwalletd does when its own store fails it, which is an
+    /// ordinary "no": `false`, -1 or nothing.
+    SayNo,
+    /// It never answers, and neither does anything after it.
+    Hang,
+    /// The service leaves the bus without answering. `Prompt` answers, then leaves.
+    Vanish,
+    /// Another app writes this entry first, once.
+    Appear(Entry),
+    /// The user unlocks the store first, some other way.
+    Unlock,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub lock: Lock,
-    /// The D-Bus method that answers with an error.
-    pub fail: Option<String>,
+    /// By the D-Bus method that sets them off.
+    pub upsets: Vec<(String, Upset)>,
+    /// KWallet as it was before Plasma 6's rewrite: every app shares the wallet's one handle, a
+    /// forced `close` closes it for all of them, and `createFolder` fails for an existing one.
+    pub old_kwallet: bool,
+    /// The Secret Service does not list the items of locked collections, not even as locked.
+    pub hide_locked: bool,
+    /// The Secret Service has a second collection, [`OTHER`], locked or not.
+    pub other: Option<Lock>,
     /// Where the [`State`] is read from at the start (if it is there) and kept.
     pub state: Option<PathBuf>,
 }
@@ -77,6 +106,11 @@ struct Inner {
     state: State,
     /// The Secret Service's, by the number in their path.
     sessions: Vec<session::SessionKey>,
+    /// KWallet's open handles, and the app each was given to.
+    handles: Vec<(i32, String)>,
+    /// Tells the fake's thread to leave the bus.
+    leave: Sender<()>,
+    left: bool,
 }
 
 #[derive(Clone)]
@@ -87,15 +121,47 @@ impl Shared {
         self.0.lock().unwrap()
     }
 
-    /// Records a call, and fails it if the options say so.
-    fn call(&self, method: &str, args: &[&str]) -> fdo::Result<()> {
+    /// Records a call and does what the options say: `false` when the answer is to be "no".
+    fn call(&self, method: &str, args: &[&str]) -> fdo::Result<bool> {
         let mut inner = self.lock();
         inner.state.calls.push(format!("{method}({})", args.join(", ")));
-        inner.save();
-        if inner.options.fail.as_deref() == Some(method) {
-            return Err(fdo::Error::Failed("the fake was told to fail".into()));
+        let mut yes = true;
+        for (_, upset) in inner.options.upsets.clone().into_iter().filter(|(name, _)| name == method) {
+            match upset {
+                Upset::Fail => {
+                    inner.save();
+                    return Err(fdo::Error::Failed("the fake was told to fail".into()));
+                }
+                Upset::SayNo => yes = false,
+                Upset::Hang => {
+                    drop(inner);
+                    return self.never_answer();
+                }
+                Upset::Vanish => {
+                    let _ = inner.leave.send(());
+                    if method != "Prompt" {
+                        drop(inner);
+                        return self.never_answer();
+                    }
+                    yes = false;
+                }
+                Upset::Appear(entry) => {
+                    inner.options.upsets.retain(|(_, other)| *other != Upset::Appear(entry.clone()));
+                    inner.state.entries.push(entry);
+                }
+                Upset::Unlock => inner.options.lock = Lock::Unlocked,
+            }
         }
-        Ok(())
+        inner.save();
+        Ok(yes)
+    }
+
+    /// Blocks the connection, as a hung service would, until the fake has left the bus.
+    fn never_answer(&self) -> fdo::Result<bool> {
+        while !self.lock().left {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(fdo::Error::Failed("the fake has left".into()))
     }
 
     fn locked(&self) -> bool {
@@ -113,6 +179,14 @@ impl Shared {
 }
 
 impl Inner {
+    fn open_handle(&mut self, app: &str) -> i32 {
+        let shared = self.handles.first().filter(|_| self.options.old_kwallet).map(|(handle, _)| *handle);
+        let next = self.handles.iter().map(|(handle, _)| handle + 1).max().unwrap_or(7);
+        let handle = shared.unwrap_or(next);
+        self.handles.push((handle, app.to_owned()));
+        handle
+    }
+
     fn save(&self) {
         if let Some(path) = &self.options.state {
             let json = serde_json::to_string_pretty(&self.state).expect("a plain structure");
@@ -124,7 +198,6 @@ impl Inner {
 /// A running fake; it leaves the bus when dropped.
 pub struct Fake {
     shared: Shared,
-    stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -139,11 +212,14 @@ impl Fake {
     }
 
     pub fn with_state(address: &str, service: Service, options: Options, state: State) -> zbus::Result<Fake> {
-        let shared = Shared(Arc::new(Mutex::new(Inner { options, state, sessions: Vec::new() })));
+        let (leave, leaving) = channel();
+        let (sessions, handles) = (Vec::new(), Vec::new());
+        let inner = Inner { options, state, sessions, handles, leave, left: false };
+        let shared = Shared(Arc::new(Mutex::new(inner)));
         shared.lock().save();
-        let (stop, stopped) = channel::<()>();
         let (ready, started) = channel();
         let (address, served) = (address.to_owned(), shared.clone());
+        let left = shared.clone();
         let thread = std::thread::spawn(move || {
             let connection = zbus::block_on(async {
                 match service {
@@ -154,8 +230,11 @@ impl Fake {
             match connection {
                 Ok(connection) => {
                     let _ = ready.send(Ok(()));
-                    let _ = stopped.recv();
+                    let _ = leaving.recv();
+                    // The answer to the call that made it leave, if there is one, goes out first.
+                    std::thread::sleep(Duration::from_millis(50));
                     let _ = zbus::block_on(connection.close());
+                    left.lock().left = true;
                 }
                 Err(err) => {
                     let _ = ready.send(Err(err));
@@ -163,7 +242,7 @@ impl Fake {
             }
         });
         started.recv().expect("the fake's thread answers")?;
-        Ok(Fake { shared, stop: Some(stop), thread: Some(thread) })
+        Ok(Fake { shared, thread: Some(thread) })
     }
 
     pub fn state(&self) -> State {
@@ -173,11 +252,21 @@ impl Fake {
     pub fn set_lock(&self, lock: Lock) {
         self.shared.lock().options.lock = lock;
     }
+
+    /// Opens KWallet for `app`, as another program would.
+    pub fn open_for(&self, app: &str) -> i32 {
+        self.shared.lock().open_handle(app)
+    }
+
+    /// KWallet's open handles, by the app each was given to.
+    pub fn handles(&self) -> Vec<(i32, String)> {
+        self.shared.lock().handles.clone()
+    }
 }
 
 impl Drop for Fake {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        let _ = self.shared.lock().leave.send(());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

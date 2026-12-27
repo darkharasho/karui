@@ -63,15 +63,46 @@ purpose:
 | Keyring locked, or the prompt refused | tries to write anyway, up to four prompts | one prompt a run; nothing written |
 | Unlocked later in the same run | still unavailable | available |
 | No key yet | created by the first call, even `isEncryptionAvailable()` | available; created by the first `encryptString` |
-| `getSelectedStorageBackend()` alone | does not touch the store | looks the key up, so it may prompt |
 | `Chrome Safe Storage Control` | written on every run | never written |
 | No default keyring | (not recorded) | unavailable |
+| A keyring other than the default is locked, and no item is found | (not recorded) | unavailable: the item may be in there |
+| The store does not answer for 25 s | (not recorded) | unavailable, and not asked again for a minute |
 
 An item with an empty password in the Secret Service is used as it is by both.
 
+`getSelectedStorageBackend()` does not touch the store in either: it is only the desktop's choice.
+
+## Creating the entry without replacing one
+Both stores can say "no entry" when there is one. Read in the source of KWallet 6.33.0
+(`kwalletd.cpp`, `secretserviceclient.cpp`), whose kwalletd is a client of a Secret Service:
+
+- `hasEntry` is `false`, `entryList` empty and `readPassword` empty when its search failed.
+- `hasFolder` reads a list kwalletd keeps, which `open` fills without reporting errors.
+- `isOpen(wallet)` only knows the handles kwalletd gave out, not whether the store is unlocked.
+- `writePassword` replaces an entry that is there.
+- `renameEntry` refuses when the new name exists. But if its search for that name fails, it carries
+  on and replaces the entry.
+- `close` without `force` keeps the handle. Older versions (read in 5.116.0) share one handle per
+  wallet between apps, count its users, and with `force` close it for all of them.
+
+So KarUI writes a new password under a name of its own (`KarUI <32 hex digits>`), and renames it
+only if one `entryList` answer has that name and not the real one. Then it reads the entry back and
+uses what it reads. On any failure it removes the temporary entry. If KarUI is killed in between, that
+entry stays; nothing uses it. What is left: another app creates the entry after the list was
+read, and `renameEntry`'s own search fails too. KarUI also cannot stop another Chromium app
+from replacing KarUI's new entry, as they write without these checks.
+
+In the Secret Service, KarUI searches again once the default collection is unlocked and every other
+one is too, and creates with `replace=false`. Two apps with the same name could each create an item.
+KarUI then takes the first one found, as Electron does, but an app that searched before the other
+item was there keeps its own until it restarts.
+
+After a refused prompt, KWallet counts as unlocked again once some app has opened it.
+
 ## Running it again
-`karui-secret-fakes --kwallet|--secret-service [--locked|--refuse|--accept] [--fail <method>]
-[--state <json>]` serves on `DBUS_SESSION_BUS_ADDRESS`. Never give it, Electron or KarUI the
+`karui-secret-fakes --address <bus> --kwallet|--secret-service [--locked|--refuse|--accept]
+[--fail <method>] [--state <json>]` serves on the bus at that address, and does not run without one.
+Never give it, Electron or KarUI the
 desktop's own bus for this, nor a private one started with the stock session config: that one
 starts the real KWallet. `KARUI_ELECTRON=<electron> cargo test -p karui-electron --test
 safe_storage_linux` checks that Electron reads what KarUI wrote.

@@ -1,11 +1,11 @@
-//! `org.kde.KWallet` as `kwalletd6` serves it, as far as a client storing passwords needs it.
+//! `org.kde.KWallet` as `kwalletd6` 6.33.0 serves it, as far as a client storing passwords needs
+//! it. `Options::old_kwallet` is the daemon before it, where a wallet has one handle for all apps.
 
 use zbus::{fdo, interface, Connection};
 
-use crate::{Entry, Shared};
+use crate::{Entry, Lock, Shared, Upset};
 
 const WALLET: &str = "kdewallet";
-const HANDLE: i32 = 7;
 /// `KWallet::Wallet::EntryType`.
 const PASSWORD: i32 = 1;
 
@@ -21,8 +21,9 @@ pub(crate) async fn serve(address: &str, shared: Shared) -> zbus::Result<Connect
 
 impl KWallet {
     /// kwalletd answers a bad handle with an ordinary "no", not with an error.
-    fn open(&self, handle: i32) -> bool {
-        handle == HANDLE && !self.0.locked()
+    fn open(&self, handle: i32, app: &str) -> bool {
+        let inner = self.0.lock();
+        inner.options.lock == Lock::Unlocked && inner.handles.iter().any(|(h, a)| *h == handle && a == app)
     }
 
     fn find(&self, folder: &str, key: &str) -> Option<Entry> {
@@ -49,28 +50,33 @@ impl KWallet {
     #[zbus(name = "isOpen")]
     fn is_open(&self, wallet: &str) -> fdo::Result<bool> {
         self.0.call("isOpen", &[wallet])?;
-        Ok(!self.0.locked())
+        let inner = self.0.lock();
+        // Its own handles only: it does not ask whether the store behind it is unlocked.
+        Ok(inner.options.lock == Lock::Unlocked && !inner.handles.is_empty())
     }
 
     #[zbus(name = "open")]
     fn open_wallet(&self, wallet: &str, _window: i64, app: &str) -> fdo::Result<i32> {
-        self.0.call("open", &[wallet, app])?;
-        Ok(if self.0.prompt() { HANDLE } else { -1 })
+        let yes = self.0.call("open", &[wallet, app])?;
+        Ok(if yes && self.0.prompt() { self.0.lock().open_handle(app) } else { -1 })
     }
 
     #[zbus(name = "hasFolder")]
     fn has_folder(&self, handle: i32, folder: &str, app: &str) -> fdo::Result<bool> {
-        self.0.call("hasFolder", &[folder, app])?;
-        Ok(self.open(handle) && self.0.lock().state.folders.iter().any(|f| f == folder))
+        let yes = self.0.call("hasFolder", &[folder, app])?;
+        Ok(yes && self.open(handle, app) && self.0.lock().state.folders.iter().any(|f| f == folder))
     }
 
     #[zbus(name = "createFolder")]
     fn create_folder(&self, handle: i32, folder: &str, app: &str) -> fdo::Result<bool> {
-        self.0.call("createFolder", &[folder, app])?;
-        if !self.open(handle) {
+        let yes = self.0.call("createFolder", &[folder, app])?;
+        if !yes || !self.open(handle, app) {
             return Ok(false);
         }
         let mut inner = self.0.lock();
+        if inner.state.folders.iter().any(|f| f == folder) {
+            return Ok(!inner.options.old_kwallet);
+        }
         inner.state.folders.push(folder.to_owned());
         inner.save();
         Ok(true)
@@ -78,30 +84,30 @@ impl KWallet {
 
     #[zbus(name = "hasEntry")]
     fn has_entry(&self, handle: i32, folder: &str, key: &str, app: &str) -> fdo::Result<bool> {
-        self.0.call("hasEntry", &[folder, key, app])?;
-        Ok(self.open(handle) && self.find(folder, key).is_some())
+        let yes = self.0.call("hasEntry", &[folder, key, app])?;
+        Ok(yes && self.open(handle, app) && self.find(folder, key).is_some())
     }
 
     #[zbus(name = "entryType")]
     fn entry_type(&self, handle: i32, folder: &str, key: &str, app: &str) -> fdo::Result<i32> {
         self.0.call("entryType", &[folder, key, app])?;
-        let found = self.open(handle) && self.find(folder, key).is_some();
+        let found = self.open(handle, app) && self.find(folder, key).is_some();
         Ok(if found { PASSWORD } else { 0 })
     }
 
     /// As the real one, an empty string when it cannot be read.
     #[zbus(name = "readPassword")]
     fn read_password(&self, handle: i32, folder: &str, key: &str, app: &str) -> fdo::Result<String> {
-        self.0.call("readPassword", &[folder, key, app])?;
-        let entry = if self.open(handle) { self.find(folder, key) } else { None };
+        let yes = self.0.call("readPassword", &[folder, key, app])?;
+        let entry = if yes && self.open(handle, app) { self.find(folder, key) } else { None };
         Ok(entry.map(|e| e.password).unwrap_or_default())
     }
 
     /// 0 for success.
     #[zbus(name = "writePassword")]
     fn write_password(&self, handle: i32, folder: &str, key: &str, value: &str, app: &str) -> fdo::Result<i32> {
-        self.0.call("writePassword", &[folder, key, app])?;
-        if !self.open(handle) {
+        let yes = self.0.call("writePassword", &[folder, key, app])?;
+        if !yes || !self.open(handle, app) {
             return Ok(-1);
         }
         let mut inner = self.0.lock();
@@ -116,9 +122,73 @@ impl KWallet {
         Ok(0)
     }
 
+    #[zbus(name = "entryList")]
+    fn entry_list(&self, handle: i32, folder: &str, app: &str) -> fdo::Result<Vec<String>> {
+        let yes = self.0.call("entryList", &[folder, app])?;
+        if !yes || !self.open(handle, app) {
+            return Ok(Vec::new());
+        }
+        let inner = self.0.lock();
+        let names = inner.state.entries.iter().filter(|e| e.folder == folder).map(|e| e.name.clone());
+        Ok(names.collect())
+    }
+
+    /// 0 for success, and it is refused if there is a `new` entry already.
+    #[zbus(name = "renameEntry")]
+    fn rename_entry(&self, handle: i32, folder: &str, old: &str, new: &str, app: &str) -> fdo::Result<i32> {
+        let yes = self.0.call("renameEntry", &[folder, old, new, app])?;
+        if !yes || !self.open(handle, app) {
+            return Ok(-1);
+        }
+        let mut inner = self.0.lock();
+        let is_new = |e: &Entry| e.folder == folder && e.name == new;
+        // It looks for `new` as `hasEntry` does, but does not notice when that fails. What was
+        // there is then replaced.
+        if inner.options.upsets.iter().any(|(m, upset)| m == "hasEntry" && *upset == Upset::SayNo) {
+            inner.state.entries.retain(|e| !is_new(e));
+        } else if inner.state.entries.iter().any(is_new) {
+            return Ok(-1);
+        }
+        let Some(entry) = inner.state.entries.iter_mut().find(|e| e.folder == folder && e.name == old) else {
+            return Ok(-1);
+        };
+        entry.name = new.to_owned();
+        inner.save();
+        Ok(0)
+    }
+
+    /// 0 for success.
+    #[zbus(name = "removeEntry")]
+    fn remove_entry(&self, handle: i32, folder: &str, key: &str, app: &str) -> fdo::Result<i32> {
+        let yes = self.0.call("removeEntry", &[folder, key, app])?;
+        if !yes || !self.open(handle, app) || self.find(folder, key).is_none() {
+            return Ok(-1);
+        }
+        let mut inner = self.0.lock();
+        inner.state.entries.retain(|e| !(e.folder == folder && e.name == key));
+        inner.save();
+        Ok(0)
+    }
+
+    /// 0 when it closed something. Without `force`, 6.33.0 keeps the handle and answers 1.
     #[zbus(name = "close")]
-    fn close(&self, _handle: i32, _force: bool, app: &str) -> fdo::Result<i32> {
+    fn close(&self, handle: i32, force: bool, app: &str) -> fdo::Result<i32> {
         self.0.call("close", &[app])?;
+        let mut inner = self.0.lock();
+        let Some(mine) = inner.handles.iter().position(|(h, a)| *h == handle && a == app) else {
+            return Ok(1);
+        };
+        if inner.options.old_kwallet {
+            inner.handles.remove(mine);
+            if force {
+                inner.handles.clear();
+            }
+            return Ok(if inner.handles.is_empty() { 0 } else { 1 });
+        }
+        if !force {
+            return Ok(1);
+        }
+        inner.handles.remove(mine);
         Ok(0)
     }
 }
