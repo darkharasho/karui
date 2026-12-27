@@ -158,8 +158,6 @@ interface Ctx {
   live: (name: string) => boolean
   /** True when the rule sets `--tw-leading` (a `leading-*` utility). */
   isLeading: boolean
-  /** Font size in px set by the same rule, for turning a unitless line-height into px. */
-  fontSizePx: number | undefined
   /** Whether a usable `@keyframes` rule of this name exists (an `animation` must name one). */
   keyframes: (name: string) => boolean
 }
@@ -285,17 +283,19 @@ function parseFontFamily(value: string): DeclJson {
   return { fontFamily: families }
 }
 
+/**
+ * A unitless line-height is a ratio of the element's own final font size (`{pct}`, which the host
+ * resolves at that size), and is inherited as a ratio: it must not be turned into px with the font
+ * size of the rule that sets it, which a later class (`text-3xl text-[8px]`) or a descendant can
+ * replace.
+ */
 function parseLineHeight(value: string, ctx: Ctx): DeclJson {
   const q = evalLength(value)
   let len: DeclJson
-  if (q.unit === '') {
-    const px = !ctx.isLeading && ctx.fontSizePx !== undefined
-    len = px ? { px: round4(q.n * ctx.fontSizePx!) } : { pct: round4(q.n * 100) }
-  } else if (q.unit === 'px' || q.unit === '%') {
-    len = q.unit === 'px' ? { px: round4(q.n) } : { pct: round4(q.n) }
-  } else {
-    throw new UnsupportedValue(`line-height ${value}`)
-  }
+  if (q.unit === '') len = { pct: round4(q.n * 100) }
+  else if (q.unit === 'px') len = { px: round4(q.n) }
+  else if (q.unit === '%') len = { pct: round4(q.n) }
+  else throw new UnsupportedValue(`line-height ${value}`)
   return ctx.isLeading ? { leading: len } : { lineHeight: len }
 }
 
@@ -678,7 +678,6 @@ const DROPPED_TW_VARS =
 function declare(
   props: [string, string][],
   theme: ThemeLookup,
-  lineHeightInPx: boolean,
   live: (name: string) => boolean,
   keyframes: (name: string) => boolean = () => false
 ): { decl: DeclJson; dropped: string[] } {
@@ -692,18 +691,7 @@ function declare(
     // A rule's own custom property shadows the theme token of the same name.
     live: (name) => !locals.has(name) && live(name),
     isLeading: props.some(([p]) => p === '--tw-leading'),
-    fontSizePx: undefined,
     keyframes
-  }
-  if (lineHeightInPx) {
-    const fs = props.filter(([p]) => p === 'font-size').pop()
-    if (fs) {
-      try {
-        ctx.fontSizePx = toPx(resolveVars(fs[1], theme))
-      } catch {
-        // an unsupported font-size is reported when its own declaration is mapped
-      }
-    }
   }
   for (const [prop, raw] of props) {
     if (prop.startsWith('--') && !MAPPED_VARS.has(prop)) {
@@ -869,7 +857,7 @@ function compileRoot(
   // height is the document's plain number there (no px conversion).
   const root: DeclJson = {}
   props.forEach((p, i) => {
-    const r = declare([p], theme, false, live)
+    const r = declare([p], theme, live)
     Object.assign(root, r.decl)
     for (const declaration of r.dropped) dropped.push({ candidate: labels[i], declaration })
   })
@@ -881,7 +869,7 @@ function compileRoot(
         dropped.push({ candidate: ':focus-visible', declaration: item.children ? `${item.prelude} { ... } (nested rule)` : item.prelude })
         continue
       }
-      const r = declare([d], theme, false, live)
+      const r = declare([d], theme, live)
       Object.assign(focusVisible, r.decl)
       for (const declaration of r.dropped) dropped.push({ candidate: ':focus-visible', declaration })
     }
@@ -982,7 +970,7 @@ export async function compileClasses(
     }
     if (/ > :not\(:last-child\)\)/.test(css)) {
       // A rule for the element's children (`divide-*`, `space-*`).
-      const divide = divideDecl(utility, declare(declarationsOf(css), theme, true, live, hasKeyframes))
+      const divide = divideDecl(utility, declare(declarationsOf(css), theme, live, hasKeyframes))
       if (!divide) {
         dropped.push({ candidate, declaration: '(rule for the children: unsupported)' })
         return
@@ -990,7 +978,7 @@ export async function compileClasses(
       classes[candidate] = { variant, order, decl: divide }
       return
     }
-    const { decl, dropped: drops } = declare(declarationsOf(css), theme, true, live, hasKeyframes)
+    const { decl, dropped: drops } = declare(declarationsOf(css), theme, live, hasKeyframes)
     if (GPUI_STATES.has(variant) && GRADIENT_FIELDS.some((f) => f in decl)) {
       // The host draws gradients from the node's own (table-resolved) decl only.
       dropped.push({ candidate, declaration: `(gradient in a ${variant}: variant: unsupported)` })

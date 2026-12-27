@@ -201,6 +201,10 @@ pub(crate) struct Shared {
     pub(crate) built_background: Rc<RefCell<HashMap<u64, gpui::Fill>>>,
     /// Each element's text colour as built (own or inherited), while pieces are in use (tests).
     pub(crate) built_text_color: Rc<RefCell<HashMap<u64, gpui::Hsla>>>,
+    /// The page root's text style (tests).
+    pub(crate) root_text: Rc<RefCell<gpui::TextStyleRefinement>>,
+    /// The text style each element was last built with (tests).
+    pub(crate) built_text_style: Rc<RefCell<HashMap<u64, Rc<gpui::TextStyleRefinement>>>>,
     /// Each node's own opacity as last built, when it has one (for tests).
     pub(crate) built_opacity: Rc<RefCell<HashMap<u64, f32>>>,
     /// Each node's own (backdrop blur, layer blur) sigmas as last built, when it has one (for tests).

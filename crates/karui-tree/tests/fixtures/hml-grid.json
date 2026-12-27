@@ -70,7 +70,7 @@
       "decl": {
         "fontSize": 14,
         "lineHeight": {
-          "px": 20
+          "pct": 142.8571
         }
       }
     },
@@ -186,7 +186,7 @@
       "decl": {
         "fontSize": 16,
         "lineHeight": {
-          "px": 24
+          "pct": 150
         }
       }
     },
@@ -836,7 +836,7 @@
       "decl": {
         "fontSize": 12,
         "lineHeight": {
-          "px": 16
+          "pct": 133.3333
         }
       }
     },
@@ -970,7 +970,7 @@
       "decl": {
         "fontSize": 30,
         "lineHeight": {
-          "px": 36
+          "pct": 120
         }
       }
     },

@@ -1,14 +1,15 @@
 //! Layout parity with Chromium: HML's key elements on six screens, laid out by KarUI (the real
 //! main process and renderer on `hml_rig`'s headless host) and by Electron (the same commit's
 //! Electron build, in a headless cage with its own D-Bus), must agree edge by edge within 4 px
-//! (R10). `tests/fixtures/parity/screens.json` says what each screen does and measures, and
+//! (R10), and so must each one's computed font size and line height (which its box alone does not
+//! show). `tests/fixtures/parity/screens.json` says what each screen does and measures, and
 //! `scripts/parity/electron-bounds.mjs` is Electron's side. It also checks the karui branch's HML
 //! changes in that Electron session.
 //!
 //! Wider tolerances in screens.json (R10: up to 8 px for an edge that depends on text shaping):
 //! `heading`, `search` (library) and `game_name` (game_mods) are 7 px, because GPUI has no letter
 //! spacing, so HML's `tracking-tight` headings are about 6 px wider in KarUI than in Chromium, and
-//! the search box starts after the library's heading. Elements that differ by more than R10
+//! the search box starts after the library's heading. The edges that differ by more than R10
 //! allows are asserted by their own `#[ignore]`d tests ([`SCROLLBAR_GUTTER`], see
 //! docs/notes/known-gaps.md).
 //!
@@ -38,15 +39,24 @@ use hml_rig::*;
 const TOLERANCE: f32 = 4.0;
 /// R10: the widest `tol` an element may set.
 const MAX_TOLERANCE: f32 = 8.0;
-/// Elements a 10 px difference is known for: KarUI reserves no gutter for a scrollbar, so what
-/// fills a scrolling box that overflows is 10 px wider (and what sits at its right edge 10 px
-/// further right) than in Chromium.
-const SCROLLBAR_GUTTER: &[(&str, &[&str])] = &[
-    ("settings_modal", &["game_colors", "game_colors_switch", "update_notifications"]),
-    ("log_viewer", &["last_line"]),
+/// The width of HML's scrollbar (`::-webkit-scrollbar`), which Chromium takes out of a scrolling
+/// box that overflows. KarUI reserves no gutter, so what fills such a box is this much wider, and
+/// what sits at its right edge this much further right.
+const GUTTER: f32 = 10.0;
+/// The elements that gap moves, and whether each sits at the right edge (its left edge moves too)
+/// or fills the box (only its right edge moves). Their other edges are asserted as usual; an
+/// element at the right edge has its left edge asserted at [`GUTTER`] from Chromium's.
+const SCROLLBAR_GUTTER: &[(&str, &[(&str, bool)])] = &[
+    ("settings_modal", &[("game_colors", false), ("game_colors_switch", true), ("update_notifications", false)]),
+    ("log_viewer", &[("last_line", false)]),
 ];
 /// What a scenario child prints before its screen's bounds.
 const BOUNDS: &str = "parity-bounds ";
+/// And before its elements' text metrics.
+const TEXT: &str = "parity-text ";
+/// How far a computed font size or line height may differ, in px. These are CSS values, not
+/// shaped text, so they should agree.
+const TEXT_TOLERANCE: f32 = 0.5;
 
 #[derive(Debug, Clone, Deserialize)]
 struct Screen {
@@ -100,6 +110,25 @@ impl Rect {
         [self.x, self.y, self.x + self.w, self.y + self.h]
     }
 }
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextMetrics {
+    font_size: f32,
+    /// `None` when Chromium computes `normal`.
+    line_height: Option<f32>,
+}
+
+impl std::fmt::Display for TextMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line_height {
+            Some(line) => write!(f, "{:.1}/{line:.1}", self.font_size),
+            None => write!(f, "{:.1}/normal", self.font_size),
+        }
+    }
+}
+
+type Texts = BTreeMap<String, Option<TextMetrics>>;
 
 /// An element's name and where it is, `None` when it isn't on the page or has no box.
 type Bounds = BTreeMap<String, Option<Rect>>;
@@ -156,6 +185,12 @@ fn rect_of(rig: &mut Rig, what: &Find) -> Option<Rect> {
     (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
 }
 
+fn text_of(rig: &mut Rig, what: &Find) -> Option<TextMetrics> {
+    let id = rig.tree(|t| find(t, what))?;
+    let (font_size, line_height) = rig.view(|v, window, _| v.text_metrics_of(id, window))?;
+    Some(TextMetrics { font_size, line_height: Some(line_height) })
+}
+
 fn wait_shown(rig: &mut Rig, what: &Find) {
     rig.wait_until(&format!("{what:?}"), |rig| rect_of(rig, what).is_some());
 }
@@ -186,6 +221,8 @@ fn measure(rig: &mut Rig, name: &str) {
     let bounds: Bounds = screen.elements.iter().map(|e| (e.name.clone(), rect_of(rig, &e.find))).collect();
     rig.shot("parity");
     println!("{BOUNDS}{}", serde_json::to_string(&bounds).unwrap());
+    let text: Texts = screen.elements.iter().map(|e| (e.name.clone(), text_of(rig, &e.find))).collect();
+    println!("{TEXT}{}", serde_json::to_string(&text).unwrap());
 }
 
 /// Runs the scenario named by `KARUI_INTERACT_CHILD`; does nothing in a normal test run.
@@ -198,6 +235,7 @@ fn scenario_child() {
 
 struct ElectronRun {
     bounds: HashMap<String, Bounds>,
+    text: HashMap<String, Texts>,
     /// Check name to why it failed.
     adaptations: BTreeMap<String, Option<String>>,
 }
@@ -337,9 +375,10 @@ fn run_electron() -> Result<ElectronRun, String> {
     }
     let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
     let bounds = serde_json::from_str(&read(&out)?).map_err(|e| e.to_string())?;
+    let text = serde_json::from_str(&read(&data.join("bounds.json.text.json"))?).map_err(|e| e.to_string())?;
     let adaptations = serde_json::from_str(&read(&data.join("bounds.json.adaptations.json"))?).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&data);
-    Ok(ElectronRun { bounds, adaptations })
+    Ok(ElectronRun { bounds, text, adaptations })
 }
 
 fn electron() -> &'static ElectronRun {
@@ -366,7 +405,7 @@ fn edges(rect: Option<Rect>) -> String {
 enum Assert {
     /// All but those with a known gap.
     Matching,
-    /// Those with the scrollbar gutter gap ([`SCROLLBAR_GUTTER`]).
+    /// The edges the scrollbar gutter moves, of the elements it moves ([`SCROLLBAR_GUTTER`]).
     Gutter,
 }
 
@@ -384,26 +423,63 @@ fn parity(screen_name: &str, scenario: &'static str, assert: Assert) {
         "element", "Chromium", "KarUI"
     );
     let mut failed = Vec::new();
+    let line = KARUI.output(scenario).lines().find_map(|l| l.strip_prefix(TEXT)).expect("the child's text metrics");
+    let karui_text: Texts = serde_json::from_str(line).unwrap();
+    let chromium_text = &electron().text[screen_name];
     let gutter = SCROLLBAR_GUTTER.iter().find(|(s, _)| *s == screen_name).map_or(&[][..], |(_, e)| e);
-    for name in gutter {
+    for (name, _) in gutter {
         assert!(screen.elements.iter().any(|e| e.name == *name), "screens.json has no {screen_name}.{name}");
     }
     for element in &screen.elements {
         let (c, k) = (chromium[&element.name], karui[&element.name]);
         let tol = element.tol.unwrap_or(TOLERANCE);
-        let (difference, ok) = match (c, k) {
+        let moved = gutter.iter().find(|(name, _)| *name == element.name).map(|(_, at_right)| *at_right);
+        // Which of (left, top, right, bottom) are over, for this test.
+        let (difference, over) = match (c, k) {
             (Some(c), Some(k)) => {
                 let d: Vec<f32> = c.edges().iter().zip(k.edges()).map(|(c, k)| k - c).collect();
                 let text = d.iter().map(|d| format!("{d:+6.1}")).collect::<Vec<_>>().join(" ");
-                (text, d.iter().all(|d| d.abs() <= tol))
+                let over = (0..4).any(|edge| match (assert, moved) {
+                    (Assert::Matching, None) => d[edge].abs() > tol,
+                    // The right edge is the gutter test's; a right-anchored left edge moved with it.
+                    (Assert::Matching, Some(at_right)) => {
+                        let expected = if at_right && edge == 0 { GUTTER } else { 0.0 };
+                        edge != 2 && (d[edge] - expected).abs() > tol
+                    }
+                    (Assert::Gutter, None) => false,
+                    (Assert::Gutter, Some(at_right)) => (edge == 2 || (at_right && edge == 0)) && d[edge].abs() > tol,
+                });
+                (text, over)
             }
-            _ => ("-".into(), false),
+            // Not shown is a failure of the running test, whichever elements it is.
+            _ => ("-".into(), assert == Assert::Matching || moved.is_some()),
         };
-        if !ok && gutter.contains(&element.name.as_str()) == (assert == Assert::Gutter) {
+        let (ct, kt) = (chromium_text[&element.name], karui_text[&element.name]);
+        let text_over = assert == Assert::Matching
+            && match (ct, kt) {
+                (Some(c), Some(k)) => {
+                    let near = |a: f32, b: f32| (a - b).abs() <= TEXT_TOLERANCE;
+                    !near(c.font_size, k.font_size)
+                        || c.line_height.is_some_and(|c| !k.line_height.is_some_and(|k| near(c, k)))
+                }
+                _ => true,
+            };
+        if over {
             failed.push(element.name.clone());
         }
-        let mark = if ok { "" } else { "  <-- over" };
-        table.push_str(&format!("{:24} {}   {}   {difference}{mark}\n", element.name, edges(c), edges(k)));
+        if text_over {
+            failed.push(format!("{} (font/line)", element.name));
+        }
+        let show = |t: Option<TextMetrics>| t.map_or("-".into(), |t| t.to_string());
+        let mark = if over || text_over { "  <-- over" } else { "" };
+        table.push_str(&format!(
+            "{:24} {}   {}   {difference}   font/line {} {}{mark}\n",
+            element.name,
+            edges(c),
+            edges(k),
+            show(ct),
+            show(kt)
+        ));
     }
     println!("{table}");
     assert!(failed.is_empty(), "{failed:?} differ from Chromium:\n{table}");

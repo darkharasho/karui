@@ -318,6 +318,20 @@ impl WindowView {
         self.shared.built_text_color.borrow().get(&id).copied()
     }
 
+    /// Element `id`'s (font size, line height) in px as last built, its own or inherited: what
+    /// CSS computes, before the line is snapped to device pixels (tests; recorded only while
+    /// pieces are in use).
+    #[doc(hidden)]
+    pub fn text_metrics_of(&self, id: u64, window: &Window) -> Option<(f32, f32)> {
+        let own = self.shared.built_text_style.borrow().get(&id).cloned()?;
+        let mut text = gpui::TextStyle::default();
+        text.refine(&*self.shared.root_text.borrow());
+        text.refine(&own);
+        let font_size = text.font_size.to_pixels(window.rem_size());
+        let line_height = text.line_height.to_pixels(font_size.into(), window.rem_size());
+        Some((f32::from(font_size), f32::from(line_height)))
+    }
+
     /// The background of the `hover` refinement last built for node `id`.
     pub fn hover_background(&self, id: u64) -> Option<Hsla> {
         let built = self.shared.hover_built.borrow();
@@ -735,6 +749,7 @@ impl Render for WindowView {
             self.shared.gradients.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_background.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_text_color.borrow_mut().retain(|id, _| owned(id));
+            self.shared.built_text_style.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_opacity.borrow_mut().retain(|id, _| owned(id));
             self.shared.built_blur.borrow_mut().retain(|id, _| owned(id));
             self.shared.rotations.borrow_mut().retain(|id, _| owned(id));
@@ -742,6 +757,7 @@ impl Render for WindowView {
             self.shared.gradients.borrow_mut().clear();
             self.shared.built_background.borrow_mut().clear();
             self.shared.built_text_color.borrow_mut().clear();
+            self.shared.built_text_style.borrow_mut().clear();
             self.shared.built_opacity.borrow_mut().clear();
             self.shared.built_blur.borrow_mut().clear();
             self.shared.rotations.borrow_mut().clear();
@@ -807,6 +823,9 @@ impl Render for WindowView {
         let root_decl = builder.styles.root().clone();
         builder.text = TextFlow::default().child(&root_decl);
         let root_style = base_refinement(&root_decl, &builder.ctx);
+        if RECORD_DIAGNOSTICS {
+            *builder.shared.root_text.borrow_mut() = root_style.text.clone();
+        }
 
         let page = builder.container(ROOT, &root_decl);
         let body = builder.container(BODY, &root_decl);
@@ -1686,8 +1705,11 @@ impl Builder<'_, '_> {
                 merged.refine(&own);
                 self.text_style = Rc::new(merged);
             }
-            if RECORD_DIAGNOSTICS && let Some(color) = self.text_style.color {
-                self.shared.built_text_color.borrow_mut().insert(id, color);
+            if RECORD_DIAGNOSTICS {
+                if let Some(color) = self.text_style.color {
+                    self.shared.built_text_color.borrow_mut().insert(id, color);
+                }
+                self.shared.built_text_style.borrow_mut().insert(id, self.text_style.clone());
             }
         }
         let (mut as_row, mut wrap) = (false, None);

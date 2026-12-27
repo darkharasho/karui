@@ -929,3 +929,35 @@ fn ring_on_overflow_hidden_button_is_not_clipped(cx: &mut TestAppContext) {
     let painted = ring(cx, RED).expect("an outline outside the button's clip");
     assert_eq!(painted.bounds, inflated(button, 4.0), "all of it shows");
 }
+
+/// HML's title-bar game icon is `text-3xl … text-[8px]`: the later class sets the font size, and
+/// `text-3xl`'s unitless line-height (a ratio, `{pct: 120}` as the compiler writes it) applies to
+/// that size, 8 × 1.2 = 9.6 px, as in Chromium. A child inherits the ratio, not the px.
+#[gpui::test]
+fn unitless_line_height_follows_the_final_font_size(cx: &mut TestAppContext) {
+    let styles = StyleTable::from_json(
+        r#"{"classes":{
+            "text-3xl":{"variant":"base","order":1,"decl":{"fontSize":30,"lineHeight":{"pct":120}}},
+            "text-[8px]":{"variant":"base","order":2,"decl":{"fontSize":8}},
+            "text-[20px]":{"variant":"base","order":3,"decl":{"fontSize":20}}
+        },"root":{"fontSize":14,"lineHeight":{"pct":145}}}"#,
+    )
+    .unwrap();
+    // Node 2: the icon's text. Node 4 sets only text-3xl; its child 5 sets only a size.
+    let batch = r#"[
+        ["c",2,"div",{"className":"text-3xl text-[8px]"}],["t",3,"LC"],["a",2,3],["a",0,2],
+        ["c",4,"div",{"className":"text-3xl"}],["c",5,"div",{"className":"text-[20px]"}],["t",6,"LC"],["a",5,6],["a",4,5],["a",0,4]
+    ]"#;
+    let core = core_with(styles, batch);
+    let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
+    cx.run_until_parked();
+    for (node, font, line) in [(2, 8.0, 9.6), (5, 20.0, 24.0)] {
+        let metrics = cx.update(|window, app| view.read(app).text_metrics_of(node, window));
+        let (size_px, line_px) = metrics.expect("the node's text style");
+        assert_eq!(size_px, font, "node {node}");
+        assert!((line_px - line).abs() < 0.01, "node {node}: line height {line_px}, not {line}");
+        // The line box drawn: the line height snapped to device pixels.
+        let height = view.read_with(cx, |v, _| size(v.bounds_of(node).expect("laid out"))).1;
+        assert!((height - line).abs() <= 0.5, "node {node}: line box {height}, not {line}");
+    }
+}

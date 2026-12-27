@@ -7,7 +7,8 @@
 // <profile> is a throwaway world made by hml-interact's prepare.mjs for the same <stage>: what is
 // launched is <profile>/app, whose entry.js answers the main process's `fetch` from fixtures and
 // refuses its sockets. The renderer's own requests resolve no host (--host-resolver-rules).
-// Writes {screen: {element: {x, y, w, h} | null}} to --out, and the results of the checks of the
+// Writes {screen: {element: {x, y, w, h} | null}} to --out, each element's computed
+// {fontSize, lineHeight} in px to <out>.text.json, and the results of the checks of the
 // karui branch's adaptations (the same session) to <out>.adaptations.json.
 //
 // Only a private display and bus: KARUI_PARITY_RUNTIME names the headless session's runtime dir,
@@ -144,6 +145,17 @@ class Page {
       if (!el || el.getClientRects().length === 0) return null
       const r = el.getBoundingClientRect()
       return r.width > 0 && r.height > 0 ? { x: r.x, y: r.y, w: r.width, h: r.height } : null
+    })()`)
+  }
+
+  /** The computed font size and line height, in px, of what `find` describes; null when there
+   * is none, and a null line height when it is `normal`. */
+  textMetrics(find) {
+    return this.eval(`(() => {
+      const el = (${findInDocument})(document.body, ${JSON.stringify(find)})
+      if (!el) return null
+      const s = getComputedStyle(el)
+      return { fontSize: parseFloat(s.fontSize), lineHeight: parseFloat(s.lineHeight) || null }
     })()`)
   }
 
@@ -389,6 +401,7 @@ async function main() {
   const { page, stop, log } = await launch(opt)
   try {
     const out = {}
+    const text = {}
     for (const screen of screens) {
       await page.reload()
       try {
@@ -399,11 +412,16 @@ async function main() {
         throw new Error(`${screen.name}: ${e.message}`)
       }
       out[screen.name] = {}
-      for (const element of screen.elements) out[screen.name][element.name] = await page.bounds(element.find)
+      text[screen.name] = {}
+      for (const element of screen.elements) {
+        out[screen.name][element.name] = await page.bounds(element.find)
+        text[screen.name][element.name] = await page.textMetrics(element.find)
+      }
       if (opt.shots) await page.shot(join(opt.shots, `${screen.name}.png`))
       console.error(`measured ${screen.name}`)
     }
     writeFileSync(opt.out, JSON.stringify(out, null, 2) + '\n')
+    writeFileSync(`${opt.out}.text.json`, JSON.stringify(text, null, 2) + '\n')
     const results = await adaptations(page)
     results.no_page_errors = page.errors.length ? page.errors.join('\n') : null
     writeFileSync(`${opt.out}.adaptations.json`, JSON.stringify(results, null, 2) + '\n')

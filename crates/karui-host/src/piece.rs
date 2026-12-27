@@ -1172,6 +1172,7 @@ impl WindowView {
         for id in &old_nodes {
             self.shared.built_background.borrow_mut().remove(id);
             self.shared.built_text_color.borrow_mut().remove(id);
+            self.shared.built_text_style.borrow_mut().remove(id);
             self.shared.built_opacity.borrow_mut().remove(id);
             self.shared.built_blur.borrow_mut().remove(id);
             self.shared.rotations.borrow_mut().remove(id);

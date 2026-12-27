@@ -25,7 +25,7 @@
       {"wait": {"exact": "TableMod"}}
     ],
     "elements": [
-      {"name": "title_bar", "find": {"tag": "header", "classHas": "z-[60]"}},
+      {"name": "title_bar_game_icon", "find": {"tag": "span", "classHas": "place-items-center"}},
       {"name": "sidebar", "find": {"tag": "aside", "classHas": "w-60"}},
       {"name": "game_name", "find": {"tag": "h1", "classHas": "line-clamp-2"}, "tol": 7},
       {"name": "new_profile", "find": {"title": "New profile"}},
