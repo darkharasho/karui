@@ -8,7 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::PathPromptOptions;
+use futures::channel::oneshot;
+use gpui::{App, PathPromptOptions};
 use karui_electron::{DialogKind, UiEvent};
 use serde_json::Value;
 
@@ -103,6 +104,125 @@ pub fn save_result(request_id: u32, chosen: anyhow::Result<Option<PathBuf>>) -> 
         Err(err) => {
             eprintln!("karui: the file picker failed: {err:#}");
             canceled(request_id)
+        }
+    }
+}
+
+/// Where file dialogs are shown (`AppOptions::dialogs`). Both methods are called on the UI
+/// thread; the dialog's answer arrives on the returned channel.
+pub trait DialogBackend: std::fmt::Debug + Send + Sync + 'static {
+    fn open(&self, options: PathPromptOptions, cx: &mut App) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>;
+    fn save(
+        &self,
+        directory: PathBuf,
+        suggested_name: Option<String>,
+        cx: &mut App,
+    ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>>;
+}
+
+/// GPUI's native pickers (the desktop portal on Linux): the default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuiPicker;
+
+impl DialogBackend for GpuiPicker {
+    fn open(&self, options: PathPromptOptions, cx: &mut App) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+        cx.prompt_for_paths(options)
+    }
+
+    fn save(
+        &self,
+        directory: PathBuf,
+        suggested_name: Option<String>,
+        cx: &mut App,
+    ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+        cx.prompt_for_new_path(&directory, suggested_name.as_deref())
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub use fake::{FAKE_PICKER_MISUSE, FakeAnswer, FakePicker};
+
+#[cfg(feature = "test-support")]
+mod fake {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Starts the error of a dialog the fake could not answer as a test meant: no answer was
+    /// queued, or one of the wrong kind. It reaches stderr with the picker's failure.
+    pub const FAKE_PICKER_MISUSE: &str = "FakePicker misuse";
+
+    /// The answer to one dialog.
+    #[derive(Clone, Debug)]
+    pub enum FakeAnswer {
+        /// An open dialog's chosen paths.
+        Paths(Vec<PathBuf>),
+        /// A save dialog's chosen path.
+        Path(PathBuf),
+        Cancel,
+        /// The picker fails with this message.
+        Fail(String),
+    }
+
+    /// A [`DialogBackend`] that shows nothing: each dialog takes the next queued answer and
+    /// fails when there is none.
+    #[derive(Debug, Default)]
+    pub struct FakePicker {
+        answers: Mutex<VecDeque<FakeAnswer>>,
+        seen: Mutex<Vec<DialogRequest>>,
+    }
+
+    impl FakePicker {
+        /// Queues the answer to a later dialog.
+        pub fn answer(&self, a: FakeAnswer) {
+            self.answers.lock().unwrap().push_back(a);
+        }
+
+        /// The dialogs asked for, in order. The backend is not told their `request_id`: it is 0.
+        pub fn seen(&self) -> Vec<DialogRequest> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// Records `request` and takes its answer; `pick` reads the kind of answer it takes.
+        fn reply<T: 'static>(
+            &self,
+            request: DialogRequest,
+            pick: impl FnOnce(FakeAnswer) -> Result<T, FakeAnswer>,
+        ) -> oneshot::Receiver<anyhow::Result<Option<T>>> {
+            self.seen.lock().unwrap().push(request);
+            let result = match self.answers.lock().unwrap().pop_front() {
+                Some(FakeAnswer::Cancel) => Ok(None),
+                Some(FakeAnswer::Fail(message)) => Err(anyhow::anyhow!(message)),
+                Some(answer) => pick(answer)
+                    .map(Some)
+                    .map_err(|a| anyhow::anyhow!("{FAKE_PICKER_MISUSE}: {a:?} answers the other kind of dialog")),
+                None => Err(anyhow::anyhow!("{FAKE_PICKER_MISUSE}: no answer queued for this dialog")),
+            };
+            let (send, receive) = oneshot::channel();
+            let _ = send.send(result);
+            receive
+        }
+    }
+
+    impl DialogBackend for FakePicker {
+        fn open(&self, options: PathPromptOptions, _: &mut App) -> oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>> {
+            self.reply(DialogRequest::Open { request_id: 0, options }, |a| match a {
+                FakeAnswer::Paths(paths) => Ok(paths),
+                other => Err(other),
+            })
+        }
+
+        fn save(
+            &self,
+            directory: PathBuf,
+            suggested_name: Option<String>,
+            _: &mut App,
+        ) -> oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
+            self.reply(DialogRequest::Save { request_id: 0, directory, suggested_name }, |a| match a {
+                FakeAnswer::Path(path) => Ok(path),
+                other => Err(other),
+            })
         }
     }
 }

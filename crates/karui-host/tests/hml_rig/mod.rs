@@ -22,6 +22,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px,
 };
 use karui_electron::WindowOp;
+use karui_host::dialog::{FAKE_PICKER_MISUSE, FakePicker};
 use karui_host::launch::{AppOptions, Host};
 use karui_host::view::WindowView;
 use karui_tree::{NodeKind, Tag, Tree};
@@ -149,12 +150,18 @@ pub fn run_child(name: &str) -> Outcome {
     let js_errors = lines.iter().rev().find_map(|l| l.strip_prefix("js-errors=")?.trim().parse().ok());
     let main_errors = lines.iter().filter(|l| l.contains(MAIN_ERROR)).count();
     let network: Vec<&String> = lines.iter().filter(|l| l.contains(UNEXPECTED_NETWORK)).collect();
+    // A dialog the scenario queued no answer for (or one of the wrong kind).
+    let dialogs: Vec<&String> = lines.iter().filter(|l| l.contains(FAKE_PICKER_MISUSE)).collect();
     let passed = status.is_some_and(|s| s.success())
         && lines.iter().any(|l| l == &format!("scenario-passed {name}"))
-        && network.is_empty();
+        && network.is_empty()
+        && dialogs.is_empty();
     let mut output = lines.join("\n");
     for line in &network {
         output.push_str(&format!("\nUNEXPECTED NETWORK: {line}"));
+    }
+    for line in &dialogs {
+        output.push_str(&format!("\nUNANSWERED DIALOG: {line}"));
     }
     if status.is_none() {
         output.push_str(&format!("\n(killed after {CHILD_TIMEOUT:?})"));
@@ -395,6 +402,8 @@ pub struct Rig {
     pub wc: u32,
     pub data: PathBuf,
     pub out: PathBuf,
+    /// The app's file dialogs: never a native one. A scenario queues each answer.
+    pub picker: Arc<FakePicker>,
     pub shots: bool,
     /// Real time the dispatcher's clock was last brought up to.
     clock: Instant,
@@ -418,7 +427,9 @@ pub fn headless_cx() -> HeadlessAppContext {
 
 impl Rig {
     pub fn start(data: &Path, name: &str) -> Rig {
-        let host = Host::start(AppOptions { app_dir: data.join("app"), ..Default::default() }).expect("starting the host");
+        let picker = Arc::new(FakePicker::default());
+        let options = AppOptions { app_dir: data.join("app"), dialogs: Some(picker.clone()), ..Default::default() };
+        let host = Host::start(options).expect("starting the host");
         let mut cx = headless_cx();
         cx.update(|app| host.attach(app));
         let start = Instant::now();
@@ -437,7 +448,7 @@ impl Rig {
             .unwrap_or_else(|| repo().join("target/hml-interact"))
             .join(name);
         let _ = std::fs::remove_dir_all(&out);
-        let mut rig = Rig { cx, host: Some(host), window, wc, data: data.to_owned(), out, shots: cfg!(target_os = "linux"), clock: Instant::now() };
+        let mut rig = Rig { cx, host: Some(host), window, wc, data: data.to_owned(), out, picker, shots: cfg!(target_os = "linux"), clock: Instant::now() };
         rig.wait_for("the game grid", |t| games_count(t).is_some());
         rig.settle(500);
         rig

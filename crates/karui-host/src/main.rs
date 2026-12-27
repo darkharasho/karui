@@ -70,7 +70,7 @@ fn main() {
                 leave(2);
             }
         };
-        launch::run(AppOptions { app_dir: PathBuf::from(dir), argv: app_args, no_renderer: flag("--no-renderer"), bench })
+        launch::run(AppOptions { app_dir: PathBuf::from(dir), argv: app_args, no_renderer: flag("--no-renderer"), bench, ..Default::default() })
     } else {
         eprintln!("{USAGE}");
         leave(2);

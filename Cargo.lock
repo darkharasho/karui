@@ -3677,6 +3677,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "base64 0.22.1",
+ "futures",
  "gpui",
  "gpui_platform",
  "gpui_renderer_d3d11",

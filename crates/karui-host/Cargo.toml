@@ -21,6 +21,8 @@ test-support = ["karui-electron/test-support"]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
 async-channel = "2"
+# The oneshot channel GPUI's pickers answer on, and so `DialogBackend`'s.
+futures = { version = "0.3", default-features = false, features = ["std"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::bench::{self, BenchOptions};
 use crate::idle::QuietTimer;
 use crate::commands::{ClipboardAnswer, ClipboardRequest, HostCore, NodeFocus, PageKey, WindowBackend, join_retired};
-use crate::dialog::{self, DialogRequest};
+use crate::dialog::{self, DialogBackend, DialogRequest, GpuiPicker};
 use crate::prestart::{PageError, PreparedPage, Prestarter};
 use crate::view::WindowView;
 
@@ -249,6 +249,8 @@ pub struct AppOptions {
     pub no_renderer: bool,
     /// Tell the bench when the first screen was drawn.
     pub bench: Option<BenchOptions>,
+    /// Where file dialogs are shown; `None` means [`GpuiPicker`].
+    pub dialogs: Option<Arc<dyn DialogBackend>>,
 }
 
 /// What reaches the GPUI loop from other threads.
@@ -328,6 +330,8 @@ struct Ui {
     shown: Rc<RefCell<HashMap<u32, Shown>>>,
     /// Windows closed before they finished opening.
     closed: Rc<RefCell<HashSet<u32>>>,
+    /// Where file dialogs are shown.
+    dialogs: Arc<dyn DialogBackend>,
     exit: Rc<Cell<Option<i32>>>,
     /// Waiting for the first screen; taken (and so reported once) when it arrives.
     bench: RefCell<Option<BenchOptions>>,
@@ -382,12 +386,12 @@ fn window_options(options: &Value, cx: &App) -> WindowOptions {
 }
 
 impl Ui {
-    /// Shows a native file picker; its answer goes to the main process when the user is done.
+    /// Shows a file dialog ([`AppOptions::dialogs`]); its answer goes to the main process when the user is done.
     fn show_dialog(&self, request: DialogRequest, cx: &mut App) {
         let events = self.events.clone();
         match request {
             DialogRequest::Open { request_id, options } => {
-                let chosen = cx.prompt_for_paths(options);
+                let chosen = self.dialogs.open(options, cx);
                 cx.spawn(async move |_| {
                     let chosen = chosen.await.unwrap_or(Ok(None));
                     let _ = events.send(dialog::open_result(request_id, chosen));
@@ -395,7 +399,7 @@ impl Ui {
                 .detach();
             }
             DialogRequest::Save { request_id, directory, suggested_name } => {
-                let chosen = cx.prompt_for_new_path(&directory, suggested_name.as_deref());
+                let chosen = self.dialogs.save(directory, suggested_name, cx);
                 cx.spawn(async move |_| {
                     let chosen = chosen.await.unwrap_or(Ok(None));
                     let _ = events.send(dialog::save_result(request_id, chosen));
@@ -708,6 +712,7 @@ impl Host {
             commands,
             shown: Rc::default(),
             closed: Rc::default(),
+            dialogs: options.dialogs.unwrap_or_else(|| Arc::new(GpuiPicker)),
             exit: exit.clone(),
             bench: RefCell::new(options.bench),
             waiting: Cell::new(None),

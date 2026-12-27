@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, point, px};
 use karui_electron::WindowOp;
+use karui_host::dialog::{DialogRequest, FakeAnswer};
 use karui_host::view::WindowGesture;
 use karui_tree::{AppRegion, Tag, Tree};
 
@@ -36,6 +37,7 @@ const SCENARIOS: &[&str] = &[
     "context_menu_cut_copy_paste_in_search_box",
     "keyboard_only_dialog_tab_between_fields",
     "context_menu_paste_in_rename_field_keeps_it_open",
+    "install_from_file_uses_open_dialog",
 ];
 
 static SUITE: LazyLock<Outcomes> = LazyLock::new(|| Outcomes::new(SCENARIOS));
@@ -135,6 +137,11 @@ fn keyboard_only_dialog_tab_between_fields() {
 }
 
 #[test]
+fn install_from_file_uses_open_dialog() {
+    scenario("install_from_file_uses_open_dialog");
+}
+
+#[test]
 fn zero_js_errors_across_all_scenarios() {
     SUITE.zero_js_errors();
 }
@@ -161,6 +168,7 @@ fn scenario_child() {
         "share_and_import_round_trip" => share_body(rig),
         "context_menu_cut_copy_paste_in_search_box" => context_menu_body(rig),
         "keyboard_only_dialog_tab_between_fields" => keyboard_dialog_body(rig),
+        "install_from_file_uses_open_dialog" => install_from_file_body(rig),
         other => panic!("no scenario {other}"),
     });
 }
@@ -888,4 +896,22 @@ fn keyboard_dialog_body(rig: &mut Rig) {
     rig.shot("2-radios");
     rig.key("escape");
     rig.wait_for("Escape to close the dialog", |t| dialog(t).is_none());
+}
+
+fn install_from_file_body(rig: &mut Rig) {
+    rig.open_game();
+    let zip = rig.data.join("drop").join("DropMod.zip");
+    rig.picker.answer(FakeAnswer::Paths(vec![zip]));
+    let button = rig.find("Install from file button", |t| find_exact(t, "Install from file"));
+    rig.click(button);
+    rig.wait_for("DropMod in the list", |t| find_exact(t, "DropMod").is_some() && find_text(t, "2 of 2 enabled").is_some());
+    let data = rig.data.clone();
+    rig.wait_until("main to record DropMod", |_| profile_manifest(&data)["mods"].as_array().is_some_and(|m| m.len() == 2));
+    assert!(rig.tree(|t| find_exact(t, "Local file").is_some()), "no Local file badge");
+    let seen = rig.picker.seen();
+    assert!(
+        matches!(seen.as_slice(), [DialogRequest::Open { options, .. }] if options.files && !options.directories),
+        "one open dialog for files: {seen:?}"
+    );
+    rig.shot("1-installed");
 }
