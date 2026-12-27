@@ -1290,6 +1290,13 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// KarUI (M3 Task 25): the element covers what is behind it, but not the elements around it
+    /// (`occlude` covers those too): a box positioned over its siblings.
+    fn karui_cover(mut self) -> Self {
+        self.interactivity().karui_cover = true;
+        self
+    }
+
     /// Block the mouse from all interactions with elements behind this element's hitbox. Typically
     /// `block_mouse_except_scroll` should be preferred.
     /// The fluent API equivalent to [`Interactivity::occlude_mouse`].
@@ -2276,6 +2283,8 @@ pub struct Interactivity {
     pub(crate) tooltip_show_delay: Option<Duration>,
     pub(crate) window_control: Option<WindowControlArea>,
     pub(crate) hitbox_behavior: HitboxBehavior,
+    /// KarUI (M3 Task 25): see `InteractiveElement::karui_cover`.
+    pub(crate) karui_cover: bool,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
@@ -2496,11 +2505,15 @@ impl Interactivity {
                                     .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
                             }
 
+                            let karui_hit = hitbox.as_ref().map(|_| window.karui_open_hitbox(self.karui_cover));
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
                             let result = window.with_element_opacity(style.opacity, |window| {
                                 f(&style, scroll_offset, hitbox, window, cx)
                             });
+                            if let Some(index) = karui_hit {
+                                window.karui_close_hitbox(index);
+                            }
                             (result, element_state)
                         },
                     )
@@ -2511,6 +2524,7 @@ impl Interactivity {
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
         self.hitbox_behavior != HitboxBehavior::Normal
+            || self.karui_cover
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
             || self.group.is_some()

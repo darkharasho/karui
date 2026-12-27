@@ -233,11 +233,11 @@ jobs:
       # Pointer, key and focus events, hover styles and the text field on GPUI's test platform.
       - name: Test karui-host events (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --release -p karui-host --test events
+        run: cargo test --release -p karui-host --test events --test hit_test
 
       - name: Test karui-host events (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --release -p karui-host --test events
+        run: cargo test --release -p karui-host --test events --test hit_test
 
       # Checkbox, radio, password, number and range inputs on GPUI's test platform.
       - name: Test karui-host controls (Linux)

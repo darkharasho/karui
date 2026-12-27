@@ -1635,7 +1635,8 @@ impl Builder<'_, '_> {
         let own_group = computed.resolved.is_group.then(|| SharedString::from(format!("karui-group-{id}")));
         let inert = props.inert || self.inert;
         self.inert = inert;
-        let pointer_none = inert || decl.pointer_events_none.unwrap_or(self.pointer_none);
+        let inherited_none = self.pointer_none;
+        let pointer_none = inert || decl.pointer_events_none.unwrap_or(inherited_none);
         let parent_region = self.region;
         let region = decl.app_region.or(parent_region);
         self.pointer_none = pointer_none;
@@ -2029,9 +2030,15 @@ impl Builder<'_, '_> {
             el = self.move_listener(el, id, move_relevant);
             el = self.wheel_listener(el, id, wheel_relevant);
         }
-        // A fixed or raised node covers what is behind it, as in a browser.
+        // A fixed or raised node covers what is behind it, as in a browser. So does a positioned
+        // one over its siblings, but not the boxes around it (see `stacking`), and one that takes
+        // the pointer back inside a box that does not (HML's toasts, in their fixed list).
+        let positioned = decl.position == Some(Position::Absolute) && decl.z_index.unwrap_or(0) >= 0;
+        let covers = raised.is_none() && !pointer_none && !self.invisible && (positioned || inherited_none);
         if raised.is_some() && !pointer_none {
             el = el.occlude();
+        } else if covers {
+            el = el.karui_cover();
         }
         let built = el.children(kids.into_iter().map(|(_, e)| e)).children(input_child).children(tip_probe).into_any_element();
         // A positioned icon sits over the field next to it (CSS paints positioned boxes above
@@ -2040,7 +2047,7 @@ impl Builder<'_, '_> {
             return Some(crate::stacking::raise(built, stack.priority()));
         }
         if positioned_svg {
-            return Some(crate::stacking::raise(built, self.stack.above_flow()));
+            return Some(crate::stacking::raise_in_place(built, self.stack.above_flow()));
         }
         Some(built)
     }

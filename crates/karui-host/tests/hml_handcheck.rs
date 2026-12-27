@@ -38,6 +38,8 @@ const SCENARIOS: &[&str] = &[
     "keyboard_only_dialog_tab_between_fields",
     "context_menu_paste_in_rename_field_keeps_it_open",
     "install_from_file_uses_open_dialog",
+    "context_menu_over_mod_list_takes_click",
+    "title_bar_menu_item_hover_over_grid",
 ];
 
 static SUITE: LazyLock<Outcomes> = LazyLock::new(|| Outcomes::new(SCENARIOS));
@@ -142,6 +144,16 @@ fn install_from_file_uses_open_dialog() {
 }
 
 #[test]
+fn context_menu_over_mod_list_takes_click() {
+    scenario("context_menu_over_mod_list_takes_click");
+}
+
+#[test]
+fn title_bar_menu_item_hover_over_grid() {
+    scenario("title_bar_menu_item_hover_over_grid");
+}
+
+#[test]
 fn zero_js_errors_across_all_scenarios() {
     SUITE.zero_js_errors();
 }
@@ -169,6 +181,8 @@ fn scenario_child() {
         "context_menu_cut_copy_paste_in_search_box" => context_menu_body(rig),
         "keyboard_only_dialog_tab_between_fields" => keyboard_dialog_body(rig),
         "install_from_file_uses_open_dialog" => install_from_file_body(rig),
+        "context_menu_over_mod_list_takes_click" => menu_over_mods_body(rig),
+        "title_bar_menu_item_hover_over_grid" => title_menu_hover_body(rig),
         other => panic!("no scenario {other}"),
     });
 }
@@ -187,7 +201,7 @@ fn seed(name: &str, data: &Path) {
             settings.as_object_mut().unwrap().remove("steamRootOverride");
         }),
         // More mods, so there are rows under the first row's menu.
-        "mod_row_menu_opens_over_list_and_escape_closes" => edit(profile_dir(data).join("hml-profile.json"), &|manifest| {
+        "mod_row_menu_opens_over_list_and_escape_closes" | "context_menu_over_mod_list_takes_click" => edit(profile_dir(data).join("hml-profile.json"), &|manifest| {
             let mods = manifest["mods"].as_array_mut().unwrap();
             for name in ["ZebraMod", "ZuluMod", "ZyzzyvaMod"] {
                 let mut extra = mods[0].clone();
@@ -817,6 +831,91 @@ fn context_menu_body(rig: &mut Rig) {
     assert_eq!(rig.clipboard_text().as_deref(), Some("lethal"), "selecting copied");
     edit_menu(rig, b.center(), "Copy");
     rig.wait_until("Copy of the selection", |rig| rig.clipboard_text().as_deref() == Some(PARAGRAPH));
+}
+
+// --- paint order ---
+
+/// The edit menu of the mod list's filter hangs over the mod rows: its Paste row takes the
+/// pointer and the click, and the row under it hears nothing.
+fn menu_over_mods_body(rig: &mut Rig) {
+    rig.open_game_showing("4 of 4 enabled");
+    let manifest = profile_dir(&rig.data).join("hml-profile.json");
+    let before = std::fs::read_to_string(&manifest).unwrap();
+    let filter = rig.find("the mod filter", |t| find_placeholder(t, "Filter mods"));
+    rig.cx.update(|app| app.write_to_clipboard(gpui::ClipboardItem::new_string("Z".into())));
+    let at = rig.centre(filter);
+    rig.press(at, MouseButton::Right);
+    rig.wait_for("the edit menu's Paste", |t| find_exact(t, "Paste").is_some());
+    let item = rig.find("Paste", |t| find_exact(t, "Paste"));
+    let on = wait_on_top(rig, "Paste", item);
+    let rows: Vec<u64> = rig.tree(|t| elements(t).into_iter().filter(|&id| element_of(t, id).is_some_and(|(tag, _)| *tag == Tag::Li)).collect());
+    let under = rows.into_iter().find(|&li| rig.bounds(li).is_some_and(|b| b.contains(&on)));
+    let under = under.unwrap_or_else(|| panic!("no mod row under Paste at {on:?}"));
+    rig.move_to(on);
+    let hovered = rig.view(|v, _, _| v.hovered_nodes());
+    assert!(!hovered.is_empty(), "Paste's row has a hover style");
+    let in_row = rig.tree(|t| hovered.iter().copied().filter(|&id| within(t, id, under)).collect::<Vec<_>>());
+    assert!(in_row.is_empty(), "the mod row under the menu is hovered: {in_row:?}");
+    rig.shot("1-menu");
+    rig.press(on, MouseButton::Left);
+    rig.wait_until("Paste to reach the filter", |rig| input_text(rig, filter).as_deref() == Some("Z"));
+    rig.settle(300);
+    assert!(rig.tree(|t| dialog(t).is_none()), "the click opened the row's details");
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before, "the click switched a mod");
+}
+
+/// The title bar's menus hang over the page: the row under the pointer is hovered, and what the
+/// page has there (it has a hover style of its own) is not.
+fn title_menu_hover_body(rig: &mut Rig) {
+    rig.open_game();
+    let menus: [(&str, &[&str]); 2] =
+        [("Switch game (Lethal Company)", &["All games…", "Lethal Company"]), ("Switch profile", &["New profile…", "Default"])];
+    let mut checked = 0;
+    for (trigger, rows) in menus {
+        for row_text in rows {
+            let summary = rig.find(trigger, |t| find_title(t, trigger));
+            rig.click(summary);
+            let row = rig.find(row_text, |t| menu_row_holding(t, trigger, row_text));
+            let at = wait_on_top(rig, row_text, row);
+            rig.key("escape");
+            rig.wait_until("the menu to close", |rig| !on_top(rig, row, at));
+            // What the page shows there with the menu closed.
+            rig.move_to(point(px(0.), px(0.)));
+            rig.move_to(at);
+            let below = rig.view(|v, _, _| v.hovered_nodes());
+            rig.move_to(point(px(0.), px(0.)));
+            if below.is_empty() {
+                continue;
+            }
+            let summary = rig.find(trigger, |t| find_title(t, trigger));
+            rig.click(summary);
+            let at = wait_on_top(rig, row_text, row);
+            rig.move_to(at);
+            rig.settle(200);
+            let hovered = rig.view(|v, _, _| v.hovered_nodes());
+            assert!(!hovered.is_empty(), "{row_text}: the menu's row is hovered");
+            let header = rig.find("the title bar", |t| ancestor(t, row, |tag, _| *tag == Tag::Header));
+            let outside = rig.tree(|t| hovered.iter().copied().filter(|&id| !within(t, id, header)).collect::<Vec<_>>());
+            assert!(outside.is_empty(), "{row_text}: hovered under the menu: {outside:?} (closed: {below:?})");
+            rig.shot("1-hover");
+            checked += 1;
+            rig.key("escape");
+            rig.wait_until("the menu to close", |rig| !on_top(rig, row, at));
+        }
+    }
+    assert!(checked > 0, "no menu row hangs over anything with a hover style");
+}
+
+/// Whether node `id` is `of` or inside it.
+fn within(t: &Tree, id: u64, of: u64) -> bool {
+    std::iter::successors(Some(id), |&n| t.parent(n)).any(|n| n == of)
+}
+
+/// The row of the menu titled `trigger` that holds the text `text` (a row with an icon).
+fn menu_row_holding(t: &Tree, trigger: &str, text: &str) -> Option<u64> {
+    let details = ancestor(t, find_title(t, trigger)?, |tag, _| *tag == Tag::Details)?;
+    let label = elements(t).into_iter().find(|&id| own_text(t, id).trim() == text && within(t, id, details) && ancestor(t, id, |tag, _| *tag == Tag::Summary).is_none())?;
+    ancestor(t, label, |tag, _| *tag == Tag::Button)
 }
 
 // --- keyboard only ---

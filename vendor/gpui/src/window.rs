@@ -856,6 +856,12 @@ pub struct Hitbox {
     pub content_mask: ContentMask<Pixels>,
     /// Flags that specify hitbox behavior.
     pub behavior: HitboxBehavior,
+    /// KarUI (M3 Task 25): covers what is behind it except the boxes around it
+    /// (`InteractiveElement::karui_cover`).
+    karui_covers: bool,
+    /// KarUI (M3 Task 25): how many hitboxes after this one its element's subtree inserted
+    /// (deferred draws aside). Relative, so it holds when a cached view's hitboxes are copied.
+    karui_below: usize,
 }
 
 impl Hitbox {
@@ -1151,6 +1157,8 @@ fn same_paint_len(a: &Range<PaintIndex>, b: &Range<PaintIndex>) -> bool {
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
     priority: usize,
+    /// KarUI (M3 Task 25): see [`Window::karui_anchor_deferred`].
+    karui_anchor: Option<HitboxId>,
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
@@ -1304,9 +1312,25 @@ impl Frame {
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
+        // KarUI (M3 Task 25): topmost first as painted, not as prepainted; and under a cover only
+        // the boxes around it.
+        let mut covered_from: Option<(usize, Option<usize>)> = None;
+        for (index, deferred) in self.karui_hit_order() {
+            let hitbox = &self.hitboxes[index];
+            if let Some((cover, anchor)) = covered_from {
+                let around = |at: usize| index < at && at <= index + hitbox.karui_below;
+                if !around(cover) && !anchor.is_some_and(around) {
+                    continue;
+                }
+            }
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
+                if hitbox.karui_covers && covered_from.is_none() {
+                    let anchor = deferred
+                        .and_then(|draw| self.deferred_draws[draw].karui_anchor)
+                        .and_then(|id| self.hitboxes.iter().position(|h| h.id == id));
+                    covered_from = Some((index, anchor));
+                }
                 hit_test.ids.push(hitbox.id);
                 if !set_hover_hitbox_count
                     && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll
@@ -1323,6 +1347,29 @@ impl Frame {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
         hit_test
+    }
+
+    /// KarUI (M3 Task 25): the hitboxes' indices, topmost first, each with the deferred draw it
+    /// is in. Deferred draws are prepainted a nesting round at a time but painted all together
+    /// by priority, so a box raised inside another must not be hit over a higher one.
+    fn karui_hit_order(&self) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+        let mut draws: SmallVec<[(usize, Range<usize>); 8]> = self
+            .deferred_draws
+            .iter()
+            .enumerate()
+            .map(|(ix, draw)| (ix, draw.prepaint_range.start.hitboxes_index..draw.prepaint_range.end.hitboxes_index))
+            .filter(|(_, range)| !range.is_empty() && range.end <= self.hitboxes.len())
+            .collect();
+        draws.sort_by_key(|(ix, _)| self.deferred_draws[*ix].priority);
+        let len = self.hitboxes.len();
+        let start = draws.iter().map(|(_, r)| r.start).min().unwrap_or(len);
+        let end = draws.iter().map(|(_, r)| r.end).max().unwrap_or(len);
+        // What came after the deferred draws (a tooltip, a prompt), them, then the tree.
+        (end..len)
+            .rev()
+            .map(|i| (i, None))
+            .chain(draws.into_iter().rev().flat_map(|(ix, range)| range.rev().map(move |i| (i, Some(ix)))))
+            .chain((0..start).rev().map(|i| (i, None)))
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -5116,6 +5163,7 @@ impl Window {
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
+                    karui_anchor: deferred_draw.karui_anchor,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
@@ -5472,6 +5520,7 @@ impl Window {
                 content_mask: deferred_draw.content_mask,
                 rem_size: deferred_draw.rem_size,
                 priority: deferred_draw.priority,
+                karui_anchor: deferred_draw.karui_anchor,
                 element: None,
                 absolute_offset: deferred_draw.absolute_offset,
                 prepaint_range: deferred_draw.prepaint_range.clone(),
@@ -5978,6 +6027,7 @@ impl Window {
             content_mask,
             rem_size: self.rem_size(),
             priority,
+            karui_anchor: None,
             element: Some(element),
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
@@ -7024,9 +7074,36 @@ impl Window {
             bounds,
             content_mask,
             behavior,
+            karui_covers: false,
+            karui_below: 0,
         };
         self.next_frame.hitboxes.push(hitbox.clone());
         hitbox
+    }
+
+    /// KarUI (M3 Task 25): the index of the hitbox just inserted, marked as a cover or not.
+    pub(crate) fn karui_open_hitbox(&mut self, covers: bool) -> usize {
+        let index = self.next_frame.hitboxes.len() - 1;
+        self.next_frame.hitboxes[index].karui_covers = covers;
+        index
+    }
+
+    /// KarUI (M3 Task 25): the element of hitbox `index` has prepainted its subtree.
+    pub(crate) fn karui_close_hitbox(&mut self, index: usize) {
+        let below = self.next_frame.hitboxes.len().saturating_sub(index + 1);
+        if let Some(hitbox) = self.next_frame.hitboxes.get_mut(index) {
+            hitbox.karui_below = below;
+        }
+    }
+
+    /// KarUI (M3 Task 25): records where in the tree the last [`Self::defer_draw`] was made, for
+    /// a covering hitbox inside it: the boxes around that place are around the cover, and are
+    /// not covered by it. Call right after it, in prepaint.
+    pub fn karui_anchor_deferred(&mut self) {
+        let anchor = self.insert_hitbox(Bounds::default(), HitboxBehavior::Normal).id;
+        if let Some(draw) = self.next_frame.deferred_draws.last_mut() {
+            draw.karui_anchor = Some(anchor);
+        }
     }
 
     /// Set a hitbox which will act as a control area of the platform window.

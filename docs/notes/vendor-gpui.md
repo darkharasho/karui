@@ -107,3 +107,12 @@ A change marked `KarUI` in `src/style.rs`: `Style::karui_outlines` (a list of `K
 ## The test window counts window moves, minimise and zoom (M3 Task 22)
 
 A change marked `KarUI` in `src/platform/test/window.rs`, `src/platform/test.rs`, `src/platform.rs` and `src/window.rs`: `TestWindow`'s `minimize`, `zoom` and `start_window_move` count their calls (`KaruiWindowCalls`) where stock GPUI has `unimplemented!()`. Test support reads them with `Window::karui_window_calls()`, so the HML scenarios can press the title bar and the window buttons and check that the host really asked the window (`hml_handcheck`).
+
+## Hit tests follow paint order, and covers keep their ancestors (M3 Task 25)
+
+A change marked `KarUI` in `src/window.rs` and `src/elements/div.rs`.
+- **Order.** Stock GPUI hit-tests hitboxes in the reverse of the order they were inserted. Deferred draws are prepainted a nesting round at a time but painted all together by priority, so a box deferred inside another took the pointer from a higher-priority box painted over it (in KarUI: a sticky header inside a modal got the click meant for a toast or for a `<select>`'s list). `Frame::hit_test` now walks the hitboxes topmost first as painted (`Frame::karui_hit_order`: by each deferred draw's priority and prepaint range).
+- **Covers.** `InteractiveElement::karui_cover()` marks an element's hitbox as covering what is behind it except the elements around it. `occlude` covers those too, so an absolute badge could not use it: the card holding it would lose `hover` and `group-hover`. A hitbox records how many hitboxes its element's subtree inserted (`karui_below`, set after the children prepaint), and once a cover is hit only hitboxes whose subtree holds it are. The count is relative, so it survives a cached view's replay. A cover inside a deferred draw has no tree ancestors in the hitbox list unless the draw is anchored: `Window::karui_anchor_deferred` (after `defer_draw`) inserts an empty hitbox at that place in the tree, and the boxes around it count as around the cover.
+- **Who uses it.** The host covers with `position: absolute` boxes that aren't raised, positioned icons (anchored), and a node that takes the pointer back inside a `pointer-events: none` parent. Raised boxes still `occlude`.
+- **Limit.** A spliced frame (Task 13) whose hole draws a different number of hitboxes leaves the counts around it as they were until the root renders again, which the splice already asks for.
+- **Tests:** the host's `tests/hit_test.rs`.

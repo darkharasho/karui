@@ -5,13 +5,18 @@
 //! level. A nested context's key extends its parent's, so it sorts just above it, and below a
 //! sibling context with a higher z-index.
 //!
-//! Hit tests follow: a raised box's hitboxes come after the tree's, and it covers (occludes) what
-//! is behind it, so the pointer goes to it and not to the page under it.
+//! Hit tests follow the paint order (vendored GPUI, `docs/notes/vendor-gpui.md`): a raised box
+//! covers (occludes) what is behind it, so the pointer goes to it and not to the page under it,
+//! and one nested in another stays under a higher box outside it.
+//!
+//! A positioned box that is not raised (`position: absolute` with no z-index, or `z-0`) and a
+//! positioned icon cover what is behind them too, but not the boxes around them: a badge takes
+//! the pointer from the button under it, and the card around both stays hovered.
 //!
 //! Gaps: negative z-indexes and `z-0` are not raised (they paint in tree order); a raised box
-//! loses its ancestors' opacity; GPUI hit-tests nested deferred boxes after every outer one, so a
-//! raised box inside another may take the pointer over an overlapping outer box with a higher
-//! z-index. Deeper than four levels, the innermost levels share the fourth.
+//! loses its ancestors' opacity; a raised box takes the pointer from the boxes around it too
+//! (they lose `hover` while it is pointed at, where CSS keeps them hovered). Deeper than four
+//! levels, the innermost levels share the fourth.
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels,
@@ -69,12 +74,12 @@ pub(crate) struct HitNode {
     pub(crate) clips: bool,
 }
 
-/// When a node is drawn: GPUI draws a raised box after the whole tree, one nested in another
-/// after every outer one, each round by priority (the gap the module docs describe).
+/// When a node is drawn: GPUI paints raised boxes after the whole tree, all of them by priority,
+/// one nested in another after its equals. The tree's own nodes are priority 0, not raised.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Layer {
-    pub(crate) raised: u8,
     pub(crate) priority: usize,
+    pub(crate) raised: u8,
 }
 
 /// One entry of a render's hit list: a node it built, or the place of a cached piece (whose own
@@ -125,12 +130,19 @@ pub(crate) fn topmost(nodes: &[HitNode], at: Point<Pixels>, bounds: impl Fn(u64)
 /// `child`, drawn after the page at `priority` (see the module docs), clipped as it would be in
 /// place (a raised box inside a scroller stays inside it).
 pub(crate) fn raise(child: AnyElement, priority: usize) -> AnyElement {
-    Raised { child: Some(child), priority }.into_any_element()
+    Raised { child: Some(child), priority, anchored: false }.into_any_element()
+}
+
+/// [`raise`] for a box that only covers what is not around it (a positioned icon): the boxes
+/// around its place in the tree keep the pointer.
+pub(crate) fn raise_in_place(child: AnyElement, priority: usize) -> AnyElement {
+    Raised { child: Some(child), priority, anchored: true }.into_any_element()
 }
 
 struct Raised {
     child: Option<AnyElement>,
     priority: usize,
+    anchored: bool,
 }
 
 impl Element for Raised {
@@ -161,6 +173,9 @@ impl Element for Raised {
         let child = self.child.take().expect("prepainted once");
         let (offset, mask) = (window.element_offset(), window.content_mask());
         window.defer_draw(child, offset, self.priority, Some(mask));
+        if self.anchored {
+            window.karui_anchor_deferred();
+        }
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), _: &mut Window, _: &mut App) {}
