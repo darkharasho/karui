@@ -1380,6 +1380,16 @@ mod tests {
         f(&mut Args::new(args))
     }
 
+    #[test]
+    fn only_an_integer_is_an_offset() {
+        let opt_int = |value| Args::new(vec![value]).opt_int().map_err(|_| ());
+        assert_eq!(opt_int(OpValue::Number(7.0)), Ok(Some(7)));
+        assert_eq!(opt_int(OpValue::Null), Ok(None));
+        for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5, 1e300] {
+            assert_eq!(opt_int(OpValue::Number(n)), Err(()), "{n}");
+        }
+    }
+
     fn s(v: &str) -> OpValue {
         OpValue::String(v.into())
     }
