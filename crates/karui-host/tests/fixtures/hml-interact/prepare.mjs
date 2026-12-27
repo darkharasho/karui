@@ -1,7 +1,7 @@
 // Seeds one interaction scenario's world: the bench's HML profile, plus a Lethal Company profile
 // with one Thunderstore mod (a disableable plugin, a BepInEx config file, a loader log and a
 // cached package index entry), a zip to drop, and the app folder that runs HML's real main with
-// fixture-answered fetch (entry.js).
+// fixture-answered fetch (entry.js, browse.json, github-readme.md).
 //
 //   node prepare.mjs <appDataDir> <stageDir>
 //
@@ -180,6 +180,8 @@ export async function prepare(appDataDir, stageDir, now = new Date()) {
   await put(join(app, 'stage.json'), JSON.stringify({ stage }))
   await copyFile(join(here, 'entry.js'), join(app, 'entry.js'))
   await copyFile(join(here, 'table-mod-readme.md'), join(app, 'readme.md'))
+  await copyFile(join(here, 'browse.json'), join(app, 'browse.json'))
+  await copyFile(join(here, 'github-readme.md'), join(app, 'github-readme.md'))
   await put(join(app, 'cover.png'), solidPng(64, 64, [30, 110, 230]))
 
   await put(

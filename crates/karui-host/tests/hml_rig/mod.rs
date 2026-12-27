@@ -29,6 +29,8 @@ use karui_tree::{NodeKind, Tag, Tree};
 pub const CHILD_ENV: &str = "KARUI_INTERACT_CHILD";
 /// What entry.js prints for each uncaught exception or unhandled rejection in the main process.
 pub const MAIN_ERROR: &str = "karui-interact: main-error";
+/// What entry.js prints for a request its fixtures don't answer: any such line fails the run.
+pub const UNEXPECTED_NETWORK: &str = "karui-interact: unexpected-network";
 pub const DATA_ENV: &str = "KARUI_INTERACT_DATA";
 pub const CHILD_TIMEOUT: Duration = Duration::from_secs(300);
 pub const WAIT: Duration = Duration::from_secs(30);
@@ -99,6 +101,8 @@ pub fn run_child(name: &str) -> Outcome {
         .env("XDG_RUNTIME_DIR", data.join("run"))
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
+        // HML's Worker is the fixtures' (entry.js answers its default address only).
+        .env_remove("HML_SHARE_URL")
         // HML notifies about mod updates: never through the desktop's session bus (Linux).
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/karui-test-bus")
         // Covers are https URLs the host's own image loader would fetch: fail them at once.
@@ -144,8 +148,14 @@ pub fn run_child(name: &str) -> Outcome {
     let lines: Vec<String> = rx.try_iter().collect();
     let js_errors = lines.iter().rev().find_map(|l| l.strip_prefix("js-errors=")?.trim().parse().ok());
     let main_errors = lines.iter().filter(|l| l.contains(MAIN_ERROR)).count();
-    let passed = status.is_some_and(|s| s.success()) && lines.iter().any(|l| l == &format!("scenario-passed {name}"));
+    let network: Vec<&String> = lines.iter().filter(|l| l.contains(UNEXPECTED_NETWORK)).collect();
+    let passed = status.is_some_and(|s| s.success())
+        && lines.iter().any(|l| l == &format!("scenario-passed {name}"))
+        && network.is_empty();
     let mut output = lines.join("\n");
+    for line in &network {
+        output.push_str(&format!("\nUNEXPECTED NETWORK: {line}"));
+    }
     if status.is_none() {
         output.push_str(&format!("\n(killed after {CHILD_TIMEOUT:?})"));
     }

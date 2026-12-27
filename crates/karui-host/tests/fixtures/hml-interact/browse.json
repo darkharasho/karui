@@ -1,0 +1,104 @@
+{
+  "nexus": {
+    "game": { "id": 3, "name": "Lethal Company", "domainName": "lethalcompany", "modCount": 2 },
+    "mods": [
+      {
+        "modId": 11,
+        "name": "Nexus Lantern",
+        "summary": "A lantern from the Nexus fixtures.",
+        "author": "karui",
+        "version": "1.2.0",
+        "pictureUrl": "https://staticdelivery.nexusmods.com/mods/3/images/11/lantern.png",
+        "thumbnailUrl": "https://staticdelivery.nexusmods.com/mods/3/images/11/lantern-thumb.png",
+        "downloads": 1200,
+        "endorsements": 34,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "adultContent": false
+      },
+      {
+        "modId": 12,
+        "name": "Nexus Compass",
+        "summary": "A compass from the Nexus fixtures.",
+        "author": "karui",
+        "version": "0.3.0",
+        "pictureUrl": null,
+        "thumbnailUrl": null,
+        "downloads": 80,
+        "endorsements": 2,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "adultContent": false
+      }
+    ],
+    "files": [
+      {
+        "fileId": 101,
+        "name": "Lantern main file",
+        "version": "1.2.0",
+        "category": "MAIN",
+        "categoryId": 1,
+        "primary": 1,
+        "size": 2,
+        "sizeInBytes": "2048",
+        "date": 1767225600
+      }
+    ]
+  },
+  "catalog": {
+    "game": "lethal-company",
+    "builtAt": "2026-01-01T00:00:00.000Z",
+    "mods": [
+      {
+        "key": "KaruiTest/GhMod/ghmod",
+        "owner": "KaruiTest",
+        "repo": "GhMod",
+        "id": "ghmod",
+        "name": "GhMod",
+        "description": "A mod from the GitHub catalog fixtures.",
+        "readme": "https://raw.githubusercontent.com/KaruiTest/GhMod/main/README.md",
+        "categories": ["Tools"],
+        "dependencies": [],
+        "nsfw": false,
+        "stars": 7,
+        "repoCreatedAt": "2025-01-01T00:00:00.000Z",
+        "ownerAvatar": "https://avatars.githubusercontent.com/u/1.png",
+        "latest": {
+          "tag": "v1.0.0",
+          "version": "1.0.0",
+          "publishedAt": "2026-01-01T00:00:00.000Z",
+          "prerelease": false,
+          "assetName": "GhMod.zip",
+          "size": 1000
+        },
+        "downloads": 42,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "games": ["lethal-company"]
+      }
+    ]
+  },
+  "github": {
+    "https://api.github.com/repos/KaruiTest/Choices/releases/latest": {
+      "tag_name": "v1.0.0",
+      "name": "v1.0.0",
+      "draft": false,
+      "prerelease": false,
+      "published_at": "2026-01-01T00:00:00Z",
+      "html_url": "https://github.com/KaruiTest/Choices/releases/tag/v1.0.0",
+      "assets": [
+        {
+          "id": 1,
+          "name": "Choices-Red.zip",
+          "size": 1000,
+          "browser_download_url": "https://github.com/KaruiTest/Choices/releases/download/v1.0.0/Choices-Red.zip",
+          "url": "https://api.github.com/repos/KaruiTest/Choices/releases/assets/1"
+        },
+        {
+          "id": 2,
+          "name": "Choices-Blue.zip",
+          "size": 2000,
+          "browser_download_url": "https://github.com/KaruiTest/Choices/releases/download/v1.0.0/Choices-Blue.zip",
+          "url": "https://api.github.com/repos/KaruiTest/Choices/releases/assets/2"
+        }
+      ]
+    }
+  }
+}

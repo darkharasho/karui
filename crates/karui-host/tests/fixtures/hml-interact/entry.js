@@ -5,7 +5,11 @@
 // - Thunderstore README requests get readme.md; changelogs are 404s.
 // - Images (any URL whose path ends in an image extension) get cover.png, a solid colour, so
 //   covers load and a game's accent colour is always the same.
-// - Everything else fails as fetch does offline, and the URL is logged.
+// - Nexus Mods' GraphQL API, the GitHub API, raw README files and HML's Worker (GitHub catalog
+//   and share codes) are answered from browse.json and github-readme.md; uploaded profiles are
+//   kept in memory, so a share code round-trips.
+// - Everything else is an unexpected request: it is printed (the scenario's run fails on the
+//   line) and fails as fetch does offline. Node's own sockets and DNS are refused the same way.
 // - Steam, game runners and desktop tools are never started (see `guard`).
 'use strict'
 const fs = require('node:fs')
@@ -16,11 +20,81 @@ const stage = JSON.parse(fs.readFileSync(path.join(here, 'stage.json'), 'utf8'))
 const readme = fs.readFileSync(path.join(here, 'readme.md'), 'utf8')
 const cover = fs.readFileSync(path.join(here, 'cover.png'))
 
+const browse = JSON.parse(fs.readFileSync(path.join(here, 'browse.json'), 'utf8'))
+const githubReadme = fs.readFileSync(path.join(here, 'github-readme.md'), 'utf8')
+
+const WORKER = 'https://hml-share.project96.workers.dev/v1/'
+const SHARE_CODE = 'KARV1TEST0'
+const shares = new Map()
+
+const json = (body, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+const notFound = () => json({ message: 'Not Found' }, 404)
+
+/** Says loudly that something tried to reach the network. */
+function unexpected(what) {
+  console.log(`karui-interact: unexpected-network ${what}`)
+}
+
+/** Nexus Mods' GraphQL queries (nexus/api.ts), or null for one the fixtures don't know. */
+function nexus({ query }) {
+  const { game, mods, files } = browse.nexus
+  // Only the scenario that seeds `nexus-listed` has a game on Nexus Mods: a third source tab wraps
+  // the Online toolbar (see hml_interact's toolbar scenario).
+  if (/^\{ games\(/.test(query)) {
+    const listed = fs.existsSync(`${process.env.KARUI_INTERACT_DATA}/nexus-listed`)
+    return { games: { nodes: listed ? [game] : [] } }
+  }
+  if (query.startsWith(`{ game(domainName:"${game.domainName}")`)) return { game }
+  if (query.startsWith('{ mods(filter:{gameDomainName:')) {
+    return { mods: { totalCount: mods.length, nodes: mods } }
+  }
+  const one = /^\{ mods\(filter:\{gameId:.*modId:\[\{value:"(\d+)"/.exec(query)
+  if (one) return { mods: { nodes: mods.filter((m) => String(m.modId) === one[1]) } }
+  if (query.startsWith('query($modId: ID!, $gameId: ID!) { modFiles(')) return { modFiles: files }
+  return null
+}
+
+/** The fixtures' answer to `url`, or undefined when there is none. */
+function answer(url, method, body) {
+  if (url === 'https://api.nexusmods.com/v2/graphql') {
+    const data = nexus(JSON.parse(String(body)))
+    return data ? json({ data }) : undefined
+  }
+  // The live listing laid over the cached package index: nothing has changed since.
+  if (url.startsWith('https://thunderstore.io/api/cyberstorm/listing/lethal-company/?')) {
+    return json({ count: 0, next: null, results: [] })
+  }
+  if (url === `${WORKER}catalog/lethal-company`) return json(browse.catalog)
+  if (url === `${WORKER}catalog/blocklist`) return json({ entries: [] })
+  if (url.startsWith(`${WORKER}catalog/status/`)) return notFound()
+  if (url === `${WORKER}profiles` && method === 'POST') {
+    shares.set(SHARE_CODE, new Uint8Array(body))
+    return json({ code: SHARE_CODE })
+  }
+  if (url === `${WORKER}profiles/${SHARE_CODE}` && shares.has(SHARE_CODE)) {
+    return new Response(shares.get(SHARE_CODE), { status: 200 })
+  }
+  if (url === browse.catalog.mods[0].readme) return new Response(githubReadme, { status: 200 })
+  // HML downloads a release's zips to see which is a package: empty ones, so it asks.
+  if (url.startsWith('https://github.com/KaruiTest/Choices/releases/download/v1.0.0/')) {
+    const empty = new Uint8Array(22)
+    empty.set([0x50, 0x4b, 0x05, 0x06])
+    return new Response(empty, { status: 200 })
+  }
+  const gh = browse.github[url]
+  if (gh) return json(gh)
+  return undefined
+}
+
 const TS_DOC = /^https:\/\/thunderstore\.io\/api\/experimental\/package\/[^/]+\/[^/]+\/[^/]+\/(readme|changelog)\/$/
 const IMAGE = /\.(png|jpe?g|webp|gif)$/i
 
-globalThis.fetch = async function fixtureFetch(input) {
+globalThis.fetch = async function fixtureFetch(input, init) {
   const url = typeof input === 'string' ? input : String(input?.url ?? input)
+  const method = String(init?.method ?? input?.method ?? 'GET').toUpperCase()
+  const known = answer(url, method, init?.body)
+  if (known) return known
   const doc = TS_DOC.exec(url)
   if (doc && doc[1] === 'readme') {
     return new Response(JSON.stringify({ markdown: readme }), {
@@ -41,8 +115,36 @@ globalThis.fetch = async function fixtureFetch(input) {
       headers: { 'content-type': 'image/png' }
     })
   }
-  console.log(`karui-interact: offline fetch ${url}`)
+  unexpected(`fetch ${method} ${url}`)
   throw new TypeError('fetch failed')
+}
+
+// The ways past fetch: Node's sockets, HTTP and DNS. A local socket (a path: HML's command line
+// endpoint) is let through.
+const isLocal = (args) =>
+  typeof args[0] === 'string' ? Number.isNaN(Number(args[0])) : typeof args[0]?.path === 'string'
+for (const [module, names] of [
+  ['node:net', ['connect', 'createConnection']],
+  ['node:tls', ['connect']],
+  ['node:http', ['request', 'get']],
+  ['node:https', ['request', 'get']],
+  ['node:dns', ['lookup', 'resolve']]
+]) {
+  let api
+  try {
+    api = require(module)
+  } catch {
+    continue // Not there: nothing to reach the network with.
+  }
+  for (const name of names) {
+    const real = api[name]
+    if (typeof real !== 'function') continue
+    api[name] = (...args) => {
+      if (module === 'node:net' && isLocal(args)) return real(...args)
+      unexpected(`${module}.${name} ${JSON.stringify(args[0])}`)
+      throw new Error('karui-interact: no network in scenarios')
+    }
+  }
 }
 
 // No scenario starts Steam, a game or a desktop tool, whatever HML finds: those commands are

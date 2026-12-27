@@ -44,9 +44,20 @@ fn launch(command: Command) -> Result<(), String> {
 pub const NO_OPENERS_ENV: &str = "KARUI_TEST_NO_OPENERS";
 
 #[cfg(any(test, feature = "test-support"))]
+static BLOCKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
 fn record(command: &Command) {
     let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
-    eprintln!("karui-test: blocked opener {} {}", command.get_program().to_string_lossy(), args.join(" "));
+    let call = format!("{} {}", command.get_program().to_string_lossy(), args.join(" "));
+    eprintln!("karui-test: blocked opener {call}");
+    BLOCKED.lock().unwrap().push(call);
+}
+
+/// The openers kept from starting by [`NO_OPENERS_ENV`], as "program arguments", oldest first.
+#[cfg(any(test, feature = "test-support"))]
+pub fn blocked_openers() -> Vec<String> {
+    BLOCKED.lock().unwrap().clone()
 }
 
 fn spawn(mut command: Command) -> Result<(), String> {
@@ -152,6 +163,7 @@ mod tests {
         let result = launch(missing());
         unsafe { std::env::remove_var(NO_OPENERS_ENV) };
         assert_eq!(result, Ok(()));
+        assert!(blocked_openers().iter().any(|o| o.starts_with("/nonexistent/karui-opener")), "{:?}", blocked_openers());
     }
 
     #[test]

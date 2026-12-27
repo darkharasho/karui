@@ -19,6 +19,8 @@ use karui_js::{ErrorPolicy, Extension, MainEntry, OpRegistry, Runtime, RuntimeOp
 
 pub use ops::app::default_user_data_dir;
 pub use ops::shell::{is_openable, open_external};
+#[cfg(any(test, feature = "test-support"))]
+pub use ops::shell::blocked_openers;
 pub use port::{channel, UiHandle, UiPort};
 pub use protocol::*;
 pub use renderer::{deliver_script, renderer_user_script, transport_text, RendererConfig};
