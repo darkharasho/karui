@@ -128,6 +128,7 @@ for (const [module, names] of [
   ['node:tls', ['connect']],
   ['node:http', ['request', 'get']],
   ['node:https', ['request', 'get']],
+  ['node:http2', ['connect']],
   ['node:dns', ['lookup', 'resolve']]
 ]) {
   let api

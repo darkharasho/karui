@@ -305,7 +305,7 @@ pub(crate) struct Pieces {
     /// Bumped whenever a record's nodes may have changed (a piece rendered, or pieces dropped).
     records_gen: u64,
     /// The last [`Pieces::kept`]: its `records_gen`, live roots and ids.
-    kept_cache: RefCell<Option<(u64, Vec<u64>, Kept)>>,
+    kept_cache: RefCell<Option<(u64, Vec<u64>, Kept, Rc<Vec<u64>>)>>,
     /// How long the last layout fix-up took (the frame profile's `pieces`).
     pub(crate) fixup_time: Rc<std::cell::Cell<std::time::Duration>>,
 }
@@ -684,37 +684,36 @@ impl Pieces {
         out
     }
 
-    /// The `live` pieces that have never rendered: what is inside them is built later in this
-    /// draw, after the root's prunes.
-    pub(crate) fn unbuilt(&self, live: &[u64]) -> Vec<u64> {
-        let records = self.records.borrow();
-        live.iter().copied().filter(|root| records.get(root).is_none_or(|rec| rec.renders == 0)).collect()
-    }
-
     /// Every id the `live` pieces keep state for. Built again only when the live pieces or what
     /// one of them recorded changed: on a frame that reuses every piece it is the last frame's.
-    pub(crate) fn kept(&self, live: &[u64]) -> Kept {
+    /// With it, the `live` pieces that have never rendered: what is inside them is built later
+    /// in this draw, after the root's prunes.
+    pub(crate) fn kept(&self, live: &[u64]) -> (Kept, Rc<Vec<u64>>) {
         let mut cache = self.kept_cache.borrow_mut();
-        if let Some((generation, roots, kept)) = &*cache
+        if let Some((generation, roots, kept, unbuilt)) = &*cache
             && *generation == self.records_gen
             && roots.as_slice() == live
         {
-            return kept.clone();
+            return (kept.clone(), unbuilt.clone());
         }
         let records = self.records.borrow();
         let mut kept = HashSet::new();
+        let mut unbuilt = Vec::new();
         for root in live {
             // The root too: a piece placed for the first time builds it later in the draw, and its
             // state (an animation's, say) must outlive the root's prunes.
             kept.insert(*root);
+            if records.get(root).is_none_or(|rec| rec.renders == 0) {
+                unbuilt.push(*root);
+            }
             if let Some(rec) = records.get(root) {
                 kept.extend(rec.nodes.iter().copied());
                 kept.extend(rec.extra.iter().copied());
             }
         }
-        let kept = Rc::new(kept);
-        *cache = Some((self.records_gen, live.to_vec(), kept.clone()));
-        kept
+        let (kept, unbuilt) = (Rc::new(kept), Rc::new(unbuilt));
+        *cache = Some((self.records_gen, live.to_vec(), kept.clone(), unbuilt.clone()));
+        (kept, unbuilt)
     }
 
     /// The fixed boxes of the `live` pieces, for the root's overlay.
@@ -802,7 +801,7 @@ impl Pieces {
         images: crate::images::SharedWatch,
         view: EntityId,
     ) -> Fixup {
-        Fixup { records: self.records.clone(), marker: self.marker(), placed, skipped: Default::default(), frame: self.frame, bounds, drawn, images, view, time: self.fixup_time.clone() }
+        Fixup { records: self.records.clone(), marker: self.marker(), placed, skipped: Default::default(), parent_moved: Default::default(), frame: self.frame, bounds, drawn, images, view, time: self.fixup_time.clone() }
     }
 }
 
@@ -1013,6 +1012,8 @@ pub(crate) struct Fixup {
     placed: Vec<u64>,
     /// The pieces the first pass found not drawn.
     skipped: std::cell::RefCell<Vec<u64>>,
+    /// The pieces marked because their parent's width changed, so one pass marks each.
+    parent_moved: std::cell::RefCell<HashSet<u64>>,
     frame: u64,
     bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     drawn: Rc<RefCell<HashSet<u64>>>,
@@ -1067,7 +1068,7 @@ impl Fixup {
                     .filter(|p| drawn.contains(p))
                     .and_then(|p| bounds.get(&p))
                     .is_some_and(|b| rec.parent_size.is_some_and(|then| parent_changed(b.size, then)));
-                if parent_moved {
+                if parent_moved && self.parent_moved.borrow_mut().insert(root) {
                     stale.push(root);
                 }
             }

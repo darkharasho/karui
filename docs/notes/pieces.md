@@ -39,6 +39,18 @@ through, `Shared::left_unsent`), and a new page empties it. A node under `displa
 doesn't animate. Pieces placed by fixed boxes (an animated dialog panel) count as kept for the
 frame's prunes (`keep_pieces` runs again after the overlay).
 
+A piece that has never rendered (a node that has just started to animate, say) builds its nodes
+later in the draw than the root's prunes. `keep_pieces` walks the subtrees of those pieces, so
+their focus handles, fields, scroll offsets and images outlive the prunes. The list of them is
+cached with the kept set, so a frame that reuses every piece does no work for it.
+
+`Fixup` runs in two passes. The first runs once the tree is prepainted, before the layout is
+published. GPUI prepaints a raised box (fixed, or positioned with a z-index: a dialog) after the
+tree, so a reused piece inside one is not drawn yet and the pass skips it. The second pass runs at
+paint, after every prepaint, over the skipped pieces: it puts their nodes into the drawn set (Tab
+order reads it) and into `last_bounds`. It is too late for that frame's publish, so the published
+bounds of a moved piece inside a raised box lag one frame.
+
 A piece is a page subtree drawn as a GPUI cached view (`crates/karui-host/src/piece.rs`). A cached
 piece keeps the width it was last measured at. This note covers when a size change that comes from
 outside the piece reaches the screen.
