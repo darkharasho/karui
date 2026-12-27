@@ -1,0 +1,24 @@
+undefined | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+null | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+NaN | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+Infinity | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+-Infinity | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+1.5 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+-1 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+-7 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+9007199254740992 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+'1' | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+1n | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+{} | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
+-0 | write XYcd | options XYcd | writeSync XYcd | FileHandle XYcd
+1 | write aXYd | options aXYd | writeSync aXYd | FileHandle aXYd
+string at undefined | write abcdXY | writeSync abcdXY | FileHandle abcdXY
+string at null | write abcdXY | writeSync abcdXY | FileHandle abcdXY
+string at NaN | write abcdXY | writeSync abcdXY | FileHandle abcdXY
+string at 1.5 | write abcdXY | writeSync abcdXY | FileHandle abcdXY
+string at -1 | write abcdXY | writeSync abcdXY | FileHandle abcdXY
+string at 1 | write aXYd | writeSync aXYd | FileHandle aXYd
+short writes, start undefined The quick brown fox jumps over the lazy dog! 44
+short writes, start 0 The quick brown fox jumps over the lazy dog! 44
+short writes, start 3 ...The quick brown fox jumps over the lazy dog! 44
+full: ENOSPC The quick brown fox jumps 25

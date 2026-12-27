@@ -131,12 +131,13 @@ impl Args {
         self.number().map(|n| n as i64)
     }
 
-    /// A number, or `None` for `null`/`undefined`.
+    /// An integer, or `None` for `null`/`undefined`. Not a cast of any other number: NaN would be
+    /// a file's start.
     fn opt_int(&mut self) -> Result<Option<i64>, OpError> {
         match self.next() {
-            OpValue::Number(n) => Ok(Some(n as i64)),
+            OpValue::Number(n) if n.fract() == 0.0 && n.abs() < i64::MAX as f64 => Ok(Some(n as i64)),
             OpValue::Null | OpValue::Undefined => Ok(None),
-            _ => Err(bad_arg("a number or null")),
+            _ => Err(bad_arg("an integer or null")),
         }
     }
 

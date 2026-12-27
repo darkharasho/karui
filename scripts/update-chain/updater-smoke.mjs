@@ -7,7 +7,7 @@
 // The host binary is `debug/karui` in cargo's target folder unless given
 // (`cargo build -p karui-host`). Everything else is in a temporary folder.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -29,6 +29,7 @@ for (const needed of [karui, join(hml, 'node_modules/electron-updater')]) {
 }
 
 const BLOCK = 64 * 1024
+const LAST_CHUNK = 16 * 1024
 const APP_TIMEOUT = 60_000
 const root = mkdtempSync(join(tmpdir(), 'karui-updater-smoke-'))
 const sha512 = (data) => createHash('sha512').update(data).digest('base64')
@@ -66,7 +67,8 @@ function sendFile(request, response) {
     response.writeHead(200, { 'Content-Length': newFile.length, 'Accept-Ranges': 'bytes' })
     if (feed.cuts-- > 0) return sendHalf(request, response, newFile)
     feed.sent += newFile.length
-    response.end(newFile)
+    // The end on its own, so that it is one chunk for the app.
+    response.write(newFile.subarray(0, -LAST_CHUNK), () => setTimeout(() => response.end(newFile.subarray(-LAST_CHUNK)), 100))
     return
   }
   const pieces = range.slice('bytes='.length).split(', ').map((r) => r.split('-').map(Number))
@@ -123,8 +125,19 @@ const appFolder = install()
 const appImage = join(root, 'Fixture-1.0.0.AppImage')
 writeFileSync(appImage, oldFile)
 
-/** Runs the app against `feed` with a home of its own; resolves to its events. */
-function runApp(name, { checks = 1, multipleRanges = true }) {
+// Runs the rest of its arguments with a disk of $DISK_SIZE bytes at $DISK, in a user and mount
+// namespace of their own.
+const ON_SMALL_DISK = ['unshare', '--user', '--map-root-user', '--mount', 'sh', '-c', 'mount -t tmpfs -o size="$DISK_SIZE" tmpfs "$DISK" && exec "$@"', 'sh']
+function hasNamespaces() {
+  const [command, ...rest] = ON_SMALL_DISK
+  return spawnSync(command, [...rest, 'true'], { env: { PATH: process.env.PATH, DISK: root, DISK_SIZE: '4096' } }).status === 0
+}
+
+/**
+ * Runs the app against `feed` with a home of its own; resolves to its events. `diskSize` is the
+ * room for the updater's downloads.
+ */
+function runApp(name, { checks = 1, multipleRanges = true, diskSize }) {
   const home = join(root, name)
   const folder = (sub) => {
     mkdirSync(join(home, sub), { recursive: true, mode: 0o700 })
@@ -146,7 +159,12 @@ function runApp(name, { checks = 1, multipleRanges = true }) {
     APPDIR: appFolder,
     UPDATE_FIXTURE_CHECKS: String(checks),
   }
-  const child = spawn(join(appFolder, 'fixture'), ['--headless'], { env, cwd: home, stdio: ['ignore', 'pipe', 'pipe'], timeout: APP_TIMEOUT, killSignal: 'SIGKILL' })
+  const command = [join(appFolder, 'fixture'), '--headless']
+  if (diskSize !== undefined) {
+    Object.assign(env, { DISK: folder('cache/fixture-updater'), DISK_SIZE: String(diskSize) })
+    command.unshift(...ON_SMALL_DISK)
+  }
+  const child = spawn(command[0], command.slice(1), { env, cwd: home, stdio: ['ignore', 'pipe', 'pipe'], timeout: APP_TIMEOUT, killSignal: 'SIGKILL' })
   let [stdout, stderr] = ['', '']
   child.stdout.setEncoding('utf8').on('data', (text) => (stdout += text))
   child.stderr.setEncoding('utf8').on('data', (text) => (stderr += text))
@@ -222,6 +240,20 @@ try {
     assert.match(run.stderr, /Cannot download differentially.*ERR_CONTENT_LENGTH_MISMATCH/)
     assert.equal(feed.ranges.at(-1), undefined)
   })
+  // The disk fills up: in the middle of the last chunk, and halfway.
+  const lastPage = Math.floor((newFile.length - 1) / 4096) * 4096
+  for (const [name, diskSize] of Object.entries({ 'disk-full-at-the-end': lastPage, 'disk-full-halfway': 4 * 1024 * 1024 })) {
+    if (!hasNamespaces()) {
+      console.log(`updater-smoke: ${name} SKIPPED: no unprivileged user and mount namespaces here`)
+      continue
+    }
+    await scenario(name, { diskSize }, ({ events }, names) => {
+      assert.deepEqual(names.filter((n) => n !== 'download-progress'), ['update-available', 'error', 'checked'])
+      assert.equal(events.find(({ event }) => event === 'error').code, 'ENOSPC')
+      // Not from a later write, once the file had passed for complete and got its name.
+      assert.ok(!events.at(-1).pending.includes(FILE_NAME), 'the cut file was taken for the update')
+    })
+  }
   console.log('updater-smoke: ok')
 } catch (err) {
   console.error(err)

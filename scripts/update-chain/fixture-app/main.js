@@ -1,5 +1,6 @@
 // The app updater-smoke.mjs updates: checks for updates with the real electron-updater and prints
 // what happens, one JSON object a line. It never installs anything.
+const { existsSync, readdirSync } = require('node:fs');
 const { app } = require('electron');
 const { autoUpdater } = require('electron-updater');
 
@@ -19,7 +20,8 @@ app.whenReady().then(async () => {
     // Rejections were already reported by 'error'.
     const result = await autoUpdater.checkForUpdates().catch(() => null);
     await result?.downloadPromise?.catch(() => null);
-    say('checked', { active: result !== null });
+    const folder = autoUpdater.downloadedUpdateHelper?.cacheDirForPendingUpdate;
+    say('checked', { active: result !== null, pending: existsSync(folder) ? readdirSync(folder) : [] });
   }
   app.exit(0);
 });

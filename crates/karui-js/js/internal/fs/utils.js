@@ -512,6 +512,12 @@ function copyInto(buffer, offset, bytes) {
   return bytes.length;
 }
 
+// A write position as Node takes it: anything but a non-negative safe integer is the descriptor's
+// own position.
+function writePosition(position) {
+  return Number.isSafeInteger(position) && position >= 0 ? position : null;
+}
+
 // write(fd, buffer, offset?, length?, position?) or write(fd, string, position?, encoding?): the
 // op's data and position.
 function writeArgs(fd, data, offsetOrOptions, length, position) {
@@ -524,17 +530,15 @@ function writeArgs(fd, data, offsetOrOptions, length, position) {
     if (offset == null) offset = 0;
     else validateInteger(offset, 'offset', 0);
     if (typeof length !== 'number') length = data.byteLength - offset;
-    if (typeof position !== 'number') position = null;
     validateInteger(length, 'length', 0, data.byteLength - offset);
-    return { bytes: new Uint8Array(data.buffer, data.byteOffset + offset, length), position };
+    return { bytes: new Uint8Array(data.buffer, data.byteOffset + offset, length), position: writePosition(position) };
   }
   if (typeof data !== 'string') {
     throw new ERR_INVALID_ARG_TYPE('buffer', ['string', 'Buffer', 'TypedArray', 'DataView'], data);
   }
   // write(fd, string, position, encoding)
-  position = typeof offsetOrOptions === 'number' ? offsetOrOptions : null;
   const encoding = typeof length === 'string' ? normalizeEncoding(length) : 'utf8';
-  return { bytes: encoding === 'utf8' ? data : lazy.Buffer.from(data, encoding), position };
+  return { bytes: encoding === 'utf8' ? data : lazy.Buffer.from(data, encoding), position: writePosition(offsetOrOptions) };
 }
 
 // --- The calls with sync, callback and promise forms --------------------------------------------
