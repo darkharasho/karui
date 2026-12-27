@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
@@ -17,7 +17,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::value::RawValue;
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+use windows_sys::Win32::Foundation::{
+    LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+};
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -78,23 +80,52 @@ fn key(user_data: &Path, create: bool) -> Result<Option<[u8; 32]>, Unusable> {
 /// `ReplaceFile`, during which it is gone: for up to 17 ms, measured on a busy machine.
 const LOOKS: usize = 6;
 
-/// The file's bytes, or `None` when it is not there.
+/// The file's bytes, or `None` when it is certainly not there.
 fn read(file: &Path) -> Result<Option<Vec<u8>>, Unusable> {
-    for look in 0..LOOKS {
-        if look > 0 {
-            std::thread::sleep(Duration::from_millis(10));
+    let found = look_repeatedly(|| match fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if is_missing(&err) => Ok(None),
+        Err(err) => Err(failed("reading it", &err)),
+    })?;
+    if found.is_none() {
+        check_missing(file)?;
+    }
+    Ok(found)
+}
+
+/// Looks until there is something, an error, or no more [`LOOKS`].
+fn look_repeatedly<T>(mut look: impl FnMut() -> Result<Option<T>, Unusable>) -> Result<Option<T>, Unusable> {
+    for _ in 1..LOOKS {
+        if let Some(found) = look()? {
+            return Ok(Some(found));
         }
-        match fs::read(file) {
-            Ok(bytes) => return Ok(Some(bytes)),
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(failed("reading it", &err)),
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    look()
+}
+
+/// Whether Windows says that a file or folder is missing. `ErrorKind::NotFound` will not do: it is
+/// also a drive or a network share that cannot be reached.
+fn is_missing(err: &io::Error) -> bool {
+    matches!(err.raw_os_error().map(|code| code as u32), Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND))
+}
+
+/// An error unless the nearest folder above `file` that is there can be read. Windows also calls a
+/// path missing when its drive is, or what a link in it leads to.
+fn check_missing(file: &Path) -> Result<(), Unusable> {
+    for path in file.ancestors() {
+        // The link itself, not what it leads to.
+        match fs::symlink_metadata(path) {
+            Ok(_) => return fs::read_dir(path).map(drop).map_err(|err| failed("reaching it", &err)),
+            Err(err) if is_missing(&err) => {}
+            Err(err) => return Err(failed("reaching it", &err)),
         }
     }
-    Ok(None)
+    unusable("its drive is missing")
 }
 
 /// `err` without its text, which may hold a path.
-fn failed(what: &str, err: &std::io::Error) -> Unusable {
+fn failed(what: &str, err: &io::Error) -> Unusable {
     Unusable(match err.raw_os_error() {
         Some(code) => format!("{what}: error {code}"),
         None => format!("{what}: {}", err.kind()),
@@ -164,19 +195,31 @@ fn write(file: &Path, text: &[u8]) -> Result<(), Unusable> {
     write().map_err(|err| failed("writing beside it", &err))
 }
 
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
+/// `path` for a Windows call, NUL-terminated. In the `\\?\` form, as `std::fs` uses for long paths:
+/// the others end at 260 characters.
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    let path: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+    let utf16 = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let (prefix, rest) = if path.starts_with(&utf16(r"\\?\")) || path.starts_with(&utf16(r"\\.\")) {
+        ("", &path[..])
+    } else if let Some(share) = path.strip_prefix(&utf16(r"\\")[..]) {
+        (r"\\?\UNC\", share)
+    } else {
+        (r"\\?\", &path[..])
+    };
+    Ok([&utf16(prefix), rest, &[0]].concat())
 }
 
 /// A file that turns up at `to` while `replace` is false is kept, and is no error.
 fn rename(from: &Path, to: &Path, replace: bool) -> Result<(), Unusable> {
-    let (from, to) = (wide(from), wide(to));
+    let wide = |path| wide(path).map_err(|err| failed("naming it", &err));
+    let (from, to) = (wide(from)?, wide(to)?);
     let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
     // SAFETY: both are NUL-terminated and outlive the call.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
         return Ok(());
     }
-    let err = std::io::Error::last_os_error();
+    let err = io::Error::last_os_error();
     match err.raw_os_error().map(|code| code as u32) {
         Some(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) if !replace => Ok(()),
         _ => Err(failed("replacing it", &err)),
@@ -218,7 +261,7 @@ fn dpapi(how: Dpapi, data: &[u8]) -> Result<Vec<u8>, Unusable> {
             }
         };
         if done == 0 {
-            return Err(failed("DPAPI", &std::io::Error::last_os_error()));
+            return Err(failed("DPAPI", &io::Error::last_os_error()));
         }
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         LocalFree(output.pbData.cast());
@@ -228,10 +271,6 @@ fn dpapi(how: Dpapi, data: &[u8]) -> Result<Vec<u8>, Unusable> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-
     use super::*;
 
     /// A folder of the test's own, empty.
@@ -242,33 +281,87 @@ mod tests {
         dir
     }
 
-    /// As Electron replaces it. It may be impossible to open meanwhile, but it is never "missing".
     #[test]
-    fn a_file_that_is_being_replaced_is_not_missing() {
-        let dir = folder("replaced");
-        let (file, new) = (dir.join("Local State"), dir.join("new"));
-        fs::write(&file, "{}").unwrap();
-        let done = AtomicBool::new(false);
-        let missing = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    fs::write(&new, "{}").unwrap();
-                    // SAFETY: both names are NUL-terminated and outlive the call.
-                    unsafe {
-                        let (to, from) = (wide(&file), wide(&new));
-                        ReplaceFileW(to.as_ptr(), from.as_ptr(), ptr::null(), 0, ptr::null(), ptr::null());
-                    }
-                }
-            });
-            let start = std::time::Instant::now();
-            let mut missing = 0;
-            while start.elapsed() < Duration::from_secs(1) {
-                missing += usize::from(matches!(read(&file), Ok(None)));
-            }
-            done.store(true, Ordering::Relaxed);
-            missing
-        });
-        assert_eq!(missing, 0);
+    fn only_a_missing_file_or_folder_is_missing() {
+        for code in [2, 3] {
+            assert!(is_missing(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // Access denied, no such drive, not ready, sharing violation, no such server, connection
+        // lost, no such share, bad name, network unreachable, and one that is not from Windows.
+        for code in [5, 15, 21, 32, 53, 64, 67, 123, 1231] {
+            assert!(!is_missing(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!is_missing(&io::ErrorKind::NotFound.into()));
+    }
+
+    /// `userData` on a drive or share that is away, or behind a link to one, may well have a key.
+    #[test]
+    fn a_local_state_out_of_reach_is_not_missing() {
+        let drive = (b'D'..=b'Z')
+            .map(|letter| format!(r"{}:\", letter as char))
+            .find(|drive| fs::symlink_metadata(drive).is_err_and(|err| is_missing(&err)))
+            .expect("a drive letter not in use");
+        let share = Path::new(r"\\localhost\karui-no-such-share\app");
+
+        let dir = folder("link");
+        let (target, link) = (dir.join("target"), dir.join("link"));
+        fs::create_dir(&target).unwrap();
+        let linked = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output();
+        assert!(linked.unwrap().status.success());
+        // With its target there, the link is a folder like any other.
+        assert!(matches!(key(&link, false), Ok(None)));
+        fs::remove_dir(&target).unwrap();
+
+        for user_data in [&Path::new(&drive).join("app"), share, &link, &link.join("app")] {
+            assert!(key(user_data, false).is_err(), "{}", user_data.display());
+            assert!(key(user_data, true).is_err(), "{}", user_data.display());
+        }
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // A first run: neither the app's folder nor the one above it is there yet.
+        assert!(matches!(key(&dir.join("company").join("app"), false), Ok(None)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While Electron replaces the file, it is gone for a moment.
+    #[test]
+    fn a_file_that_comes_back_is_not_missing() {
+        for (gone, found) in [(0, Some(())), (LOOKS - 1, Some(())), (LOOKS, None)] {
+            let mut looks = 0;
+            let look = || {
+                looks += 1;
+                Ok((looks > gone).then_some(()))
+            };
+            assert_eq!(look_repeatedly(look).unwrap(), found, "{gone}");
+            assert_eq!(looks, LOOKS.min(gone + 1));
+        }
+    }
+
+    #[test]
+    fn paths_get_the_form_without_a_length_limit() {
+        for (path, extended) in [
+            (r"C:\a\Local State", r"\\?\C:\a\Local State"),
+            ("C:/a/b", r"\\?\C:\a\b"),
+            (r"\\server\share\a", r"\\?\UNC\server\share\a"),
+            (r"\\?\C:\a", r"\\?\C:\a"),
+        ] {
+            let expected: Vec<u16> = extended.encode_utf16().chain([0]).collect();
+            assert_eq!(wide(Path::new(path)).unwrap(), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_long_path_gets_a_key_too() {
+        let dir = folder("long");
+        let user_data = dir.join("a".repeat(120)).join("b".repeat(120));
+        assert!(user_data.as_os_str().len() > 240);
+        let made = key(&user_data, true).unwrap();
+        assert!(made.is_some() && key(&user_data, false).unwrap() == made);
+        // And to a file that is there.
+        fs::write(user_data.join("Local State"), "{}").unwrap();
+        assert!(key(&user_data, true).unwrap().is_some());
+        assert_eq!(fs::read_dir(&user_data).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

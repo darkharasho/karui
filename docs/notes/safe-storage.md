@@ -117,6 +117,10 @@ proof that creating one needs, once in a run:
 | Proven missing (a wallet reset) | the ordinary error | `true` | creates one |
 | Not proven | "Decryption is not available." | `false` | creates nothing |
 
+This does not cover HML by itself. HML asks `isEncryptionAvailable()` first, then decrypts, and does not
+ask again, so it still takes the first value that fails for lost. Asking again after a failure is a
+separate change in HML.
+
 "Not proven" lasts for the rest of the run, unless a later lookup finds the entry. Electron always does
 as in the second row. An empty buffer or a `v10` value needs no entry, so it does not start this.
 
@@ -158,12 +162,15 @@ value is returned once the key is on the disk and read back.
 | `CryptUnprotectData` fails | **replaces the key** | unavailable; file untouched |
 | not JSON, or empty | **moves it to `Local State.bad`**, new key | unavailable; file untouched |
 | cannot be opened (another program holds it) | uses a new key | unavailable; file untouched |
+| cannot be reached (its drive or share is away) | (not recorded) | unavailable |
 | an array, or `os_crypt` is not an object | "available", with a key it does not save | unavailable; file untouched |
 | `encrypted_key` has no `DPAPI`, or is not base64, empty or a number | unavailable; key untouched | the same |
 
 ## Adding a key without losing one
 While Electron replaces the file (`ReplaceFile`), it is gone for a moment: up to 17 ms when replaced over
-and over on Windows 11. So KarUI looks for 50 ms before it takes the file for missing.
+and over on Windows 11. So KarUI looks for 50 ms before it takes the file for missing. Windows also calls a file
+missing when its drive is, or what a link in its path leads to. So the nearest folder above it that is
+there has to be readable too.
 
 KarUI writes the new text to a file of its own beside `Local State`, flushes it, looks at `Local State`
 again, and moves its file there only if nothing changed. If there was no `Local State`, the move
