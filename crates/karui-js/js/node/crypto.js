@@ -94,8 +94,9 @@ function createResource(digest, key) {
 
 const kId = Symbol('kId');
 const kFinalized = Symbol('kFinalized');
-// The digest a hash pushed when its stream ended; digest() still returns it.
-const kStreamDigest = Symbol('kStreamDigest');
+// A hash's digest once it is made, by digest() or by the end of its stream. Either still gives it
+// after the other.
+const kDigest = Symbol('kDigest');
 
 function bytesOf(view) {
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
@@ -131,7 +132,7 @@ Hash.prototype.update = function update(data, encoding) {
   } else {
     throw new ERR_INVALID_ARG_TYPE('data', ['string', 'Buffer', 'TypedArray', 'DataView'], data);
   }
-  if (this[kStreamDigest] !== undefined) throw new ERR_CRYPTO_HASH_UPDATE_FAILED();
+  if (this[kDigest] !== undefined) throw new ERR_CRYPTO_HASH_UPDATE_FAILED();
   ops.hashUpdate(this[kId], bytes);
   return this;
 };
@@ -146,8 +147,8 @@ Hash.prototype._transform = function _transform(chunk, encoding, callback) {
 };
 
 Hash.prototype._flush = function _flush(callback) {
-  this[kStreamDigest] = ops.hashDigest(this[kId]);
-  this.push(Buffer.from(this[kStreamDigest]));
+  this[kDigest] ??= ops.hashDigest(this[kId]);
+  this.push(Buffer.from(this[kDigest]));
   callback();
 };
 
@@ -160,9 +161,9 @@ function encodeDigest(bytes, encoding) {
 
 Hash.prototype.digest = function digest(outputEncoding) {
   if (this[kFinalized]) throw new ERR_CRYPTO_HASH_FINALIZED();
-  const bytes = this[kStreamDigest] ?? ops.hashDigest(this[kId]);
+  this[kDigest] ??= ops.hashDigest(this[kId]);
   this[kFinalized] = true;
-  return encodeDigest(bytes, outputEncoding);
+  return encodeDigest(Uint8Array.from(this[kDigest]), outputEncoding);
 };
 
 // An HMAC key: a string (in `encoding`, default UTF-8), an ArrayBuffer or a view of one.

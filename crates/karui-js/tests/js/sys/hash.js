@@ -77,4 +77,13 @@ const { once } = require('events');
   hmac.setEncoding('hex');
   hmac.end('abc');
   console.log('hmac:', (await once(hmac, 'data'))[0], JSON.stringify(hmac.digest('hex')));
+  // Ended once digest() was called, it still ends, and a hash gives its digest again.
+  for (const [name, hash] of [['Hash', crypto.createHash('sha1')], ['Hmac', crypto.createHmac('sha1', 'k')]]) {
+    const digest = hash.update('abc').digest('hex');
+    hash.on('error', (err) => console.log(name, 'error', err.message));
+    hash.on('data', (chunk) => console.log(name, 'data', chunk.toString('hex') === digest));
+    hash.on('end', () => console.log(name, 'end'));
+    hash.end();
+    await once(hash, 'close');
+  }
 })();

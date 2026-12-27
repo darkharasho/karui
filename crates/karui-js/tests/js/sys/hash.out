@@ -33,3 +33,6 @@ ERR_CRYPTO_HASH_UPDATE_FAILED
 then digest(): a9993e364706816aba3e25717850c26c9cd0d89d
 written after digest(): ERR_CRYPTO_HASH_UPDATE_FAILED
 hmac: f9bef091fe00d9f5128593836dba99e193f08174 ""
+Hash data true
+Hash end
+Hmac end
