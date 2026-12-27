@@ -8,6 +8,9 @@
 
 pub mod fake;
 mod ops;
+// Task 2 of the M4 plan (finding the key, `safeStorage`) uses it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod os_crypt;
 mod port;
 mod protocol;
 mod renderer;

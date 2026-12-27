@@ -20,6 +20,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54", features = ["sync", "net", "io-util", "time", "rt", "macros"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+# Chromium's encrypted value formats (`safeStorage`).
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+cbc = { version = "0.2", features = ["alloc"] }
+getrandom = "0.3"
+pbkdf2 = "0.13"
+sha1 = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 notify-rust = "=4.19.0"
