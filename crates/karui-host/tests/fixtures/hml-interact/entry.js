@@ -167,6 +167,18 @@ for (const name of ['spawn', 'execFile']) {
   childProcess[name] = guarded
 }
 
+// On Windows HML also looks for Steam in its fixed install folder, which the empty home folder
+// does not hide: that folder is not there, so a machine with Steam installed finds none either.
+if (process.platform === 'win32') {
+  const { promises: fsp } = require('node:fs')
+  const realpath = fsp.realpath
+  const steam = /^c:[\\/]program files \(x86\)[\\/]steam([\\/]|$)/i
+  fsp.realpath = (p, ...rest) =>
+    steam.test(String(p))
+      ? Promise.reject(Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' }))
+      : realpath(p, ...rest)
+}
+
 // The main process's own errors, counted by zero_js_errors_across_all_scenarios. An uncaught
 // exception keeps the app running here as Electron's default handler does (minus its error box).
 const describe = (e) => (e && e.stack) || String(e)
