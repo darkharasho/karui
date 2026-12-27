@@ -102,7 +102,18 @@ fn protocol_exe(spec: &AppSpec) -> PathBuf {
     std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|path| cfg!(target_os = "linux") && spec.packaged && path.is_absolute() && path.is_file())
+        .filter(|_| runs_from_appdir())
         .unwrap_or_else(|| spec.exec_path.clone())
+}
+
+/// Whether this executable is inside `$APPDIR`, the mounted AppImage. Whatever an AppImage starts
+/// (a terminal, an editor) inherits its `APPIMAGE` and `APPDIR`, which then name another app.
+fn runs_from_appdir() -> bool {
+    let real = |path: PathBuf| path.canonicalize().ok();
+    let exe = std::env::current_exe().ok().and_then(real);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from).and_then(real);
+    // `Path::starts_with` compares whole components.
+    matches!((exe, appdir), (Some(exe), Some(appdir)) if exe.starts_with(&appdir))
 }
 
 fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {

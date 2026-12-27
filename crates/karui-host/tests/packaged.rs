@@ -44,6 +44,8 @@ impl Install {
     fn run(&self, program: &Path, args: &[&str], env: &[(&str, &Path)]) -> (String, String) {
         let mut child = Command::new(program)
             .args(args)
+            // So that a relative path to something in the install folder leads there.
+            .current_dir(&self.dir)
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
@@ -57,6 +59,7 @@ impl Install {
             .env_remove("KARUI_LAUNCHER")
             // The tests may themselves be run from inside an AppImage.
             .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -140,7 +143,10 @@ fn a_renamed_host_runs_the_app_beside_it() {
     {
         let appimage = install.root.join("home/My \"HML\" 'beta' é.AppImage");
         std::fs::write(&appimage, "").unwrap();
-        let env = [("APPIMAGE", appimage.as_path())];
+        // The AppImage's mount, named through a symlink: the executable is inside it all the same.
+        let mount = install.root.join("mount");
+        std::os::unix::fs::symlink(&install.dir, &mount).unwrap();
+        let env = [("APPIMAGE", appimage.as_path()), ("APPDIR", mount.as_path())];
         let (stdout, stderr) = install.run(&install.exe, &["--headless", "nxm://x"], &env);
         // `is default true` among these: the AppImage is what it looks for.
         assert_eq!(stdout, expected(), "{stderr}");
@@ -148,21 +154,41 @@ fn a_renamed_host_runs_the_app_beside_it() {
         // A desktop entry writes a quote as `\\"`.
         let quoted = appimage.to_str().unwrap().replace('"', r#"\\""#);
         assert_eq!(install.exec_line("karui-test"), format!("Exec=\"{quoted}\" %u"));
-        assert_eq!(install.exec_line("karui-explicit"), format!("Exec=\"{}\" %u", install.exe.display()));
+        let own = format!("Exec=\"{}\" %u", install.exe.display());
+        assert_eq!(install.exec_line("karui-explicit"), own);
 
-        // A file that is not there, or a relative path, is not an AppImage.
-        for bad in [install.root.join("gone.AppImage"), PathBuf::from("resources/app/package.json")] {
+        // `APPIMAGE` and `APPDIR` are inherited by whatever an AppImage starts, a terminal or an
+        // editor say, so they count only when the executable is in that `APPDIR`.
+        let other = install.root.join("other-mount");
+        // Its name is the start of the install folder's.
+        let prefix = install.root.join("dir");
+        for folder in [&other, &prefix] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let gone = install.root.join("gone.AppImage");
+        let relative = Path::new("resources/app/package.json");
+        let not_ours: [(&str, &Path, Option<&Path>); 6] = [
+            ("another app's pair", &appimage, Some(&other)),
+            ("no APPDIR", &appimage, None),
+            ("an APPDIR that is not there", &appimage, Some(&gone)),
+            ("a sibling of APPDIR", &appimage, Some(&prefix)),
+            ("an AppImage that is not there", &gone, Some(&install.dir)),
+            ("a relative AppImage", relative, Some(&install.dir)),
+        ];
+        for (what, appimage, appdir) in not_ours {
             std::fs::remove_dir_all(install.root.join("data/applications")).unwrap();
-            let (stdout, stderr) = install.run(&install.exe, &["--headless", "nxm://x"], &[("APPIMAGE", &bad)]);
-            assert_eq!(stdout, expected(), "{stderr}");
-            assert_eq!(install.exec_line("karui-test"), format!("Exec=\"{}\" %u", install.exe.display()), "{bad:?}");
+            let mut env = vec![("APPIMAGE", appimage)];
+            env.extend(appdir.map(|dir| ("APPDIR", dir)));
+            let (stdout, stderr) = install.run(&install.exe, &["--headless", "nxm://x"], &env);
+            assert_eq!(stdout, expected(), "{what}: {stderr}");
+            assert_eq!(install.exec_line("karui-test"), own, "{what}");
         }
     }
 
     // An explicit `--app-dir` is an unpackaged launch, as before.
     let app = install.dir.join("resources").join("app");
     let appimage = app.join("package.json");
-    let env = [("APPIMAGE", appimage.as_path())];
+    let env = [("APPIMAGE", appimage.as_path()), ("APPDIR", install.dir.as_path())];
     let (stdout, stderr) = install.run(&install.exe, &["--headless", "--app-dir", app.to_str().unwrap(), "nxm://x"], &env);
     assert!(stdout.starts_with("isPackaged false\ndefaultApp false true\n"), "{stdout}\n{stderr}");
     assert!(stdout.contains("\nargv [\"<exe>\",\"<dir>/resources/app\",\"nxm://x\"]\n"), "{stdout}");
