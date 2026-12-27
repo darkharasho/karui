@@ -224,8 +224,7 @@ fn fetch_start(
         if let Some(request_headers) = request_headers {
             let decoders = chromium::decoders(&request_headers, response.headers())?;
             let has_length = response.headers().contains_key(reqwest::header::CONTENT_LENGTH);
-            let stream = Box::pin(response.bytes_stream());
-            let decoded = chromium::Body { stream, decoders, chunk: bytes::Bytes::new(), has_length };
+            let decoded = chromium::Body::new(response.bytes_stream(), decoders, has_length);
             body.set_reader(StreamReader::new(decoded, |e| e));
         } else {
             body.set_reader(StreamReader::new(response.bytes_stream(), |e| {

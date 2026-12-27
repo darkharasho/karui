@@ -1,0 +1,21 @@
+-- br
+request finish
+request close
+response 200 OK
+request abort
+response close
+read some: true memory stayed low: true
+-- gzip
+request finish
+request close
+response 200 OK
+request abort
+response close
+read some: true memory stayed low: true
+-- br, gzip
+request finish
+request close
+response 200 OK
+request abort
+response close
+read some: true memory stayed low: true

@@ -11,16 +11,15 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc, HuffmanCode};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use flate2::{Decompress, FlushDecompress, Status};
 use futures_core::Stream;
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_ENCODING};
 
 use super::OpError;
 
-/// The most encoded bytes decoded in one go. It bounds what a chunk of a very compressible body
-/// takes in memory (deflate makes at most about 1000 bytes of one).
-const DECODE_STEP: usize = 4096;
+/// The most decoded at a time. A few bytes can stand for hundreds of megabytes (brotli's most of
+/// all), so the output is made only as it is read.
 const OUTPUT_STEP: usize = 32 * 1024;
 
 /// The connection closed with the response still to come. In its body, [`Body`] has other names.
@@ -106,8 +105,8 @@ pub(super) fn decoders(request: &HeaderMap, response: &HeaderMap) -> Result<Vec<
     let mut decoders = Vec::new();
     for encoding in list(response, CONTENT_ENCODING).iter().rev() {
         let (name, decoder) = match encoding.as_str() {
-            "gzip" | "x-gzip" => ("gzip", Some(Decoder::Gzip(Vec::new()))),
-            "deflate" => ("deflate", Some(Decoder::Deflate(Vec::new()))),
+            "gzip" | "x-gzip" => ("gzip", Some(Decoder::gzip())),
+            "deflate" => ("deflate", Some(Decoder::deflate())),
             "br" => ("br", Some(Decoder::brotli())),
             // Known to Chromium, but never asked for here.
             "zstd" => ("zstd", None),
@@ -124,8 +123,13 @@ pub(super) fn decoders(request: &HeaderMap, response: &HeaderMap) -> Result<Vec<
 
 type Brotli = BrotliState<HeapAlloc<u8>, HeapAlloc<u32>, HeapAlloc<HuffmanCode>>;
 
-/// One content encoding being undone.
-pub(super) enum Decoder {
+/// One content encoding being undone, and the encoded data still to decode.
+pub(super) struct Decoder {
+    format: Format,
+    input: Bytes,
+}
+
+enum Format {
     /// gzip, still in its header: what has come of it.
     Gzip(Vec<u8>),
     /// `deflate`, before its first two bytes tell zlib's format from a bare deflate stream.
@@ -141,48 +145,83 @@ fn corrupt() -> io::Error {
 }
 
 impl Decoder {
-    fn brotli() -> Decoder {
-        let state = BrotliState::new(HeapAlloc::new(0), HeapAlloc::new(0), HeapAlloc::new(HuffmanCode::default()));
-        Decoder::Brotli(Box::new(state))
+    fn new(format: Format) -> Decoder {
+        Decoder { format, input: Bytes::new() }
     }
 
-    /// Decodes `input`, giving all the output there is so far.
-    fn feed(&mut self, input: &[u8]) -> io::Result<Vec<u8>> {
-        match self {
-            Decoder::Gzip(header) => {
-                header.extend_from_slice(input);
-                let Some(length) = gzip_header_length(header)? else {
-                    return Ok(Vec::new());
-                };
-                let rest = header.split_off(length);
-                *self = Decoder::Inflate(Decompress::new(false));
-                self.feed(&rest)
-            }
-            Decoder::Deflate(start) => {
-                start.extend_from_slice(input);
-                let [first, second, ..] = start[..] else {
-                    return Ok(Vec::new());
-                };
-                let is_zlib = first & 0x0f == 8 && u16::from_be_bytes([first, second]) % 31 == 0;
-                let start = std::mem::take(start);
-                *self = Decoder::Inflate(Decompress::new(is_zlib));
-                self.feed(&start)
-            }
-            Decoder::Inflate(inflate) => {
-                let (output, done) = run_inflate(inflate, input)?;
-                if done {
-                    *self = Decoder::Done;
+    fn gzip() -> Decoder {
+        Decoder::new(Format::Gzip(Vec::new()))
+    }
+
+    fn deflate() -> Decoder {
+        Decoder::new(Format::Deflate(Vec::new()))
+    }
+
+    fn brotli() -> Decoder {
+        let state = BrotliState::new(HeapAlloc::new(0), HeapAlloc::new(0), HeapAlloc::new(HuffmanCode::default()));
+        Decoder::new(Format::Brotli(Box::new(state)))
+    }
+
+    /// The next piece of the output, at most [`OUTPUT_STEP`]. An empty one means that all of
+    /// `input` is used up and nothing more comes of it.
+    fn step(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            match &mut self.format {
+                Format::Gzip(header) => {
+                    header.extend_from_slice(&std::mem::take(&mut self.input));
+                    let Some(length) = gzip_header_length(header)? else {
+                        return Ok(Vec::new());
+                    };
+                    self.input = header.split_off(length).into();
+                    self.format = Format::Inflate(Decompress::new(false));
                 }
-                Ok(output)
-            }
-            Decoder::Brotli(state) => {
-                let (output, done) = run_brotli(state, input)?;
-                if done {
-                    *self = Decoder::Done;
+                Format::Deflate(start) => {
+                    start.extend_from_slice(&std::mem::take(&mut self.input));
+                    let [first, second, ..] = start[..] else {
+                        return Ok(Vec::new());
+                    };
+                    let is_zlib = first & 0x0f == 8 && u16::from_be_bytes([first, second]) % 31 == 0;
+                    self.input = std::mem::take(start).into();
+                    self.format = Format::Inflate(Decompress::new(is_zlib));
                 }
-                Ok(output)
+                Format::Inflate(inflate) => {
+                    let (output, done) = inflate_step(inflate, &mut self.input)?;
+                    if done {
+                        self.format = Format::Done;
+                    }
+                    return Ok(output);
+                }
+                Format::Brotli(state) => {
+                    let (output, done) = brotli_step(state, &mut self.input)?;
+                    if done {
+                        self.format = Format::Done;
+                    }
+                    return Ok(output);
+                }
+                Format::Done => {
+                    self.input.clear();
+                    return Ok(Vec::new());
+                }
             }
-            Decoder::Done => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The next piece of what `chunk` decodes to, through `decoders` in turn. Each is given more only
+/// once it has nothing left to say, so none holds more than one piece. An empty one means that
+/// all of `chunk` is used up.
+fn decode(decoders: &mut [Decoder], chunk: &mut Bytes) -> io::Result<Bytes> {
+    let Some((last, before)) = decoders.split_last_mut() else {
+        return Ok(chunk.split_to(chunk.len().min(OUTPUT_STEP)));
+    };
+    loop {
+        let output = last.step()?;
+        if !output.is_empty() {
+            return Ok(output.into());
+        }
+        last.input = decode(before, chunk)?;
+        if last.input.is_empty() {
+            return Ok(Bytes::new());
         }
     }
 }
@@ -219,54 +258,53 @@ fn gzip_header_length(data: &[u8]) -> io::Result<Option<usize>> {
     Ok((data.len() >= at).then_some(at))
 }
 
-/// The output, and whether the stream has ended.
-fn run_inflate(inflate: &mut Decompress, mut input: &[u8]) -> io::Result<(Vec<u8>, bool)> {
-    let mut output = Vec::new();
-    let mut buffer = vec![0; OUTPUT_STEP];
+/// Some output, and whether the stream has ended.
+fn inflate_step(inflate: &mut Decompress, input: &mut Bytes) -> io::Result<(Vec<u8>, bool)> {
+    let mut output = vec![0; OUTPUT_STEP];
     loop {
         let (read, written) = (inflate.total_in(), inflate.total_out());
-        let status = inflate.decompress(input, &mut buffer, FlushDecompress::None).map_err(|_| corrupt())?;
+        let status = inflate.decompress(input, &mut output, FlushDecompress::None).map_err(|_| corrupt())?;
         let read = (inflate.total_in() - read) as usize;
         let written = (inflate.total_out() - written) as usize;
-        input = &input[read..];
-        output.extend_from_slice(&buffer[..written]);
-        if status == Status::StreamEnd {
-            return Ok((output, true));
-        }
-        if read == 0 && written == 0 {
-            return Ok((output, false));
+        input.advance(read);
+        let done = status == Status::StreamEnd;
+        if done || written > 0 || read == 0 {
+            output.truncate(written);
+            return Ok((output, done));
         }
     }
 }
 
-fn run_brotli(state: &mut Brotli, input: &[u8]) -> io::Result<(Vec<u8>, bool)> {
-    let mut output = Vec::new();
-    let mut buffer = vec![0; OUTPUT_STEP];
-    let (mut left, mut offset, mut total) = (input.len(), 0, 0);
-    loop {
-        let (mut room, mut written) = (buffer.len(), 0);
-        let result = BrotliDecompressStream(&mut left, &mut offset, input, &mut room, &mut written, &mut buffer, &mut total, state);
-        output.extend_from_slice(&buffer[..written]);
-        match result {
-            BrotliResult::NeedsMoreOutput => {}
-            BrotliResult::NeedsMoreInput => return Ok((output, false)),
-            BrotliResult::ResultSuccess => return Ok((output, true)),
-            BrotliResult::ResultFailure => return Err(corrupt()),
-        }
+/// Some output, and whether the stream has ended.
+fn brotli_step(state: &mut Brotli, input: &mut Bytes) -> io::Result<(Vec<u8>, bool)> {
+    let mut output = vec![0; OUTPUT_STEP];
+    let (mut left, mut read, mut total) = (input.len(), 0, 0);
+    let (mut room, mut written) = (output.len(), 0);
+    let result = BrotliDecompressStream(&mut left, &mut read, input, &mut room, &mut written, &mut output, &mut total, state);
+    input.advance(read);
+    output.truncate(written);
+    match result {
+        BrotliResult::NeedsMoreInput | BrotliResult::NeedsMoreOutput => Ok((output, false)),
+        BrotliResult::ResultSuccess => Ok((output, true)),
+        BrotliResult::ResultFailure => Err(corrupt()),
     }
 }
 
 /// A response's body, decoded as it is read. Its errors' texts are Chromium's names.
 pub(super) struct Body<S> {
-    pub(super) stream: Pin<Box<S>>,
-    pub(super) decoders: Vec<Decoder>,
-    /// What is left to decode of the last chunk.
-    pub(super) chunk: Bytes,
-    /// Whether the head told the body's length.
-    pub(super) has_length: bool,
+    stream: Pin<Box<S>>,
+    decoders: Vec<Decoder>,
+    /// What is left of the last chunk.
+    chunk: Bytes,
+    has_length: bool,
 }
 
 impl<S> Body<S> {
+    /// `has_length`: whether the head told the body's length.
+    pub(super) fn new(stream: S, decoders: Vec<Decoder>, has_length: bool) -> Body<S> {
+        Body { stream: Box::pin(stream), decoders, chunk: Bytes::new(), has_length }
+    }
+
     fn error(&self, err: &reqwest::Error) -> io::Error {
         let name = match error_name(err) {
             CLOSED_EARLY if self.has_length => "ERR_CONTENT_LENGTH_MISMATCH",
@@ -282,19 +320,12 @@ impl<S: Stream<Item = reqwest::Result<Bytes>>> Stream for Body<S> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         loop {
-            if !self.chunk.is_empty() {
-                let step = self.chunk.len().min(DECODE_STEP);
-                let mut data = self.chunk.split_to(step).to_vec();
-                for decoder in &mut self.decoders {
-                    data = decoder.feed(&data)?;
-                }
-                if !data.is_empty() {
-                    return Poll::Ready(Some(Ok(data.into())));
-                }
-                continue;
+            let body = &mut *self;
+            let data = decode(&mut body.decoders, &mut body.chunk)?;
+            if !data.is_empty() {
+                return Poll::Ready(Some(Ok(data)));
             }
             match self.stream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) if self.decoders.is_empty() => return Poll::Ready(Some(Ok(chunk))),
                 Poll::Ready(Some(Ok(chunk))) => self.chunk = chunk,
                 Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(self.error(&err)))),
                 Poll::Ready(None) => return Poll::Ready(None),
@@ -320,13 +351,34 @@ mod tests {
         decoders(&headers(ACCEPT_ENCODING, accept), &headers(CONTENT_ENCODING, encoding)).map(|d| d.len())
     }
 
-    /// Feeds `data` in pieces of `size` bytes.
-    fn decode(mut decoder: Decoder, data: &[u8], size: usize) -> io::Result<Vec<u8>> {
+    /// Decodes `data`, coming in pieces of `size` bytes.
+    fn decode_all(mut decoders: Vec<Decoder>, data: &[u8], size: usize) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         for piece in data.chunks(size) {
-            out.extend(decoder.feed(piece)?);
+            let mut chunk = Bytes::copy_from_slice(piece);
+            loop {
+                let output = decode(&mut decoders, &mut chunk)?;
+                if output.is_empty() {
+                    break;
+                }
+                assert!(output.len() <= OUTPUT_STEP, "{} bytes at once", output.len());
+                out.extend_from_slice(&output);
+            }
+            assert!(chunk.is_empty());
         }
         Ok(out)
+    }
+
+    fn brotli(data: &[u8]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        brotli::BrotliCompress(&mut &*data, &mut encoded, &Default::default()).unwrap();
+        encoded
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
     }
 
     #[test]
@@ -338,33 +390,45 @@ mod tests {
         zlib.write_all(&text).unwrap();
         let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
         raw.write_all(&text).unwrap();
-        let mut br = Vec::new();
-        brotli::BrotliCompress(&mut text.as_slice(), &mut br, &Default::default()).unwrap();
+        let br = brotli(&text);
         let (gzip, zlib, raw) = (gzip.finish().unwrap(), zlib.finish().unwrap(), raw.finish().unwrap());
         for size in [1, 7, 4096, usize::MAX] {
-            assert!(decode(Decoder::Gzip(Vec::new()), &gzip, size).unwrap() == text, "gzip by {size}");
-            assert!(decode(Decoder::Deflate(Vec::new()), &zlib, size).unwrap() == text, "zlib by {size}");
-            assert!(decode(Decoder::Deflate(Vec::new()), &raw, size).unwrap() == text, "deflate by {size}");
-            assert!(decode(Decoder::brotli(), &br, size).unwrap() == text, "br by {size}");
+            assert!(decode_all(vec![Decoder::gzip()], &gzip, size).unwrap() == text, "gzip by {size}");
+            assert!(decode_all(vec![Decoder::deflate()], &zlib, size).unwrap() == text, "zlib by {size}");
+            assert!(decode_all(vec![Decoder::deflate()], &raw, size).unwrap() == text, "deflate by {size}");
+            assert!(decode_all(vec![Decoder::brotli()], &br, size).unwrap() == text, "br by {size}");
+        }
+    }
+
+    /// Each step gives a little (`decode_all` checks it), one encoding on another included.
+    #[test]
+    fn a_very_compressible_body_comes_in_small_pieces() {
+        let zeros = vec![0; 8 * 1024 * 1024];
+        let (br, gz) = (brotli(&zeros), gzip(&zeros));
+        for size in [100, usize::MAX] {
+            assert!(decode_all(vec![Decoder::brotli()], &br, size).unwrap() == zeros, "br by {size}");
+            assert!(decode_all(vec![Decoder::gzip()], &gz, size).unwrap() == zeros, "gzip by {size}");
+            let both = decode_all(vec![Decoder::gzip(), Decoder::brotli()], &gzip(&br), size);
+            assert!(both.unwrap() == zeros, "br, gzip by {size}");
+            let both = decode_all(vec![Decoder::brotli(), Decoder::gzip()], &brotli(&gz), size);
+            assert!(both.unwrap() == zeros, "gzip, br by {size}");
         }
     }
 
     #[test]
     fn what_follows_is_ignored_and_a_cut_stream_gives_its_start() {
         let text = text();
-        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-        gzip.write_all(&text).unwrap();
-        let mut gzip = gzip.finish().unwrap();
-        let start = decode(Decoder::Gzip(Vec::new()), &gzip[..gzip.len() / 2], 100).unwrap();
+        let mut gzip = gzip(&text);
+        let start = decode_all(vec![Decoder::gzip()], &gzip[..gzip.len() / 2], 100).unwrap();
         assert!(start.len() > text.len() / 4 && text.starts_with(&start));
         gzip.extend_from_slice(b"and more");
-        assert!(decode(Decoder::Gzip(Vec::new()), &gzip, 100).unwrap() == text);
+        assert!(decode_all(vec![Decoder::gzip()], &gzip, 100).unwrap() == text);
     }
 
     #[test]
     fn what_is_not_encoded_is_an_error() {
-        for decoder in [Decoder::Gzip(Vec::new()), Decoder::Deflate(Vec::new()), Decoder::brotli()] {
-            let err = decode(decoder, &b"plain text, plainly".repeat(100), 4096).unwrap_err();
+        for decoder in [Decoder::gzip(), Decoder::deflate(), Decoder::brotli()] {
+            let err = decode_all(vec![decoder], &b"plain text, plainly".repeat(100), 4096).unwrap_err();
             assert_eq!(err.to_string(), "net::ERR_CONTENT_DECODING_FAILED");
         }
     }
