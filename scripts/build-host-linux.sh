@@ -23,6 +23,8 @@ PACKAGES=(
 
 # The libraries every desktop has; the system's own are used. zlib is one of them because the
 # system's GPU drivers use it too: an older copy of ours, loaded first, would break them.
+# libxkbcommon-x11 is another, though some desktops lack it (docs/notes/known-gaps.md): it writes
+# structs that libxkbcommon reads, so ours beside the system's libxkbcommon crashes.
 BASE='^(ld-linux.*|lib(c|m|dl|rt|pthread|resolv|util)|libstdc\+\+|libgcc_s|libz|libX11.*|libXau|libXdmcp|libxcb.*|libwayland-.*|libxkbcommon.*|libfontconfig|libfreetype|libvulkan)\.so(\..*)?$'
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
