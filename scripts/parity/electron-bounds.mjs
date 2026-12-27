@@ -125,6 +125,9 @@ class Page {
   }
 
   send(method, params = {}) {
+    // A closed socket drops what is sent without an error: the promise would never settle, and
+    // node would exit 0 with nothing written once Electron is gone.
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method}: the DevTools connection is closed`))
     const id = ++this.id
     return new Promise((ok, fail) => {
       this.pending.set(id, { ok, fail, method })
@@ -278,7 +281,13 @@ async function launch(opt) {
     pipe.on('data', (text) => log.push(text))
   }
   let exited = false
-  const gone = new Promise((done) => child.once('exit', () => ((exited = true), done())))
+  const gone = new Promise((done) =>
+    child.once('exit', (code, signal) => {
+      exited = true
+      console.error(`electron exited (code ${code}, signal ${signal})`)
+      done()
+    })
+  )
   const signal = (name) => {
     try {
       process.kill(-child.pid, name)
@@ -425,6 +434,9 @@ async function main() {
     const results = await adaptations(page)
     results.no_page_errors = page.errors.length ? page.errors.join('\n') : null
     writeFileSync(`${opt.out}.adaptations.json`, JSON.stringify(results, null, 2) + '\n')
+  } catch (e) {
+    console.error(`electron's output (last 100 lines):\n${log.join('').split('\n').slice(-100).join('\n')}`)
+    throw e
   } finally {
     await stop()
     // entry.js's reports of anything that tried to reach the network, or threw in main.
@@ -435,6 +447,11 @@ async function main() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Node exits 0 when nothing is left to wait for, even with main's promise unsettled.
+  process.once('beforeExit', () => {
+    console.error('electron-bounds: stopped with work left (an awaited promise never settled)')
+    process.exit(1)
+  })
   main().then(
     () => process.exit(0),
     (e) => {
