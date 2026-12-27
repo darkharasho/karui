@@ -613,7 +613,16 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                // KarUI (M3 CI fix): a fallback family keeps the requested weight and style
+                // (and features). Stock GPUI looked the fallback fonts up as they are, regular,
+                // so semibold text in a missing family (KarUI's `.SystemUIFont` on a system
+                // without its font, DejaVu Sans on the CI runner) was drawn regular.
+                let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
+                    lookup_font(&Font {
+                        family: fallback.family.clone(),
+                        ..font.clone()
+                    })
+                });
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1435,17 +1444,43 @@ pub(crate) mod font_resolution_tests {
         {
             let mut font_ids = text_system.font_ids_by_font.write();
             font_ids.insert(requested.clone(), missing.clone());
+            // KarUI (M3 CI fix): fallbacks are looked up bold and italic, as requested.
             for fallback in &text_system.fallback_font_stack {
-                font_ids.insert(fallback.clone(), missing.clone());
+                font_ids.insert(font(fallback.family.clone()).bold().italic(), missing.clone());
             }
-            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(42)));
+            font_ids.insert(font("Arial").bold().italic(), CachedFont::Direct(FontId(42)));
         }
 
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
-        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial")));
+        assert_eq!(text_system.get_font_for_id(FontId(42)), Some(font("Arial").bold().italic()));
 
         text_system.fallback_font_stack.clear();
         assert_eq!(text_system.resolve_font(&requested), FontId(42));
+    }
+
+    /// KarUI (M3 CI fix): a missing family's fallback keeps the requested weight: semibold
+    /// text falls back to the fallback family's bold face, not its regular one.
+    #[test]
+    fn fallback_keeps_the_requested_weight() {
+        let text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
+        let mut requested = font("Missing Font");
+        requested.weight = FontWeight::SEMIBOLD;
+        let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(requested.clone(), missing.clone());
+            for fallback in &text_system.fallback_font_stack {
+                let mut semibold = fallback.clone();
+                semibold.weight = FontWeight::SEMIBOLD;
+                font_ids.insert(fallback.clone(), missing.clone());
+                font_ids.insert(semibold, missing.clone());
+            }
+            let mut semibold = font("Arial");
+            semibold.weight = FontWeight::SEMIBOLD;
+            font_ids.insert(font("Arial"), CachedFont::Direct(FontId(1)));
+            font_ids.insert(semibold, CachedFont::Direct(FontId(2)));
+        }
+        assert_eq!(text_system.resolve_font(&requested), FontId(2), "the semibold face");
     }
 
     pub(crate) struct CountingTextSystem {
