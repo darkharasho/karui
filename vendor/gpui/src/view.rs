@@ -348,6 +348,9 @@ struct ViewElementState {
     /// KarUI (M3 Task 12): set when this frame's prepaint replayed it at a new origin, for its
     /// paint to replay at the same.
     moved: Option<ReplayOffset>,
+    /// KarUI (M3 CI fix): the frame its ranges index (`KaruiSplice::frame`). Only ranges into the
+    /// last frame are replayed.
+    frame: u64,
 }
 
 struct ViewElementCacheKey {
@@ -803,6 +806,7 @@ fn prepaint_view(
                             && state.cache_key.text_style == text_style
                             && state.cache_key.opacity.to_bits() == opacity.to_bits()
                             && state.cache_key.scale_factor.to_bits() == scale_factor.to_bits()
+                            && state.frame == window.karui.rendered
                             && !window.refreshing =>
                     {
                         if let Some(holes) = window.karui_take_holes() {
@@ -810,6 +814,7 @@ fn prepaint_view(
                             window.karui_splice_prepaint(state.prepaint_range.clone(), holes, cx);
                             cx.entities.extend_accessed(state.accessed_entities.iter().copied());
                             state.prepaint_range = prepaint_start..window.prepaint_index();
+                            state.frame = window.karui.frame;
                             state.moved = None;
                             return (None, state);
                         }
@@ -829,6 +834,7 @@ fn prepaint_view(
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && element_state.frame == window.karui.rendered
                     && let Some(offset) = element_state.replay_offset(
                         bounds,
                         &content_mask,
@@ -846,6 +852,7 @@ fn prepaint_view(
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.frame = window.karui.frame;
                     if let Some(offset) = offset {
                         element_state.cache_key.bounds = bounds;
                         element_state.cache_key.content_mask = content_mask;
@@ -904,6 +911,7 @@ fn prepaint_view(
                         prepaint_movable,
                         pointer,
                         moved: None,
+                        frame: window.karui.frame,
                     },
                 )
             },
@@ -1478,5 +1486,96 @@ mod tests {
             })
             .expect("quads");
         assert!(green, "the hovered group's style is drawn");
+    }
+
+    // KarUI (M3 CI fix): a cached view inside a deferred draw that was replayed.
+
+    /// Renders a line of text and counts its renders (drawn cached in the overlay).
+    struct Inner {
+        renders: usize,
+    }
+
+    impl Render for Inner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().size_full().child("inner text")
+        }
+    }
+
+    /// A cached view holding a deferred overlay: a line of text, then `inner`, cached.
+    struct Holder {
+        inner: Entity<Inner>,
+    }
+
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(crate::deferred(
+                div()
+                    .w(px(200.))
+                    .h(px(100.))
+                    .child("overlay text")
+                    .child(self.inner.clone().cached(crate::StyleRefinement::default().size(px(50.)))),
+            ))
+        }
+    }
+
+    /// The holder, cached, then two lines of text (shaped before the holder prepaints).
+    struct OverlayRoot {
+        holder: Entity<Holder>,
+    }
+
+    impl Render for OverlayRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(300.))
+                .h(px(400.))
+                .child(self.holder.clone().cached(crate::StyleRefinement::default().size(px(200.))))
+                .child(div().child("line 1"))
+                .child(div().child("line 2"))
+        }
+    }
+
+    /// A replayed range copies the output of the cached views inside it, not their recorded
+    /// ranges. Here the holder is replayed in place (its overlay with it) earlier in the frame's
+    /// line layouts than it was drawn (the root's text, which comes first, kept its measurement
+    /// and isn't shaped again), so `inner`'s recorded range no longer points at its own line
+    /// layouts. When the holder renders again, its overlay is prepainted outside its `refreshing`
+    /// scope, and `inner` must render, not replay that range: replayed, it read other views' line
+    /// layouts, or past the end of them (a panic in `reuse_layouts`: HML's edit menu over its
+    /// Settings dialog with the CI runner's fonts).
+    #[gpui::test]
+    fn cached_view_in_a_replayed_overlay_renders_after_its_output_moved(cx: &mut TestAppContext) {
+        let inner = cx.new(|_| Inner { renders: 0 });
+        let holder = cx.new({
+            let inner = inner.clone();
+            move |_| Holder { inner }
+        });
+        let window = cx.add_window({
+            let holder = holder.clone();
+            move |_, _| OverlayRoot { holder }
+        });
+        // Draws once, the holder notified first when `holder_too` (in the same update, so the
+        // test platform draws nothing in between), and returns inner's renders.
+        let draw = |cx: &mut TestAppContext, holder_too: bool| {
+            cx.update_window(window.into(), |_, window, cx| {
+                if holder_too {
+                    holder.update(cx, |_, cx| cx.notify());
+                }
+                window.draw(cx).clear(cx)
+            })
+            .expect("draw");
+            inner.read_with(cx, |inner, _| inner.renders)
+        };
+        let first = draw(cx, true);
+        assert!(first >= 1, "inner rendered");
+        // The holder renders; inner, drawn last frame, is replayed.
+        assert_eq!(draw(cx, true), first, "inner replayed");
+        // The holder is replayed in place, its overlay with it: the root's text kept its
+        // measurement and isn't shaped again, so they sit a line layout or two earlier.
+        assert_eq!(draw(cx, false), first, "the holder replayed, inner in it");
+        // The holder renders: inner's recorded range is from the frame before last.
+        assert_eq!(draw(cx, true), first + 1, "inner rendered, its recorded range was stale");
+        // Drawn last frame, its range is current again: replayed.
+        assert_eq!(draw(cx, true), first + 1, "inner replayed");
     }
 }

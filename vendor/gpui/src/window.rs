@@ -1083,6 +1083,14 @@ pub(crate) struct KaruiSplice {
     /// How many draws spliced the root, and how many draws there were.
     pub(crate) splices: u64,
     pub(crate) draws: u64,
+    /// KarUI (M3 CI fix): the frame the ranges cached views record now index, and the frame
+    /// `rendered_frame` is: a cached view replays only ranges recorded in the latter. A view
+    /// inside a replayed range isn't drawn itself, so its recorded ranges stay those of the frame
+    /// it was last drawn in, while the replay may have put its output elsewhere (a line layout
+    /// fewer before it). A spliced frame keeps last frame's places, so it keeps its id.
+    pub(crate) frame: u64,
+    pub(crate) rendered: u64,
+    frame_ids: u64,
 }
 
 impl KaruiSplice {
@@ -4538,6 +4546,12 @@ impl Window {
         }
 
         self.layout_engine.as_mut().unwrap().clear();
+        // A stale splice moved what follows a hole: no range recorded before it is valid.
+        if self.karui.spliced && self.karui.root_stale {
+            self.karui.frame_ids += 1;
+            self.karui.frame = self.karui.frame_ids;
+        }
+        self.karui.rendered = self.karui.frame;
         if self.karui.spliced {
             self.text_system().karui_finish_spliced();
         } else {
@@ -5346,6 +5360,8 @@ impl Window {
     /// KarUI (M3 Task 13): decides whether this draw splices the root or renders it.
     fn karui_plan_draw(&mut self) {
         self.karui.draws += 1;
+        self.karui.frame_ids += 1;
+        self.karui.frame = self.karui.frame_ids;
         self.karui.spliced = false;
         self.karui.holes = None;
         self.karui.root = if self.karui.cached_root {
@@ -5539,6 +5555,8 @@ impl Window {
         mut holes: Vec<KaruiSpan>,
         cx: &mut App,
     ) {
+        // The replayed parts keep their places, so the ranges recorded last frame stay valid.
+        self.karui.frame = self.karui.rendered;
         holes.sort_by_key(|hole| hole.prepaint.start.dispatch_tree_index);
         let mut stack = Vec::new();
         let mut segments = Vec::new();
