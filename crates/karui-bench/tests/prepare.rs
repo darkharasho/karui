@@ -177,7 +177,9 @@ fn probe_types_with_real_keys() {
 /// its own frame loop (karui-host `bench_drive::KeepFrames`).
 #[test]
 fn probe_keeps_frames_running_while_typing() {
-    let probe = include_str!("../../../bench/probe.js");
+    // A Windows checkout (core.autocrlf) gives probe.js CRLF line endings; the body search
+    // below looks for "\n  }\n".
+    let probe = include_str!("../../../bench/probe.js").replace("\r\n", "\n");
     let start = probe.find("async function type(").expect("the probe has type()");
     let body = &probe[start..];
     let body = &body[..body.find("\n  }\n").expect("type() ends")];
