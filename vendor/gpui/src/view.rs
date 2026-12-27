@@ -282,6 +282,8 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// KarUI (M3 CI fix): a cached view's box, whose unsnapped size its content is laid out at.
+    karui_layout: Option<LayoutId>,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -304,6 +306,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            karui_layout: None,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -513,7 +516,7 @@ pub(crate) fn karui_prepaint_hole(
     let view = span.view.clone();
     let element = window.with_rem_size(Some(span.rem_size), |window| {
         window.with_content_mask(Some(span.content_mask), |window| {
-            prepaint_view(entity_id, Some(&span.global_id), span.bounds, &mut None, window, cx, &mut |window, cx| {
+            prepaint_view(entity_id, Some(&span.global_id), span.bounds, span.layout_size, &mut None, window, cx, &mut |window, cx| {
                 render_view(view.clone(), window, cx)
             })
         })
@@ -604,6 +607,7 @@ impl<V: View> Element for ViewElement<V> {
                 cx,
                 &mut |window, cx| render_view(view.take().unwrap(), window, cx),
             );
+            self.karui_layout = self.cached_style.is_some().then_some(layout.0);
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
                 start,
@@ -638,10 +642,14 @@ impl<V: View> Element for ViewElement<V> {
                 .flatten()
                 .filter(|_| global_id.is_some())
                 .map(|view| (view, window.karui_span_start(), window.karui.paint_requested.replace(false)));
+            // KarUI (M3 CI fix): its box's size before snapping (an exact length stays
+            // fractional): the size its content was measured at in its parent.
+            let layout_size = self.karui_layout.map_or(bounds.size, |id| window.unsnapped_layout_size(id));
             let prepainted = prepaint_view(
                 entity_id,
                 global_id,
                 bounds,
+                layout_size,
                 element,
                 window,
                 cx,
@@ -655,7 +663,7 @@ impl<V: View> Element for ViewElement<V> {
                 // its span if it had one (its request may still be pending).
                 let requested = window.karui.paint_requested.replace(outer || window.karui.paint_requested.get());
                 if requested || window.rendered_frame.karui_spans.contains_key(&entity_id) {
-                    window.karui_record_prepaint(view, id.clone(), bounds, span_start);
+                    window.karui_record_prepaint(view, id.clone(), bounds, layout_size, span_start);
                 }
             }
             #[cfg(feature = "profiler")]
@@ -773,6 +781,7 @@ fn prepaint_view(
     entity_id: EntityId,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
+    layout_size: Size<Pixels>,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
@@ -876,7 +885,7 @@ fn prepaint_view(
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
-                    element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
+                    element.layout_as_root(Size::<AvailableSpace>::from(layout_size), window, cx);
                     element.prepaint_at(bounds.origin, window, cx);
                     element
                 });
@@ -1577,5 +1586,100 @@ mod tests {
         assert_eq!(draw(cx, true), first + 1, "inner rendered, its recorded range was stale");
         // Drawn last frame, its range is current again: replayed.
         assert_eq!(draw(cx, true), first + 1, "inner replayed");
+    }
+
+    // KarUI (M3 CI fix): a cached view lays its content out at its box's unsnapped size.
+
+    /// Records the unsnapped width it is laid out at (the full width of its parent).
+    struct WidthProbe(std::rc::Rc<std::cell::Cell<f32>>);
+
+    impl crate::Element for WidthProbe {
+        type RequestLayoutState = crate::LayoutId;
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<crate::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut crate::App,
+        ) -> (crate::LayoutId, crate::LayoutId) {
+            let mut style = crate::Style::default();
+            style.size.width = crate::relative(1.).into();
+            style.size.height = px(10.).into();
+            let id = window.request_layout(style, None, cx);
+            (id, id)
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: crate::Bounds<Pixels>,
+            layout: &mut crate::LayoutId,
+            window: &mut Window,
+            _: &mut crate::App,
+        ) {
+            self.0.set(f32::from(window.unsnapped_layout_size(*layout).width));
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: crate::Bounds<Pixels>,
+            _: &mut crate::LayoutId,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut crate::App,
+        ) {
+        }
+    }
+
+    struct Measured(std::rc::Rc<std::cell::Cell<f32>>);
+
+    impl Render for Measured {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(WidthProbe(self.0.clone()))
+        }
+    }
+
+    /// The measured view, cached in a box 100.3 px wide (`exact_width`, not snapped).
+    struct ExactBox {
+        measured: Entity<Measured>,
+    }
+
+    impl Render for ExactBox {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut style = crate::StyleRefinement::default().h(px(50.));
+            style.size.width = Some(px(100.3).into());
+            style.exact_width = Some(px(100.3));
+            div().w(px(300.)).h(px(300.)).child(self.measured.clone().cached(style))
+        }
+    }
+
+    /// A cached piece's box takes the unsnapped size it was measured at (`exact_width`), and its
+    /// content must be laid out at that size too, as it was when measured in its parent. Laid out
+    /// at the box's snapped size (100.5 px here), a line of text that just fit wrapped, the
+    /// piece's image changed size, and the host measured it again: it flipped between the two
+    /// every few frames (an HML card title with the CI runner's fonts).
+    #[gpui::test]
+    fn cached_view_lays_out_its_content_at_the_unsnapped_box_size(cx: &mut TestAppContext) {
+        let width = std::rc::Rc::new(std::cell::Cell::new(0.));
+        let measured = cx.new({
+            let width = width.clone();
+            move |_| Measured(width)
+        });
+        let window = cx.add_window(move |_, _| ExactBox { measured });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).expect("draw");
+        assert!((width.get() - 100.3).abs() < 0.01, "laid out at {}", width.get());
     }
 }

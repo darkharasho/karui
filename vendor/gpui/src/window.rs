@@ -1116,6 +1116,8 @@ pub(crate) struct KaruiSpan {
     pub(crate) opacity: f32,
     pub(crate) content_mask: ContentMask<Pixels>,
     pub(crate) bounds: Bounds<Pixels>,
+    /// The size its content was laid out at (its box's, unsnapped).
+    pub(crate) layout_size: Size<Pixels>,
     pub(crate) prepaint: Range<PrepaintStateIndex>,
     pub(crate) paint: Range<PaintIndex>,
     /// The `group` hitboxes painted around it (`group-hover:` and the like inside it read them).
@@ -5446,6 +5448,7 @@ impl Window {
         view: AnyView,
         global_id: GlobalElementId,
         bounds: Bounds<Pixels>,
+        layout_size: Size<Pixels>,
         start: PrepaintStateIndex,
     ) {
         let span = KaruiSpan {
@@ -5457,6 +5460,7 @@ impl Window {
             opacity: self.element_opacity,
             content_mask: self.content_mask(),
             bounds,
+            layout_size,
             prepaint: start..self.prepaint_index(),
             paint: PaintIndex::default()..PaintIndex::default(),
             groups: Default::default(),

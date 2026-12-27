@@ -90,6 +90,9 @@ outside the piece reaches the screen.
   `exact_height`, `exact_min_height`; see `docs/notes/vendor-gpui.md`). A box snapped to device
   pixels would move the layout after it by a fraction of a pixel. In HML that put every card
   below on another pixel, and each one rendered again, one frame after a card was measured.
+  GPUI lays the cached piece's content out at that unsnapped size too, as it was measured: at the
+  snapped size a title that just fit could wrap, and the piece flipped between measured and
+  cached every few frames.
 - **The intrinsic height is measured, not guessed.** When such a piece is measured, a `Probe`
   wraps its root. After the root's subtree is prepainted, the probe lays the subtree out again on
   its own: the root keeps the width it was drawn at (also a flex or grid root, which Taffy would
