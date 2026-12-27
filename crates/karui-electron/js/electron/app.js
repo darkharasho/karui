@@ -207,6 +207,7 @@ class App extends EventEmitter {
   // Windows registers the scheme for the current user, Linux with a desktop file and
   // mimeapps.list; elsewhere these report false. An unpackaged KarUI app is started as
   // `karui --app-dir <dir>`, so that is its default argument list; a packaged one needs none.
+  // The default program is `execPath`, or the AppImage a packaged app is in.
   setAsDefaultProtocolClient(scheme, exe, args) {
     const [command, list] = this._protocolCommand(exe, args);
     return ops.deepLinkSet(String(scheme), command, list, name);
@@ -227,7 +228,7 @@ class App extends EventEmitter {
   _protocolCommand(exe, args) {
     const appArgs = info.packaged ? [] : ['--app-dir', info.appDir];
     const list = Array.isArray(args) ? args.map(String) : appArgs;
-    return [exe ? String(exe) : info.execPath, list];
+    return [exe ? String(exe) : info.protocolExe, list];
   }
 
   // Windows: the id taskbar grouping and notifications use. Elsewhere nothing happens.

@@ -96,6 +96,15 @@ fn locale() -> String {
     "en-US".into()
 }
 
+/// The program a protocol command starts when the app names none. A packaged app inside an
+/// AppImage runs from a mount that goes away with it, so there it is `$APPIMAGE`.
+fn protocol_exe(spec: &AppSpec) -> PathBuf {
+    std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|path| cfg!(target_os = "linux") && spec.packaged && path.is_absolute() && path.is_file())
+        .unwrap_or_else(|| spec.exec_path.clone())
+}
+
 fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
     let Some(info) = state.extra::<AppInfo>() else {
         return Err(OpError::with_code(
@@ -124,6 +133,7 @@ fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
     let fields = vec![
         ("appDir", text(&info.spec.app_dir)),
         ("execPath", text(&info.spec.exec_path)),
+        ("protocolExe", text(protocol_exe(&info.spec))),
         ("resourcesPath", text(resources)),
         ("packaged", OpValue::Bool(info.spec.packaged)),
         ("isApp", OpValue::Bool(info.manifest.is_some())),

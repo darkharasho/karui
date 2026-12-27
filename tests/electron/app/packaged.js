@@ -20,5 +20,7 @@ console.error(`execPath=${process.execPath}`);
 if (process.platform === 'linux') {
   console.log('registered', app.setAsDefaultProtocolClient('karui-test'));
   console.log('is default', app.isDefaultProtocolClient('karui-test'));
+  // A path the app passes is stored as it is.
+  app.setAsDefaultProtocolClient('karui-explicit', process.execPath);
 }
 app.exit(0);

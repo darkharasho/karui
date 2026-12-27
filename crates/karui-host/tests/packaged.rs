@@ -55,6 +55,8 @@ impl Install {
             // Never the owner's session bus.
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env_remove("KARUI_LAUNCHER")
+            // The tests may themselves be run from inside an AppImage.
+            .env_remove("APPIMAGE")
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -76,6 +78,16 @@ impl Install {
         let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
         assert!(out.status.success(), "{}\nstdout: {stdout}\nstderr: {stderr}", out.status);
         (stdout.replace("main-exited code=0\n", ""), stderr)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Install {
+    /// The `Exec` line of the desktop file registered for `scheme`.
+    fn exec_line(&self, scheme: &str) -> String {
+        let file = self.root.join(format!("data/applications/karui-packaged-fixture-{scheme}.desktop"));
+        let entry = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+        entry.lines().find(|l| l.starts_with("Exec=")).expect("an Exec line").to_owned()
     }
 }
 
@@ -104,12 +116,7 @@ fn a_renamed_host_runs_the_app_beside_it() {
     assert_eq!(stdout, expected(), "{stderr}");
     assert!(stderr.contains(&format!("execPath={}\n", install.exe.display())), "{stderr}");
     #[cfg(target_os = "linux")]
-    {
-        let entry = install.root.join("data/applications/karui-packaged-fixture-karui-test.desktop");
-        let entry = std::fs::read_to_string(entry).unwrap();
-        let exec = format!("Exec=\"{}\" %u", install.exe.display());
-        assert!(entry.lines().any(|l| l == exec), "{entry}");
-    }
+    assert_eq!(install.exec_line("karui-test"), format!("Exec=\"{}\" %u", install.exe.display()));
 
     // Behind a launcher, `process.execPath` is the launcher; the resources stay with the host.
     let launcher = install.root.join("hml");
@@ -127,9 +134,42 @@ fn a_renamed_host_runs_the_app_beside_it() {
         assert!(stderr.contains(&format!("execPath={}\n", install.exe.display())), "{stderr}");
     }
 
+    // Inside an AppImage the registered program is the AppImage: the executable is in a mount that
+    // goes away with the app. `execPath` stays.
+    #[cfg(target_os = "linux")]
+    {
+        let appimage = install.root.join("home/My \"HML\" 'beta' é.AppImage");
+        std::fs::write(&appimage, "").unwrap();
+        let env = [("APPIMAGE", appimage.as_path())];
+        let (stdout, stderr) = install.run(&install.exe, &["--headless", "nxm://x"], &env);
+        // `is default true` among these: the AppImage is what it looks for.
+        assert_eq!(stdout, expected(), "{stderr}");
+        assert!(stderr.contains(&format!("execPath={}\n", install.exe.display())), "{stderr}");
+        // A desktop entry writes a quote as `\\"`.
+        let quoted = appimage.to_str().unwrap().replace('"', r#"\\""#);
+        assert_eq!(install.exec_line("karui-test"), format!("Exec=\"{quoted}\" %u"));
+        assert_eq!(install.exec_line("karui-explicit"), format!("Exec=\"{}\" %u", install.exe.display()));
+
+        // A file that is not there, or a relative path, is not an AppImage.
+        for bad in [install.root.join("gone.AppImage"), PathBuf::from("resources/app/package.json")] {
+            std::fs::remove_dir_all(install.root.join("data/applications")).unwrap();
+            let (stdout, stderr) = install.run(&install.exe, &["--headless", "nxm://x"], &[("APPIMAGE", &bad)]);
+            assert_eq!(stdout, expected(), "{stderr}");
+            assert_eq!(install.exec_line("karui-test"), format!("Exec=\"{}\" %u", install.exe.display()), "{bad:?}");
+        }
+    }
+
     // An explicit `--app-dir` is an unpackaged launch, as before.
     let app = install.dir.join("resources").join("app");
-    let (stdout, stderr) = install.run(&install.exe, &["--headless", "--app-dir", app.to_str().unwrap(), "nxm://x"], &[]);
+    let appimage = app.join("package.json");
+    let env = [("APPIMAGE", appimage.as_path())];
+    let (stdout, stderr) = install.run(&install.exe, &["--headless", "--app-dir", app.to_str().unwrap(), "nxm://x"], &env);
     assert!(stdout.starts_with("isPackaged false\ndefaultApp false true\n"), "{stdout}\n{stderr}");
     assert!(stdout.contains("\nargv [\"<exe>\",\"<dir>/resources/app\",\"nxm://x\"]\n"), "{stdout}");
+    // And an unpackaged launch ignores `APPIMAGE`.
+    #[cfg(target_os = "linux")]
+    {
+        let exec = install.exec_line("karui-test");
+        assert!(exec.starts_with(&format!("Exec=\"{}\" --app-dir ", install.exe.display())), "{exec}");
+    }
 }
