@@ -62,6 +62,37 @@ pub fn app_args(args: &[String]) -> Vec<String> {
     args.iter().filter(|arg| !is_switch(arg)).cloned().collect()
 }
 
+/// The Wayland app id and X11 `WM_CLASS` of a packaged app's windows: Electron 44.8's, so that an
+/// app's taskbar pins, icon and window rules still match after it moves to KarUI. That is the
+/// manifest's `desktopName`, or its name as a slug, or `exec_path`'s name if nothing is left of it.
+pub(crate) fn window_app_id(app_dir: &Path, exec_path: &Path) -> String {
+    let manifest = std::fs::read_to_string(app_dir.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let field = |key: &str| manifest.as_ref()?.get(key)?.as_str().filter(|value| !value.is_empty());
+    if let Some(desktop) = field("desktopName") {
+        return desktop.strip_suffix(".desktop").unwrap_or(desktop).to_owned();
+    }
+    let slug = slug(field("productName").or_else(|| field("name")).unwrap_or("Electron"));
+    if slug.is_empty() { exec_path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { slug }
+}
+
+/// `text` in lower case, without accents, and with one `-` for each run of anything but ASCII
+/// letters and digits.
+fn slug(text: &str) -> String {
+    let decomposed = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(text);
+    let mut slug = String::new();
+    for c in decomposed.chars().filter(|c| !matches!(c, '\u{300}'..='\u{36f}')) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(slug.trim_end_matches('-').len());
+    slug
+}
+
 /// What the main process is told about the app in `app_dir`. `packaged_exec` is
 /// [`Packaged::exec_path`] on a packaged launch, `None` for `--app-dir`.
 pub(crate) fn app_spec(app_dir: &Path, argv: &[String], packaged_exec: Option<&Path>) -> anyhow::Result<AppSpec> {
@@ -123,6 +154,28 @@ mod tests {
         assert_eq!(found.exec_path, Path::new("/opt/hml/hml"));
         assert_eq!(found.app_dir, dir.join("resources").join("app"));
         assert_eq!(find(&exe, Some(OsStr::new(""))).expect("packaged").exec_path, exe);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each expected value was read from Electron 44.8.0 running that manifest as `Exe-Name`.
+    #[test]
+    fn windows_have_the_app_id_electron_gives_them() {
+        let dir = folder("app-id", true);
+        for (manifest, expected) in [
+            (r#"{"name":"hml"}"#, "hml"),
+            (r#"{"name":"Pkg-Name"}"#, "pkg-name"),
+            (r#"{"name":"@scope/pkg"}"#, "scope-pkg"),
+            (r#"{"name":"pkg-name","productName":"My App"}"#, "my-app"),
+            (r#"{"name":"x","productName":"My_App.v2 (Bèta)!"}"#, "my-app-v2-beta"),
+            (r#"{"name":"x","productName":"-A  b--c"}"#, "a-b-c"),
+            (r#"{"name":"x","productName":"日本"}"#, "Exe-Name"),
+            (r#"{"name":"pkg-name","desktopName":"Some.Desk.desktop"}"#, "Some.Desk"),
+            (r#"{"name":"x","productName":"","desktopName":"plain"}"#, "plain"),
+            ("{}", "electron"),
+        ] {
+            std::fs::write(dir.join("resources/app/package.json"), manifest).unwrap();
+            assert_eq!(window_app_id(&dir.join("resources/app"), Path::new("/opt/Exe-Name")), expected, "{manifest}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

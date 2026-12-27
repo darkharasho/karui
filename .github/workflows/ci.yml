@@ -358,6 +358,13 @@ jobs:
           WLR_RENDERER: pixman
         run: cargo test --release -p karui-host --test parity -- --nocapture
 
+      # A packaged app's windows have the app id its Electron build's have. In cage, as above.
+      - name: Test karui-host window identity (Linux)
+        if: runner.os == 'Linux'
+        env:
+          WLR_RENDERER: pixman
+        run: cargo test --release -p karui-host --test window_identity
+
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         run: cargo build --release -p karui-host -p karui-bench

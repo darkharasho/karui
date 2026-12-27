@@ -3734,6 +3734,7 @@ dependencies = [
  "gpui_platform",
  "gpui_renderer_d3d11",
  "gpui_renderer_wgpu",
+ "icu_normalizer",
  "image",
  "karui-bench",
  "karui-electron",

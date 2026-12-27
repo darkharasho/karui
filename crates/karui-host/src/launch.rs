@@ -364,6 +364,8 @@ struct Ui {
     shown: Rc<RefCell<HashMap<u32, Shown>>>,
     /// Windows closed before they finished opening.
     closed: Rc<RefCell<HashSet<u32>>>,
+    /// What desktops match every window to the app by.
+    app_id: String,
     /// Where file dialogs are shown.
     dialogs: Arc<dyn DialogBackend>,
     exit: Rc<Cell<Option<i32>>>,
@@ -394,8 +396,9 @@ fn hex_color(text: &str) -> Option<Hsla> {
     Some(Rgba { r, g, b, a }.into())
 }
 
-/// `BrowserWindow` options -> GPUI window options.
-fn window_options(options: &Value, cx: &App) -> WindowOptions {
+/// `BrowserWindow` options -> GPUI window options. GPUI makes `app_id` the Wayland app id and both
+/// parts of the X11 `WM_CLASS`.
+fn window_options(options: &Value, app_id: &str, cx: &App) -> WindowOptions {
     let number = |key: &str| options.get(key).and_then(Value::as_f64).map(|v| v as f32);
     let flag = |key: &str| options.get(key).and_then(Value::as_bool);
     let content = size(px(number("width").unwrap_or(800.0)), px(number("height").unwrap_or(600.0)));
@@ -414,7 +417,7 @@ fn window_options(options: &Value, cx: &App) -> WindowOptions {
             (w, h) => Some(size(px(w.unwrap_or(0.0)), px(h.unwrap_or(0.0)))),
         },
         window_decorations: frameless.then_some(WindowDecorations::Client),
-        app_id: Some("karui".into()),
+        app_id: Some(app_id.into()),
         ..Default::default()
     }
 }
@@ -611,7 +614,7 @@ impl Ui {
     fn open(&self, id: u32, wc: u32, options: &Value, cx: &mut App) {
         let background = options.get("backgroundColor").and_then(Value::as_str).and_then(hex_color);
         let (core, shown, events) = (self.core.clone(), self.shown.clone(), self.events.clone());
-        let opening = cx.open_window(window_options(options, cx), move |window, cx| {
+        let opening = cx.open_window(window_options(options, &self.app_id, cx), move |window, cx| {
             // A close request asks the main process; it decides, as in Electron.
             window.on_window_should_close(cx, move |_, _| {
                 let _ = events.send(UiEvent::CloseRequested { id });
@@ -697,6 +700,10 @@ impl Host {
         let (port, handle) = channel(Box::new(|| {}));
         let spec = crate::packaged::app_spec(&options.app_dir, &options.argv, options.packaged_exec.as_deref())?;
         crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&spec.app_dir));
+        let app_id = match spec.packaged {
+            true => crate::packaged::window_app_id(&spec.app_dir, &spec.exec_path),
+            false => "karui".to_owned(),
+        };
         let exited = msgs.clone();
         let main_thread = std::thread::Builder::new().name("main-js".into()).spawn(move || {
             let code = match run_main_process(spec, port) {
@@ -743,6 +750,7 @@ impl Host {
             commands,
             shown: Rc::default(),
             closed: Rc::default(),
+            app_id,
             dialogs: options.dialogs.unwrap_or_else(|| Arc::new(GpuiPicker)),
             exit: exit.clone(),
             bench: RefCell::new(options.bench),
