@@ -1,0 +1,33 @@
+-- response
+request finish
+request close
+uncaughtException: thrown by 'response'
+still waiting
+request abort
+-- redirect
+request finish
+request close
+uncaughtException: thrown by 'redirect'
+response 200 OK
+response end 8 "the body"
+response close
+-- redirect, manual
+request finish
+request close
+request error Redirect was cancelled
+uncaughtException: thrown by 'redirect'
+-- redirect, manual, followed
+request finish
+request close
+uncaughtException: thrown after followRedirect()
+response 200 OK
+response end 8 "the body"
+response close
+-- login
+request finish
+request close
+uncaughtException: thrown by 'login'
+still waiting
+request abort
+closed
+uncaughtException: net::ERR_UNSAFE_PORT

@@ -319,15 +319,28 @@ class ClientRequest extends Writable {
       login: (info) =>
         new Promise((resolve) => {
           const answer = (username, password) => resolve(username === undefined ? null : [username, password ?? '']);
-          if (!this.emit('login', info, answer)) answer();
+          if (!this._tell('login', info, answer)) answer();
         }),
       response: (head, received) => {
         this._response = new IncomingMessage(job.rid, head, received, (err) => this._fail(err));
-        this.emit('response', this._response);
+        this._tell('response', this._response);
       },
     }).catch((err) => {
       if (!job.cancelled) this._fail(err);
     });
+  }
+
+  // Emits an event from inside `load`. What a listener throws is the app's uncaught exception,
+  // reported once the events this one led to are out; the request goes on.
+  _tell(event, ...args) {
+    try {
+      return this.emit(event, ...args);
+    } catch (err) {
+      setImmediate(() => {
+        throw err;
+      });
+      return true;
+    }
   }
 
   // Whether to follow it.
@@ -340,12 +353,9 @@ class ClientRequest extends Writable {
     this._follow = () => {
       follow = true;
     };
-    try {
-      this.emit('redirect', status, method, target, headers);
-    } finally {
-      this._follow = null;
-      if (!follow && !this._aborted) this._die(new Error('Redirect was cancelled'));
-    }
+    this._tell('redirect', status, method, target, headers);
+    this._follow = null;
+    if (!follow && !this._aborted) this._die(new Error('Redirect was cancelled'));
     return follow && !this._aborted;
   }
 
@@ -368,7 +378,7 @@ class ClientRequest extends Writable {
 
   _die(err) {
     // Once its body is sent, the request is destroyed, and a second `destroy` emits nothing.
-    if (this.destroyed && err) this.emit('error', err);
+    if (this.destroyed && err) this._tell('error', err);
     this.destroy(err);
     if (this._job === null) return;
     cancel(this._job);
