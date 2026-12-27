@@ -12,3 +12,25 @@
   it moves are asserted by the `#[ignore]`d `*_scrollbar_gutter` tests in `tests/parity.rs`.
 - **No letter spacing.** GPUI has none, so `tracking-tight` headings are about 6 px wider than in
   Chromium (`tests/parity.rs` allows 7 px there).
+- **`net.request` drops `Authorization` on a redirect to another origin** (scheme, host or port),
+  as the Fetch standard does. Deliberate: Electron 44.8.0 sends it on, to another port and to
+  another host, with `redirect: 'follow'` and with `followRedirect()`. Everything else is as in
+  Electron: `Cookie` is dropped on every redirect, and other headers the app set, such as
+  `Private-Token`, are sent on. A server that needs `Authorization` after such a redirect has to be
+  asked by the app itself.
+- **`net.request` options that are ignored:** `useSessionCookies`, `credentials`, `origin`,
+  `referrerPolicy`, `cache`, `priority`, `priorityIncremental` and `bypassCustomProtocolHandlers`.
+  `session` and `partition` are checked but only choose the User-Agent: there are no cookies and no
+  HTTP cache, and no remembered logins.
+- **`net` has only `request`:** no `fetch`, `WebSocket`, `resolveHost` or `isOnline`. A request has
+  no `chunkedEncoding` or upload progress (the body is kept in memory and sent whole when it ends).
+  A response's `rawHeaders` have lower-case names.
+- **`net.request` uses no proxy**, the system's included, so `login` is only emitted for a
+  server's 401, and only for Basic.
+- **`net.request` on the wire:** HTTP/1.1 only; `zstd` is not accepted; no `Sec-Fetch-*` headers;
+  `Accept: */*` when the app sets none; and the default User-Agent is
+  `<name>/<version> KarUI/<version> Electron/<version>`, not Chromium's.
+- **`autoUpdater` is only an emitter,** for electron-updater: no `setFeedURL`, `checkForUpdates` or
+  `quitAndInstall`.
+- **`app.relaunch({ args })` of an unpackaged app** has to pass `--app-dir <dir>` among `args`.
+  Electron takes the folder alone, as `process.argv.slice(1)` has it. A packaged app needs neither.

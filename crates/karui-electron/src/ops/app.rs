@@ -96,9 +96,9 @@ fn locale() -> String {
     "en-US".into()
 }
 
-/// The program a protocol command starts when the app names none. A packaged app inside an
-/// AppImage runs from a mount that goes away with it, so there it is `$APPIMAGE`.
-fn protocol_exe(spec: &AppSpec) -> PathBuf {
+/// The program that starts this app again, for `relaunch` and protocol commands. A packaged app
+/// inside an AppImage runs from a mount that goes away with it, so there it is `$APPIMAGE`.
+fn start_exe(spec: &AppSpec) -> PathBuf {
     std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|path| cfg!(target_os = "linux") && spec.packaged && path.is_absolute() && path.is_file())
@@ -144,7 +144,11 @@ fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
     let fields = vec![
         ("appDir", text(&info.spec.app_dir)),
         ("execPath", text(&info.spec.exec_path)),
-        ("protocolExe", text(protocol_exe(&info.spec))),
+        ("startExe", text(start_exe(&info.spec))),
+        // What `relaunch` starts to wait for this process, and its own arguments.
+        ("hostExe", text(std::env::current_exe().unwrap_or_default())),
+        ("startArgs", OpValue::Array(std::env::args_os().skip(1).map(text).collect())),
+        ("relaunchVariable", OpValue::String(crate::relaunch::PARENT_ENV.into())),
         ("resourcesPath", text(resources)),
         ("packaged", OpValue::Bool(info.spec.packaged)),
         ("isApp", OpValue::Bool(info.manifest.is_some())),

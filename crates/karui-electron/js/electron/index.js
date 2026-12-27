@@ -12,6 +12,8 @@ const lazy = {
   nativeImage: () => require('electron/native_image').nativeImage,
   Notification: () => require('electron/notification').Notification,
   safeStorage: () => require('electron/safe_storage').safeStorage,
+  net: () => require('electron/net').net,
+  autoUpdater: () => require('electron/auto_updater').autoUpdater,
 };
 
 for (const name of Object.keys(lazy)) {

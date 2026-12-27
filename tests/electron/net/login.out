@@ -1,0 +1,28 @@
+-- nobody listens
+request finish
+request close
+response 401 Unauthorized
+response end 17 "refused undefined"
+response close
+-- no answer
+request finish
+request close
+login {"isProxy":false,"scheme":"basic","host":"127.0.0.1","realm":"the realm"} number
+response 401 Unauthorized
+response end 17 "refused undefined"
+response close
+-- the right one
+request finish
+request close
+login {"isProxy":false,"scheme":"basic","host":"127.0.0.1","realm":"the realm"} number
+response 200 OK
+response end 7 "welcome"
+response close
+-- the wrong one, then none
+request finish
+request close
+login {"isProxy":false,"scheme":"basic","host":"127.0.0.1","realm":"the realm"} number
+login {"isProxy":false,"scheme":"basic","host":"127.0.0.1","realm":"the realm"} number
+response 401 Unauthorized
+response end 30 "refused Basic dXNlcjp3cm9uZw=="
+response close

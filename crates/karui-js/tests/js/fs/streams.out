@@ -1,0 +1,31 @@
+new: true true w 438 true true
+written: 300000 true null open,ready,finish,close
+close(cb): <Buffer 68 e9 6c 6c 6f> true
+append, start: h--+o!
+fd: true false undefined
+range: 2 5 2345 4
+range: 8 100 89ab 4
+range: 0 0 0 1
+chunks: 65536,65536,65536,65536,37856
+chunks of 128 KiB: 131072,131072,37856
+text: [ '0123456789ab' ] [ '3031' ]
+empty: []
+piped hash: true
+as a stream: a9993e364706816aba3e25717850c26c9cd0d89d a9993e364706816aba3e25717850c26c9cd0d89d
+hmac: true
+ENOENT open ENOENT: no such file or directory, open '<tmp>/missing' [close]
+ENOENT open ENOENT: no such file or directory, open '<tmp>/no/dir' [close]
+EISDIR read EISDIR: illegal operation on a directory, read [open,close]
+EBADF write EBADF: bad file descriptor, write [close] null
+TypeError ERR_INVALID_ARG_TYPE The "path" argument must be of type string or an instance of Buffer or URL. Received type number (5)
+TypeError ERR_INVALID_ARG_VALUE The argument 'path' must be a string, Uint8Array, or URL without null bytes. Received 'a\x00b'
+TypeError ERR_INVALID_ARG_TYPE The "options.fd" property must be of type number or an instance of FileHandle. Received type string ('x')
+RangeError ERR_OUT_OF_RANGE The value of "start" is out of range. It must be <= "end" (here: 2). Received 5
+RangeError ERR_OUT_OF_RANGE The value of "start" is out of range. It must be >= 0 && <= 9007199254740991. Received -1
+TypeError ERR_INVALID_ARG_TYPE The "options" argument must be one of type string or object. Received type number (5)
+TypeError ERR_INVALID_ARG_TYPE The "start" argument must be of type number. Received type string ('a')
+TypeError ERR_INVALID_ARG_TYPE The "options.flush" property must be of type boolean. Received type number (1)
+destroyed: true null true
+patched: 0123456789ab
+classes: true true true
+replaced: true

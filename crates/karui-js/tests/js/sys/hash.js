@@ -55,3 +55,26 @@ error(() => crypto.createHash());
 error(() => crypto.createHash('md5').update(5));
 error(() => crypto.createHmac('md5'));
 console.log(crypto.createHash('md5') instanceof crypto.Hash, crypto.createHmac('md5', 'k') instanceof crypto.Hmac);
+
+// Used as streams.
+const { once } = require('events');
+(async () => {
+  const streamed = crypto.createHash('sha1');
+  streamed.end('abc');
+  const [chunk] = await once(streamed, 'data');
+  console.log('streamed:', chunk.toString('hex'));
+  try {
+    streamed.update('d');
+  } catch (err) {
+    console.log(err.code);
+  }
+  console.log('then digest():', streamed.digest('hex'));
+  const done = crypto.createHash('sha1');
+  done.digest();
+  done.write('x');
+  console.log('written after digest():', (await once(done, 'error'))[0].code);
+  const hmac = crypto.createHmac('sha1', 'k');
+  hmac.setEncoding('hex');
+  hmac.end('abc');
+  console.log('hmac:', (await once(hmac, 'data'))[0], JSON.stringify(hmac.digest('hex')));
+})();

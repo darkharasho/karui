@@ -1,0 +1,112 @@
+-- POST 301
+request finish
+request close
+redirect 301 GET <origin>/after
+response 200 OK
+response end 41 "{\"method\":\"GET\",\"url\":\"/after\",\"body\":\"\"}"
+response close
+-- POST 302
+request finish
+request close
+redirect 302 GET <origin>/after
+response 200 OK
+response end 41 "{\"method\":\"GET\",\"url\":\"/after\",\"body\":\"\"}"
+response close
+-- POST 303
+request finish
+request close
+redirect 303 GET <origin>/after
+response 200 OK
+response end 41 "{\"method\":\"GET\",\"url\":\"/after\",\"body\":\"\"}"
+response close
+-- POST 307
+request finish
+request close
+redirect 307 POST <origin>/after
+response 200 OK
+response end 106 "{\"method\":\"POST\",\"url\":\"/after\",\"origin\":\"http://page.test\",\"type\":\"text/plain\",\"length\":\"3\",\"body\":\"abc\"}"
+response close
+-- POST 308
+request finish
+request close
+redirect 308 POST <origin>/after
+response 200 OK
+response end 106 "{\"method\":\"POST\",\"url\":\"/after\",\"origin\":\"http://page.test\",\"type\":\"text/plain\",\"length\":\"3\",\"body\":\"abc\"}"
+response close
+-- PUT 302
+request finish
+request close
+redirect 302 PUT <origin>/after
+response 200 OK
+response end 57 "{\"method\":\"PUT\",\"url\":\"/after\",\"length\":\"3\",\"body\":\"abc\"}"
+response close
+-- the same origin
+request finish
+request close
+redirect 302 GET <origin>/after?q=1#part
+response 200 OK
+response end 94 "{\"method\":\"GET\",\"url\":\"/after?q=1\",\"authorization\":\"Bearer secret\",\"token\":\"custom\",\"body\":\"\"}"
+response close
+-- another origin
+request finish
+request close
+redirect 302 GET <other>/x
+response 200 OK
+response end 60 "other {\"method\":\"GET\",\"url\":\"/x\",\"token\":\"custom\",\"body\":\"\"}"
+response close
+-- another origin, POST 307
+request finish
+request close
+redirect 307 POST <other>/x
+response 200 OK
+response end 76 "other {\"method\":\"POST\",\"url\":\"/x\",\"origin\":\"null\",\"length\":\"3\",\"body\":\"abc\"}"
+response close
+-- another origin, followRedirect()
+request finish
+request close
+redirect 302 GET <other>/x
+response 200 OK
+response end 60 "other {\"method\":\"GET\",\"url\":\"/x\",\"token\":\"custom\",\"body\":\"\"}"
+response close
+-- manual, not followed
+request finish
+request close
+redirect 302 GET <origin>/after
+request error Redirect was cancelled
+-- manual, aborted
+request finish
+request close
+redirect 302 GET <origin>/after
+request abort
+-- manual, response headers
+request finish
+request close
+{"connection":["close"],"content-length":["5"],"location":["/after"]}
+redirect 302 GET <origin>/after
+response 200 OK
+response end 41 "{\"method\":\"GET\",\"url\":\"/after\",\"body\":\"\"}"
+response close
+-- error
+request finish
+request close
+request error Attempted to redirect, but redirect policy was 'error'
+-- no Location
+request finish
+request close
+response 302 Found
+response end 11 "no location"
+response close
+-- to a file
+request finish
+request close
+redirect 302 GET file:///etc/hosts
+request error net::ERR_UNSAFE_REDIRECT
+-- to nonsense
+request finish
+request close
+request error net::ERR_INVALID_REDIRECT
+-- a loop
+request finish
+request close
+request error net::ERR_TOO_MANY_REDIRECTS
+20 redirects

@@ -51,6 +51,7 @@ areas! {
     instance,
     preload,
     notification,
+    net,
 }
 
 #[derive(Debug, Default)]

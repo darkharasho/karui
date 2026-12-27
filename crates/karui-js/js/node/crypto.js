@@ -25,17 +25,18 @@
 // (lib/internal/crypto/hash.js and random.js); webcrypto is the global `crypto`
 // (internal/web/crypto.js), as in Node.
 //
-// Hash and Hmac are not streams here, and they hold their state in a resource that is freed when
-// digest() is called. Not here yet: ciphers, keys, signing, KDFs, subtle and the rest.
+// Hash and Hmac hold their state in a resource that is freed when the digest is made. Not here yet: ciphers, keys, signing, KDFs, subtle and the rest.
 
 const { ops } = internal;
 const { Buffer } = require('buffer');
 const { coded, codes } = require('internal/errors');
 const { validateFunction, validateNumber, validateObject, validateString } = require('internal/validators');
 const web = require('internal/web/crypto');
+const LazyTransform = require('internal/lazy_transform');
 
 const {
   ERR_CRYPTO_HASH_FINALIZED,
+  ERR_CRYPTO_HASH_UPDATE_FAILED,
   ERR_CRYPTO_INVALID_DIGEST,
   ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH,
   ERR_INVALID_ARG_TYPE,
@@ -93,6 +94,8 @@ function createResource(digest, key) {
 
 const kId = Symbol('kId');
 const kFinalized = Symbol('kFinalized');
+// The digest a hash pushed when its stream ended; digest() still returns it.
+const kStreamDigest = Symbol('kStreamDigest');
 
 function bytesOf(view) {
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
@@ -108,7 +111,10 @@ function Hash(algorithm, options) {
     this[kId] = createResource(digest);
   }
   this[kFinalized] = false;
+  Reflect.apply(LazyTransform, this, [options]);
 }
+Object.setPrototypeOf(Hash.prototype, LazyTransform.prototype);
+Object.setPrototypeOf(Hash, LazyTransform);
 
 Hash.prototype.copy = function copy(options) {
   if (this[kFinalized]) throw new ERR_CRYPTO_HASH_FINALIZED();
@@ -125,8 +131,24 @@ Hash.prototype.update = function update(data, encoding) {
   } else {
     throw new ERR_INVALID_ARG_TYPE('data', ['string', 'Buffer', 'TypedArray', 'DataView'], data);
   }
+  if (this[kStreamDigest] !== undefined) throw new ERR_CRYPTO_HASH_UPDATE_FAILED();
   ops.hashUpdate(this[kId], bytes);
   return this;
+};
+
+Hash.prototype._transform = function _transform(chunk, encoding, callback) {
+  if (this[kFinalized]) {
+    callback(new ERR_CRYPTO_HASH_UPDATE_FAILED());
+    return;
+  }
+  this.update(chunk, encoding);
+  callback();
+};
+
+Hash.prototype._flush = function _flush(callback) {
+  this[kStreamDigest] = ops.hashDigest(this[kId]);
+  this.push(Buffer.from(this[kStreamDigest]));
+  callback();
 };
 
 // The digest as a Buffer, or a string in `encoding` when it is one.
@@ -138,7 +160,7 @@ function encodeDigest(bytes, encoding) {
 
 Hash.prototype.digest = function digest(outputEncoding) {
   if (this[kFinalized]) throw new ERR_CRYPTO_HASH_FINALIZED();
-  const bytes = ops.hashDigest(this[kId]);
+  const bytes = this[kStreamDigest] ?? ops.hashDigest(this[kId]);
   this[kFinalized] = true;
   return encodeDigest(bytes, outputEncoding);
 };
@@ -164,9 +186,18 @@ function Hmac(hmac, key, options) {
   const digest = digestName(hmac, () => new ERR_CRYPTO_INVALID_DIGEST(hmac));
   this[kId] = createResource(digest, keyBytes);
   this[kFinalized] = false;
+  Reflect.apply(LazyTransform, this, [options]);
 }
+Object.setPrototypeOf(Hmac.prototype, LazyTransform.prototype);
+Object.setPrototypeOf(Hmac, LazyTransform);
 
 Hmac.prototype.update = Hash.prototype.update;
+Hmac.prototype._transform = Hash.prototype._transform;
+
+Hmac.prototype._flush = function _flush(callback) {
+  this.push(this.digest());
+  callback();
+};
 
 Hmac.prototype.digest = function digest(outputEncoding) {
   // A second digest is empty.

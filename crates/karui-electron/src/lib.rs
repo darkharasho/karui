@@ -11,6 +11,7 @@ mod ops;
 mod os_crypt;
 mod port;
 mod protocol;
+pub mod relaunch;
 mod renderer;
 
 use std::path::PathBuf;

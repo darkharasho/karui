@@ -108,6 +108,48 @@ fn expected() -> String {
     out.lines().filter(|l| !l.starts_with("registered") && !l.starts_with("is default")).map(|l| format!("{l}\n")).collect()
 }
 
+/// `app.relaunch()` starts the AppImage or the launcher again, not the executable in the mount.
+#[cfg(target_os = "linux")]
+fn relaunches(install: &Install) {
+    let app = install.dir.join("resources/app/main.js");
+    std::fs::write(&app, "const { app } = require('electron'); app.relaunch(JSON.parse(process.env.RELAUNCH)); app.exit();").unwrap();
+    // Each stands in for the app: it writes down how it was started.
+    let started = install.root.join("started");
+    let stand_in = |name: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let file = install.root.join(name);
+        let done = started.display();
+        std::fs::write(&file, format!("#!/bin/sh\nprintf '%s|' {name} \"$@\" > '{done}.part'\nmv '{done}.part' '{done}'\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    };
+    let (appimage, launcher, other) = (stand_in("new.AppImage"), stand_in("launcher"), stand_in("other"));
+    let in_appimage = [("APPIMAGE", appimage.as_path()), ("APPDIR", install.dir.as_path())];
+    let behind_launcher = [("KARUI_LAUNCHER", launcher.as_path())];
+    let other_exe = format!(r#"{{"execPath":"{}"}}"#, other.display());
+    // The environment, what `relaunch` is given, and how the stand-in was started.
+    type Case<'a> = (&'a [(&'a str, &'a Path)], &'a str, &'a str);
+    let cases: [Case; 4] = [
+        (&in_appimage, "null", "new.AppImage|--headless|nxm://a b|"),
+        (&in_appimage, r#"{"args":["--updated"]}"#, "new.AppImage|--updated|"),
+        (&in_appimage, &other_exe, "other|"),
+        (&behind_launcher, "null", "launcher|--headless|nxm://a b|"),
+    ];
+    for (env, options, expected) in cases {
+        let mut env = env.to_vec();
+        env.push(("RELAUNCH", Path::new(options)));
+        let (_, stderr) = install.run(&install.exe, &["--headless", "nxm://a b"], &env);
+        let deadline = Instant::now() + TIMEOUT;
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "{options}: nothing was started: {stderr}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), expected, "{options}: {stderr}");
+        std::fs::remove_file(&started).unwrap();
+    }
+    std::fs::write(&app, case("js")).unwrap();
+}
+
 // One test for every launch: copying the binary while another thread starts it fails with
 // "text file busy".
 #[test]
@@ -184,6 +226,9 @@ fn a_renamed_host_runs_the_app_beside_it() {
             assert_eq!(install.exec_line("karui-test"), own, "{what}");
         }
     }
+
+    #[cfg(target_os = "linux")]
+    relaunches(&install);
 
     // An explicit `--app-dir` is an unpackaged launch, as before.
     let app = install.dir.join("resources").join("app");

@@ -1,0 +1,12 @@
+-- default
+first: relaunch true
+first: quit
+second: the first has exited: true
+second: another process: true
+second: last argument
+
+-- options
+first: quit
+one "quoted" argument: the old process has exited
+one "quoted" argument: the old process has exited
+

@@ -1,0 +1,27 @@
+-- before the response
+request finish
+request close
+request abort
+the server saw it
+-- at once
+request abort
+request close
+-- in the body
+request finish
+request close
+response 200 OK
+request abort
+response close
+the server saw it
+-- after the end
+request finish
+request close
+response 200 OK
+response end 0 ""
+response close
+request abort
+-- destroying the response
+request finish
+request close
+response 200 OK
+response close

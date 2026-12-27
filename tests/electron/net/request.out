@@ -1,0 +1,141 @@
+before ready: net module can only be used after app is ready
+-- a URL
+request finish
+request close
+response 200 OK
+response end 61 "{\"method\":\"GET\",\"url\":\"/echo\",\"agent\":\"karui-test\",\"body\":\"\"}"
+response close
+-- parts
+1 undefined
+request finish
+request close
+response 200 OK
+response end 81 "{\"method\":\"GET\",\"url\":\"/echo?a=b\",\"agent\":\"electron-builder\",\"one\":\"1\",\"body\":\"\"}"
+response close
+-- POST
+request finish
+request close
+response 200 OK
+response end 104 "{\"method\":\"POST\",\"url\":\"/echo\",\"agent\":\"karui-test\",\"type\":\"text/plain\",\"length\":\"9\",\"body\":\"some text\"}"
+response close
+-- POST with no body
+request finish
+request close
+response 200 OK
+response end 95 "{\"method\":\"POST\",\"url\":\"/echo\",\"agent\":\"karui-test\",\"type\":\"text/plain\",\"length\":\"0\",\"body\":\"\"}"
+response close
+-- an HTTP error is a response
+request finish
+request close
+response 404 Not Found
+response end 12 "no such page"
+response close
+-- response headers
+request finish
+request close
+response 200 Just Fine
+{"multi":"a, b","cookies":["a=1","b=2"],"etag":"one"} 1.1
+response end 0 ""
+response close
+-- gzip
+request finish
+request close
+gzip true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- x-gzip
+request finish
+request close
+x-gzip true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- deflate
+request finish
+request close
+deflate true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- deflate-raw
+request finish
+request close
+deflate true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- br
+request finish
+request close
+br true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- gzip-cut
+request finish
+request close
+gzip true
+response 200 OK
+response end 30000 
+response close
+a start of it: true
+-- gzip-more
+request finish
+request close
+gzip true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- gzip-not
+request finish
+request close
+gzip true
+response 200 OK
+request error net::ERR_CONTENT_DECODING_FAILED
+response error net::ERR_CONTENT_DECODING_FAILED
+response close
+-- unknown
+request finish
+request close
+unknown true
+response 200 OK
+response end 30000 
+response close
+decoded: true
+-- what it accepts
+request finish
+request close
+response 200 OK
+response end 17 "gzip, deflate, br"
+response close
+-- what a range accepts
+request finish
+request close
+response 200 OK
+response end 8 "identity"
+response close
+-- an encoding not asked for
+request finish
+request close
+request error net::ERR_CONTENT_DECODING_FAILED
+-- 20 MB
+request finish
+request close
+response 200 OK
+response end 0 ""
+response close
+true n7e3DE5VyP9MJ7p0cLRRuRhh7BspXfPrOuX/zRlXJbVhBNe18uSg9/P4VMb+hibHuVWIp2NShGnCk9I/kXz9uQ==
+-- a slow consumer
+request finish
+request close
+response 200 OK
+held back: true
+request abort
+response close

@@ -11,6 +11,8 @@ const NURSERY_MIB: u32 = 1;
 const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [app args…] [--no-renderer] [--bench-report <url> --bench-t0 <unix ms> [--bench-drive <spec.json>]]\n       karui --headless --app-dir <dir> [app args…] [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
+    // This process may only be here to start the app again once another one has ended.
+    karui_electron::relaunch::run_if_waiting();
     // Before any thread starts, so none of them gets an arena of its own beyond the cap.
     karui_host::idle::cap_malloc_arenas(karui_host::idle::ARENA_MAX);
     // SAFETY: no other thread exists yet, so nothing can read the environment while it is being

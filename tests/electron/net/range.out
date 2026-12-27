@@ -1,0 +1,16 @@
+-- one range
+request finish
+request close
+response 206 Partial Content
+{"range":"bytes 2-5/20","length":"4"}
+"2345"
+response end 0 ""
+response close
+-- several ranges
+request finish
+request close
+response 206 Partial Content
+{"type":"multipart/byteranges; boundary=cut","length":"138"}
+"--cut\r\nContent-Range: bytes 0-1/20\r\n\r\n01\r\n--cut\r\nContent-Range: bytes 5-7/20\r\n\r\n567\r\n--cut\r\nContent-Range: bytes 18-19/20\r\n\r\nij\r\n--cut--\r\n"
+response end 0 ""
+response close

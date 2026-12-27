@@ -28,3 +28,8 @@ TypeError ERR_INVALID_ARG_TYPE The "algorithm" argument must be of type string. 
 TypeError ERR_INVALID_ARG_TYPE The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (5)
 TypeError ERR_INVALID_ARG_TYPE The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received undefined
 true true
+streamed: a9993e364706816aba3e25717850c26c9cd0d89d
+ERR_CRYPTO_HASH_UPDATE_FAILED
+then digest(): a9993e364706816aba3e25717850c26c9cd0d89d
+written after digest(): ERR_CRYPTO_HASH_UPDATE_FAILED
+hmac: f9bef091fe00d9f5128593836dba99e193f08174 ""

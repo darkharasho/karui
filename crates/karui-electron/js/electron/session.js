@@ -1,6 +1,7 @@
 'use strict';
 // `session`: the default session and partitions. Every partition shares the default session's
-// storage in this version (warned about once), and `protocol` is the same object everywhere.
+// storage in this version (warned about once), and `protocol` is the same object everywhere. There
+// is no HTTP cache, so `fromPartition`'s `{ cache: false }` changes nothing.
 
 const EventEmitter = require('node/events');
 const { protocol } = require('electron/protocol');
@@ -44,6 +45,7 @@ function fromPartition(partition) {
 }
 
 module.exports = {
+  Session,
   session: {
     get defaultSession() {
       return defaultSession;

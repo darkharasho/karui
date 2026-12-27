@@ -640,4 +640,4 @@ function networkResponse(head, rid, method, watch, done, signal, listener) {
   });
 }
 
-module.exports = { fetch, Request, Response };
+module.exports = { fetch, Request, Response, BAD_PORTS };

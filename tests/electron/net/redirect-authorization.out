@@ -1,0 +1,42 @@
+-- same origin, follow
+request finish
+request close
+redirect 302 GET <url>
+response 200 OK
+response end 19 "same: Bearer secret"
+response close
+-- same origin, followRedirect()
+request finish
+request close
+redirect 302 GET <url>
+response 200 OK
+response end 19 "same: Bearer secret"
+response close
+-- other port, follow
+request finish
+request close
+redirect 302 GET <url>
+response 200 OK
+response end 16 "other: undefined"
+response close
+-- other port, followRedirect()
+request finish
+request close
+redirect 302 GET <url>
+response 200 OK
+response end 16 "other: undefined"
+response close
+-- other host, follow
+request finish
+request close
+redirect 302 GET <url>
+response 200 OK
+response end 15 "same: undefined"
+response close
+-- other host, followRedirect()
+request finish
+request close
+redirect 302 GET <url>
+response 200 OK
+response end 15 "same: undefined"
+response close

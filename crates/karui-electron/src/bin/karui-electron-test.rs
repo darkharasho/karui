@@ -7,6 +7,7 @@ use std::process::exit;
 use karui_electron::{channel, fake::FakeUi, run_main_process, run_script, AppSpec};
 
 fn main() {
+    karui_electron::relaunch::run_if_waiting();
     let mut args = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned());

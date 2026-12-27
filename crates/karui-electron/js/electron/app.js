@@ -3,6 +3,7 @@
 
 const EventEmitter = require('node/events');
 const pathModule = require('node/path');
+const { requireBuiltin } = require('internal/loader');
 const pump = require('electron/pump');
 const { makeEvent } = require('electron/event');
 
@@ -100,6 +101,25 @@ class App extends EventEmitter {
       }
       this._finish(0);
     });
+  }
+
+  // Starts a process that waits for this one to end, however it does, and then becomes the app
+  // again (src/relaunch.rs): with this one's arguments, or with `args`; as `execPath`, or as the
+  // AppImage a packaged app is in. Each call starts one.
+  relaunch(options) {
+    const { execPath, args } = options ?? {};
+    const isGiven = typeof execPath === 'string' || Array.isArray(args);
+    const program = typeof execPath === 'string' && execPath !== '' ? execPath : info.startExe;
+    const list = isGiven ? (args ?? []).map(String) : info.startArgs;
+    const { spawn } = requireBuiltin('child_process');
+    const child = spawn(info.hostExe, [program, ...list], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, [info.relaunchVariable]: String(process.pid) },
+    });
+    child.on('error', (err) => console.error(`KarUI: app.relaunch: ${err.message}`));
+    child.unref();
+    return child.pid !== undefined;
   }
 
   // Ends the process at once, without `before-quit` or `will-quit`.
@@ -228,7 +248,7 @@ class App extends EventEmitter {
   _protocolCommand(exe, args) {
     const appArgs = info.packaged ? [] : ['--app-dir', info.appDir];
     const list = Array.isArray(args) ? args.map(String) : appArgs;
-    return [exe ? String(exe) : info.protocolExe, list];
+    return [exe ? String(exe) : info.startExe, list];
   }
 
   // Windows: the id taskbar grouping and notifications use. Elsewhere nothing happens.

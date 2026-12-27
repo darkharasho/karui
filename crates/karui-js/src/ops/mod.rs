@@ -10,6 +10,7 @@
 //! run on the event loop's current-thread Tokio runtime, so they can use Tokio's I/O and timers.
 
 pub mod child;
+mod chromium;
 mod crypto;
 mod errno;
 mod fetch;

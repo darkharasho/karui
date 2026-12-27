@@ -1,0 +1,4 @@
+-- self-signed
+request finish
+request close
+request error net::ERR_CERT_AUTHORITY_INVALID

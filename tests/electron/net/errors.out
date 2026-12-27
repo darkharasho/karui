@@ -1,0 +1,99 @@
+-- refused
+request finish
+request close
+request error net::ERR_CONNECTION_REFUSED
+-- no such host
+request finish
+request close
+request error net::ERR_NAME_NOT_RESOLVED
+-- an unsafe port
+request finish
+request close
+request error net::ERR_UNSAFE_PORT
+-- no answer
+request finish
+request close
+request error net::ERR_EMPTY_RESPONSE
+-- cut short, /cut
+request finish
+request close
+response 200 OK
+request error net::ERR_CONTENT_LENGTH_MISMATCH
+response error net::ERR_CONTENT_LENGTH_MISMATCH
+response close
+200000 bytes came
+-- cut short, /cut-chunked
+request finish
+request close
+response 200 OK
+request error net::ERR_INCOMPLETE_CHUNKED_ENCODING
+response error net::ERR_INCOMPLETE_CHUNKED_ENCODING
+response close
+200000 bytes came
+-- header Host
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Content-Length
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Transfer-Encoding
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Keep-Alive
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header TE
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Trailer
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Upgrade
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Cookie2
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Proxy-Thing
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- header Connection
+request finish
+request close
+request error net::ERR_INVALID_ARGUMENT
+-- another protocol
+throws Error: ClientRequest only supports http: and https: protocols
+-- not a URL
+throws TypeError: Invalid URL
+-- redirect mode
+throws Error: redirect mode should be one of follow, error or manual
+-- not a session
+throws TypeError: `session` should be an instance of the Session class
+-- not a partition
+throws TypeError: `partition` should be a string
+-- a space in the path
+throws TypeError: Request path contains unescaped characters
+-- not headers
+throws TypeError: headers must be an object
+-- a header name
+throws Error: Invalid header name: 'a b'
+-- a header value
+throws Error: Invalid value for header 'a': 'x
+y'
+-- no header value
+throws Error: `value` required in setHeader("a", value)
+getHeader() Error: `name` is required for getHeader(name)
+removeHeader() Error: `name` is required for removeHeader(name)
+setHeader(1) TypeError: `name` should be a string in setHeader(name, value)
+followRedirect() Error: followRedirect() called, but was not waiting for a redirect
+setHeader after write Error: Can't set headers after they are sent
+removeHeader after write Error: Can't remove headers after they are sent

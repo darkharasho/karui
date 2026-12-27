@@ -5,9 +5,9 @@
 // `fsX` on this thread for the sync form, `fsXAsync` on the blocking pool for the callback form,
 // whose callback runs in a later tick.
 //
-// Not here yet: streams (createReadStream/createWriteStream, with `stream`), watch/watchFile,
-// opendir/Dir, glob, statfs, readv/writev, chown and the f*/l* variants of chmod/utimes, and
-// `bigint` stats (which throw ERR_FEATURE_UNAVAILABLE_ON_PLATFORM).
+// Not here yet: watch/watchFile, opendir/Dir, glob, statfs, readv/writev, chown and the f*/l*
+// variants of chmod/utimes, and `bigint` stats (which throw
+// ERR_FEATURE_UNAVAILABLE_ON_PLATFORM).
 
 const utils = require('internal/fs/utils');
 const cp = require('internal/fs/cp');
@@ -220,7 +220,19 @@ function cpCallback(src, dest, options, cb) {
   callback(require('fs/promises').cp(src, dest, opts), cb);
 }
 
+// --- streams ----------------------------------------------------------------------------------
+
+function createReadStream(path, options) {
+  return new fs.ReadStream(path, options);
+}
+
+function createWriteStream(path, options) {
+  return new fs.WriteStream(path, options);
+}
+
 Object.assign(fs, {
+  createReadStream,
+  createWriteStream,
   existsSync,
   exists,
   readSync,
@@ -244,3 +256,24 @@ Object.defineProperty(fs, 'promises', {
   enumerable: true,
   configurable: true,
 });
+
+// The stream classes, loaded when first used. Libraries such as graceful-fs replace them.
+for (const [name, className] of [
+  ['ReadStream', 'ReadStream'],
+  ['WriteStream', 'WriteStream'],
+  ['FileReadStream', 'ReadStream'],
+  ['FileWriteStream', 'WriteStream'],
+]) {
+  let value;
+  Object.defineProperty(fs, name, {
+    get() {
+      value ??= require('internal/fs/streams')[className];
+      return value;
+    },
+    set(replacement) {
+      value = replacement;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}

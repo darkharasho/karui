@@ -8,7 +8,11 @@
 //!   `{ status, statusText, headers: [[k, v]], url, redirected, rid }`. `redirect` is `'follow'`
 //!   (at most 20), `'manual'` or `'error'`. The body is then read with `ioRead(rid, n)`. A pending
 //!   fetch keeps the process alive, as in Node. Network failures reject with the cause: a system
-//!   error (`ECONNREFUSED`, `ENOTFOUND`...) when there is one, otherwise a plain message;
+//!   error (`ECONNREFUSED`, `ENOTFOUND`...) when there is one, otherwise a plain message.
+//!   `chromium: true` makes it a request of Chromium's network stack, for Electron's `net`
+//!   (chromium.rs): no redirect is followed, the headers are given as they came, `statusText` is
+//!   the server's, and failures, also those of `ioRead`, have messages like
+//!   `net::ERR_CONNECTION_REFUSED`;
 //! - `fetchAbort(rid)` closes the body, as `ioClose`, which also ends a pending `fetchStart`
 //!   (it rejects with `ABORT_ERR`). An unknown rid is ignored, so aborting twice is harmless.
 //!
@@ -23,6 +27,7 @@ use std::task::Poll;
 
 use reqwest::redirect::Policy;
 
+use super::chromium;
 use super::io::{IoResource, StreamReader};
 use super::{LocalBoxFuture, OpError, OpRegistry, OpState, OpValue};
 
@@ -40,12 +45,14 @@ enum Redirect {
     Follow,
     Manual,
     Error,
+    /// As `Manual`, and bodies are not decoded.
+    Chromium,
 }
 
 /// The clients, one per redirect mode (reqwest sets the policy per client), made on first use.
 /// They live in [`OpState`], so their pooled connections go with the runtime that drives them.
 #[derive(Default)]
-pub(crate) struct Clients([Option<reqwest::Client>; 3]);
+pub(crate) struct Clients([Option<reqwest::Client>; 4]);
 
 impl Clients {
     fn get(&mut self, mode: Redirect) -> Result<reqwest::Client, OpError> {
@@ -55,12 +62,15 @@ impl Clients {
         }
         let policy = match mode {
             Redirect::Follow => Policy::limited(MAX_REDIRECTS),
-            Redirect::Manual => Policy::none(),
+            Redirect::Manual | Redirect::Chromium => Policy::none(),
             Redirect::Error => Policy::custom(|attempt| attempt.error("unexpected redirect")),
         };
+        let decode = !matches!(mode, Redirect::Chromium);
         let client = reqwest::Client::builder()
             .redirect(policy)
             .no_proxy()
+            .gzip(decode)
+            .brotli(decode)
             .build()
             .map_err(|e| OpError {
                 message: error_text(&e),
@@ -134,6 +144,7 @@ fn parse_request(args: Vec<OpValue>) -> Result<Request, OpError> {
                     _ => return Err(invalid(format!("invalid redirect mode {r:?}"))),
                 }
             }
+            ("chromium", OpValue::Bool(true)) => redirect = Redirect::Chromium,
             (key, _) => return Err(invalid(format!("bad request field {key:?}"))),
         }
     }
@@ -168,11 +179,13 @@ fn fetch_start(
             builder = builder.body(bytes);
         }
         // Builder errors (a bad header) surface when it is built.
-        let built = builder.build().map_err(|e| network_error(&e))?;
-        Ok((client, built, body, request.rid, request.url))
+        let is_chromium = matches!(request.redirect, Redirect::Chromium);
+        let built = builder.build().map_err(|e| failure(&e, is_chromium))?;
+        Ok((client, built, body, request.rid, request.url, is_chromium))
     })();
     Box::pin(async move {
-        let (client, built, body, rid, requested) = started?;
+        let (client, built, body, rid, requested, is_chromium) = started?;
+        let request_headers = is_chromium.then(|| built.headers().clone());
         let aborted = || OpError::with_code("ABORT_ERR", "The operation was aborted");
         let response = {
             let mut send = pin!(client.execute(built));
@@ -183,7 +196,7 @@ fn fetch_start(
                 }
                 send.as_mut()
                     .poll(cx)
-                    .map(|r| r.map_err(|e| network_error(&e)))
+                    .map(|r| r.map_err(|e| failure(&e, is_chromium)))
             })
             .await?
         };
@@ -203,14 +216,27 @@ fn fetch_start(
             .collect();
         let url = response.url().clone();
         let redirected = url != requested;
-        body.set_reader(StreamReader::new(response.bytes_stream(), |e| {
-            io::Error::other(error_text(&e))
-        }));
+        let reason = response.extensions().get::<hyper::ext::ReasonPhrase>();
+        let status_text = match reason {
+            Some(reason) if is_chromium => super::latin1(reason.as_bytes()),
+            _ => status.canonical_reason().unwrap_or("").to_owned(),
+        };
+        if let Some(request_headers) = request_headers {
+            let decoders = chromium::decoders(&request_headers, response.headers())?;
+            let has_length = response.headers().contains_key(reqwest::header::CONTENT_LENGTH);
+            let stream = Box::pin(response.bytes_stream());
+            let decoded = chromium::Body { stream, decoders, chunk: bytes::Bytes::new(), has_length };
+            body.set_reader(StreamReader::new(decoded, |e| e));
+        } else {
+            body.set_reader(StreamReader::new(response.bytes_stream(), |e| {
+                io::Error::other(error_text(&e))
+            }));
+        }
         Ok(OpValue::Object(vec![
             ("status".into(), OpValue::Number(status.as_u16().into())),
             (
                 "statusText".into(),
-                OpValue::String(status.canonical_reason().unwrap_or("").to_owned()),
+                OpValue::String(status_text),
             ),
             ("headers".into(), OpValue::Array(headers)),
             ("url".into(), OpValue::String(url.into())),
@@ -218,6 +244,13 @@ fn fetch_start(
             ("rid".into(), OpValue::Number(rid.into())),
         ]))
     })
+}
+
+fn failure(err: &reqwest::Error, is_chromium: bool) -> OpError {
+    if is_chromium {
+        return chromium::net_error(chromium::error_name(err));
+    }
+    network_error(err)
 }
 
 /// `err` and its causes, `outer: inner: ...`.
