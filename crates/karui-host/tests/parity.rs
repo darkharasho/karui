@@ -39,13 +39,13 @@ use hml_rig::*;
 const TOLERANCE: f32 = 4.0;
 /// R10: the widest `tol` an element may set.
 const MAX_TOLERANCE: f32 = 8.0;
-/// The width of HML's scrollbar (`::-webkit-scrollbar`), which Chromium takes out of a scrolling
-/// box that overflows. KarUI reserves no gutter, so what fills such a box is this much wider, and
-/// what sits at its right edge this much further right.
-const GUTTER: f32 = 10.0;
+/// HML's scrollbar (`::-webkit-scrollbar`) is 10 px wide, and Chromium takes that out of a
+/// scrolling box that overflows. KarUI reserves no gutter, so what fills such a box is 10 px wider,
+/// and what sits at its right edge 10 px further right.
 /// The elements that gap moves, and whether each sits at the right edge (its left edge moves too)
-/// or fills the box (only its right edge moves). Their other edges are asserted as usual; an
-/// element at the right edge has its left edge asserted at [`GUTTER`] from Chromium's.
+/// or fills the box (only its right edge moves). The running tests assert the edges it does not
+/// move, and for an element at the right edge its width in place of its left edge; the moved edges
+/// are asserted, against Chromium, by the `#[ignore]`d tests.
 const SCROLLBAR_GUTTER: &[(&str, &[(&str, bool)])] = &[
     ("settings_modal", &[("game_colors", false), ("game_colors_switch", true), ("update_notifications", false)]),
     ("log_viewer", &[("last_line", false)]),
@@ -439,16 +439,11 @@ fn parity(screen_name: &str, scenario: &'static str, assert: Assert) {
             (Some(c), Some(k)) => {
                 let d: Vec<f32> = c.edges().iter().zip(k.edges()).map(|(c, k)| k - c).collect();
                 let text = d.iter().map(|d| format!("{d:+6.1}")).collect::<Vec<_>>().join(" ");
-                let over = (0..4).any(|edge| match (assert, moved) {
-                    (Assert::Matching, None) => d[edge].abs() > tol,
-                    // The right edge is the gutter test's; a right-anchored left edge moved with it.
-                    (Assert::Matching, Some(at_right)) => {
-                        let expected = if at_right && edge == 0 { GUTTER } else { 0.0 };
-                        edge != 2 && (d[edge] - expected).abs() > tol
-                    }
-                    (Assert::Gutter, None) => false,
-                    (Assert::Gutter, Some(at_right)) => (edge == 2 || (at_right && edge == 0)) && d[edge].abs() > tol,
-                });
+                // The left, top, right and bottom edges the gutter gap moves.
+                let gutters = |edge: usize| moved.is_some_and(|at_right| edge == 2 || (at_right && edge == 0));
+                let over = (0..4).any(|edge| gutters(edge) == (assert == Assert::Gutter) && d[edge].abs() > tol)
+                    // Its width stands in for the left edge of an element the gap shifts whole.
+                    || (assert == Assert::Matching && moved == Some(true) && (k.w - c.w).abs() > tol);
                 (text, over)
             }
             // Not shown is a failure of the running test, whichever elements it is.

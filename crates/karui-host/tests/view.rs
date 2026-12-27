@@ -939,14 +939,16 @@ fn unitless_line_height_follows_the_final_font_size(cx: &mut TestAppContext) {
         r#"{"classes":{
             "text-3xl":{"variant":"base","order":1,"decl":{"fontSize":30,"lineHeight":{"pct":120}}},
             "text-[8px]":{"variant":"base","order":2,"decl":{"fontSize":8}},
-            "text-[20px]":{"variant":"base","order":3,"decl":{"fontSize":20}}
+            "text-[20px]":{"variant":"base","order":3,"decl":{"fontSize":20}},
+            "text-sm":{"variant":"base","order":4,"decl":{"fontSize":14,"lineHeight":{"pct":142.85714286}}}
         },"root":{"fontSize":14,"lineHeight":{"pct":145}}}"#,
     )
     .unwrap();
     // Node 2: the icon's text. Node 4 sets only text-3xl; its child 5 sets only a size.
     let batch = r#"[
         ["c",2,"div",{"className":"text-3xl text-[8px]"}],["t",3,"LC"],["a",2,3],["a",0,2],
-        ["c",4,"div",{"className":"text-3xl"}],["c",5,"div",{"className":"text-[20px]"}],["t",6,"LC"],["a",5,6],["a",4,5],["a",0,4]
+        ["c",4,"div",{"className":"text-3xl"}],["c",5,"div",{"className":"text-[20px]"}],["t",6,"LC"],["a",5,6],["a",4,5],["a",0,4],
+        ["c",7,"div",{"className":"text-sm"}],["t",8,"LC"],["a",7,8],["a",0,7]
     ]"#;
     let core = core_with(styles, batch);
     let (view, cx) = cx.add_window_view(|_, _| WindowView::new(core, 1));
@@ -960,4 +962,7 @@ fn unitless_line_height_follows_the_final_font_size(cx: &mut TestAppContext) {
         let height = view.read_with(cx, |v, _| size(v.bounds_of(node).expect("laid out"))).1;
         assert!((height - line).abs() <= 0.5, "node {node}: line box {height}, not {line}");
     }
+    // `text-sm`'s ratio (1.25 / 0.875) keeps enough digits to come out at exactly its 20 px.
+    let metrics = cx.update(|window, app| view.read(app).text_metrics_of(7, window));
+    assert_eq!(metrics, Some((14.0, 20.0)));
 }

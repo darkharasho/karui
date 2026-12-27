@@ -84,7 +84,7 @@ describe('compileClasses (HML main.css)', () => {
   hmlIt('h-[38px]', () => expect(decl('h-[38px]')).toEqual({ height: { px: 38 } }))
   hmlIt('text-sm', () => {
     // A unitless line-height stays a ratio (1.25 / 0.875), as CSS computes and inherits it.
-    expect(decl('text-sm')).toEqual({ fontSize: 14, lineHeight: { pct: 142.8571 } })
+    expect(decl('text-sm')).toEqual({ fontSize: 14, lineHeight: { pct: 142.85714286 } })
   })
   hmlIt('text-3xl then text-[8px] keeps the ratio for the later size', () => {
     expect(decl('text-3xl')).toEqual({ fontSize: 30, lineHeight: { pct: 120 } })

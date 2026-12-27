@@ -292,7 +292,9 @@ function parseFontFamily(value: string): DeclJson {
 function parseLineHeight(value: string, ctx: Ctx): DeclJson {
   const q = evalLength(value)
   let len: DeclJson
-  if (q.unit === '') len = { pct: round4(q.n * 100) }
+  // Eight decimals, not `round4`: a ratio such as 1.25 / 0.875 must give its exact line (20 px
+  // at 14 px) in the host's f32.
+  if (q.unit === '') len = { pct: Math.round(q.n * 1e10) / 1e8 }
   else if (q.unit === 'px') len = { px: round4(q.n) }
   else if (q.unit === '%') len = { pct: round4(q.n) }
   else throw new UnsupportedValue(`line-height ${value}`)
