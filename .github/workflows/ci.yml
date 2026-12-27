@@ -374,6 +374,83 @@ jobs:
           target/release/karui.exe --smoke
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+  # KarUI HML as an AppImage: the host built against Ubuntu 22.04's glibc (the oldest supported),
+  # packed by packages/packager with the pinned HML, and started. Nothing is published; the host is
+  # kept as an artifact.
+  package-linux:
+    name: package-linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      HML_SHA: c6b247d2d42aa6d6e5d1151470129f8c576dc6ef  # the same as in build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the host's build packages
+        run: |
+          sudo apt-get update
+          scripts/build-host-linux.sh --packages | xargs sudo apt-get install -y --no-install-recommends
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cargo
+
+      - name: Build the host
+        run: scripts/build-host-linux.sh --direct
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+
+      - name: Check out HML's karui branch
+        uses: actions/checkout@v4
+        with:
+          repository: darkharasho/hml
+          ref: karui
+          fetch-depth: 0
+          path: hml
+
+      # After a rebase of karui the pinned commit is no longer on the branch actions/checkout
+      # fetched, so fetch it by SHA first.
+      - name: Pin HML to HML_SHA
+        run: |
+          git -C hml fetch --quiet origin "$HML_SHA"
+          git -C hml checkout --quiet --detach "$HML_SHA"
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd hml && npm ci)
+
+      - name: Test the packager
+        env:
+          KARUI_REQUIRE_HML: "1"
+          HML_DIR: ${{ github.workspace }}/hml
+        run: npx vitest run --maxWorkers=2 packages/packager
+
+      # Fails if the host needs a newer glibc than 2.35.
+      - name: Pack HML
+        run: |
+          node packages/packager/src/cli.mjs --app hml --ref "$HML_SHA" --host target/host-linux --out target/pack \
+            --platform linux --channel karui --engine karui
+
+      # The runner has no FUSE for the AppImage to mount itself with.
+      - name: Start the AppImage
+        run: |
+          env -u XDG_CONFIG_HOME HOME="$(mktemp -d)" DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+            timeout 120 target/pack/hml-karui-*.AppImage --appimage-extract-and-run --headless --exit-after-first-screen
+
+      - name: Upload the host
+        uses: actions/upload-artifact@v4
+        with:
+          name: karui-host-linux
+          path: target/host-linux/
+
   # The whole-app gate on Windows: KarUI against Electron running HML, warm and cold. windows-latest
   # has no GPU, so GPUI runs on the Basic Render Driver (WARP) and Electron on SwiftShader/WARP:
   # every number from this job is "measured on WARP (no GPU)" (ruling C32). It runs on the CI VM's

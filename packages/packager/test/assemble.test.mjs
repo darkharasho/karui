@@ -1,0 +1,67 @@
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { readAppConfig } from '../src/app-config.mjs'
+import { assemble } from '../src/assemble.mjs'
+import { fixtureApp, fixtureHost, tempDir } from './fixture-app.mjs'
+
+/** The fixture app assembled for Linux. */
+function assembled({ app = fixtureApp(), version } = {}) {
+  const out = join(tempDir('out'), 'unpacked')
+  const dir = assemble({
+    built: app,
+    hostDir: fixtureHost(),
+    appConfig: readAppConfig(app, { version }),
+    out,
+    platform: 'linux'
+  })
+  expect(dir).toBe(out)
+  return dir
+}
+const json = (file) => JSON.parse(readFileSync(file, 'utf8'))
+const executable = (file) => (statSync(file).mode & 0o111) !== 0
+
+describe('assemble', () => {
+  it('lays the app out as the spec says', () => {
+    const dir = assembled()
+    expect(readdirSync(dir).sort()).toEqual(['hml', 'lib', 'resources'])
+    expect(executable(join(dir, 'hml'))).toBe(true)
+    expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1'])
+    expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json'])
+    // The app's own resources folder is in it too: HML's main process loads its icon from there.
+    expect(readdirSync(join(dir, 'resources/app')).sort()).toEqual(['node_modules', 'out', 'package.json', 'resources'])
+    expect(readdirSync(join(dir, 'resources/app/resources'))).toEqual(['icon.png'])
+    expect(readFileSync(join(dir, 'resources/app/out/renderer/index.html'), 'utf8')).toBe('renderer')
+  })
+
+  it('ships production dependencies only', () => {
+    const modules = join(assembled(), 'resources/app/node_modules')
+    expect(readdirSync(modules).sort()).toEqual(['7zip-bin', 'deep', 'zustand'])
+    expect(json(join(modules, 'zustand/node_modules/shared/package.json')).version).toBe('2.0.0')
+    expect(existsSync(join(modules, 'zustand/index.js'))).toBe(true)
+    expect(existsSync(join(modules, 'zustand/README.md'))).toBe(false)
+    expect(existsSync(join(modules, '7zip-bin/win/x64/7za.exe'))).toBe(false)
+  })
+
+  it('refuses an app whose dependency is not installed', () => {
+    const app = fixtureApp({ packageJson: { dependencies: { gone: '^1.0.0' } } })
+    expect(() => assembled({ app })).toThrow(/gone.*not installed/)
+  })
+
+  it('keeps 7za executable', () => {
+    expect(executable(join(assembled(), 'resources/app/node_modules/7zip-bin/linux/x64/7za'))).toBe(true)
+  })
+
+  it('refuses a package.json with a productName', () => {
+    const app = fixtureApp({ packageJson: { productName: 'HML' } })
+    expect(() => assembled({ app })).toThrow(/productName/)
+  })
+
+  it('gives the app its version, and no scripts or devDependencies', () => {
+    expect(json(join(assembled(), 'resources/app/package.json')).version).toBe('1.2.3')
+    const pkg = json(join(assembled({ version: '9.8.7' }), 'resources/app/package.json'))
+    expect(pkg).toMatchObject({ name: 'hml', version: '9.8.7', main: './out/main/index.js' })
+    expect(pkg).not.toHaveProperty('scripts')
+    expect(pkg).not.toHaveProperty('devDependencies')
+  })
+})
