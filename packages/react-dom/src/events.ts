@@ -43,6 +43,8 @@ const HANDLERS: Record<string, string[]> = {
 /** React doesn't bubble these (`document` and `window` bubble listeners don't see them either). */
 const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle', 'close', 'linkclick']);
 
+const FOCUS_TYPES = new Set(['focus', 'blur']);
+
 /** Events React runs at discrete priority. */
 const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop', 'linkclick']);
 
@@ -194,7 +196,9 @@ function run(event: SyntheticEvent, target: KarElement | null): void {
     }
     if (event.isPropagationStopped() || !event.bubbles) return;
   }
-  if (!event.bubbles) return;
+  // An element's focus and blur bubble through React's handlers only, as in the DOM (React
+  // listens for `focusin`/`focusout`): a `window` `blur` listener means the window lost focus.
+  if (!event.bubbles || (target && FOCUS_TYPES.has(event.type))) return;
   runGlobal(event, 'bubble');
 }
 

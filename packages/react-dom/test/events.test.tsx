@@ -172,6 +172,23 @@ describe('host events', () => {
     expect(seen).toEqual(['input focus', 'parent focus', 'parent blur']);
   });
 
+  it("an element's focus and blur do not bubble to document and window", async () => {
+    const seen: string[] = [];
+    await mount(
+      <div onFocus={() => seen.push('parent focus')} onBlur={() => seen.push('parent blur')}>
+        <input />
+      </div>,
+    );
+    for (const type of ['focus', 'blur']) {
+      winCapture.set(type, [() => seen.push(`window capture ${type}`)]);
+      docListeners.set(type, [() => seen.push(`document ${type}`)]);
+      winListeners.set(type, [() => seen.push(`window ${type}`)]);
+      send({ type, target: 2 });
+    }
+    // As in the DOM: React's own handlers bubble, a capture listener sees it, a bubble one does not.
+    expect(seen).toEqual(['window capture focus', 'parent focus', 'window capture blur', 'parent blur']);
+  });
+
   it('controlled_input_sends_new_value', async () => {
     const seen: string[] = [];
     const Box = () => {
