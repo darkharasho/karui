@@ -22,6 +22,7 @@ mod interact;
 pub mod launch;
 pub mod layout_store;
 pub mod markdown;
+pub mod packaged;
 pub mod prestart;
 mod piece;
 mod publish;

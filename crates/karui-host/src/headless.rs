@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use karui_electron::{channel, run_main_process, AppSpec, UiEvent, WindowOp};
+use karui_electron::{channel, run_main_process, UiEvent, WindowOp};
 use karui_renderer::RendererOutput;
 use karui_tree::Tag;
 use serde_json::Value;
@@ -25,6 +25,8 @@ pub struct HeadlessOptions {
     pub app_dir: PathBuf,
     /// The app's own arguments (a deep link, say): `process.argv` after the app directory.
     pub argv: Vec<String>,
+    /// Set on a packaged launch (`crate::packaged`): what `process.execPath` is.
+    pub packaged_exec: Option<PathBuf>,
     pub exit_after_first_screen: bool,
     pub close_after_first_screen: bool,
 }
@@ -74,13 +76,8 @@ pub fn run(options: HeadlessOptions) -> anyhow::Result<i32> {
         })
     };
     let (port, handle) = channel(waker);
-    crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&options.app_dir.canonicalize()?));
-    let spec = AppSpec {
-        app_dir: options.app_dir.canonicalize()?,
-        argv: options.argv.clone(),
-        exec_path: std::env::current_exe()?,
-        cwd: std::env::current_dir()?,
-    };
+    let spec = crate::packaged::app_spec(&options.app_dir, &options.argv, options.packaged_exec.as_deref())?;
+    crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&spec.app_dir));
     let exited = msgs.clone();
     let main_thread = std::thread::Builder::new()
         .name("main-js".into())

@@ -510,7 +510,8 @@ function makeStdio(fd, tty) {
 process.stdout = makeStdio(1, info.tty[1]);
 process.stderr = makeStdio(2, info.tty[2]);
 
-// What argv[1] is when an extension's setup script names something other than the script.
+// What argv[1] is when an extension's setup script names something other than the script;
+// `null` for no argument there at all (a packaged app).
 let mainArgument;
 function setMainArgument(value) {
   mainArgument = value;
@@ -518,7 +519,7 @@ function setMainArgument(value) {
 
 // Called by the bootstrap before the main script runs: argv[1] is the script, as in Node.
 function setMainFilename(filename) {
-  process.argv.splice(1, 0, mainArgument ?? filename);
+  if (mainArgument !== null) process.argv.splice(1, 0, mainArgument ?? filename);
 }
 
 module.exports = {

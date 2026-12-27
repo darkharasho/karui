@@ -26,6 +26,8 @@ pub(crate) mod timers;
 mod url;
 mod zlib;
 
+pub use fs::without_verbatim_prefix;
+
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;

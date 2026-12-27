@@ -270,6 +270,7 @@ fn webcontents_copy_routes_to_focused_window() {
         argv: Vec::new(),
         exec_path: PathBuf::from(RUNNER),
         cwd: dir.clone(),
+        packaged: false,
     };
     let (port, handle) = channel(Box::new(|| {}));
     let main = std::thread::spawn(move || run_script(spec, script, port));

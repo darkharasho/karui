@@ -39,6 +39,9 @@ pub struct AppSpec {
     pub argv: Vec<String>,
     pub exec_path: PathBuf,
     pub cwd: PathBuf,
+    /// Run as packaged Electron runs an app: `app_dir` is `resources/app`, and is not in
+    /// `process.argv`.
+    pub packaged: bool,
 }
 
 /// The `electron` extension for a `karui_js::Runtime`: ops, JS sources, the `electron` built-in

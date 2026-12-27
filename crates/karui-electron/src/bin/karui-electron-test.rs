@@ -26,6 +26,7 @@ fn main() {
         argv: args.collect(),
         exec_path: std::env::current_exe().unwrap_or_default(),
         cwd,
+        packaged: false,
     };
     let (port, handle) = channel(Box::new(|| {}));
     let ui = FakeUi::spawn(handle);

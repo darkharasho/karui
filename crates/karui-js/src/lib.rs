@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::bail;
 
 pub use ops::child::{CHILD_ENV_SCRUB, child_env_scrub, scrub_gpu_pin};
+pub use ops::without_verbatim_prefix;
 pub use ops::{
     AsyncOp, HandleId, LocalBoxFuture, OpError, OpRegistry, OpState, OpValue, ResourceTable, SyncOp,
 };

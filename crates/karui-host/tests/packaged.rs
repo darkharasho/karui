@@ -1,0 +1,135 @@
+//! A packaged launch end to end: a renamed copy of `karui` with `resources/app` beside it, started
+//! with no `--app-dir`. HOME and the XDG directories are temp ones.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+fn case(extension: &str) -> String {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/electron/app/packaged");
+    std::fs::read_to_string(file.with_extension(extension)).unwrap().replace("\r\n", "\n")
+}
+
+/// A temp folder holding the installed app and a home of its own; removed when dropped.
+struct Install {
+    root: PathBuf,
+    /// The install folder, named awkwardly on purpose.
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl Install {
+    fn new() -> Install {
+        let root = std::env::temp_dir().join(format!("karui-packaged-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for sub in ["home", "config", "data", "cache", "run", "appdata"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        // What `current_exe` will say: with every symlink resolved. (Windows' `canonicalize`
+        // gives a `\\?\` path, which it does not.)
+        let root = if cfg!(windows) { root } else { root.canonicalize().unwrap() };
+        let dir = root.join("dir with 'quote é");
+        let app = dir.join("resources").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.json"), r#"{"name":"packaged-fixture","version":"1.0.0","main":"main.js"}"#).unwrap();
+        std::fs::write(app.join("main.js"), case("js")).unwrap();
+        let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(env!("CARGO_BIN_EXE_karui"), &exe).unwrap();
+        Install { root, dir, exe }
+    }
+
+    /// Runs `program` and returns its stdout (without the headless runner's last line) and stderr.
+    fn run(&self, program: &Path, args: &[&str], env: &[(&str, &Path)]) -> (String, String) {
+        let mut child = Command::new(program)
+            .args(args)
+            .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("APPDATA", self.root.join("appdata"))
+            .env("LOCALAPPDATA", self.root.join("appdata"))
+            // Never the owner's session bus.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("KARUI_LAUNCHER")
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("running {program:?}: {e}"));
+        // The output is a few lines, far less than a pipe holds.
+        let deadline = Instant::now() + TIMEOUT;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{program:?} {args:?} still running after {TIMEOUT:?}, killed");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{}\nstdout: {stdout}\nstderr: {stderr}", out.status);
+        (stdout.replace("main-exited code=0\n", ""), stderr)
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn expected() -> String {
+    let out = case("out");
+    if cfg!(target_os = "linux") {
+        return out;
+    }
+    out.lines().filter(|l| !l.starts_with("registered") && !l.starts_with("is default")).map(|l| format!("{l}\n")).collect()
+}
+
+// One test for every launch: copying the binary while another thread starts it fails with
+// "text file busy".
+#[test]
+fn a_renamed_host_runs_the_app_beside_it() {
+    let install = Install::new();
+
+    // A desktop entry written for Electron passes `--no-sandbox`.
+    let (stdout, stderr) = install.run(&install.exe, &["--headless", "--no-sandbox", "nxm://x"], &[]);
+    assert_eq!(stdout, expected(), "{stderr}");
+    assert!(stderr.contains(&format!("execPath={}\n", install.exe.display())), "{stderr}");
+    #[cfg(target_os = "linux")]
+    {
+        let entry = install.root.join("data/applications/karui-packaged-fixture-karui-test.desktop");
+        let entry = std::fs::read_to_string(entry).unwrap();
+        let exec = format!("Exec=\"{}\" %u", install.exe.display());
+        assert!(entry.lines().any(|l| l == exec), "{entry}");
+    }
+
+    // Behind a launcher, `process.execPath` is the launcher; the resources stay with the host.
+    let launcher = install.root.join("hml");
+    let (stdout, stderr) = install.run(&install.exe, &["--headless", "nxm://x"], &[("KARUI_LAUNCHER", &launcher)]);
+    assert_eq!(stdout, expected(), "{stderr}");
+    assert!(stderr.contains(&format!("execPath={}\n", launcher.display())), "{stderr}");
+
+    // Started through a symlink (the `hml` command), the app is still found.
+    #[cfg(unix)]
+    {
+        let link = install.root.join("home/hml-command");
+        std::os::unix::fs::symlink(&install.exe, &link).unwrap();
+        let (stdout, stderr) = install.run(&link, &["--headless", "nxm://x"], &[]);
+        assert_eq!(stdout, expected(), "{stderr}");
+        assert!(stderr.contains(&format!("execPath={}\n", install.exe.display())), "{stderr}");
+    }
+
+    // An explicit `--app-dir` is an unpackaged launch, as before.
+    let app = install.dir.join("resources").join("app");
+    let (stdout, stderr) = install.run(&install.exe, &["--headless", "--app-dir", app.to_str().unwrap(), "nxm://x"], &[]);
+    assert!(stdout.starts_with("isPackaged false\ndefaultApp false true\n"), "{stdout}\n{stderr}");
+    assert!(stdout.contains("\nargv [\"<exe>\",\"<dir>/resources/app\",\"nxm://x\"]\n"), "{stdout}");
+}

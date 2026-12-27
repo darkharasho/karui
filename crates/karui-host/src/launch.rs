@@ -12,7 +12,7 @@ use gpui::{
     TitlebarOptions, Window, WindowDecorations, WindowOptions, div, px, size,
 };
 use gpui::{Bounds, QuitMode, WindowBounds};
-use karui_electron::{AppSpec, EditCommand, UiEvent, WindowOp, channel, run_main_process};
+use karui_electron::{EditCommand, UiEvent, WindowOp, channel, run_main_process};
 use karui_js::{MainEntry, Runtime, RuntimeOptions};
 use karui_renderer::RendererOutput;
 use karui_tree::Cascade;
@@ -79,6 +79,7 @@ fn retry_unpinned() {
     if let Some(argv0) = std::env::args_os().next() {
         command.arg0(argv0);
     }
+    crate::packaged::pass_launcher(&mut command);
     let err = command
         .args(std::env::args_os().skip(1))
         .env("KARUI_GPU_UNPINNED", "1")
@@ -179,6 +180,18 @@ pub fn split_args(args: &[String]) -> (Vec<String>, Vec<String>) {
         "--close-after-first-screen",
     ];
     const VALUE_FLAGS: [&str; 4] = ["--app-dir", "--bench-report", "--bench-t0", "--bench-drive"];
+    split(args, &FLAGS, &VALUE_FLAGS)
+}
+
+/// [`split_args`] for a packaged launch (`crate::packaged`): only `--headless` and its two
+/// companions are karui's, and the app's arguments lose Chromium's switches.
+pub fn split_packaged_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    const FLAGS: [&str; 3] = ["--headless", "--exit-after-first-screen", "--close-after-first-screen"];
+    let (own, app) = split(args, &FLAGS, &[]);
+    (own, crate::packaged::app_args(&app))
+}
+
+fn split(args: &[String], flags: &[&str], value_flags: &[&str]) -> (Vec<String>, Vec<String>) {
     // A scheme of two letters or more, so that `C:\…` is not one.
     let is_link = |arg: &str| {
         arg.split_once(':').is_some_and(|(scheme, _)| {
@@ -190,9 +203,9 @@ pub fn split_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     let (mut own, mut app) = (Vec::new(), Vec::new());
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if FLAGS.contains(&arg.as_str()) {
+        if flags.contains(&arg.as_str()) {
             own.push(arg.clone());
-        } else if VALUE_FLAGS.contains(&arg.as_str()) {
+        } else if value_flags.contains(&arg.as_str()) {
             own.push(arg.clone());
             own.extend(rest.next().cloned());
         } else {
@@ -263,6 +276,8 @@ pub struct AppOptions {
     pub app_dir: PathBuf,
     /// The app's own arguments (a deep link, say): `process.argv` after the app directory.
     pub argv: Vec<String>,
+    /// Set on a packaged launch (`crate::packaged`): what `process.execPath` is.
+    pub packaged_exec: Option<PathBuf>,
     /// Run the main process and open windows, but never start a renderer runtime (the bench's
     /// renderer-cost baseline).
     pub no_renderer: bool,
@@ -680,13 +695,8 @@ impl Host {
         // The commands pass through the `karui-cmd` thread, which wakes the UI after each one (so
         // the UI drains only once a prestart for it is in place); the port's own waker does nothing.
         let (port, handle) = channel(Box::new(|| {}));
-        crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&options.app_dir.canonicalize()?));
-        let spec = AppSpec {
-            app_dir: options.app_dir.canonicalize()?,
-            argv: options.argv.clone(),
-            exec_path: std::env::current_exe()?,
-            cwd: std::env::current_dir()?,
-        };
+        let spec = crate::packaged::app_spec(&options.app_dir, &options.argv, options.packaged_exec.as_deref())?;
+        crate::prestart::set_user_data_dir(karui_electron::default_user_data_dir(&spec.app_dir));
         let exited = msgs.clone();
         let main_thread = std::thread::Builder::new().name("main-js".into()).spawn(move || {
             let code = match run_main_process(spec, port) {
@@ -887,5 +897,13 @@ mod split_args_tests {
         let (own, app) = split("--app-dir d file.txt --bench-report http://x --no-renderer");
         assert_eq!(own, ["--app-dir", "d", "--bench-report", "http://x", "--no-renderer"]);
         assert_eq!(app, ["file.txt"]);
+    }
+
+    #[test]
+    fn a_packaged_launch_keeps_only_the_headless_flags() {
+        let split = |line: &str| super::split_packaged_args(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let (own, app) = split("--headless --no-sandbox --smoke --bench-t0 1 --close-after-first-screen nxm://a --headless");
+        assert_eq!(own, ["--headless", "--close-after-first-screen"]);
+        assert_eq!(app, ["--smoke", "--bench-t0", "1", "nxm://a", "--headless"]);
     }
 }

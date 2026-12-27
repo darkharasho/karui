@@ -1,0 +1,9 @@
+isPackaged true
+defaultApp undefined false
+resourcesPath <dir>/resources
+appPath <dir>/resources/app
+argv ["<exe>","nxm://x"]
+userData packaged-fixture
+launcher variable undefined
+registered true
+is default true

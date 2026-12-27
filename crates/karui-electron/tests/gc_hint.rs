@@ -30,6 +30,7 @@ fn exit_code(send_hint: bool) -> i32 {
         argv: Vec::new(),
         exec_path: PathBuf::from("karui-electron-test"),
         cwd: dir.clone(),
+        packaged: false,
     };
     let (port, handle) = channel(Box::new(|| {}));
     let main = std::thread::spawn(move || run_script(spec, script, port));

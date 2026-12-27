@@ -63,7 +63,7 @@ class App extends EventEmitter {
     });
     // Set by browser_window.js: closes every window, resolving to false if one refused.
     this._closeAllWindows = () => Promise.resolve(true);
-    this.isPackaged = false;
+    this.isPackaged = info.packaged;
     // Electron has `app.dock` on macOS only.
     if (process.platform === 'darwin') this.dock = { setIcon() {}, hide() {}, show() {} };
   }
@@ -205,8 +205,8 @@ class App extends EventEmitter {
   }
 
   // Windows registers the scheme for the current user, Linux with a desktop file and
-  // mimeapps.list; elsewhere these report false. A KarUI app is started as
-  // `karui --app-dir <dir>`, so that is the default argument list.
+  // mimeapps.list; elsewhere these report false. An unpackaged KarUI app is started as
+  // `karui --app-dir <dir>`, so that is its default argument list; a packaged one needs none.
   setAsDefaultProtocolClient(scheme, exe, args) {
     const [command, list] = this._protocolCommand(exe, args);
     return ops.deepLinkSet(String(scheme), command, list, name);
@@ -225,7 +225,8 @@ class App extends EventEmitter {
   }
 
   _protocolCommand(exe, args) {
-    const list = Array.isArray(args) ? args.map(String) : ['--app-dir', info.appDir];
+    const appArgs = info.packaged ? [] : ['--app-dir', info.appDir];
+    const list = Array.isArray(args) ? args.map(String) : appArgs;
     return [exe ? String(exe) : info.execPath, list];
   }
 

@@ -114,16 +114,18 @@ fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
         .or_else(|| field("name"))
         .unwrap_or_else(|| "Electron".into());
     let version = field("version").unwrap_or_else(|| crate::ELECTRON_VERSION.into());
-    let exec_dir = info
-        .spec
-        .exec_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    // Packaged, the app is `resources/app`; `exec_path` may be a launcher somewhere else.
+    let resources = if info.spec.packaged {
+        info.spec.app_dir.parent().map(Path::to_path_buf)
+    } else {
+        info.spec.exec_path.parent().map(|dir| dir.join("resources"))
+    }
+    .unwrap_or_default();
     let fields = vec![
         ("appDir", text(&info.spec.app_dir)),
         ("execPath", text(&info.spec.exec_path)),
-        ("resourcesPath", text(exec_dir.join("resources"))),
+        ("resourcesPath", text(resources)),
+        ("packaged", OpValue::Bool(info.spec.packaged)),
         ("isApp", OpValue::Bool(info.manifest.is_some())),
         (
             "manifest",

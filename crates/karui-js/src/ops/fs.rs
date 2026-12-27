@@ -980,7 +980,7 @@ fn copy_file(args: &mut Args) -> Result<OpValue, OpError> {
 
 /// Windows' `canonicalize` returns `\\?\C:\x` or `\\?\UNC\server\share\x`; Node's realpath gives
 /// `C:\x` and `\\server\share\x`.
-pub(super) fn without_verbatim_prefix(path: &Path) -> PathBuf {
+pub fn without_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))

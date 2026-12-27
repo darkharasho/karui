@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use karui_host::headless::{self, HeadlessOptions};
 use karui_host::bench::BenchOptions;
 use karui_host::launch::{self, AppOptions};
+use karui_host::packaged;
 
 /// The most the SpiderMonkey nursery grows to, in MiB.
 const NURSERY_MIB: u32 = 1;
@@ -12,10 +13,23 @@ const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [app arg
 fn main() {
     // Before any thread starts, so none of them gets an arena of its own beyond the cap.
     karui_host::idle::cap_malloc_arenas(karui_host::idle::ARENA_MAX);
-    let (args, app_args) = launch::split_args(&std::env::args().skip(1).collect::<Vec<_>>());
+    // SAFETY: no other thread exists yet, so nothing can read the environment while it is being
+    // changed.
+    let launcher = unsafe { packaged::take_launcher() };
+    let command_line: Vec<String> = std::env::args().skip(1).collect();
+    let (mut args, mut app_args) = launch::split_args(&command_line);
+    // With no `--app-dir`, the app installed beside the executable, if any.
+    let installed = if args.iter().any(|a| a == "--app-dir") {
+        None
+    } else {
+        std::env::current_exe().ok().and_then(|exe| packaged::find(&exe, launcher))
+    };
+    if installed.is_some() {
+        (args, app_args) = launch::split_packaged_args(&command_line);
+    }
     let flag = |name: &str| args.iter().any(|a| a == name);
     #[cfg(target_os = "linux")]
-    if flag("--smoke") || (!flag("--headless") && flag("--app-dir")) {
+    if flag("--smoke") || (!flag("--headless") && (flag("--app-dir") || installed.is_some())) {
         // SAFETY: first thing in `main`: no other thread exists yet, so nothing can read the
         // environment while it is being changed.
         unsafe { karui_host::gpu_pin::apply_at_startup() };
@@ -28,13 +42,18 @@ fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    let (app_dir, packaged_exec) = match installed {
+        Some(found) => (Some(found.app_dir), Some(found.exec_path)),
+        None => (value("--app-dir").map(PathBuf::from), None),
+    };
     let result = if flag("--smoke") {
         karui_host::launch::smoke()
     } else if flag("--headless") {
-        match value("--app-dir") {
-            Some(dir) => headless::run(HeadlessOptions {
-                app_dir: PathBuf::from(dir),
+        match app_dir {
+            Some(app_dir) => headless::run(HeadlessOptions {
+                app_dir,
                 argv: app_args,
+                packaged_exec,
                 exit_after_first_screen: flag("--exit-after-first-screen"),
                 close_after_first_screen: flag("--close-after-first-screen"),
             }),
@@ -43,7 +62,7 @@ fn main() {
                 leave(2);
             }
         }
-    } else if let Some(dir) = value("--app-dir") {
+    } else if let Some(app_dir) = app_dir {
         let bench = match (value("--bench-report"), value("--bench-t0")) {
             (Some(report_url), Some(t0)) => match t0.parse() {
                 Ok(t0_ms) => {
@@ -70,7 +89,7 @@ fn main() {
                 leave(2);
             }
         };
-        launch::run(AppOptions { app_dir: PathBuf::from(dir), argv: app_args, no_renderer: flag("--no-renderer"), bench, ..Default::default() })
+        launch::run(AppOptions { app_dir, argv: app_args, packaged_exec, no_renderer: flag("--no-renderer"), bench, ..Default::default() })
     } else {
         eprintln!("{USAGE}");
         leave(2);

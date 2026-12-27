@@ -11,12 +11,13 @@ const define = (target, key, value) =>
   Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
 define(process, 'type', 'browser');
 define(process, 'resourcesPath', info.resourcesPath);
-define(process, 'defaultApp', false);
+// Packaged Electron has no `defaultApp` at all.
+if (!info.packaged) define(process, 'defaultApp', false);
 define(process.versions, 'electron', info.electronVersion);
 define(process.versions, 'karui', info.karuiVersion);
 // `electron <app-dir> a b` has argv `[electron, <app-dir>, a, b]`: the app directory stands where
-// Node puts the main script.
-if (info.isApp) require('internal/process').setMainArgument(info.appDir);
+// Node puts the main script. A packaged app has nothing there: `[exe, a, b]`.
+if (info.isApp) require('internal/process').setMainArgument(info.packaged ? null : info.appDir);
 
 pump.start();
 setImmediate(() => {
