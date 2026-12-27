@@ -1,6 +1,6 @@
 # KarUI M3: speed first, plus the small Electron-layer gaps
 
-Date: 2026-12-26. Status: approved by owner 2026-12-26 (approach C; stopping rule in §2).
+Date: 2026-12-26. Status: M3 complete 2026-12-26, closed under the stopping rule (HALF-GAP; [results](../../results/m3.md)). Approved by owner 2026-12-26 (approach C; stopping rule in §2).
 Parent spec: [2026-12-20-karui-design.md](2026-12-20-karui-design.md) (§7 milestones).
 Inputs: [docs/results/m2.md](../../results/m2.md) ("Carried to M3", bench tables).
 

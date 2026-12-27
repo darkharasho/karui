@@ -1533,3 +1533,74 @@ The first key's 7.6 ms before `input` is sent is the old drive's focus draw plus
 are gone after fix round 1; Titan is re-measured at close-out. What remains on Titan is page time: React takes
 6.8 ms per later key and 20.4 ms for the first letter, which hides two sections, against Electron's whole
 sample of 24 ms. That is JS-engine speed, not frame or round-trip cost.
+
+## 2026-12-26: final on Titan (`08c27c1`, then `8c1f82e`)
+
+`BENCH_TITAN final` and `final2`, 6 warm runs per engine with the A0 Titan baseline, HML `c6b247d`,
+on Titan's signed-in desktop. All runs completed, with 0 re-takes. `final` was provisional: the CI
+fixes changed code after it. Load average: not measured (Windows).
+
+| Measure | `final` (`08c27c1`) KarUI / Electron | `final2` (`8c1f82e`) KarUI / Electron | `final2` result |
+|---|---|---|---|
+| launch to first screen (ms) | 685.5 / 737.0 (0.930) | 681.0 / 698.0 | PASS (0.976) |
+| memory (MB) | 165.6 / 351.8 (0.471) | 165.6 / 352.6 | PASS (0.470) |
+| scroll frame median (ms) | 16.8 / 16.7 | 16.7 / 16.7 | PASS (bar 16.7) |
+| long frames (of 360) | 0 / 0 | 0 / 0 | PASS |
+| typing median (ms) | 37.3 / 28.0 | 36.6 / 24.0 | HALF-GAP (line 43.7) |
+| typing p95 (ms) | 54.1 / 32.6 | 45.7 / 32.5 | HALF-GAP (line 77.5) |
+
+**Verdict (warm, gating): HALF-GAP** in both (`final` also reads scroll HALF-GAP). Cold is NO-GO in
+both (reported, not gating): `final` launch 0.988, memory 0.468; `final2` launch 0.999, memory 0.461.
+
+## 2026-12-26: final on Saturn (Linux, reference)
+
+`BENCH_LINUX final` twice at `8c1f82e`, then an A/B at `e085aa4` (the commit before the
+font-fallback fix). `--baseline bench/baselines/m3-a0-linux.json`, HML `c6b247d`, pinned to CPUs
+0-3. The owner was gaming: load 4.3 at the start of `final`, 2 to 3 for `final-b`, 4 to 5 for the
+A/B. Out: `results/m3-linux-final`, `-final-b`, `-ab-e085aa4`.
+
+| Measure (KarUI / Electron) | `final` | `final-b` | A/B `e085aa4` |
+|---|---|---|---|
+| launch to first screen (ms) | 457.5 / 480.5 (0.952) | 473.5 / 481.5 (0.983) | 542.0 / 539.0 (1.006) |
+| memory (MB, PSS) | 189.0 / 372.3 (0.508 FAIL) | 188.2 / 368.6 (0.511 FAIL) | 185.2 / 372.4 (0.497) |
+| scroll frame median (ms) | 16.0 / 16.7 | 16.0 / 16.7 | 16.0 / 16.7 |
+| long frames (of 360) | 0 / 0 | 0 / 1 | 0 / 5 |
+| typing median (ms) | 28.7 / 27.1 (HALF-GAP) | 28.5 / 27.1 (HALF-GAP) | 31.0 / 27.4 (FAIL) |
+| typing p95 (ms) | 36.6 / 33.1 (PASS) | 43.6 / 32.6 (FAIL) | 43.3 / 32.8 (FAIL) |
+
+**Verdict: NO-GO** in all three. These are reference numbers; the Linux verdict comes from Venus.
+The font fix costs about 3.5 MB of Linux memory, and session drift since Task 15 is about 7 MB.
+
+**Idle CPU** at `8c1f82e`, under game load 3.5: median 6.9% of a core (HALF-GAP against A0's 88.7%;
+bar 5%). The quiet-machine reading is Task 13's 4.1% at `ad5a0fd`.
+
+## 2026-12-26: A0 and final on Venus (the gating Linux run)
+
+Venus: Ubuntu 24.04, Ryzen 9 6900HX, Radeon 680M (radv), balanced power profile. Headless cage
+0.1.5 with a private D-Bus, `BENCH_LINUX` (nice 19, CPUs 0-3, 6 warm runs per engine). A0 is
+`259a2c8`, final is `8c1f82e`, HML `c6b247d`. Electron ran with `ELECTRON_DISABLE_SANDBOX=1`, and
+cage needed an `LD_PRELOAD` crash shim. Two failed A0 attempts (sandbox, cage crash) are not used.
+
+Load averages (1, 5, 15 min), before and after: A0 0.62/0.44/0.97 and 1.10/0.63/0.96; final
+1.09/0.63/0.96 and 0.69/0.74/0.96; repeat 0.69/0.74/0.96 and 0.74/0.71/0.92.
+
+| Measure (KarUI / Electron) | A0 | `venus-final` | `venus-final-b` |
+|---|---|---|---|
+| launch to first screen (ms) | 564.0 / 691.0 (0.816) | 554.0 / 717.0 (0.773) | 545.0 / 697.5 (0.781) |
+| memory (MB, PSS) | 140.7 / 349.8 (0.402) | 144.1 / 349.9 (0.412) | 143.6 / 349.8 (0.410) |
+| scroll frame median (ms) | 51.0 / 16.1 | 16.0 / 16.1 | 16.0 / 16.1 |
+| long frames (of 360) | 344 / 0 | 4 / 1 | 4 / 0 |
+| typing median (ms) | 83.8 / 26.1 | 33.4 / 25.8 | 32.8 / 25.9 |
+| typing p95 (ms) | 121.8 / 32.3 | 46.4 / 32.8 | 40.8 / 32.6 |
+
+**Verdict (warm, gating):** A0 NO-GO; final and repeat HALF-GAP (typing median and p95; half-gap
+lines 54.9 and 81.1).
+
+**Idle CPU** (pulse dot, unpinned, nice 19, 3 runs of 20 s):
+
+| Build | Runs (% of one core) | Median | Load average (start / end, 1 min) |
+|---|---|---|---|
+| A0 (`259a2c8`) | 100.0, 100.0, 100.0 | 100.0 | 0.68 / 1.00 |
+| final (`8c1f82e`) | 13.6, 13.6, 13.8 | 13.6 (HALF-GAP, line 52.5) | 1.00 / 0.66 |
+| A/B `8c1f82e` | 14.0, 13.6, 13.6 | 13.6 | 1.19 / 0.49 |
+| A/B `08c27c1` (before the CI fixes) | 13.5, 13.8, 13.9 | 13.8 | 0.49 / 0.67 |

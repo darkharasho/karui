@@ -1,5 +1,7 @@
 # M2 hand-check sheet
 
+**M3 automated these checks.** Each row maps to a test in [m3.md](m3.md#hand-checks-now-automated).
+
 How to run KarUI-HML for the M2 hand checks. Record results in the table in [m2.md](m2.md#hand-checks).
 
 Every run uses a **throwaway HML profile**, so your real HML data is never touched. It is seeded
