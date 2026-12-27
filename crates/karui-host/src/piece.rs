@@ -688,7 +688,7 @@ impl Pieces {
     /// draw, after the root's prunes.
     pub(crate) fn unbuilt(&self, live: &[u64]) -> Vec<u64> {
         let records = self.records.borrow();
-        live.iter().copied().filter(|root| records.get(root).is_none_or(|rec| rec.nodes.is_empty())).collect()
+        live.iter().copied().filter(|root| records.get(root).is_none_or(|rec| rec.renders == 0)).collect()
     }
 
     /// Every id the `live` pieces keep state for. Built again only when the live pieces or what
