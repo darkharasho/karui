@@ -617,9 +617,13 @@ impl TextSystem {
                 // (and features). Stock GPUI looked the fallback fonts up as they are, regular,
                 // so semibold text in a missing family (KarUI's `.SystemUIFont` on a system
                 // without its font, DejaVu Sans on the CI runner) was drawn regular.
+                // The requested font's own `fallbacks` list is dropped (M3 final review I1):
+                // the platform keys a loaded font by it, so keeping it loaded one fallback
+                // face again for every distinct list.
                 let font_id = self.fallback_font_stack.iter().find_map(|fallback| {
                     lookup_font(&Font {
                         family: fallback.family.clone(),
+                        fallbacks: None,
                         ..font.clone()
                     })
                 });
@@ -1481,6 +1485,33 @@ pub(crate) mod font_resolution_tests {
             font_ids.insert(semibold, CachedFont::Direct(FontId(2)));
         }
         assert_eq!(text_system.resolve_font(&requested), FontId(2), "the semibold face");
+    }
+
+    /// KarUI (M3 final review I1): the fallback lookup drops the requested font's own
+    /// `fallbacks` list, so one fallback face is loaded once per family, weight and style,
+    /// not once per distinct `fallbacks` list (the platform keys loaded fonts by it).
+    #[test]
+    fn fallback_face_is_loaded_once_whatever_the_fallbacks_list() {
+        let platform = Arc::new(CountingTextSystem::new(7));
+        let text_system = TextSystem::new(platform.clone());
+        let missing = CachedFont::Missing(Arc::new(anyhow::anyhow!("missing font")));
+        let mut first = font("Missing Font");
+        first.fallbacks = Some(FontFallbacks::from_fonts(vec!["One".into()]));
+        let mut second = font("Missing Font");
+        second.fallbacks = Some(FontFallbacks::from_fonts(vec!["Two".into()]));
+        {
+            let mut font_ids = text_system.font_ids_by_font.write();
+            font_ids.insert(first.clone(), missing.clone());
+            font_ids.insert(second.clone(), missing);
+        }
+
+        assert_eq!(text_system.resolve_font(&first), FontId(7));
+        assert_eq!(text_system.resolve_font(&second), FontId(7));
+        assert_eq!(
+            platform.font_id_calls.load(Ordering::SeqCst),
+            1,
+            "the fallback face is loaded once"
+        );
     }
 
     pub(crate) struct CountingTextSystem {
