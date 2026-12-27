@@ -15,8 +15,9 @@
 //!
 //! Gaps: negative z-indexes and `z-0` are not raised (they paint in tree order); a raised box
 //! loses its ancestors' opacity; a raised box takes the pointer from the boxes around it too
-//! (they lose `hover` while it is pointed at, where CSS keeps them hovered). Deeper than four
-//! levels, the innermost levels share the fourth.
+//! (they lose `hover` while it is pointed at, where CSS keeps them hovered); a positioned box
+//! with no z-index (an icon aside) is painted and hit under the in-flow content after it, where
+//! CSS paints it above. Deeper than four levels, the innermost levels share the fourth.
 
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels,

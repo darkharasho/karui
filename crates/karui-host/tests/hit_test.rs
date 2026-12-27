@@ -478,3 +478,41 @@ fn positioned_box_leaves_the_boxes_around_it_hovered(cx: &mut TestAppContext) {
     assert_ne!(rig.centre(302), before, "and moved");
     check(&mut rig, &[(302, &[102], 202)]);
 }
+
+/// Chromium keeps the boxes around a dropdown hovered while the pointer is in it: `:hover` stays
+/// and they get no `mouseleave`.
+#[gpui::test]
+#[ignore = "raised box hover drops ancestors, see stacking.rs"]
+fn raised_menu_keeps_its_ancestors_hovered(cx: &mut TestAppContext) {
+    // A row (3) holding its dropdown (4, z-20), which hangs below it.
+    let batch = r#"[["c",3,"div",{"className":"bar hover:bg-on","onMouseEnter":true,"onMouseLeave":true}],
+        ["c",4,"div",{"className":"menu hover:bg-on","onMouseEnter":true}],["c",5,"div",{"className":"tall"}],
+        ["a",4,5],["a",3,4],["a",0,3]]"#;
+    let mut rig = open(cx, &batch.lines().map(str::trim).collect::<String>());
+    let row = point(px(300.), rig.centre(3).y);
+    rig.cx.simulate_mouse_move(row, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert_eq!(rig.targets("mouseenter"), [3]);
+    rig.sent.borrow_mut().clear();
+    let menu = rig.centre(4);
+    rig.cx.simulate_mouse_move(menu, None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert_eq!(rig.targets("mouseenter"), [4], "{:?}", rig.sent.borrow());
+    assert_eq!(rig.targets("mouseleave"), Vec::<u64>::new(), "{:?}", rig.sent.borrow());
+    assert_eq!(rig.hovered(), [3, 4]);
+}
+
+/// CSS paints a positioned box above the in-flow, non-positioned content of its context, also
+/// content that comes after it in the tree.
+#[gpui::test]
+#[ignore = "positioned z-auto paints under later in-flow content, see stacking.rs"]
+fn positioned_box_before_flow_content_paints_and_hits_above_it(cx: &mut TestAppContext) {
+    let batch = r#"[["c",3,"div",{"className":"card"}],["c",4,"div",{"className":"badge","onClick":true,"onMouseEnter":true}],
+        ["c",5,"button",{"className":"cover","onClick":true,"onMouseEnter":true}],["a",3,4],["a",3,5],["a",0,3]]"#;
+    let mut rig = open(cx, &batch.lines().map(str::trim).collect::<String>());
+    let at = rig.centre(4);
+    rig.point_and_click(at);
+    assert_eq!(rig.targets("click"), [4], "{:?}", rig.sent.borrow());
+    assert_eq!(rig.targets("mouseenter"), [4]);
+    rig.assert_nothing_for([5]);
+}
