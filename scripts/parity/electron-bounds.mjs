@@ -258,7 +258,11 @@ async function launch(opt) {
   rmSync(portFile, { force: true })
   const args = [
     app,
-    '--ozone-platform=x11',
+    // Chromium's headless platform: no X or Wayland window. Through Xwayland, Ubuntu 24.04's cage
+    // (0.1.5, the CI runner's) crashed in its X11 surface handling when the page reloaded after
+    // the config editor screen, and Electron lost its display. Layout doesn't depend on the
+    // platform: the page's size is set below (Emulation.setDeviceMetricsOverride).
+    '--ozone-platform=headless',
     '--remote-debugging-port=0',
     `--user-data-dir=${userData}`,
     '--window-size=1200,780',
@@ -295,7 +299,20 @@ async function launch(opt) {
       // Already gone.
     }
   }
+  let port = null
   const stop = async () => {
+    // Asked to close over CDP first: on the headless platform a SIGTERM ends Electron with a
+    // failed check (SIGTRAP, and a core dump).
+    if (!exited && port) {
+      try {
+        const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()
+        const browser = await Page.open(webSocketDebuggerUrl)
+        await browser.send('Browser.close').catch(() => {})
+        await Promise.race([gone, sleep(5000)])
+      } catch {
+        // Gone already, or not answering: the signals below.
+      }
+    }
     if (!exited) signal('SIGTERM')
     await Promise.race([gone, sleep(5000)])
     signal('SIGKILL')
@@ -309,7 +326,7 @@ async function launch(opt) {
   }
 
   try {
-    const port = await until('DevToolsActivePort', () => {
+    port = await until('DevToolsActivePort', () => {
       if (exited) throw new Error('Electron exited before opening DevTools')
       try {
         return Number(readFileSync(portFile, 'utf8').split('\n')[0]) || null

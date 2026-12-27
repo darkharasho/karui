@@ -336,9 +336,9 @@ jobs:
         run: cargo test --release -p karui-host --test hml_handcheck
 
       # Layout parity with Chromium on six screens: the Electron build of the same stage (HML's
-      # own Electron, installed by its npm ci) runs in a headless cage with a private D-Bus
-      # (karui-bench's Headless), KarUI on the headless host. The runner has no GPU, so cage
-      # draws with pixman.
+      # own Electron, installed by its npm ci) runs on Chromium's headless platform, inside a
+      # headless cage with a private D-Bus (karui-bench's Headless), KarUI on the headless host.
+      # The runner has no GPU, so cage draws with pixman.
       - name: Test karui-host layout parity with Chromium (Linux)
         if: runner.os == 'Linux'
         env:
