@@ -883,12 +883,19 @@ impl Render for WindowView {
                 crate::selection::paint_listeners(&shared.selection, view.clone(), window);
                 let (down, up, click, toggle) =
                     (shared.down.clone(), shared.up.clone(), shared.click.clone(), shared.toggle.clone());
-                let (focused, before) = (shared.focused.clone(), shared.focus_before.clone());
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                let (press, mask, held_view) = (shared.press.clone(), shared.mask.clone(), view.clone());
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                     if phase.capture() {
                         down.reset();
-                        // The press may move focus; remember where it was.
-                        before.set(focused.get());
+                        let Some(press) = press.begin(mask.get().contains(EventMask::MOUSE_DOWN)) else { return };
+                        // The press may move focus: once everything it does is done (a text
+                        // field's deferred blur too, hence twice deferred), put it back.
+                        let (from, view) = (window.focused(cx), held_view.clone());
+                        window.defer(cx, move |window, cx| {
+                            window.defer(cx, move |window, cx| {
+                                view.update(cx, |view, cx| view.hold_focus(press, from, window, cx)).ok();
+                            });
+                        });
                     }
                 });
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
@@ -1202,12 +1209,12 @@ impl Builder<'_, '_> {
     /// pieces' fixed boxes are added.
     fn keep_pieces(&mut self) {
         let live = self.pieces.live(&self.placed);
-        let mut kept = self.pieces.kept(&live);
+        let (mut kept, unbuilt) = self.pieces.kept(&live);
         // A piece placed for the first time (a node that started to animate, say) builds its
         // nodes later in this draw: what the view holds for them (focus handles, fields, scroll
         // offsets, images) has to outlive the root's prunes.
-        let mut inside = self.pieces.unbuilt(&live);
-        if !inside.is_empty() {
+        if !unbuilt.is_empty() {
+            let mut inside = unbuilt.to_vec();
             let kept = std::rc::Rc::make_mut(&mut kept);
             while let Some(id) = inside.pop() {
                 kept.insert(id);

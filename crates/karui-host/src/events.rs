@@ -55,17 +55,19 @@ fn mouse_value(kind: &str, target: u64, position: Point<Pixels>, button: MouseBu
     })
 }
 
-/// `mousedown` on node `target`. `focused` is the node that had focus before the press (it may
-/// change focus), which the page needs to undo that when it prevents the default.
+/// `mousedown` on node `target`. `press` numbers a press whose focus change waits for the
+/// page's answer (whether it prevented the default).
 pub fn mouse_down_json(
     target: u64,
     position: Point<Pixels>,
     button: MouseButton,
     m: &Modifiers,
-    focused: Option<u64>,
+    press: Option<u64>,
 ) -> String {
     let mut event = mouse_value("mousedown", target, position, button);
-    event.as_object_mut().expect("an object").insert("focused".into(), focused.into());
+    if let Some(press) = press {
+        event.as_object_mut().expect("an object").insert("press".into(), press.into());
+    }
     with_mods(event, m)
 }
 

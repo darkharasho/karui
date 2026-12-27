@@ -264,7 +264,7 @@ impl Builder<'_, '_> {
                 !props.hidden
                     && !crate::tags::blocked(tree, open_id)
                     && self.interact.selects.met(open_id)
-                    && self.shared.focused.get() == Some(open_id)
+                    && self.interact.has_or_gets_focus(open_id, self.window)
                     && self.last_bounds.borrow().contains_key(&open_id)
             }
             _ => false,

@@ -359,8 +359,8 @@ fn mousedown_reaches_document_without_onmousedown(cx: &mut TestAppContext) {
     let down = rig.events("mousedown");
     assert_eq!(down.len(), 1, "{:?}", rig.sent.borrow());
     assert_eq!(down[0]["target"], 3);
-    // The press says what had focus before it, for a page that prevents the default.
-    assert!(down[0]["focused"].is_null());
+    // The page listens for `mousedown`, so the press is numbered for its answer.
+    assert!(down[0]["press"].is_u64());
 }
 
 #[gpui::test]
@@ -543,70 +543,90 @@ fn window_deactivate_sends_blur_and_visibility_hidden_on_minimize(cx: &mut TestA
     assert_eq!(focus_blur(&rig), ["blur", "focus"]);
 }
 
+/// The `press` number of the last `mousedown` sent.
+fn last_press(rig: &Rig) -> u64 {
+    rig.events("mousedown").last().expect("a mousedown")["press"].as_u64().expect("numbered")
+}
+
+/// A field with focus, a menu item whose page listens for `mousedown`, plain content and a button.
+const PRESSABLE: &str = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true,"onFocus":true,"onBlur":true}],
+    ["c",4,"div",{"className":"box","onMouseDown":true,"onFocus":true,"onBlur":true}],["c",5,"div",{"className":"box bg-panel"}],["a",0,3],["a",0,4],["a",0,5]]"#;
+
 #[gpui::test]
-fn refocus_puts_focus_back_where_it_was(cx: &mut TestAppContext) {
-    // An input with focus, and a second focusable node (it reports focus, so it takes a handle).
-    let batch = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true,"onFocus":true,"onBlur":true}],
-        ["c",4,"div",{"className":"box","onFocus":true,"onBlur":true}],["a",0,3],["a",0,4]]"#;
-    let (view, cx, rig) = open(cx, batch);
-    let focus = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, op: NodeFocus| {
+fn a_prevented_press_sends_no_focus_or_blur(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, PRESSABLE);
+    let focused = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| cx.update(|window, app| view.read(app).focused(window, app));
+    let answer = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, op: NodeFocus| {
         cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
         for _ in 0..2 {
             redraw(cx);
         }
     };
-    let last = |rig: &Rig| {
-        let sent = rig.sent.borrow();
-        let e = sent.iter().rev().find(|e| matches!(e["type"].as_str(), Some("focus" | "blur"))).unwrap().clone();
-        (e["type"].as_str().unwrap().to_owned(), e["target"].clone())
-    };
-    assert_eq!(last(&rig), ("focus".into(), 3.into()));
-    // Pressing node 4 took focus; the page prevented the mousedown, so it asks for node 3 back.
-    focus(&view, cx, NodeFocus::Focus(4));
-    assert_eq!(last(&rig), ("focus".into(), 4.into()));
-    focus(&view, cx, NodeFocus::Refocus(3));
-    // (GPUI reports the new focus before the old one's blur.)
-    assert_eq!(rig.events("focus").last().unwrap()["target"], 3, "{:?}", rig.sent.borrow());
-    assert_eq!(last(&rig), ("blur".into(), 4.into()));
-    // Nothing had focus before the press: it blurs.
-    focus(&view, cx, NodeFocus::Focus(4));
-    focus(&view, cx, NodeFocus::Refocus(0));
-    assert_eq!(last(&rig), ("blur".into(), 4.into()), "{:?}", rig.sent.borrow());
-    // Asking for focus on a node that is gone also leaves none.
-    focus(&view, cx, NodeFocus::Focus(3));
-    focus(&view, cx, NodeFocus::Refocus(99));
-    assert_eq!(last(&rig), ("blur".into(), 3.into()), "{:?}", rig.sent.borrow());
+    // Another focusable node, and content that takes no focus: the field keeps it either way.
+    for node in [4, 5] {
+        let at = view.read_with(cx, |v, _| v.bounds_of(node)).unwrap().center();
+        rig.sent.borrow_mut().clear();
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+        redraw(cx);
+        assert_eq!(focused(&view, cx), Some(3), "held until the page answers (node {node})");
+        let press = last_press(&rig);
+        answer(&view, cx, NodeFocus::Press(press, true));
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::none());
+        redraw(cx);
+        assert_eq!(focused(&view, cx), Some(3), "node {node}");
+        assert!(rig.events("blur").is_empty() && rig.events("focus").is_empty(), "node {node}: {:?}", rig.sent.borrow());
+    }
 }
 
 #[gpui::test]
-fn refocus_op_reaches_the_view(cx: &mut TestAppContext) {
+fn an_unprevented_press_moves_focus_when_the_page_answers(cx: &mut TestAppContext) {
+    let (view, cx, rig) = open(cx, PRESSABLE);
+    let focused = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| cx.update(|window, app| view.read(app).focused(window, app));
+    let answer = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, op: NodeFocus| {
+        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
+        for _ in 0..2 {
+            redraw(cx);
+        }
+    };
+    let press = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, node: u64| {
+        let at = view.read_with(cx, |v, _| v.bounds_of(node)).unwrap().center();
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::none());
+        redraw(cx);
+    };
+    press(&view, cx, 4);
+    let first = last_press(&rig);
+    answer(&view, cx, NodeFocus::Press(first, false));
+    assert_eq!(focused(&view, cx), Some(4));
+    assert_eq!(rig.events("blur").last().unwrap()["target"], 3);
+    assert_eq!(rig.events("focus").last().unwrap()["target"], 4);
+    // Back to the field, then plain content: the answer blurs it.
+    press(&view, cx, 3);
+    answer(&view, cx, NodeFocus::Press(last_press(&rig), false));
+    assert_eq!(focused(&view, cx), Some(3));
+    press(&view, cx, 5);
+    // An older press's answer does nothing.
+    answer(&view, cx, NodeFocus::Press(first, false));
+    assert_eq!(focused(&view, cx), Some(3));
+    answer(&view, cx, NodeFocus::Press(last_press(&rig), false));
+    assert_eq!(focused(&view, cx), None);
+    // Focus the page moved itself before answering stands (`el.focus()` in the handler).
+    press(&view, cx, 3);
+    answer(&view, cx, NodeFocus::Press(last_press(&rig), false));
+    press(&view, cx, 5);
+    let second = last_press(&rig);
+    answer(&view, cx, NodeFocus::Focus(4));
+    answer(&view, cx, NodeFocus::Press(second, false));
+    assert_eq!(focused(&view, cx), Some(4));
+}
+
+#[gpui::test]
+fn press_answer_op_reaches_the_view(cx: &mut TestAppContext) {
     let batch = r#"[["c",3,"button",{"className":"box"}],["a",0,3]]"#;
     let (_view, cx, rig) = open(cx, batch);
     let _ = cx;
-    assert_eq!(rig.batch(r#"[["p",3,{"__refocus":0},[]]]"#), [NodeFocus::Refocus(0)]);
-    assert_eq!(rig.batch(r#"[["p",3,{"__refocus":7},[]]]"#), [NodeFocus::Refocus(7)]);
-}
-
-#[gpui::test]
-fn refocus_addressed_to_the_page_container_restores_focus(cx: &mut TestAppContext) {
-    // The pressed node (4) is gone by the time the page answers; the op names container 0.
-    let batch = r#"[["c",3,"input",{"className":"box","value":"","autoFocus":true,"onFocus":true}],
-        ["c",4,"div",{"className":"box","onFocus":true}],["a",0,3],["a",0,4]]"#;
-    let (view, cx, rig) = open(cx, batch);
-    let run = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, op: NodeFocus| {
-        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
-        for _ in 0..2 {
-            redraw(cx);
-        }
-    };
-    run(&view, cx, NodeFocus::Focus(4));
-    assert_eq!(rig.events("focus").last().unwrap()["target"], 4);
-    let ops = rig.batch(r#"[["r",0,4],["p",0,{"__refocus":3},[]]]"#);
-    assert_eq!(ops, [NodeFocus::Refocus(3)]);
-    for op in ops {
-        run(&view, cx, op);
-    }
-    assert_eq!(rig.events("focus").last().unwrap()["target"], 3, "{:?}", rig.sent.borrow());
+    assert_eq!(rig.batch(r#"[["p",0,{"__press":2,"__prevented":true},[]]]"#), [NodeFocus::Press(2, true)]);
+    assert_eq!(rig.batch(r#"[["p",0,{"__press":3,"__prevented":false},[]]]"#), [NodeFocus::Press(3, false)]);
 }
 
 /// A 100 px scroll container (node 3) holding a 1000 px child (node 4).

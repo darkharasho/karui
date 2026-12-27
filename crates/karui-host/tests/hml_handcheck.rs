@@ -35,6 +35,7 @@ const SCENARIOS: &[&str] = &[
     "share_and_import_round_trip",
     "context_menu_cut_copy_paste_in_search_box",
     "keyboard_only_dialog_tab_between_fields",
+    "context_menu_paste_in_rename_field_keeps_it_open",
 ];
 
 static SUITE: LazyLock<Outcomes> = LazyLock::new(|| Outcomes::new(SCENARIOS));
@@ -51,6 +52,11 @@ fn title_bar_buttons_and_drag() {
 #[test]
 fn profiles_create_rename_delete() {
     scenario("profiles_create_rename_delete");
+}
+
+#[test]
+fn context_menu_paste_in_rename_field_keeps_it_open() {
+    scenario("context_menu_paste_in_rename_field_keeps_it_open");
 }
 
 #[test]
@@ -139,6 +145,7 @@ fn scenario_child() {
     hml_rig::child(seed, |rig, name| match name {
         "title_bar_buttons_and_drag" => title_bar_body(rig),
         "profiles_create_rename_delete" => profiles_body(rig),
+        "context_menu_paste_in_rename_field_keeps_it_open" => rename_paste_body(rig),
         "launch_bar_launch_reaches_main" => launch_body(rig),
         "mod_row_menu_opens_over_list_and_escape_closes" => mod_menu_body(rig),
         "config_editor_raw_mode_round_trips" => raw_config_body(rig),
@@ -388,6 +395,39 @@ fn profiles_body(rig: &mut Rig) {
     rig.click(confirm);
     rig.wait_until("main to delete the profile", |_| !dir.exists());
     rig.wait_for("the row to go", |t| find_title(t, "Actions for Sunday").is_none());
+}
+
+/// HML's rename field commits on blur, and its edit menu prevents the `mousedown` on its rows:
+/// Paste from it goes into the field, which stays open.
+fn rename_paste_body(rig: &mut Rig) {
+    rig.open_game();
+    let data = rig.data.clone();
+    let add = rig.find("New profile button", |t| find_title(t, "New profile"));
+    rig.click(add);
+    rig.wait_for("the name field", |t| find_placeholder(t, "Profile name").is_some());
+    let field = rig.find("the name field", |t| find_placeholder(t, "Profile name"));
+    rig.wait_until("the name field focused", |rig| rig.focused() == Some(field));
+    rig.type_text("Friday");
+    rig.key("enter");
+    rig.wait_for("the new profile's row", |t| find_title(t, "Actions for Friday").is_some());
+    rig.settle(300);
+    choose(rig, "Actions for Friday", "Rename");
+    let named = |t: &Tree| find_where(t, |tag, p| *tag == Tag::Input && p.class_name.as_deref().is_some_and(|c| c.contains("border-ember/60")));
+    rig.wait_for("the rename field", |t| named(t).is_some());
+    let field = rig.find("the rename field", named);
+    rig.wait_until("the rename field focused", |rig| rig.focused() == Some(field));
+    rig.settle(300);
+    // The field selected its name as it took focus: the paste replaces it.
+    rig.cx.update(|app| app.write_to_clipboard(gpui::ClipboardItem::new_string("Weekend".into())));
+    let at = wait_on_top(rig, "the rename field", field);
+    edit_menu(rig, at, "Paste");
+    rig.wait_until("the pasted name in the open field", |rig| input_text(rig, field).as_deref() == Some("Weekend"));
+    assert!(rig.tree(|t| named(t) == Some(field)), "the rename field closed");
+    assert_eq!(rig.focused(), Some(field), "the field lost focus");
+    assert_eq!(profiles_named(&data, "Friday").len(), 1, "the rename was committed by the menu");
+    rig.shot("1-pasted");
+    rig.key("enter");
+    rig.wait_until("main to rename the profile", |_| profiles_named(&data, "Weekend").len() == 1);
 }
 
 fn launch_body(rig: &mut Rig) {
@@ -655,7 +695,7 @@ fn badge_blur_body(rig: &mut Rig) {
     let badge = rig.find("a favourite's star badge", |t| find_where(t, |_, p| p.title.as_deref() == Some("Favorite")));
     rig.wait_until("the badge drawn", |rig| rig.bounds(badge).is_some_and(|b| b.size.width > px(0.)));
     rig.shot("1-badges");
-    // Tailwind 4's `blur-sm` is 8px (HML's compiled styles, and what Chromium draws).
+    // Tailwind 4's `backdrop-blur-sm` is 8px (HML's compiled styles, and what Chromium draws).
     assert_eq!(rig.view(|v, _, _| v.blur_of(badge)).0, Some(8.0));
 }
 

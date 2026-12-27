@@ -137,9 +137,9 @@ pub struct Applied {
     /// a `<details>` or `<dialog>` shows this state; `close` is set by `dialog.close()`, which
     /// also dispatches a `close` event. Never stored in the props: the `open` prop is React's.
     pub open: Vec<(u64, bool, bool)>,
-    /// From `__refocus`: a prevented `mousedown` asks to put focus back on this node (`0`: on no
-    /// node, i.e. blur). The last one wins.
-    pub refocus: Option<u64>,
+    /// From `__press` and `__prevented`: the page's answer to the `mousedown` numbered so, and
+    /// whether it prevented the default (the focus change then does not happen). The last one wins.
+    pub press: Option<(u64, bool)>,
     /// From `__focusNext` (an unprevented Tab): focus moves this way in the Tab order, `1` forward
     /// or `-1` back. The last one wins.
     pub focus_next: Option<i8>,
@@ -652,10 +652,8 @@ impl Tree {
         if let Some(top) = set.get("__scrollTop").and_then(serde_json::Value::as_f64) {
             applied.scroll_top.push((id, top as f32));
         }
-        if let Some(id) = set.get("__refocus").and_then(serde_json::Value::as_u64) {
-            // One focus target survives a commit, so the last request wins (it is where the page
-            // finally wants focus); restores above are per node, so each is kept.
-            applied.refocus = Some(id);
+        if let Some(press) = set.get("__press").and_then(serde_json::Value::as_u64) {
+            applied.press = Some((press, set.get("__prevented").and_then(serde_json::Value::as_bool).unwrap_or(false)));
         }
         if let Some(direction) = set.get("__focusNext").and_then(serde_json::Value::as_i64) {
             applied.focus_next = Some(if direction < 0 { -1 } else { 1 });

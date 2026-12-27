@@ -837,6 +837,22 @@ fn outside_press_closes_popup_and_reaches_the_page(cx: &mut TestAppContext) {
     assert!(!rig.events("mousedown").is_empty(), "the press reached the page: {:?}", rig.sent.borrow());
 }
 
+/// The page listens for `mousedown` (an open menu does), so the press's focus change waits for
+/// its answer, which may come after the click: the popup opens all the same, and stays.
+#[gpui::test]
+fn click_opens_the_popup_before_the_page_answers_the_press(cx: &mut TestAppContext) {
+    let batch = SELECT.replace(r#"["a",0,3]"#, r#"["a",0,3],["l","mousedown",true]"#);
+    let (view, cx, rig) = open(cx, &batch);
+    click(&view, cx, 3);
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)), "open before the answer");
+    let press = rig.events("mousedown").last().and_then(|e| e["press"].as_u64()).expect("a numbered press");
+    cx.update(|window, app| view.update(app, |view, cx| view.node_focus(NodeFocus::Press(press, false), window, cx)));
+    redraw(cx);
+    assert!(view.read_with(cx, |v, _| v.select_is_open(3)), "open after it");
+    assert_eq!(cx.update(|window, app| view.read(app).focused(window, app)), Some(3));
+}
+
 #[gpui::test]
 fn arrow_down_on_closed_select_changes_value(cx: &mut TestAppContext) {
     let (view, cx, rig) = open(cx, SELECT);

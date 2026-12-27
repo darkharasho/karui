@@ -16,7 +16,8 @@
 // `__select` and `__scrollIntoView` (`true`), `__scrollTop` (a number, CSS px), `__restoreValue`
 // (a string), `__answer` (the `seq` of an `input` event: this op's `value` or `__restoreValue` is
 // what the page made of that event's text), `__restoreChecked` (a boolean: a controlled checkbox or radio's `checked` to show
-// again), `__refocus` (a node id, 0 for none: a prevented mousedown's focus to restore),
+// again), `__press` with `__prevented` (the `press` of a
+// `mousedown` and whether the page prevented it: the host then moves focus, or not),
 // `__open` (a boolean: a `details` or `dialog`'s open state, set by the page), `__close` (`true`
 // with `__open: false`: a dialog's `close()`, so the host sends its `close` event),
 // `__focusNext` (1 or -1: a Tab or Shift+Tab the page did not prevent) and `__hidden`.

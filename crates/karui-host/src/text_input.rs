@@ -1231,7 +1231,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             // As in a browser, a press outside the focused field blurs it, unless the press
             // focused something else (checked once its dispatch is done) or the page prevents
-            // the mousedown (it then puts focus back, events.ts `__refocus`).
+            // the mousedown (`interact::Press` then holds the change for the page's answer).
             .on_mouse_down_out({
                 let handle = self.focus_handle.clone();
                 move |_, window, cx| {

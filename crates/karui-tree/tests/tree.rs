@@ -323,12 +323,12 @@ fn listener_op_sets_page_mask() {
 }
 
 #[test]
-fn refocus_pseudo_prop_is_reported_not_stored() {
+fn press_pseudo_prop_is_reported_not_stored() {
     let mut t = Tree::new();
     apply(&mut t, r#"[["c",2,"button",{}]]"#);
     let before = props(&t, 2).clone();
-    assert_eq!(apply(&mut t, r#"[["p",2,{"__refocus":5},[]]]"#).refocus, Some(5));
-    assert_eq!(apply(&mut t, r#"[["p",2,{"__refocus":0},[]]]"#).refocus, Some(0));
+    assert_eq!(apply(&mut t, r#"[["p",2,{"__press":5,"__prevented":true},[]]]"#).press, Some((5, true)));
+    assert_eq!(apply(&mut t, r#"[["p",2,{"__press":6,"__prevented":false},[]]]"#).press, Some((6, false)));
     assert_eq!(props(&t, 2), &before);
 }
 
@@ -354,12 +354,12 @@ fn control_props_id_for_and_bounds() {
 }
 
 #[test]
-fn refocus_on_a_container_survives_a_freed_target() {
+fn press_answer_on_a_container_survives_a_freed_target() {
     let mut t = Tree::new();
     apply(&mut t, r#"[["c",2,"button",{}],["a",0,2]]"#);
-    // The button is removed in the same batch; the refocus names container 0.
-    let a = apply(&mut t, r#"[["r",0,2],["p",0,{"__refocus":7},[]]]"#);
-    assert_eq!(a.refocus, Some(7));
+    // The button is removed in the same batch; the answer names container 0.
+    let a = apply(&mut t, r#"[["r",0,2],["p",0,{"__press":7,"__prevented":true},[]]]"#);
+    assert_eq!(a.press, Some((7, true)));
 }
 
 #[test]

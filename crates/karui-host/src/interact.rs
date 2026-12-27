@@ -77,6 +77,8 @@ pub(crate) struct Interact {
     pub(crate) focus: HashMap<u64, FocusEntry>,
     /// Nodes whose `autoFocus` already took focus.
     pub(crate) auto_focused: HashSet<u64>,
+    /// The focus change of the last press, held until the page answers its `mousedown`.
+    held_focus: Option<HeldFocus>,
     /// Focus requests for nodes that have no handle yet; retried after the next frame.
     pub(crate) pending: Vec<NodeFocus>,
     /// Checkboxes, radios and ranges (see `controls`).
@@ -90,6 +92,66 @@ pub(crate) struct Interact {
 }
 
 /// Window-wide state the node listeners share.
+/// Mouse presses the page can prevent: while it listens for `mousedown`, each is numbered, the
+/// `mousedown` carries the number, and the focus change the press asked for waits for the page's
+/// answer (`NodeFocus::Press`). A prevented one never happens, as in a browser: no blur, no focus.
+/// With no listener nothing can prevent it, and focus moves at once.
+#[derive(Default)]
+pub(crate) struct Press {
+    count: Cell<u64>,
+    /// The number of the press being dispatched, if the page listens.
+    current: Cell<Option<u64>>,
+    /// The last number a `mousedown` was sent with: the one answer that counts.
+    sent: Cell<Option<u64>>,
+}
+
+impl Press {
+    /// A press begins (capture phase). Returns its number if the page can prevent it.
+    pub(crate) fn begin(&self, listens: bool) -> Option<u64> {
+        let press = listens.then(|| {
+            self.count.set(self.count.get() + 1);
+            self.count.get()
+        });
+        self.current.set(press);
+        press
+    }
+
+    /// The number to send with this press's `mousedown`.
+    fn send(&self) -> Option<u64> {
+        let press = self.current.get();
+        if press.is_some() {
+            self.sent.set(press);
+        }
+        press
+    }
+}
+
+impl Interact {
+    /// Whether element `id` has focus, or the held press is to give it (the page has not
+    /// answered its `mousedown` yet). Read from the window: a focus given just now is only
+    /// reported to `Shared::focused` once drawn.
+    pub(crate) fn has_or_gets_focus(&self, id: u64, window: &Window) -> bool {
+        let Some(handle) = self.focus.get(&id).map(|entry| &entry.handle) else { return false };
+        handle.is_focused(window) || self.held_focus.as_ref().is_some_and(|held| held.wanted.as_ref() == Some(handle))
+    }
+}
+
+struct HeldFocus {
+    press: u64,
+    /// What had focus before the press, and has it still.
+    from: Option<FocusHandle>,
+    /// What the press gives focus to (`None`: nothing), unless the page prevents it.
+    wanted: Option<FocusHandle>,
+}
+
+fn give_focus(to: &Option<FocusHandle>, window: &mut Window, cx: &mut Context<WindowView>) {
+    match to {
+        Some(handle) => window.focus(handle, cx),
+        None => window.blur(cx),
+    }
+    cx.notify();
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Shared {
     pub(crate) down: Rc<Pointer>,
@@ -129,8 +191,8 @@ pub(crate) struct Shared {
     pub(crate) scroll_watch: Rc<crate::scroll_events::ScrollWatch>,
     /// The events some node of the last frame or the page itself wants (`window_events::frame_mask`).
     pub(crate) mask: Rc<Cell<EventMask>>,
-    /// The focused node when the current mouse press began (the press may move focus).
-    pub(crate) focus_before: Rc<Cell<Option<u64>>>,
+    /// The mouse press whose focus change may wait for the page (see `Press`).
+    pub(crate) press: Rc<Press>,
     /// The window moves and zooms drag regions asked for (recorded for tests only).
     pub(crate) gestures: Rc<RefCell<Vec<crate::view::WindowGesture>>>,
     /// The gradient bands each node's overlay painted in the last frame.
@@ -153,6 +215,20 @@ pub(crate) struct Shared {
 
 
 impl WindowView {
+    /// Press `press` (sent to the page) has been dispatched, and whatever it focuses or blurs
+    /// has: puts focus back on `from` until the page answers. GPUI reports focus changes when it
+    /// draws, and this runs before that, so the page hears nothing of either move.
+    pub(crate) fn hold_focus(&mut self, press: u64, from: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shared.press.sent.get() != Some(press) {
+            return;
+        }
+        let wanted = window.focused(cx);
+        self.interact.held_focus = (wanted != from).then(|| {
+            give_focus(&from, window, cx);
+            HeldFocus { press, from, wanted }
+        });
+    }
+
     /// Runs a focus request from the page (`el.focus()`, `el.blur()`, `el.select()`). A node that
     /// is gone is ignored; one that has no handle yet waits for the next frame.
     pub fn node_focus(&mut self, op: NodeFocus, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,16 +264,17 @@ impl WindowView {
                     self.interact.pending.push(op);
                 }
             }
-            NodeFocus::Refocus(id) => {
-                self.keep_selection(cx);
-                // The node may be gone, or none was focused: either way nothing keeps focus.
-                match (id != 0).then(|| self.handle_for(id, window, cx)).flatten() {
-                    Some(handle) if self.shared.focused.get() != Some(id) => {
-                        window.focus(&handle, cx);
-                        cx.notify();
-                    }
-                    Some(_) => {}
-                    None => window.blur(cx),
+            NodeFocus::Press(press, prevented) => {
+                if self.shared.press.sent.get() != Some(press) {
+                    return;
+                }
+                let held = self.interact.held_focus.take().filter(|held| held.press == press);
+                if prevented {
+                    self.keep_selection(cx);
+                // Something else that moved focus meanwhile (`el.focus()`, a click on a label)
+                // came after the press, and stands.
+                } else if let Some(held) = held.filter(|held| window.focused(cx) == held.from) {
+                    give_focus(&held.wanted, window, cx);
                 }
             }
             NodeFocus::Restore(id, value) => {
@@ -273,7 +350,7 @@ impl Builder<'_, '_> {
         click: bool,
         disabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let (sink, down, before) = (self.sink.clone(), self.shared.down.clone(), self.shared.focus_before.clone());
+        let (sink, down, press) = (self.sink.clone(), self.shared.down.clone(), self.shared.press.clone());
         // A text field's `contextmenu` and `mouseup` say what is selected in it: a menu reads it,
         // and selecting with the mouse sends no `input` or `keyup`.
         let field = self.interact.inputs.get(&id).map(|state| state.entity.clone());
@@ -282,7 +359,7 @@ impl Builder<'_, '_> {
             if !down.claim(region, id) || disabled {
                 return;
             }
-            sink(events::mouse_down_json(id, ev.position, ev.button, &ev.modifiers, before.get()));
+            sink(events::mouse_down_json(id, ev.position, ev.button, &ev.modifiers, press.send()));
             if ev.button == MouseButton::Right {
                 let json = events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers);
                 sink(with_selection(json, selection_of(pressed.as_ref(), cx)));

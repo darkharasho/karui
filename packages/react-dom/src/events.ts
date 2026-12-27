@@ -43,7 +43,7 @@ const HANDLERS: Record<string, string[]> = {
 /** React doesn't bubble these (`document` and `window` bubble listeners don't see them either). */
 const TARGET_ONLY = new Set(['error', 'load', 'mouseenter', 'mouseleave', 'scroll', 'toggle', 'close', 'linkclick']);
 
-const FOCUS_TYPES = new Set(['focus', 'blur']);
+const FOCUS_EVENTS: Record<string, string> = { focus: 'focusin', blur: 'focusout' };
 
 /** Events React runs at discrete priority. */
 const DISCRETE = new Set(['click', 'keydown', 'keyup', 'input', 'change', 'focus', 'blur', 'mousedown', 'mouseup', 'submit', 'drop', 'linkclick']);
@@ -196,9 +196,18 @@ function run(event: SyntheticEvent, target: KarElement | null): void {
     }
     if (event.isPropagationStopped() || !event.bubbles) return;
   }
-  // An element's focus and blur bubble through React's handlers only, as in the DOM (React
-  // listens for `focusin`/`focusout`): a `window` `blur` listener means the window lost focus.
-  if (!event.bubbles || (target && FOCUS_TYPES.has(event.type))) return;
+  // An element's focus and blur bubble through React's handlers only, as in the DOM: a
+  // `window` `blur` listener means the window lost focus. `document` and `window` hear them as
+  // `focusin` and `focusout`.
+  const focus = target ? FOCUS_EVENTS[event.type] : undefined;
+  if (focus) {
+    const type = focus;
+    const inward = new SyntheticEvent({ type, target: target!.id }, target);
+    runGlobal(inward, 'capture');
+    if (!inward.isPropagationStopped()) runGlobal(inward, 'bubble');
+    return;
+  }
+  if (!event.bubbles) return;
   runGlobal(event, 'bubble');
 }
 
@@ -241,8 +250,6 @@ function submitForm(form: KarElement | null): void {
   run(new SyntheticEvent({ type: 'submit', target: form.id }, form), form);
 }
 
-const activeId = (el: unknown): number | null => (el instanceof KarElement ? el.id : null);
-
 /** The one entry point for host events (registered with `__karui.setDispatcher`). */
 export function dispatchHostEvent(json: string): void {
   const native = JSON.parse(json) as Record<string, unknown>;
@@ -252,7 +259,16 @@ export function dispatchHostEvent(json: string): void {
   // A target that is gone (freed since the host sent it) is dropped. Ids 0 and 1 are the page and
   // body layers: an event on bare page reaches `document` and `window` with `document.body`.
   const container = typeof id === 'number' && id < 2;
-  if (typeof id === 'number' && !container && !target) return;
+  // The host holds the focus change of this press until the page says whether it prevented it.
+  const press = type === 'mousedown' && typeof native.press === 'number' ? native.press : null;
+  const answerPress = (prevented: boolean) => {
+    // Addressed to the page container (always live): the target may be freed by now.
+    if (press !== null) queuePseudo(['p', 0, { __press: press, __prevented: prevented }, []]);
+  };
+  if (typeof id === 'number' && !container && !target) {
+    answerPress(false);
+    return;
+  }
 
   if (type === 'input' && target && typeof native.value === 'string') {
     // The value the handler reads back, until the next commit carries the prop.
@@ -280,9 +296,6 @@ export function dispatchHostEvent(json: string): void {
     target.typedChecked = native.checked;
   }
   const doc = (globalThis as { document?: { body?: unknown; activeElement?: unknown } }).document;
-  // The node that had focus when the press began (the host says; else what the page tracked).
-  const focusedBefore =
-    'focused' in native ? (typeof native.focused === 'number' ? native.focused : null) : activeId(doc?.activeElement);
   const event = new SyntheticEvent(native, target ?? (container ? doc?.body : doc) ?? null);
   const go = () => {
     trackFocus(type, target);
@@ -294,22 +307,21 @@ export function dispatchHostEvent(json: string): void {
     defaultAction(event, target);
   };
   try {
-    if (DISCRETE.has(type)) reconciler.discreteUpdates(go);
-    else go();
+    try {
+      if (DISCRETE.has(type)) reconciler.discreteUpdates(go);
+      else go();
+    } finally {
+      if (target) target.typed = null;
+      if (target instanceof KarInputElement) target.typedChecked = null;
+    }
+    try {
+      reconciler.flushSyncWork();
+    } finally {
+      if (target) target.answering = null;
+    }
   } finally {
-    if (target) target.typed = null;
-    if (target instanceof KarInputElement) target.typedChecked = null;
-  }
-  try {
-    reconciler.flushSyncWork();
-  } finally {
-    if (target) target.answering = null;
-  }
-  // A pressed button must not steal focus when the page says so (`preventDefault` on the
-  // mousedown): the host puts it back on the node that had it (0: on none, so it blurs).
-  if (type === 'mousedown' && event.defaultPrevented) {
-    // Addressed to the page container (always live): the target may be freed by now.
-    queuePseudo(['p', 0, { __refocus: focusedBefore ?? 0 }, []]);
+    // After the handlers' commit, and even when one threw.
+    answerPress(event.defaultPrevented);
   }
   // React DOM puts a controlled input's value back after every event (restoreControlledState):
   // when the handler kept the old value no commit follows, so tell the host what to show.

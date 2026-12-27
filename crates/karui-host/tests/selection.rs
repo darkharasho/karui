@@ -185,14 +185,18 @@ fn drag_selects_within_block_only(cx: &mut TestAppContext) {
 }
 
 /// A menu's `Copy`: the page prevents the menu item's `mousedown`, which in a browser keeps the
-/// selection (and the focus). The host has cleared it by the time the page's `__refocus` arrives.
+/// selection (and the focus). The host has cleared it by the time the page's `__press` answer arrives.
 #[gpui::test]
 fn a_prevented_mousedown_keeps_the_selection(cx: &mut TestAppContext) {
-    let (view, cx, rig) = open(cx, PAGE);
+    // The page listens for `mousedown`, so it can prevent one.
+    let listening = format!(r#"{},["l","mousedown",true]]"#, PAGE.trim_end().strip_suffix(']').expect("a batch"));
+    let (view, cx, rig) = open(cx, &listening);
     let first = bounds(&view, cx, 3);
     let outside = bounds(&view, cx, 9).center();
-    let refocus = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| {
-        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(NodeFocus::Refocus(0), window, cx)));
+    let prevent = |view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext| {
+        let press = rig.sent.borrow().iter().rev().find(|e| e["type"] == "mousedown").and_then(|e| e["press"].as_u64());
+        let op = NodeFocus::Press(press.expect("a numbered press"), true);
+        cx.update(|window, app| view.update(app, |view, cx| view.node_focus(op, window, cx)));
         redraw(cx);
     };
     clicks(cx, point(first.left() + px(2.), first.center().y), 3, Modifiers::none());
@@ -202,7 +206,7 @@ fn a_prevented_mousedown_keeps_the_selection(cx: &mut TestAppContext) {
     for at in [outside, second] {
         cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
         redraw(cx);
-        refocus(&view, cx);
+        prevent(&view, cx);
         cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
         redraw(cx);
         assert_eq!(rig.last_selection().as_deref(), Some("selectable words here"), "after a press at {at:?}");

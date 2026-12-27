@@ -536,7 +536,7 @@ describe('host events', () => {
     expect(seen).toEqual([[2, -40]]);
   });
 
-  it('prevented mousedown queues __refocus', async () => {
+  it('a prevented mousedown answers __press with __prevented', async () => {
     await mount(
       <div>
         <input />
@@ -544,19 +544,18 @@ describe('host events', () => {
       </div>,
     );
     // ids: input 2, button 3
-    send({ type: 'focus', target: 2 });
+    batches.length = 0;
+    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0, press: 7 });
+    await tick();
+    expect(batches).toEqual([[['p', 0, { __press: 7, __prevented: true }, []]]]);
+    // A press the host does not wait on has no answer.
     batches.length = 0;
     send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0 });
     await tick();
-    expect(batches).toEqual([[['p', 0, { __refocus: 2 }, []]]]);
-    // The host says what had focus when the press began; none means blur.
-    batches.length = 0;
-    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0, focused: null });
-    await tick();
-    expect(batches).toEqual([[['p', 0, { __refocus: 0 }, []]]]);
+    expect(batches).toEqual([]);
   });
 
-  it('refocus survives the mousedown target unmounting in its own handler', async () => {
+  it('the press answer survives the mousedown target unmounting in its own handler', async () => {
     const Chips = () => {
       const [shown, setShown] = React.useState(true);
       return (
@@ -574,23 +573,39 @@ describe('host events', () => {
       );
     };
     await mount(<Chips />);
-    send({ type: 'focus', target: 2 });
     batches.length = 0;
-    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0 });
+    send({ type: 'mousedown', target: 3, clientX: 1, clientY: 1, button: 0, press: 1 });
     await tick();
     const ops = batches.flat();
     expect(ops).toContainEqual(['r', 4, 3]);
-    // The refocus names the page container, not the freed button.
-    expect(ops).toContainEqual(['p', 0, { __refocus: 2 }, []]);
+    // The answer names the page container, not the freed button.
+    expect(ops).toContainEqual(['p', 0, { __press: 1, __prevented: true }, []]);
     expect(ops.some((op) => op[0] === 'p' && op[1] === 3)).toBe(false);
   });
 
-  it('a mousedown nobody prevented sends no __refocus', async () => {
+  it('a mousedown nobody prevented answers so, and so does one on a freed node', async () => {
     await mount(<button onMouseDown={() => {}} />);
     batches.length = 0;
-    send({ type: 'mousedown', target: 2, clientX: 1, clientY: 1, button: 0 });
+    send({ type: 'mousedown', target: 2, clientX: 1, clientY: 1, button: 0, press: 3 });
     await tick();
-    expect(batches).toEqual([]);
+    send({ type: 'mousedown', target: 99, clientX: 1, clientY: 1, button: 0, press: 4 });
+    await tick();
+    expect(batches).toEqual([
+      [['p', 0, { __press: 3, __prevented: false }, []]],
+      [['p', 0, { __press: 4, __prevented: false }, []]],
+    ]);
+  });
+
+  it("an element's focus and blur reach document and window as focusin and focusout", async () => {
+    await mount(<input />);
+    const seen: string[] = [];
+    for (const type of ['focusin', 'focusout']) {
+      docListeners.set(type, [() => seen.push(`document ${type}`)]);
+      winListeners.set(type, [() => seen.push(`window ${type}`)]);
+    }
+    send({ type: 'focus', target: 2 });
+    send({ type: 'blur', target: 2 });
+    expect(seen).toEqual(['document focusin', 'window focusin', 'document focusout', 'window focusout']);
   });
 
   it('an unprevented Tab queues __focusNext', async () => {

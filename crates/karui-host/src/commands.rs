@@ -44,8 +44,9 @@ pub enum NodeFocus {
     ScrollTop(u64, f32),
     /// The scroll containers around `id` scroll so its top shows.
     ScrollIntoView(u64),
-    /// A `mousedown` the page prevented: focus goes back to this node (`0`: to none, so blur).
-    Refocus(u64),
+    /// The page's answer to the `mousedown` numbered so: whether it prevented the default.
+    /// Unprevented, the focus change the press asked for happens now.
+    Press(u64, bool),
     /// Tab (`1`) or Shift+Tab (`-1`) the page did not prevent: focus moves along the Tab order.
     FocusNext(i8),
     /// `el.open = x`, `show()` or `close()` on a `<details>` or `<dialog>`: it shows this state.
@@ -1006,8 +1007,8 @@ impl HostCore {
                         for (id, checked) in applied.restore_checked {
                             ui.node_focus(wc, NodeFocus::RestoreChecked(id, checked));
                         }
-                        if let Some(id) = applied.refocus {
-                            ui.node_focus(wc, NodeFocus::Refocus(id));
+                        if let Some((press, prevented)) = applied.press {
+                            ui.node_focus(wc, NodeFocus::Press(press, prevented));
                         }
                         // After `el.focus()`: Tab moves on from where the handler put focus.
                         if let Some(direction) = applied.focus_next {
