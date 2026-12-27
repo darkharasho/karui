@@ -138,12 +138,19 @@ pub fn env_with_cache(run_root: &Path, cache: &Path) -> Vec<(&'static str, PathB
     env_with_dirs(&run_root.join("appdata"), cache)
 }
 
-/// The four variables for a given config/app-data dir and cache dir.
+/// The variables for a given config/app-data dir and cache dir. On Linux the home, data and state
+/// dirs are in the app-data dir too (HML's profile is its `hml` subfolder).
 pub fn env_with_dirs(app_data: &Path, cache: &Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
+    let mut env = vec![
         ("XDG_CONFIG_HOME", app_data.to_path_buf()),
         ("APPDATA", app_data.to_path_buf()),
         ("XDG_CACHE_HOME", cache.to_path_buf()),
         ("LOCALAPPDATA", cache.to_path_buf()),
-    ]
+    ];
+    if cfg!(target_os = "linux") {
+        env.push(("HOME", app_data.join("home")));
+        env.push(("XDG_DATA_HOME", app_data.join("xdg-data")));
+        env.push(("XDG_STATE_HOME", app_data.join("xdg-state")));
+    }
+    env
 }

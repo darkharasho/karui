@@ -3681,6 +3681,7 @@ name = "karui-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "karui-secret-fakes",
  "libc",
  "serde",
  "serde_json",
@@ -3692,6 +3693,7 @@ dependencies = [
  "wayland-protocols-misc",
  "win32job",
  "windows 0.61.3",
+ "zbus 6.8.0",
 ]
 
 [[package]]
@@ -3738,6 +3740,7 @@ dependencies = [
  "karui-host",
  "karui-js",
  "karui-renderer",
+ "karui-secret-fakes",
  "karui-tree",
  "libc",
  "pulldown-cmark",

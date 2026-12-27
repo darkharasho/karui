@@ -536,8 +536,16 @@ fn raw_table(all: &[RunResult]) -> String {
 }
 
 /// Isolation variables the bench sets on a launch.
-const ISOLATION_VARS: &[&str] =
-    &["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR"];
+const ISOLATION_VARS: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_RUNTIME_DIR",
+];
 
 /// Before every launch: each isolation variable set on `cmd` is absolute and outside the owner's
 /// real config, cache and data dirs. Fails the run otherwise.
@@ -547,12 +555,14 @@ fn guard_launch(cmd: &Command) -> Result<()> {
         .filter_map(|(k, v)| Some((k.to_str()?, PathBuf::from(v?))))
         .filter(|(k, _)| ISOLATION_VARS.contains(k))
         .collect();
-    for required in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"] {
-        if !set.iter().any(|(k, _)| *k == required) {
+    check_env(set.iter().map(|(k, v)| (*k, v.as_path())))?;
+    let linux: &[&str] = if cfg!(target_os = "linux") { &["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] } else { &[] };
+    for required in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA"].iter().chain(linux) {
+        if !set.iter().any(|(k, _)| k == required) {
             bail!("isolation: {required} is not set for the launch");
         }
     }
-    check_env(set.iter().map(|(k, v)| (*k, v.as_path())))
+    Ok(())
 }
 
 /// Where the apps open: a headless cage session, or the real desktop with `--visible`.

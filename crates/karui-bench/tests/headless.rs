@@ -1,10 +1,11 @@
 #![cfg(target_os = "linux")]
 use karui_bench::headless::Headless;
 use karui_bench::proc_tree::spawn;
+use karui_secret_fakes::PrivateBus;
 use std::process::Command;
 
 fn have_cage() -> bool {
-    Command::new("cage").arg("-v").output().is_ok() && Command::new("dbus-daemon").arg("--version").output().is_ok()
+    Command::new("cage").arg("-v").output().is_ok() && PrivateBus::is_installed()
 }
 
 #[test]
@@ -48,6 +49,37 @@ fn session_serves_displays_and_stays_out_of_the_measured_tree() {
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists() || {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         stat.contains(") Z") || stat.is_empty()
+    });
+}
+
+/// Nothing in the session can start the owner's wallet or any other service: the bus knows none.
+/// Listing what it could start comes first, so a bus that knows some fails here before it is
+/// asked for one.
+#[test]
+fn session_bus_starts_no_services() {
+    use zbus::fdo;
+
+    if !have_cage() {
+        eprintln!("cage not installed; skipping");
+        return;
+    }
+    let h = Headless::start().unwrap();
+    let address = h.env().into_iter().find(|(k, _)| *k == "DBUS_SESSION_BUS_ADDRESS").unwrap().1;
+    zbus::block_on(async {
+        let bus = zbus::connection::Builder::address(address.as_str()).build().await.unwrap();
+        let driver = fdo::DBusProxy::new(&bus).await.unwrap();
+        let startable: Vec<String> =
+            driver.list_activatable_names().await.unwrap().iter().map(ToString::to_string).collect();
+        assert_eq!(startable, ["org.freedesktop.DBus"], "the bus can start services");
+        for name in ["org.kde.kwalletd6", "org.kde.kwalletd5", "org.freedesktop.secrets"] {
+            // Both ways to start one: asking for it, and calling it.
+            let started = driver.start_service_by_name(name.try_into().unwrap(), 0).await;
+            assert!(matches!(started, Err(fdo::Error::ServiceUnknown(_))), "{name}: {started:?}");
+            let called = bus.call_method(Some(name), "/", Some("org.freedesktop.DBus.Peer"), "Ping", &()).await;
+            let unknown = matches!(&called, Err(zbus::Error::FDO(e)) if matches!(**e, fdo::Error::ServiceUnknown(_)));
+            assert!(unknown, "{name}: {called:?}");
+            assert!(!driver.name_has_owner(name.try_into().unwrap()).await.unwrap(), "{name} is running");
+        }
     });
 }
 

@@ -71,7 +71,7 @@ impl Desktop {
         std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(dir.join("app/package.json"), r#"{"name":"hml","main":"main.js"}"#).unwrap();
         std::fs::write(dir.join("app/main.js"), SCRIPT).unwrap();
-        Desktop { bus: PrivateBus::start(&dir), dir, env }
+        Desktop { bus: PrivateBus::start(&dir).expect("a private bus"), dir, env }
     }
 
     fn fake(&self, service: Service, options: Options, state: State) -> Fake {

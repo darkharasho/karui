@@ -20,6 +20,8 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+# The session's private D-Bus.
+karui-secret-fakes = { path = "../karui-secret-fakes" }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2"
@@ -30,3 +32,4 @@ ureq = "2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-client = "0.31"
+zbus = "6.8"

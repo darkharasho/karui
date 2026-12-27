@@ -3,12 +3,12 @@
 //! tree, never cage, Xwayland or the bus daemon.
 //!
 //! The session also owns a private D-Bus session bus (a `dbus-daemon` listening on a socket in the
-//! session's 0700 runtime dir). Cage and every launched app get its address, and the owner's
-//! `DBUS_SESSION_BUS_ADDRESS` is removed, so notifications, trays and portals never reach the
-//! owner's desktop. (`--visible` runs have no `Headless` session and keep the owner's bus.)
+//! session's 0700 runtime dir). Cage and every launched app get its address instead of the owner's,
+//! and it starts no services, so notifications, trays, portals and wallets are never the owner's.
+//! (`--visible` runs have no `Headless` session and keep the owner's bus.)
 use crate::proc_tree::signal_group;
 use anyhow::{anyhow, bail, Context, Result};
-use std::io::{BufRead, BufReader};
+use karui_secret_fakes::PrivateBus;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,7 @@ pub struct Headless {
     /// Kept open for the session: while it is, the seat has a keyboard.
     keyboard: Option<VirtualKeyboard>,
     cage: Child,
-    bus: Child,
-    bus_address: String,
+    bus: PrivateBus,
     runtime_dir: tempfile::TempDir,
     wayland_display: String,
     x_display: String,
@@ -32,12 +31,18 @@ impl Headless {
         let runtime_dir = tempfile::tempdir()?;
         std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let info = runtime_dir.path().join("displays.txt");
-        let (bus, bus_address) = start_bus(runtime_dir.path())?;
+        let bus = PrivateBus::start(runtime_dir.path()).context("starting a private D-Bus (or pass --visible)")?;
         let script = format!("echo \"$WAYLAND_DISPLAY $DISPLAY\" > '{}'; exec sleep 100000", info.display());
         let cage = Command::new("cage")
             .args(["--", "sh", "-c", &script])
             .env("XDG_RUNTIME_DIR", runtime_dir.path())
-            .env("DBUS_SESSION_BUS_ADDRESS", &bus_address)
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+            // Cage's and Xwayland's own; the launched apps get theirs from the caller.
+            .env("HOME", runtime_dir.path().join("home"))
+            .env("XDG_CONFIG_HOME", runtime_dir.path().join("config"))
+            .env("XDG_DATA_HOME", runtime_dir.path().join("data"))
+            .env("XDG_CACHE_HOME", runtime_dir.path().join("cache"))
+            .env("XDG_STATE_HOME", runtime_dir.path().join("state"))
             .env("WLR_BACKENDS", "headless")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .env("WLR_HEADLESS_OUTPUTS", "1")
@@ -48,15 +53,8 @@ impl Headless {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .context("starting cage (install it, or pass --visible)");
-        let cage = match cage {
-            Ok(c) => c,
-            Err(e) => {
-                stop_group(&mut { bus });
-                return Err(e);
-            }
-        };
-        let mut session = Headless { keyboard: None, cage, bus, bus_address, runtime_dir, wayland_display: String::new(), x_display: String::new() };
+            .context("starting cage (install it, or pass --visible)")?;
+        let mut session = Headless { keyboard: None, cage, bus, runtime_dir, wayland_display: String::new(), x_display: String::new() };
         let deadline = Instant::now() + Duration::from_secs(20);
         let text = loop {
             match std::fs::read_to_string(&info) {
@@ -83,7 +81,7 @@ impl Headless {
     /// The environment that puts a launched app inside the session.
     pub fn env(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("DBUS_SESSION_BUS_ADDRESS", self.bus_address.clone()),
+            ("DBUS_SESSION_BUS_ADDRESS", self.bus.address.clone()),
             ("XDG_RUNTIME_DIR", self.runtime_dir.path().display().to_string()),
             ("WAYLAND_DISPLAY", self.wayland_display.clone()),
             ("DISPLAY", self.x_display.clone()),
@@ -95,7 +93,7 @@ impl Headless {
     }
 
     pub fn bus_pid(&self) -> u32 {
-        self.bus.id()
+        self.bus.pid()
     }
 
     pub fn runtime_dir(&self) -> &std::path::Path {
@@ -118,7 +116,7 @@ impl Headless {
     pub fn shutdown(&mut self) {
         self.keyboard = None;
         stop_group(&mut self.cage);
-        stop_group(&mut self.bus);
+        self.bus.stop();
     }
 }
 
@@ -169,31 +167,6 @@ impl VirtualKeyboard {
         queue.roundtrip(&mut State)?;
         Ok(VirtualKeyboard { _conn: conn, _keyboard: keyboard })
     }
-}
-
-/// Starts a private session bus on a socket in `dir` and returns it with its address. It leads its
-/// own process group so it can be stopped as a unit.
-fn start_bus(dir: &std::path::Path) -> Result<(Child, String)> {
-    use std::os::unix::process::CommandExt;
-    let socket = dir.join("bus");
-    let mut bus = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .arg(format!("--address=unix:path={}", socket.display()))
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .context("starting dbus-daemon (install it, or pass --visible)")?;
-    let mut line = String::new();
-    let read = BufReader::new(bus.stdout.take().expect("piped")).read_line(&mut line);
-    let address = line.trim().to_string();
-    if read.is_err() || address.is_empty() {
-        stop_group(&mut bus);
-        bail!("dbus-daemon did not print its address");
-    }
-    Ok((bus, address))
 }
 
 /// TERM then KILL the child's whole process group, and reap it.

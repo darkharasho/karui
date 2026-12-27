@@ -6,20 +6,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use karui_secret_fakes::PrivateBus;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// `dbus-run-session`: on PATH, or Homebrew's on the dev machine.
-fn dbus_run_session() -> Option<String> {
-    ["dbus-run-session", "/home/linuxbrew/.linuxbrew/bin/dbus-run-session"]
-        .into_iter()
-        .find(|c| Command::new(c).arg("--version").output().is_ok())
-        .map(str::to_owned)
-}
-
 fn have_cage() -> bool {
-    Command::new("cage").arg("-v").output().is_ok() && dbus_run_session().is_some()
+    Command::new("cage").arg("-v").output().is_ok() && PrivateBus::is_installed()
 }
 
 /// Runs karui on `app_dir` under headless cage with no Vulkan driver; returns (status text, stderr).
@@ -33,20 +27,22 @@ fn run(test: &str, app_dir: &Path, extra: &[&str]) -> (String, String) {
     }
     // `sh` reports karui's own status: cage's status is not trusted.
     let script = format!("\"$0\" --app-dir \"$1\" {}; echo karui-status=$?", extra.join(" "));
-    // cage runs inside a private D-Bus session, never the owner's.
-    let out = Command::new(dbus_run_session().expect("dbus-run-session"))
-        .arg("--")
-        .arg("cage")
+    // A private D-Bus that starts no services, never the owner's.
+    let bus = PrivateBus::start(&runtime).expect("a private bus");
+    let out = Command::new("cage")
         .arg("--")
         .arg("sh")
         .arg("-c")
         .arg(&script)
         .arg(env!("CARGO_BIN_EXE_karui"))
         .arg(app_dir)
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env("HOME", tmp.join("home"))
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .env("XDG_CACHE_HOME", tmp.join("cache"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("XDG_STATE_HOME", tmp.join("state"))
         .env("APPDATA", tmp.join("appdata"))
         .env("WLR_BACKENDS", "headless")
         .env("WLR_LIBINPUT_NO_DEVICES", "1")
@@ -56,6 +52,7 @@ fn run(test: &str, app_dir: &Path, extra: &[&str]) -> (String, String) {
         .env("VK_DRIVER_FILES", "/nonexistent.json")
         .output()
         .expect("running cage");
+    drop(bus);
     let _ = std::fs::remove_dir_all(&tmp);
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),

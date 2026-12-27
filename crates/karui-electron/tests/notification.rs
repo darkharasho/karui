@@ -1,7 +1,7 @@
 //! `Notification` end to end, through `karui-electron-test`.
 //!
-//! Nothing here can reach the desktop's notification service: the Linux tests start a
-//! `dbus-daemon` of their own, with no service activation, and give its address to the runner.
+//! Nothing here can reach the desktop's notification service: the Linux tests start a bus of
+//! their own, with no service activation, and give its address to the runner.
 //! The inherited `DBUS_SESSION_BUS_ADDRESS` is never read. The one Windows test shows a real
 //! toast, so it is `#[ignore]`d.
 
@@ -53,6 +53,12 @@ mod support {
             std::fs::write(&main, script).unwrap();
             let mut child = Command::new(env!("CARGO_BIN_EXE_karui-electron-test"))
                 .arg(&main)
+                .env("HOME", dir.0.join("home"))
+                .env("XDG_CONFIG_HOME", dir.0.join("config"))
+                .env("XDG_DATA_HOME", dir.0.join("data"))
+                .env("XDG_CACHE_HOME", dir.0.join("cache"))
+                .env("XDG_STATE_HOME", dir.0.join("state"))
+                .env("XDG_RUNTIME_DIR", dir.0.join("run"))
                 .envs(env.iter().copied())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -104,10 +110,9 @@ mod support {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::{channel, Receiver, Sender};
 
+    use karui_secret_fakes::PrivateBus;
     use zbus::OwnedVariant;
 
     use super::support::{App, TempDir, TIMEOUT};
@@ -115,58 +120,20 @@ mod linux {
     const NAME: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
 
-    /// A session bus of the test's own. No service directories: nothing is activated on it (a
-    /// stock session config would start the desktop's real notification daemon).
-    struct PrivateBus {
-        daemon: Child,
-        address: String,
+    /// A session bus of the test's own.
+    struct Bus {
+        private: PrivateBus,
         _dir: TempDir,
     }
 
-    impl PrivateBus {
-        fn start() -> PrivateBus {
+    impl Bus {
+        fn start() -> Bus {
             let dir = TempDir::new();
-            let config = dir.0.join("bus.conf");
-            std::fs::write(
-                &config,
-                format!(
-                    "<busconfig><type>session</type><listen>unix:dir={}</listen>\
-                     <auth>EXTERNAL</auth><policy context=\"default\">\
-                     <allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/>\
-                     <allow own=\"*\"/></policy></busconfig>",
-                    dir.0.display()
-                ),
-            )
-            .unwrap();
-            let mut daemon = Command::new("dbus-daemon")
-                .arg(format!("--config-file={}", config.display()))
-                .args(["--nofork", "--print-address=1"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("starting dbus-daemon (the dbus package)");
-            let mut address = String::new();
-            BufReader::new(daemon.stdout.take().unwrap())
-                .read_line(&mut address)
-                .unwrap();
-            let address = address.trim().to_owned();
-            assert!(!address.is_empty(), "dbus-daemon printed no address");
-            PrivateBus {
-                daemon,
-                address,
-                _dir: dir,
-            }
+            Bus { private: PrivateBus::start(&dir.0).expect("a private bus"), _dir: dir }
         }
 
         fn app(&self, script: &str) -> App {
-            App::start(script, &[("DBUS_SESSION_BUS_ADDRESS", &self.address)])
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
+            App::start(script, &[("DBUS_SESSION_BUS_ADDRESS", &self.private.address)])
         }
     }
 
@@ -245,14 +212,14 @@ mod linux {
     }
 
     impl Server {
-        fn start(bus: &PrivateBus) -> Server {
+        fn start(bus: &Bus) -> Server {
             Server::with(bus, false)
         }
 
-        fn with(bus: &PrivateBus, hung: bool) -> Server {
+        fn with(bus: &Bus, hung: bool) -> Server {
             let (tx, calls) = channel();
             let connection = zbus::block_on(async {
-                zbus::connection::Builder::address(bus.address.as_str())
+                zbus::connection::Builder::address(bus.private.address.as_str())
                     .serve_at(
                         PATH,
                         Fake {
@@ -297,7 +264,7 @@ mod linux {
 
     #[test]
     fn show_sends_notify_with_title_body_icon() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let app = bus.app(SCRIPT);
         let notify = server.notified();
@@ -312,7 +279,7 @@ mod linux {
 
     #[test]
     fn silent_suppresses_the_sound() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let _app = bus.app(
             "const { app, Notification } = require('electron');\n\
@@ -324,7 +291,7 @@ mod linux {
     /// The signal is addressed to the sender of `Notify` alone, as KDE Plasma does.
     #[test]
     fn server_action_invoked_emits_click() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let app = bus.app(SCRIPT);
         let notify = server.notified();
@@ -342,7 +309,7 @@ mod linux {
 
     #[test]
     fn server_closed_emits_close() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let app = bus.app(SCRIPT);
         let id = server.notified().id;
@@ -354,7 +321,7 @@ mod linux {
 
     #[test]
     fn two_closed_in_one_burst_both_emit_close() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let app = bus.app(
             "const { app, Notification } = require('electron');\n\
@@ -381,7 +348,7 @@ mod linux {
 
     #[test]
     fn close_closes_the_notification_and_emits_close() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let app = bus.app(
             "const { app, Notification } = require('electron');\n\
@@ -408,7 +375,7 @@ mod linux {
 
     #[test]
     fn close_before_the_server_replies_still_closes() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let server = Server::start(&bus);
         let app = bus.app(
             "const { app, Notification } = require('electron');\n\
@@ -435,7 +402,7 @@ mod linux {
 
     #[test]
     fn supported_with_a_service() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let _server = Server::start(&bus);
         let app = bus.app(
             "const { app, Notification } = require('electron');\n\
@@ -449,7 +416,7 @@ mod linux {
     /// A service that owns the name and never replies; asking again must not pile up threads.
     #[test]
     fn hung_service_means_unsupported() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let _server = Server::with(&bus, true);
         let app = bus.app(
             "const { app, Notification } = require('electron');\n\
@@ -470,7 +437,7 @@ mod linux {
 
     #[test]
     fn no_service_means_unsupported() {
-        let bus = PrivateBus::start();
+        let bus = Bus::start();
         let app = bus.app(
             "const { app, Notification } = require('electron');\n\
              const start = Date.now();\n\

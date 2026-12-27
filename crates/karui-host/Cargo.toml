@@ -57,3 +57,5 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", 
 gpui_renderer_wgpu = "=0.3.0"
 # The headless cage session Electron runs in (tests/parity.rs).
 karui-bench = { path = "../karui-bench" }
+# The private D-Bus of tests/no_gpu.rs.
+karui-secret-fakes = { path = "../karui-secret-fakes" }

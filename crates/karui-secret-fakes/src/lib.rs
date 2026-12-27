@@ -1,5 +1,5 @@
 //! Stand-ins for KWallet and the Secret Service, for tests of `safeStorage`. They keep passwords
-//! in memory (and in a JSON file, if given one), so they must only ever run on a private bus.
+//! in memory (and in a JSON file, if given one), so they must only ever run on a private bus: [`PrivateBus`].
 #![cfg(target_os = "linux")]
 
 mod bus;
