@@ -76,7 +76,9 @@ fn styles() -> StyleTable {
             "focus-visible:wide":{"variant":"focus-visible","order":63,"decl":{"width":{"px":50}}},
             "grid-cols-3":{"variant":"base","order":64,"decl":{"gridCols":{"repeat":3}}},
             "h-1200":{"variant":"base","order":65,"decl":{"height":{"px":1200}}},
-            "h-1800":{"variant":"base","order":66,"decl":{"height":{"px":1800}}}
+            "h-1800":{"variant":"base","order":66,"decl":{"height":{"px":1800}}},
+            "sr-only":{"variant":"base","order":67,"decl":{"srOnly":true}},
+            "fixed":{"variant":"base","order":68,"decl":{"position":"fixed","top":{"px":0},"left":{"px":0},"width":{"px":200},"height":{"px":200}}}
         },"root":{"fontSize":14}}"##,
     )
     .unwrap()
@@ -416,6 +418,62 @@ fn input_in_reused_piece_keeps_text_and_focus(cx: &mut TestAppContext) {
     rig.cx.simulate_input("c");
     rig.frame();
     assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(11, cx)).as_deref(), Some("abc"), "typing still lands");
+}
+
+/// A node that starts to animate becomes a piece (Task 13), built after the root's prunes: what
+/// the view holds for the nodes inside it (focus handles, fields' text) has to outlive that frame.
+/// (HML: an arrow key checks a radio inside a `<label>` with `transition-colors`.)
+#[gpui::test]
+fn focus_and_field_text_survive_a_node_becoming_a_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"div",{"className":"box transition-opacity"}],["c",11,"div",{"className":"box","onFocus":true,"onBlur":true}],
+        ["c",12,"input",{"className":"box","value":"","onChange":true}],["a",10,11],["a",10,12],["a",0,10]]"#;
+    let mut rig = open(cx, batch, &[]);
+    let view = rig.view.clone();
+    rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(12), window, cx)));
+    rig.frame();
+    rig.cx.simulate_input("ab");
+    rig.frame();
+    rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(NodeFocus::Focus(11), window, cx)));
+    rig.frame();
+    let focused = |rig: &mut Rig| {
+        let view = rig.view.clone();
+        rig.cx.update(|window, app| view.read(app).focused(window, app))
+    };
+    assert_eq!(focused(&mut rig), Some(11));
+    assert!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()).is_empty());
+    rig.batch(r#"[["p",10,{"className":"box transition-opacity opacity-0"},[]]]"#);
+    rig.frame();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()), [10], "the fading box is a piece");
+    assert_eq!(focused(&mut rig), Some(11), "focus stayed");
+    assert_eq!(rig.view.read_with(rig.cx, |v, cx| v.input_text(12, cx)).as_deref(), Some("ab"), "the field's text");
+}
+
+/// Tab reaches an `sr-only` radio inside a label that became a piece while it faded, in a fixed
+/// box (HML: a dialog's radio `<label>` with `transition-colors`), in the frames that reuse the
+/// piece.
+#[gpui::test]
+fn tab_reaches_an_sr_only_radio_in_a_piece(cx: &mut TestAppContext) {
+    let batch = r#"[["c",10,"label",{"className":"box transition-opacity"}],["c",11,"input",{"className":"sr-only","type":"radio","name":"pick","onChange":true}],
+        ["a",10,11],["c",12,"div",{"className":"box","onFocus":true}],["c",9,"div",{"className":"fixed"}],["a",9,10],["a",9,12],["a",0,9]]"#;
+    let mut rig = open(cx, batch, &[]);
+    rig.batch(r#"[["p",10,{"className":"box transition-opacity opacity-0"},[]]]"#);
+    rig.frame();
+    assert_eq!(rig.view.read_with(rig.cx, |v, _| v.piece_roots()), [10], "the fading label is a piece");
+    for _ in 0..20 {
+        rig.cx.executor().advance_clock(Duration::from_millis(16));
+        rig.cx.update(|window, cx| window.simulate_next_frame(cx));
+        rig.cx.run_until_parked();
+    }
+    rig.settle();
+    rig.frame();
+    let view = rig.view.clone();
+    let focus = |rig: &mut Rig, op: NodeFocus| {
+        rig.cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+        rig.frame();
+        rig.cx.update(|window, app| view.read(app).focused(window, app))
+    };
+    assert_eq!(focus(&mut rig, NodeFocus::Focus(12)), Some(12));
+    assert_eq!(focus(&mut rig, NodeFocus::FocusNext(-1)), Some(11), "Shift+Tab reaches the radio");
 }
 
 #[gpui::test]

@@ -827,7 +827,8 @@ impl Render for WindowView {
         drop(core);
         self.memo = memo;
         self.hits = hits;
-        let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), self.images.watch.clone(), view_id));
+        let fixup = pieces.then(|| Rc::new(self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), self.images.watch.clone(), view_id)));
+        let raised_fixup = fixup.clone();
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id) || kept.contains(id));
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id) || kept.contains(id));
@@ -872,6 +873,10 @@ impl Render for WindowView {
         let router = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
+                // Every prepaint is done, the raised boxes' too.
+                if let Some(fixup) = &raised_fixup {
+                    fixup.run_raised(window);
+                }
                 paint_listeners(&shared, window);
                 crate::drag::paint_listeners(&shared, drag_sink.clone(), view.clone(), window);
                 crate::controls::paint_listeners(&shared, view.clone(), window);
@@ -1197,7 +1202,18 @@ impl Builder<'_, '_> {
     /// pieces' fixed boxes are added.
     fn keep_pieces(&mut self) {
         let live = self.pieces.live(&self.placed);
-        let kept = self.pieces.kept(&live);
+        let mut kept = self.pieces.kept(&live);
+        // A piece placed for the first time (a node that started to animate, say) builds its
+        // nodes later in this draw: what the view holds for them (focus handles, fields, scroll
+        // offsets, images) has to outlive the root's prunes.
+        let mut inside = self.pieces.unbuilt(&live);
+        if !inside.is_empty() {
+            let kept = std::rc::Rc::make_mut(&mut kept);
+            while let Some(id) = inside.pop() {
+                kept.insert(id);
+                inside.extend_from_slice(self.tree.children(id));
+            }
+        }
         let new: Vec<u64> = live.iter().copied().filter(|root| !self.live.contains(root)).collect();
         self.fixed.extend(self.pieces.fixed_of(&new));
         self.live = live;

@@ -684,6 +684,13 @@ impl Pieces {
         out
     }
 
+    /// The `live` pieces that have never rendered: what is inside them is built later in this
+    /// draw, after the root's prunes.
+    pub(crate) fn unbuilt(&self, live: &[u64]) -> Vec<u64> {
+        let records = self.records.borrow();
+        live.iter().copied().filter(|root| records.get(root).is_none_or(|rec| rec.nodes.is_empty())).collect()
+    }
+
     /// Every id the `live` pieces keep state for. Built again only when the live pieces or what
     /// one of them recorded changed: on a frame that reuses every piece it is the last frame's.
     pub(crate) fn kept(&self, live: &[u64]) -> Kept {
@@ -795,7 +802,7 @@ impl Pieces {
         images: crate::images::SharedWatch,
         view: EntityId,
     ) -> Fixup {
-        Fixup { records: self.records.clone(), marker: self.marker(), placed, frame: self.frame, bounds, drawn, images, view, time: self.fixup_time.clone() }
+        Fixup { records: self.records.clone(), marker: self.marker(), placed, skipped: Default::default(), frame: self.frame, bounds, drawn, images, view, time: self.fixup_time.clone() }
     }
 }
 
@@ -1004,6 +1011,8 @@ pub(crate) struct Fixup {
     /// The root view, drawn again when a cached piece is found stale.
     view: EntityId,
     placed: Vec<u64>,
+    /// The pieces the first pass found not drawn.
+    skipped: std::cell::RefCell<Vec<u64>>,
     frame: u64,
     bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     drawn: Rc<RefCell<HashSet<u64>>>,
@@ -1014,20 +1023,34 @@ pub(crate) struct Fixup {
 }
 
 impl Fixup {
+    /// Run once the tree is prepainted (before the layout is published). A piece inside a raised
+    /// box, which GPUI prepaints after the tree, is not drawn yet: see [`Fixup::run_raised`].
     pub(crate) fn run(&self, window: &mut Window) {
+        self.timed(window, self.placed.iter().copied().collect());
+    }
+
+    /// Run again at paint, after every deferred box's prepaint: the pieces [`Fixup::run`] found
+    /// not drawn.
+    pub(crate) fn run_raised(&self, window: &mut Window) {
+        let skipped = std::mem::take(&mut *self.skipped.borrow_mut());
+        if !skipped.is_empty() {
+            self.timed(window, skipped.into());
+        }
+    }
+
+    fn timed(&self, window: &mut Window, queue: std::collections::VecDeque<u64>) {
         let start = Instant::now();
-        self.fix(window);
+        self.fix(window, queue);
         self.time.set(self.time.get() + start.elapsed());
     }
 
-    fn fix(&self, window: &mut Window) {
+    fn fix(&self, window: &mut Window, mut queue: std::collections::VecDeque<u64>) {
         let mut records = self.records.borrow_mut();
         let mut stale = Vec::new();
         let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
         let images = self.images.borrow();
         let (viewport, scale) = (window.viewport_size(), window.scale_factor());
         // Parents first: a reused piece puts its children pieces' roots in place.
-        let mut queue: std::collections::VecDeque<u64> = self.placed.iter().copied().collect();
         let mut seen = HashSet::new();
         while let Some(root) = queue.pop_front() {
             if !seen.insert(root) {
@@ -1052,7 +1075,10 @@ impl Fixup {
             if rec.rendered == Some(self.frame) {
                 continue;
             }
-            let Some(origin) = bounds.get(&root).filter(|_| drawn.contains(&root)).map(|b| b.origin) else { continue };
+            let Some(origin) = bounds.get(&root).filter(|_| drawn.contains(&root)).map(|b| b.origin) else {
+                self.skipped.borrow_mut().push(root);
+                continue;
+            };
             // Put back at this origin by the last frame, with no render since: the bounds are
             // still there; only `drawn` (cleared each frame) needs its nodes.
             let restored = rec.restored == Some((origin, rec.renders));
