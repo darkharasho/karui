@@ -140,4 +140,5 @@ Every style input that comes from outside a piece draws it again when it changes
   records the outside groups its `group-hover:` styles follow (`Record::groups`); each `group`
   node, while pieces are in use, has a hover listener that marks those pieces and draws the view.
 - **`hover:`, `active:`, `focus:` inside a piece:** GPUI notifies the piece's own view; focus moves
-  refresh the whole window.
+  redraw the window keeping cached views (`Window::redraw_keeping_cached_views`, Task 11 in
+  vendor-gpui.md), so only the pieces whose state changed render again.
