@@ -316,6 +316,9 @@ fn closing_a_window_does_not_wait_for_its_renderer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// As in Electron: a page that can't be read fails its load (`did-fail-load`, a rejection); a
+/// page whose script can't be read still loads (the load resolves) and its console logs the
+/// error.
 #[test]
 fn load_file_of_unreadable_html_rejects() {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/load-missing");
@@ -329,8 +332,8 @@ fn load_file_of_unreadable_html_rejects() {
         [
             "did-fail-load -6 ERR_FILE_NOT_FOUND missing.html true",
             "rejected true loading=false",
-            "did-fail-load -6 ERR_FILE_NOT_FOUND broken.html true",
-            "rejected true loading=false",
+            "resolved broken.html",
+            "console error: Failed to load resource: net::ERR_FILE_NOT_FOUND (gone.js)",
             "main-exited code=0",
         ]
     );

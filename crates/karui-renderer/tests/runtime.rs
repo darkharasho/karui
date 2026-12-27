@@ -383,6 +383,20 @@ fn inline_script_is_kept() {
     assert_eq!(title.as_deref(), Some("T"));
 }
 
+/// As in Chromium, a script that can't be read doesn't fail the page: it logs to the console.
+#[test]
+fn missing_script_logs_instead_of_failing_the_page() {
+    let dir = std::env::temp_dir().join(format!("karui-renderer-missing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (scripts, _) =
+        page_scripts_from_html("<script src=\"gone.js\"></script><script>a()</script>", &dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        scripts,
+        [r#"console.error("Failed to load resource: net::ERR_FILE_NOT_FOUND (gone.js)");"#, "a()"]
+    );
+}
+
 fn expect_error_then_batch(page: &Page, needle: &str, batch: &str) {
     match page.next_output() {
         RendererOutput::Error(text) => assert!(text.contains(needle), "{text}"),

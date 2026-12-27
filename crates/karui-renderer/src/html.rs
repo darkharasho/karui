@@ -4,8 +4,20 @@ use std::path::Path;
 
 use anyhow::Context;
 
+/// A script that logs what Chromium's console does for a subresource that can't be read.
+fn failed_script(src: &str, err: &std::io::Error) -> String {
+    let code = match err.kind() {
+        std::io::ErrorKind::NotFound => "ERR_FILE_NOT_FOUND",
+        std::io::ErrorKind::PermissionDenied => "ERR_ACCESS_DENIED",
+        _ => "ERR_FAILED",
+    };
+    let message = format!("Failed to load resource: net::{code} ({src})");
+    format!("console.error({});", serde_json::Value::String(message))
+}
+
 /// Script sources in document order (a `src` script is read from `base_dir`, an inline script's
-/// body is taken as is), plus the `<title>`.
+/// body is taken as is), plus the `<title>`. A `src` script that can't be read becomes one that
+/// logs the error to the page's console, as Chromium does; the page still loads.
 pub fn page_scripts_from_html(
     html: &str,
     base_dir: &Path,
@@ -35,9 +47,11 @@ pub fn page_scripts_from_html(
                     Some(src) => {
                         let relative = src.split(['?', '#']).next().unwrap_or("");
                         let path = base_dir.join(relative.trim_start_matches("./").trim_start_matches('/'));
-                        scripts.push(std::fs::read_to_string(&path).with_context(|| {
-                            format!("reading script {src} ({})", path.display())
-                        })?);
+                        // As in Chromium, a script that can't be read doesn't fail the page:
+                        // it is skipped and the page's console logs the error.
+                        scripts.push(std::fs::read_to_string(&path).unwrap_or_else(|err| {
+                            failed_script(&src, &err)
+                        }));
                     }
                     None => scripts.push(html[body_start..close].to_owned()),
                 }
