@@ -1,6 +1,6 @@
 # KarUI M4: packaging, updates, data carry-over and a way back
 
-Date: 2026-12-27. Status: reviewed draft, waiting for the owner's approval.
+Date: 2026-12-27. Status: approved by the owner 2026-12-27.
 Parent spec: [2026-12-20-karui-design.md](2026-12-20-karui-design.md) (§5.9 packaging, §7 milestones).
 Inputs: [docs/results/m3.md](../../results/m3.md) ("Carried to M4"), HML `main` at 1.12.3 (`634a969`)
 and its `karui` branch.
@@ -45,7 +45,7 @@ silently moved to KarUI again; a broken KarUI leaves a user with no working HML 
 
 ## 4. Decisions
 
-The owner chose approach A. These were proposed to the owner and are **Claude's calls**, open to change:
+The owner chose approach A. These are **Claude's calls**, approved with this spec:
 
 - **macOS stays on Electron.** Every HML release carries KarUI for Windows and Linux and Electron for
   macOS, so one HML source tree must build on both engines.
