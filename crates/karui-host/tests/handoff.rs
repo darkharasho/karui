@@ -55,7 +55,7 @@ setInterval(() => fs.existsSync(process.env.QUIT) && app.quit(), 20);
 "#;
 
 /// Runs until a second instance says how to end: `quit` waits for the file `QUIT` once the app has
-/// nothing left to do but write, `hang` never returns.
+/// nothing left to do but write, `exit` waits for it and is over at once, `hang` never returns.
 const RUNNING_MAIN: &str = r#"
 const { app } = require('electron');
 const fs = require('fs');
@@ -65,6 +65,10 @@ if (!app.requestSingleInstanceLock()) app.exit(1);
 app.on('second-instance', (event, argv, cwd) => {
   log(JSON.stringify([argv, cwd]));
   if (argv.includes('hang')) for (;;) sleep();
+  if (argv.includes('exit')) {
+    while (!fs.existsSync(process.env.QUIT)) sleep();
+    app.exit(0);
+  }
   if (argv.includes('quit')) app.quit();
 });
 app.on('quit', () => {
@@ -668,6 +672,28 @@ fn an_ordinary_launch_waits_for_a_karui_that_is_quitting() {
     let out = finish(new);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(rig.runs(), RAN_AFTER);
+}
+
+/// Whether it still runs `quit` listeners, or ends without having read what the new one sent.
+#[test]
+fn a_launch_beside_a_karui_that_is_ending_becomes_the_app() {
+    let rig = Rig::new("ending");
+    let new = rig.install("new", MAIN);
+    for (how, line) in [("quit", "quitting\n"), ("exit", "\"exit\"],\"/some where\"]\n")] {
+        let mut old = rig.start_running("hml");
+        std::fs::write(rig.root.join("old-pids"), format!("{}\n", old.child().id())).unwrap();
+        assert_eq!(answer(notify_as_electron(&rig.user_data(), &["hml", how]).unwrap()), "ACK");
+        let before = rig.wait_for(line);
+        let mut launch = Running::from(rig.command(&new, &["--headless", "nxm://game/mods/1"]).spawn().unwrap());
+        std::thread::sleep(LINGER);
+        assert!(launch.child().try_wait().unwrap().is_none(), "{how}: it did not wait");
+        assert_eq!(rig.runs(), before, "{how}");
+        std::fs::write(rig.root.join("quit"), "").unwrap();
+        let out = finish(launch);
+        assert!(out.status.success(), "{how}: {out:?}");
+        assert!(rig.runs().ends_with(RAN_AFTER), "{how}: {}, {out:?}", rig.runs());
+        finish(old);
+    }
 }
 
 /// As Chromium does with an app that hangs. Only a test build has another limit than 20 s.

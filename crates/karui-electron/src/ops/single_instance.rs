@@ -214,18 +214,24 @@ where
     Ok(Some(line.trim_end().to_owned()))
 }
 
-/// Sends `payload` to the instance that holds the lock and waits for its `ok`.
+/// Sends `payload` to the instance that holds the lock and waits for its `ok`. `false` when that
+/// one ended or gave the lock up without an answer: nobody has the message then.
 fn notify_blocking<S: std::io::Read + std::io::Write>(
     mut stream: S,
     payload: &str,
-) -> std::io::Result<()> {
-    use std::io::BufRead;
-    stream.write_all(payload.replace('\n', " ").as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+) -> std::io::Result<bool> {
+    use std::io::{BufRead, ErrorKind};
+    let line = format!("{}\n", payload.replace('\n', " "));
     let mut reply = String::new();
-    std::io::BufReader::new(stream).read_line(&mut reply)?;
-    Ok(())
+    let answered = stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.flush())
+        .and_then(|()| std::io::BufReader::new(stream).read_line(&mut reply));
+    match answered {
+        Ok(read) => Ok(read > 0),
+        Err(err) if matches!(err.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 /// The process that has the app running on Electron in `user_data`, if there is one. Not a KarUI,
@@ -261,7 +267,7 @@ mod imp {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        for attempt in 0..2 {
+        for _ in 0..10 {
             match Listener::bind(path) {
                 Ok(listener) => return Ok(Some(listener)),
                 Err(err) if err.kind() == ErrorKind::AddrInUse => {}
@@ -271,17 +277,17 @@ mod imp {
                 Ok(stream) => {
                     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                    notify_blocking(stream, payload).map_err(|e| format!("{endpoint}: {e}"))?;
-                    return Ok(None);
+                    if notify_blocking(stream, payload).map_err(|e| format!("{endpoint}: {e}"))? {
+                        return Ok(None);
+                    }
+                    // It is ending: this one is the app next.
+                    #[cfg(target_os = "linux")]
+                    if !path.parent().is_some_and(|dir| super::chromium::wait_for_quitting_karui(dir, path)) {
+                        return Ok(None);
+                    }
                 }
                 // Nobody listens: a stale socket file. Remove it and take the lock.
-                Err(err)
-                    if attempt == 0
-                        && matches!(
-                            err.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        ) =>
-                {
+                Err(err) if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
                     let _ = std::fs::remove_file(path);
                 }
                 Err(err) => return Err(format!("{endpoint}: {err}")),
@@ -470,9 +476,12 @@ mod imp {
                         Ok(stream) => {
                             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                            notify_blocking(stream, &format!("{token}:{payload}"))
-                                .map_err(|e| format!("{endpoint}: {e}"))?;
-                            return Ok(None);
+                            let told = notify_blocking(stream, &format!("{token}:{payload}"));
+                            if told.map_err(|e| format!("{endpoint}: {e}"))? {
+                                return Ok(None);
+                            }
+                            // It is ending, and its file goes with it or names no live process.
+                            std::thread::sleep(Duration::from_millis(50));
                         }
                         // Nobody listens: a stale file. Remove it and try to take the lock.
                         Err(_) => {

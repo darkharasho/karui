@@ -133,8 +133,11 @@ class App extends EventEmitter {
     process.exit(code);
   }
 
-  // Electron runs the process's 'exit' listeners, then emits `quit`.
+  // Electron runs the process's 'exit' listeners, then emits `quit`. They may take long, and the
+  // app answers nobody any more. On Linux whoever is started from now on waits for it to end and is
+  // the app next; elsewhere only the lock itself keeps them out.
   _finish(code) {
+    if (this._lockHeld && process.platform === 'linux') ops.instanceQuit();
     process.exitCode = code;
     if (!process._exiting) {
       process._exiting = true;
