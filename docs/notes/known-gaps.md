@@ -45,3 +45,8 @@
   returns `false`, but the running app gets no `second-instance`, so a link opened that way is lost.
   Electron does not look for a running KarUI at all: started by hand meanwhile, it opens the same
   data folder.
+- **Windows: an installer doesn't see a running KarUI (M4 Task 12 closes this, in both engines'
+  installers).** electron-builder 26.15's check (`allowOnlyOneInstallerInstance.nsh`) finds two or
+  more processes in the install folder but not a single one, on Windows PowerShell 5.1, and KarUI is
+  one process. Until then, a KarUI that closes slowly during an update back to Electron can still be
+  running when Electron opens the same data folder.
