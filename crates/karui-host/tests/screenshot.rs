@@ -2,8 +2,10 @@
 //! by GPUI itself (so only the app's own pixels are captured, never the desktop).
 //!
 //! `KARUI_SCREENSHOT_DIR=<dir> XDG_CONFIG_HOME=<prepared profile> cargo test --release -p
-//! karui-host --test screenshot -- --nocapture`. Without the variable it prints SKIPPED.
-#![cfg(target_os = "linux")]
+//! karui-host --test screenshot -- --nocapture`. Without the variable it prints SKIPPED. On Windows
+//! the profile is in `APPDATA`. The app is target/stage/karui, or the one in `KARUI_SCREENSHOT_APP`,
+//! such as an unpacked installer's `resources/app`.
+#![cfg(any(target_os = "linux", windows))]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +18,9 @@ use karui_tree::Tag;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 fn stage() -> Option<PathBuf> {
+    if let Some(app) = std::env::var_os("KARUI_SCREENSHOT_APP") {
+        return Some(app.into());
+    }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stage/karui");
     dir.join("package.json").exists().then_some(dir)
 }
@@ -30,11 +35,17 @@ fn first_screen_png() {
         panic!("no stage; run node scripts/stage-hml.mjs");
     };
     let host = Host::start(AppOptions { app_dir: stage, ..Default::default() }).expect("starting the host");
-    let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans")),
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
+    #[cfg(target_os = "linux")]
+    let text = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans"));
+    #[cfg(windows)]
+    let text = gpui_platform::current_platform(false).text_system();
+    let renderer = || {
+        #[cfg(target_os = "linux")]
+        return gpui_platform::current_headless_renderer();
+        #[cfg(windows)]
+        return Ok(Some(Box::new(gpui_renderer_d3d11::D3D11HeadlessRenderer::new()?) as Box<dyn gpui::PlatformHeadlessRenderer>));
+    };
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), renderer);
     cx.update(|app| host.attach(app));
 
     let core = host.core();
