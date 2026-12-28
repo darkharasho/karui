@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { waitFor } from './lib.mjs'
 import { followFeed, hookKarui } from './windows-builds.mjs'
 import {
-  checkMachine, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, processes, protect, signForTest, withoutDebug
+  checkMachine, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, processes, protect, signForTest, summary, withoutDebug
 } from './windows-session.mjs'
 
 const onWindows = { skip: process.platform !== 'win32' && 'needs Windows' }
@@ -39,6 +39,13 @@ test('the variable alone is not enough', () => {
     if (name === 'home') check()
     else assert.throws(check, /there is an HML here/, name)
   }
+})
+
+test('the end says which cases were not run', () => {
+  const all = ['quit', 'data', 'signed']
+  assert.deepEqual(summary({ all, only: ['quit', 'data'], failed: [] }), ['skipped signed (no --signed)', 'update-chain: 2 of 3 cases ok, 1 not run'])
+  assert.deepEqual(summary({ all, only: ['quit'], failed: ['quit'], signed: 'x' }), ['skipped data', 'skipped signed', 'update-chain: 0 of 3 cases ok, 1 failed, 2 not run'])
+  assert.deepEqual(summary({ all, only: all, failed: [], signed: 'x' }), ['update-chain: 3 of 3 cases ok'])
 })
 
 test("only HML's own processes are seen as its own", () => {

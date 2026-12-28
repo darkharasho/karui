@@ -40,6 +40,18 @@ export function checkMachine({ env, platform, places, exists = existsSync }) {
 }
 
 /**
+ * What to say at the end about the cases called `all`, of which `only` were run and `failed` failed:
+ * one that wasn't run is never left out.
+ */
+export function summary({ all, only, failed, signed }) {
+  const left = all.filter((name) => !only.includes(name))
+  const lines = left.map((name) => `skipped ${name}${name === 'signed' && !signed ? ' (no --signed)' : ''}`)
+  const passed = only.length - failed.length
+  const counts = [`${passed} of ${all.length} cases ok`, ...(failed.length ? [`${failed.length} failed`] : []), ...(left.length ? [`${left.length} not run`] : [])]
+  return [...lines, `update-chain: ${counts.join(', ')}`]
+}
+
+/**
  * Runs `script` in Windows PowerShell with `job` as `$job`, and returns what it writes. It is given
  * encoded, and the job in the environment, so that nothing needs quoting.
  */

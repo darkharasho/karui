@@ -29,7 +29,7 @@ import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
   blockNetwork, checkMachine, endOwn, forget, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, powershell,
-  processes, protect, signForTest, takePicture, unblockNetwork, withoutDebug
+  processes, protect, signForTest, summary, takePicture, unblockNetwork, withoutDebug
 } from './windows-session.mjs'
 
 const CHECK = 'hml:update:check'
@@ -532,14 +532,14 @@ const CASES = {
   }
 }
 
-/** Runs the cases called `only`; whether all passed. */
+/** Runs the cases called `only`; returns those that failed. */
 async function runCases({ only, hml, builds, signed }) {
   // What the feed has until a case says otherwise, so that no app updates before it should.
   const nothing = join(target, 'no-release')
   mkdirSync(nothing, { recursive: true })
   rmSync(PICTURES, { recursive: true, force: true })
   const context = { hml, builds, signed, feed: await serveFeed(nothing, FEED_PORT) }
-  let failed = 0
+  const failed = []
   let chain
   await blockNetwork([PLACES, LINKED, ODD].flatMap(({ install, real }) => [...new Set([install, real])]))
   try {
@@ -559,7 +559,7 @@ async function runCases({ only, hml, builds, signed }) {
       }
       console.log(`${failure ? 'FAIL' : 'ok'} ${name} (${((Date.now() - start) / 1000).toFixed(1)} s)`)
       if (failure) {
-        failed += 1
+        failed.push(name)
         console.log(`  ${redact(failure.message, chain?.confidential() ?? [])}`)
         console.log(failure.stack.split('\n').filter((line) => /^\s+at .*windows\.mjs/.test(line)).slice(0, 4).join('\n'))
       }
@@ -569,7 +569,7 @@ async function runCases({ only, hml, builds, signed }) {
     await chain?.clean()
     await unblockNetwork()
   }
-  return failed === 0
+  return failed
 }
 
 function readOptions() {
@@ -590,7 +590,9 @@ try {
   const { only, hml, host, signed } = readOptions()
   const { versions, ...builds } = prepare({ hml, host })
   console.log(`update-chain: HML ${versions.hml}, KarUI ${versions.karui}, host ${versions.host}`)
-  process.exitCode = (await runCases({ only, hml, builds, signed })) ? 0 : 1
+  const failed = await runCases({ only, hml, builds, signed })
+  for (const line of summary({ all: Object.keys(CASES), only, failed, signed })) console.log(line)
+  process.exitCode = failed.length ? 1 : 0
 } catch (error) {
   console.error(`update-chain: ${error.message}`)
   process.exitCode = 1
