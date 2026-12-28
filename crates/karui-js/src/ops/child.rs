@@ -198,7 +198,7 @@ fn id_field(fields: &[(String, OpValue)], name: &str) -> Result<Option<u32>, OpE
 /// An op argument object's fields.
 type Fields = [(String, OpValue)];
 
-fn parse_options(args: &[OpValue]) -> Result<(SpawnOptions, &Fields), OpError> {
+fn parse_options<'a>(state: &OpState, args: &'a [OpValue]) -> Result<(SpawnOptions, &'a Fields), OpError> {
     let Some(OpValue::Object(fields)) = args.first() else {
         return Err(invalid("The \"options\" argument must be an object"));
     };
@@ -238,7 +238,7 @@ fn parse_options(args: &[OpValue]) -> Result<(SpawnOptions, &Fields), OpError> {
         env,
         stdio,
         detached: flag(fields, "detached"),
-        windows_hide: flag(fields, "windowsHide"),
+        windows_hide: flag(fields, "windowsHide") || state.options.hides_consoles(),
         verbatim: flag(fields, "windowsVerbatimArguments"),
         uid: id_field(fields, "uid")?,
         gid: id_field(fields, "gid")?,
@@ -304,6 +304,21 @@ fn is_batch_file(file: &str) -> bool {
     trimmed.ends_with(".bat") || trimmed.ends_with(".cmd")
 }
 
+/// Windows' flags for whether a child gets a console, as libuv sets them.
+#[cfg(windows)]
+fn console_flags(hide: bool, detached: bool, stdio: &[Slot; 3]) -> u32 {
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+    let mut flags = 0;
+    // A child that is given a stream of ours may need the console it leads to.
+    if hide && !stdio.iter().any(|slot| matches!(slot, Slot::Inherit | Slot::Parent(_))) {
+        flags |= CREATE_NO_WINDOW;
+    }
+    if detached {
+        flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    }
+    flags
+}
+
 fn build_command(options: &SpawnOptions) -> Result<Command, OpError> {
     build_command_with(options, &|k| std::env::var(k).ok())
 }
@@ -327,9 +342,6 @@ fn build_command_with(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
-        };
         if options.verbatim {
             for arg in args {
                 command.raw_arg(arg);
@@ -337,14 +349,7 @@ fn build_command_with(
         } else {
             command.args(args);
         }
-        let mut flags = 0;
-        if options.windows_hide {
-            flags |= CREATE_NO_WINDOW;
-        }
-        if options.detached {
-            flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-        }
-        command.creation_flags(flags);
+        command.creation_flags(console_flags(options.windows_hide, options.detached, &options.stdio));
     }
     #[cfg(unix)]
     {
@@ -458,7 +463,7 @@ struct ChildState {
 struct ChildResource(Rc<RefCell<ChildState>>);
 
 fn child_spawn(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    let (options, _) = parse_options(&args)?;
+    let (options, _) = parse_options(state, &args)?;
     let command = build_command(&options)?;
     let mut child = tokio::process::Command::from(command)
         .spawn()
@@ -740,8 +745,8 @@ fn number_field(fields: &[(String, OpValue)], name: &str) -> Option<f64> {
     }
 }
 
-fn child_spawn_sync(_: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
-    let (options, fields) = parse_options(&args)?;
+fn child_spawn_sync(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
+    let (options, fields) = parse_options(state, &args)?;
     let input = match field(fields, "input") {
         Some(OpValue::Bytes(b)) => b.clone(),
         Some(OpValue::String(s)) => s.clone().into_bytes(),
@@ -944,6 +949,19 @@ mod tests {
         };
         let out = build_command_with(&options, &host).unwrap().output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[][][yes]");
+    }
+
+    /// libuv's rule: a child that has one of the parent's own streams may need its console.
+    #[cfg(windows)]
+    #[test]
+    fn a_console_is_hidden_unless_the_child_gets_a_stream_of_ours() {
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let is_hidden = |hide, stdio| console_flags(hide, false, &stdio) & CREATE_NO_WINDOW != 0;
+        assert!(is_hidden(true, [Slot::Pipe; 3]));
+        assert!(is_hidden(true, [Slot::Ignore, Slot::Pipe, Slot::Ignore]));
+        assert!(!is_hidden(true, [Slot::Ignore, Slot::Inherit, Slot::Pipe]));
+        assert!(!is_hidden(true, [Slot::Ignore, Slot::Pipe, Slot::Parent(2)]));
+        assert!(!is_hidden(false, [Slot::Pipe; 3]));
     }
 
     #[cfg(windows)]

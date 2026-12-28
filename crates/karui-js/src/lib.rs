@@ -39,6 +39,15 @@ pub struct RuntimeOptions {
     pub errors: ErrorPolicy,
 }
 
+impl RuntimeOptions {
+    /// Whether a console program that a script starts gets no window on Windows, whatever its
+    /// `windowsHide` says. Electron 44 embeds Node with `kHideConsoleWindows`, as a program with
+    /// windows has no console to share; Node itself has one.
+    fn hides_consoles(&self) -> bool {
+        self.errors == ErrorPolicy::Electron
+    }
+}
+
 pub enum MainEntry {
     File(PathBuf),
     Eval(String),

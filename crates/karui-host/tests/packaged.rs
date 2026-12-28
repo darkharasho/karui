@@ -21,8 +21,8 @@ struct Install {
 }
 
 impl Install {
-    fn new() -> Install {
-        let root = std::env::temp_dir().join(format!("karui-packaged-launch-{}", std::process::id()));
+    fn new(name: &str) -> Install {
+        let root = std::env::temp_dir().join(format!("karui-packaged-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for sub in ["home", "config", "data", "cache", "run", "appdata"] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
@@ -161,11 +161,37 @@ fn the_host_opens_no_console_window() {
     assert_eq!(u16::from_le_bytes(exe[header + 92..header + 94].try_into().unwrap()), 2);
 }
 
+/// The programs an app starts have no console window either, as Electron 44 hides them whatever
+/// `windowsHide` says: node_bindings.cc sets `kHideConsoleWindows`.
+#[cfg(windows)]
+#[test]
+fn the_apps_children_open_no_console_window() {
+    let install = Install::new("children");
+    let main = r#"
+        const { app } = require('electron')
+        const { execFile, spawn, spawnSync } = require('node:child_process')
+        const command = "Add-Type -Name C -Namespace K -MemberDefinition '[DllImport(\"kernel32\")] public static extern System.IntPtr GetConsoleWindow();'; 'window ' + [K.C]::GetConsoleWindow()"
+        const args = ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')]
+        console.log('spawnSync', String(spawnSync('powershell.exe', args).stdout).trim())
+        console.log('spawnSync shown', String(spawnSync('powershell.exe', args, { windowsHide: false }).stdout).trim())
+        execFile('powershell.exe', args, (error, stdout) => {
+          console.log('execFile', stdout.trim())
+          const child = spawn('powershell.exe', args, { stdio: ['ignore', 'pipe', 'ignore'] })
+          let said = ''
+          child.stdout.on('data', (text) => { said += text })
+          child.on('close', () => { console.log('spawn', said.trim()); app.exit() })
+        })
+    "#;
+    std::fs::write(install.dir.join("resources/app/main.js"), main).unwrap();
+    let (stdout, stderr) = install.run(&install.exe, &["--headless"], &[]);
+    assert_eq!(stdout, "spawnSync window 0\nspawnSync shown window 0\nexecFile window 0\nspawn window 0\n", "{stderr}");
+}
+
 // One test for every launch: copying the binary while another thread starts it fails with
 // "text file busy".
 #[test]
 fn a_renamed_host_runs_the_app_beside_it() {
-    let install = Install::new();
+    let install = Install::new("launch");
 
     // A desktop entry written for Electron passes `--no-sandbox`.
     let (stdout, stderr) = install.run(&install.exe, &["--headless", "--no-sandbox", "nxm://x"], &[]);
