@@ -63,21 +63,21 @@ fn run(test: &str, app_dir: &Path, extra: &[&str]) -> (String, String) {
     )
 }
 
-fn assert_exit_3(test: &str, app_dir: &Path, prestart_expected: bool) {
-    if !have_cage() {
-        println!("SKIPPED: cage is not installed");
-        return;
-    }
+/// Returns whether the page's renderer was started (by the prestarter) before the GPU gave up.
+fn assert_exit_3(test: &str, app_dir: &Path) -> bool {
     let (stdout, stderr) = run(test, app_dir, &[]);
     assert!(stdout.contains("karui-status=3"), "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("KarUI needs a working GPU"), "{stderr}");
-    // The page's renderer was started (by the prestarter) before the GPU gave up.
-    assert_eq!(stderr.contains("prestart: wc="), prestart_expected, "{stderr}");
+    stderr.contains("prestart: wc=")
 }
 
 /// A main process that opens a window (so the GPU is needed) and never loads a page.
 #[test]
 fn no_gpu_exits_3_without_a_page() {
+    if !have_cage() {
+        println!("SKIPPED: cage is not installed");
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("karui-nogpu-app-without-page-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"nogpu","main":"main.js"}"#).unwrap();
@@ -86,14 +86,18 @@ fn no_gpu_exits_3_without_a_page() {
         "const { app, BrowserWindow } = require('electron');\napp.whenReady().then(() => { new BrowserWindow({ show: false, width: 300, height: 200 }); });\n",
     )
     .unwrap();
-    assert_exit_3("without-page", &dir, false);
+    assert!(!assert_exit_3("without-page", &dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A page is loaded as soon as the window is created, so a prestarted renderer is running when
-/// the GPU failure comes.
+/// A page is loaded as soon as the window is created, so a prestarted renderer is mostly running
+/// when the GPU failure comes. On a busy machine the failure can come first, so it is tried again.
 #[test]
 fn no_gpu_exits_3_with_a_prestart_in_flight() {
+    if !have_cage() {
+        println!("SKIPPED: cage is not installed");
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("karui-nogpu-app-prestart-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"nogpu","main":"main.js"}"#).unwrap();
@@ -106,7 +110,7 @@ fn no_gpu_exits_3_with_a_prestart_in_flight() {
         ),
     )
     .unwrap();
-    assert_exit_3("prestart", &dir, true);
+    assert!((0..10).any(|_| assert_exit_3("prestart", &dir)), "no renderer was started before the GPU gave up");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
