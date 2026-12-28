@@ -49,7 +49,7 @@ fn exit_no_gpu(detail: &str) -> ! {
         packaged.rescue(&Reason::NoGpu(detail.to_owned()));
     }
     let message = gpu_error_message(detail);
-    eprintln!("{message}");
+    karui_rescue::log(&message);
     #[cfg(windows)]
     show_message_box(&message);
     exit_now(EXIT_NO_GPU)
@@ -126,7 +126,7 @@ impl PackagedLaunch {
             Ok(_) => exit_now(EXIT_NO_GPU),
             Err(error) => error,
         };
-        eprintln!("karui: {} can't be started: {error}", self.app.rescue().display());
+        karui_rescue::log(format_args!("karui: {} can't be started: {error}", self.app.rescue().display()));
     }
 }
 
@@ -172,7 +172,7 @@ fn retry_unpinned() {
         .env_remove("VK_LOADER_DRIVERS_SELECT")
         .env_remove("KARUI_GPU_PINNED")
         .exec();
-    eprintln!("karui: couldn't restart without the GPU pin: {err}");
+    karui_rescue::log(format_args!("karui: couldn't restart without the GPU pin: {err}"));
 }
 
 /// Once `window` has presented its first frame, records that this launch works, and the Vulkan

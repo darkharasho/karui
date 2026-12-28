@@ -101,15 +101,16 @@ fn release_from(provider: &Provider, github: &str) -> Result<Release> {
             };
             let channel = text(&file(&channel_file)?, None)?;
             // GitHub has a `-` for each space in the name of an uploaded file.
-            parse(&channel, |name| file(&name.replace(' ', "-")))
+            parse(&channel, is_loopback(&Url::parse(&releases)?), |name| file(&name.replace(' ', "-")))
         }
-        Provider::Generic { url } => parse(&text(&url.join(&channel_file)?, None)?, |name| Ok(url.join(name)?)),
+        Provider::Generic { url } => parse(&text(&url.join(&channel_file)?, None)?, is_loopback(url), |name| Ok(url.join(name)?)),
     }
     .with_context(|| format!("reading {channel_file}"))
 }
 
-/// Reads a channel file, whose files `locate` finds the addresses of.
-fn parse(channel_file: &str, locate: impl Fn(&str) -> Result<Url>) -> Result<Release> {
+/// Reads a channel file, whose files `locate` finds the addresses of. `loopback`: it is from this
+/// computer, so they may be too.
+fn parse(channel_file: &str, loopback: bool, locate: impl Fn(&str) -> Result<Url>) -> Result<Release> {
     let channel = yaml(channel_file)?;
     let version = channel["version"].as_str().context("it has no version")?;
     let extension = if cfg!(windows) { ".exe" } else { ".appimage" };
@@ -117,7 +118,7 @@ fn parse(channel_file: &str, locate: impl Fn(&str) -> Result<Url>) -> Result<Rel
     let files = channel["files"].as_vec().map(Vec::as_slice).unwrap_or_default();
     let file = files.iter().find(is_ours).context("it lists no build for this system")?;
     let url = locate(file["url"].as_str().unwrap_or_default())?;
-    ensure!(is_allowed(&url, true), "{url} is not an https address");
+    ensure!(is_allowed(&url, loopback), "{url} is not an https address");
     let sha512 = file["sha512"].as_str().context("it has no checksum")?;
     ensure!(decode_sha512(sha512).is_some(), "it has no proper checksum");
     let size = file["size"].as_i64().and_then(|size| u64::try_from(size).ok());
@@ -257,7 +258,11 @@ mod tests {
         // An https server can't send anyone to a service of their own computer.
         assert!(!allowed("http://127.0.0.1/", false));
         assert!(electron_release("provider: generic\nurl: http://example.com/x\n").is_err());
-        assert!(parse(&channel(), |_| Ok(Url::parse("http://example.com/x")?)).is_err());
+        assert!(parse(&channel(), true, |_| Ok(Url::parse("http://example.com/x")?)).is_err());
+        // Nor can its channel file; one on this computer can.
+        let local = |_: &str| Ok(Url::parse("http://127.0.0.1:8/x")?);
+        assert!(parse(&channel(), false, local).is_err());
+        assert!(parse(&channel(), true, local).is_ok());
 
         let server = Server::start();
         server.on("/away", Reply::redirect("http://example.com/x"));
@@ -285,9 +290,9 @@ mod tests {
     fn a_channel_file_without_what_is_needed_is_refused() {
         let locate = |name: &str| Ok(Url::parse("https://example.com/")?.join(name)?);
         let good = channel();
-        assert!(parse(&good, locate).is_ok());
+        assert!(parse(&good, false, locate).is_ok());
         let without_size = good.replace("    size: 12\n", "");
-        assert_eq!(parse(&without_size, locate).unwrap().size, None);
+        assert_eq!(parse(&without_size, false, locate).unwrap().size, None);
         for bad in [
             String::new(),
             "<!DOCTYPE html><html></html>".to_owned(),
@@ -298,7 +303,7 @@ mod tests {
             good.replace(".AppImage", ".deb").replace(".exe", ".msi"),
             "files: [[[[".to_owned(),
         ] {
-            assert!(parse(&bad, locate).is_err(), "{bad}");
+            assert!(parse(&bad, false, locate).is_err(), "{bad}");
         }
     }
 

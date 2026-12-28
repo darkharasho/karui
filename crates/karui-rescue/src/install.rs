@@ -144,6 +144,8 @@ impl<'a> Part<'a> {
         let path = destination.with_file_name(prefix);
         let mut known = progress.part();
         progress.check()?;
+        #[cfg(unix)]
+        signals::remove_when_ended(Some(&path));
         // Never through a link, or into a file, that somebody else made.
         let file = File::options().read(true).write(true).create_new(true).open(&path).with_context(failure)?;
         *known = Some(path.clone());
@@ -172,6 +174,53 @@ impl Drop for Part<'_> {
         // Gone already when it was renamed or cancelled.
         if self.progress.part().take().is_some() {
             let _ = std::fs::remove_file(&self.path);
+        }
+        #[cfg(unix)]
+        signals::remove_when_ended(None);
+    }
+}
+
+/// The end of the session, Ctrl+C or a closed terminal ends this process without dropping anything.
+#[cfg(unix)]
+mod signals {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
+
+    static FILE: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Has these signals remove `file` before they end this process. Programs it starts, or
+    /// becomes, get them as usual.
+    pub fn remove_when_ended(file: Option<&Path>) {
+        static HANDLED: Once = Once::new();
+        HANDLED.call_once(|| {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // SAFETY: `end` only does what a signal handler may. One that is ignored stays so.
+                unsafe {
+                    let handler = end as extern "C" fn(c_int) as libc::sighandler_t;
+                    if libc::signal(signal, handler) == libc::SIG_IGN {
+                        libc::signal(signal, libc::SIG_IGN);
+                    }
+                }
+            }
+        });
+        let file = file.and_then(|file| CString::new(file.as_os_str().as_bytes()).ok());
+        // The old one is never freed: the handler may be reading it.
+        FILE.store(file.map_or(std::ptr::null_mut(), CString::into_raw), SeqCst);
+    }
+
+    extern "C" fn end(signal: c_int) {
+        let file = FILE.load(SeqCst);
+        // SAFETY: these may be called in a signal handler, and `file` is a string that stays.
+        unsafe {
+            if !file.is_null() {
+                libc::unlink(file);
+            }
+            // Takes effect when this returns: the process ends as it would have without this.
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
         }
     }
 }

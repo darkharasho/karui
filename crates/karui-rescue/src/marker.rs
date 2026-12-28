@@ -3,7 +3,7 @@
 //! here reads as "nothing known" and stops nothing.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ impl Store {
     fn update<T>(&self, change: impl FnOnce(&mut Launches) -> T) -> Option<T> {
         std::fs::create_dir_all(&self.0).ok()?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).open(self.0.join("launch.lock")).ok()?;
-        try_until(PATIENCE, || lock.try_lock())?;
+        try_until(PATIENCE, || lock.try_lock()).ok()?;
         let mut launches = self.read();
         let result = change(&mut launches);
         // Readers see the old file or the new one. A full disk leaves the old one, whose count could
@@ -71,15 +71,14 @@ impl Store {
     }
 }
 
-/// Calls `lock` until it succeeds. `None` if somebody still has the lock at the end of `patience`,
-/// or there is no locking here.
-fn try_until(patience: Duration, lock: impl Fn() -> Result<(), TryLockError>) -> Option<()> {
+/// Calls `lock` until it succeeds. `WouldBlock` if somebody still has the lock at the end of
+/// `patience`; any other error means there is no locking here.
+fn try_until(patience: Duration, lock: impl Fn() -> Result<(), TryLockError>) -> Result<(), TryLockError> {
     let deadline = Instant::now() + patience;
     loop {
         match lock() {
-            Ok(()) => return Some(()),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
-            Err(_) => return None,
+            result => return result,
         }
     }
 }
@@ -147,21 +146,25 @@ pub fn forget(app: &str) {
 
 /// Whether the host of `app` is known to load on this system.
 pub fn loads(app: &App) -> bool {
-    Store::of(&app.name()).is_some_and(|store| store.read().loads == build_and_system(app))
+    Store::of(&app.name()).is_some_and(|store| store.read().loads == build_and_system(app, Path::new("/etc")))
 }
 
 pub fn record_loads(app: &App) {
     if let Some(store) = Store::of(&app.name()) {
-        store.update(|launches| launches.loads = build_and_system(app));
+        store.update(|launches| launches.loads = build_and_system(app, Path::new("/etc")));
     }
 }
 
-/// With the system's release in it, as the home folder may be used on another one next time.
-fn build_and_system(app: &App) -> String {
-    let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+/// With the system's release in it, as the home folder may be used on another one next time, and the
+/// time of the loader's cache, which changes with the libraries.
+fn build_and_system(app: &App, etc: &Path) -> String {
+    let release = std::fs::read_to_string(etc.join("os-release")).unwrap_or_default();
     let id = |line: &&str| ["ID=", "VERSION_ID=", "BUILD_ID=", "OSTREE_VERSION="].iter().any(|key| line.starts_with(key));
     let system: Vec<&str> = release.lines().filter(id).collect();
-    format!("{} {}", app.build(), system.join(" "))
+    let changed = std::fs::metadata(etc.join("ld.so.cache")).and_then(|file| file.modified()).ok();
+    let changed = changed.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let changed = changed.map(|time| format!(" libraries={}", time.as_nanos())).unwrap_or_default();
+    format!("{} {}{changed}", app.build(), system.join(" "))
 }
 
 /// The right to ask about an app and to replace it, which one process at a time has. It ends with
@@ -175,12 +178,15 @@ impl Turn {
         let _ = std::fs::create_dir_all(&store.0);
         let file = OpenOptions::new().create(true).truncate(false).write(true).open(store.turn());
         let Ok(file) = file else { return Some(Turn(None)) };
+        Turn::lock(file, PATIENCE)
+    }
+
+    fn lock(file: File, patience: Duration) -> Option<Turn> {
         // `is_taken` has it for a moment too.
-        match try_until(PATIENCE, || file.try_lock()) {
-            Some(()) => Some(Turn(Some(file))),
-            None if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) => None,
-            // There is no locking here.
-            None => Some(Turn(None)),
+        match try_until(patience, || file.try_lock()) {
+            Ok(()) => Some(Turn(Some(file))),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Error(_)) => Some(Turn(None)),
         }
     }
 
@@ -338,6 +344,46 @@ mod tests {
         store.update(|launches| launches.running = vec![own(); 100]).unwrap();
         folder.begin(Process::ended(1));
         assert!(store.read().running.len() <= MAX_RUNNING);
+    }
+
+    /// Whoever lets the lock go at the last moment must not leave two with a turn.
+    #[test]
+    fn a_turn_always_has_the_lock() {
+        let folder = Folder::new("turn");
+        let path = folder.0.join("rescue.lock");
+        let open = || OpenOptions::new().create(true).truncate(false).write(true).open(&path).unwrap();
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = open();
+                while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = other.lock();
+                    let _ = other.unlock();
+                }
+            });
+            let unlocked = (0..20_000).filter(|_| matches!(Turn::lock(open(), Duration::ZERO), Some(Turn(None)))).count();
+            is_over.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(unlocked, 0);
+        });
+    }
+
+    /// The loader's cache changes with every library that is installed or removed.
+    #[test]
+    fn a_change_to_the_systems_libraries_asks_the_host_again() {
+        let folder = Folder::new("system");
+        let app = App { folder: folder.0.clone(), program: "hml".into() };
+        let system = || build_and_system(&app, &folder.0);
+        std::fs::write(folder.0.join("os-release"), "NAME=x\nID=y\n").unwrap();
+        let without_cache = system();
+        assert_eq!(without_cache, system());
+        let cache = File::create(folder.0.join("ld.so.cache")).unwrap();
+        cache.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000)).unwrap();
+        let before = system();
+        assert_eq!(before, system());
+        assert_ne!(before, without_cache);
+        // Less than a second later.
+        cache.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(1_000_500)).unwrap();
+        assert_ne!(before, system());
     }
 
     #[test]

@@ -197,6 +197,11 @@ fn a_packaged_app_without_a_gpu_offers_the_rescue() {
         // Without the pin, which is this process's own.
         assert!(offered.ends_with(&format!("|--|{}||", args.join("|"))), "{offered}");
     }
+    // A log that can't be written to changes nothing.
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    std::fs::remove_file(app.root.join("offered")).unwrap();
+    app.launch(&[]).env("VK_DRIVER_FILES", "/nonexistent.json").env("VK_ICD_FILENAMES", "/nonexistent.json").stderr(full).status().unwrap();
+    assert!(app.read("offered").starts_with("--rescue|no-gpu:"), "{}", app.read("offered"));
     // The user was told, so it is no launch that failed for no known reason.
     assert_eq!(app.record(), (0, false));
 }

@@ -32,6 +32,13 @@ pub fn is_windowless<T: AsRef<OsStr>>(args: &[T]) -> bool {
     args.iter().any(|arg| arg.as_ref() == COMMAND_SWITCH || arg.as_ref() == "--headless")
 }
 
+/// Writes a line to stderr if that is possible. `eprintln!` panics when it is not, on a full disk
+/// say, and the user would never be asked anything.
+pub fn log(line: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// An installed app. karui-pack puts these beside each other:
 ///
 /// | | Linux | Windows |

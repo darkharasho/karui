@@ -5,11 +5,12 @@ mod rig;
 mod server;
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use base64::Engine;
-use rig::{Rig, Running, is_executable, run, stderr};
+use rig::{Rig, Running, full, is_executable, limit_files, run, stderr};
 use server::{Reply, Server};
 use sha2::Digest;
 
@@ -195,6 +196,121 @@ fn a_crowd_of_answers_quits_or_tries_again() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(app.rig.read("host"), "started\n");
     assert!(app.rig.read("cache/karui/hml/launch.json").contains(r#""failed":0"#));
+}
+
+/// It is the same app in the same AppImage, which it needs to know to update and to register itself.
+#[test]
+fn trying_again_keeps_the_environment() {
+    let app = Installed::new("same");
+    let names = ["APPIMAGE", "APPDIR", "PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS", "ARGV0", "OWD", "APPIMAGE_SILENT_INSTALL"];
+    let seen: String = names.iter().map(|name| format!("printf '%s\\n' \"${name}\" >> \"$ROOT/env\"\n")).collect();
+    let host = format!("[ \"$1\" = --probe ] && echo ok && exit\n{seen}printf '%s\\n' \"${{KARUI_RESCUE_ANSWER-none}}\" \"$@\" >> \"$ROOT/env\"\n");
+    app.rig.script("mount/hml-host", &host);
+    let mount = app.rig.root.join("mount");
+    let list = format!("{}:{}", mount.display(), app.rig.root.join("bin").display());
+    let mut command = app.command(&["--rescue", "keeps-failing", "--", "a b"]);
+    for name in &names[2..5] {
+        command.env(name, &list);
+    }
+    command.env("ARGV0", "./HML").env("OWD", "/somewhere").env("APPIMAGE_SILENT_INSTALL", "true");
+    let out = run(command.env("KARUI_RESCUE_ANSWER", "try-again"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let expected = format!("{}\n{}\n{list}\n{list}\n{list}\n./HML\n/somewhere\ntrue\nnone\na b\n", app.appimage.display(), mount.display());
+    assert_eq!(app.rig.read("env"), expected);
+}
+
+/// A log on a full disk must not cost the user the way back.
+#[test]
+fn an_unwritable_stderr_stops_nothing() {
+    let app = Installed::new("dev-full");
+    app.rig.stand_in("kdialog", "case \"$*\" in *--error*) /bin/mv \"$ROOT/kdialog.told\" \"$ROOT/error\" ;; esac\nexit 1\n");
+    let out = run(app.command(&["--rescue", "keeps-failing"]).stderr(full()));
+    assert_eq!(out.status.code(), Some(0), "try again");
+    assert!(app.rig.read("kdialog.told").contains("Try again"));
+    assert_eq!(app.rig.read("host"), "started\n");
+
+    // Accepted, and it fails.
+    app.publish(ELECTRON.as_bytes(), &sha512(b"something else"));
+    app.rig.stand_in("kdialog", "case \"$*\" in *--error*) /bin/mv \"$ROOT/kdialog.told\" \"$ROOT/error\" ;; esac\n");
+    app.assert_untouched(&run(app.command(&NO_GPU).stderr(full())));
+    app.rig.wait_for("error");
+    assert!(app.rig.read("error").contains("couldn't be installed"), "{}", app.rig.read("error"));
+
+    // It works all the way, too.
+    app.publish(ELECTRON.as_bytes(), &sha512(ELECTRON.as_bytes()));
+    let out = run(app.command(&NO_GPU).stderr(full()));
+    assert_eq!(out.status.code(), Some(7));
+}
+
+/// The end of the session, or of the terminal it was started from.
+#[test]
+fn a_signal_during_the_download_leaves_nothing() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let app = stalled(&format!("signal-{signal}"), "");
+        let rescue = Running::start(app.command(&NO_GPU).env("KARUI_RESCUE_ANSWER", "install"));
+        app.rig.wait_for("halfway");
+        assert_eq!(app.files().len(), 2, "{:?}", app.files());
+        // SAFETY: a plain call, to a child that has not been waited for.
+        unsafe { libc::kill(rescue.id() as i32, signal) };
+        let out = rescue.finish();
+        assert_eq!(out.status.signal(), Some(signal), "{}", stderr(&out));
+        assert_eq!(app.files(), ["My 'HML' \"1.12.3\".AppImage"], "{signal}");
+        assert_eq!(std::fs::read_to_string(&app.appimage).unwrap(), OLD);
+    }
+}
+
+/// Writing fails halfway, as it does on a full disk.
+#[test]
+fn a_full_disk_leaves_the_installed_file_untouched() {
+    const ROOM: u64 = 64 * 1024;
+    let app = Installed::new("full-disk");
+    let large = format!("{ELECTRON}{}", "#".repeat(4 * ROOM as usize));
+    app.server.on(FILE, Reply::ok(large.as_str()));
+    app.publish(large.as_bytes(), &sha512(large.as_bytes()));
+    let mut command = app.command(&NO_GPU);
+    let out = run(limit_files(command.env("KARUI_RESCUE_ANSWER", "install"), ROOM));
+    app.assert_refused(&out);
+    assert!(stderr(&out).contains("writing the download: File too large"), "{}", stderr(&out));
+    // With room it is the same release that is installed.
+    assert_eq!(app.accept().status.code(), Some(7));
+}
+
+/// It is installed all the same, and nothing else tells the user that the next start will work.
+#[test]
+fn a_new_version_that_does_not_start_is_said_to_be_installed() {
+    let app = Installed::new("not-started");
+    let broken = "#!/nonexistent/loader\n";
+    app.server.on(FILE, Reply::ok(broken));
+    app.publish(broken.as_bytes(), &sha512(broken.as_bytes()));
+    app.rig.stand_in("kdialog", "case \"$*\" in *--error*) /bin/mv \"$ROOT/kdialog.told\" \"$ROOT/error\" ;; esac\n");
+    let out = run(&mut app.command(&NO_GPU));
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&app.appimage).unwrap(), broken);
+    app.rig.wait_for("error");
+    let told = app.rig.read("error");
+    assert!(told.contains("The Electron version of HML is installed") && told.contains("Start HML again"), "{told}");
+}
+
+/// A message whose dialog program crashes is shown by the next one.
+#[test]
+fn a_message_is_followed_by_the_next_dialog_only_if_it_was_not_shown() {
+    let app = Installed::new("tell");
+    app.publish(ELECTRON.as_bytes(), &sha512(b"something else"));
+    app.rig.stand_in("kdialog", "case \"$*\" in *--error*) kill -ABRT $$ ;; esac\n");
+    app.rig.stand_in("zenity", "case \"$*\" in *--error*) echo 'cannot open display' >&2 ; exit 1 ;; esac\nexec /bin/sleep 600\n");
+    // Stays open after the rescue has ended, and may still complain about something then.
+    app.rig.stand_in("xmessage", "while [ ! -e \"$ROOT/close\" ]; do /bin/sleep 0.02; done\necho warning >&2 && echo > \"$ROOT/closed\"\n");
+    app.assert_refused(&run(&mut app.command(&NO_GPU)));
+    app.rig.wait_for("xmessage.told");
+    assert!(app.rig.read("xmessage.told").contains("couldn't be installed"));
+    assert!(!app.rig.exists("closed"));
+    app.rig.write("close", "");
+    app.rig.wait_for("closed");
+
+    app.rig.stand_in("kdialog", "");
+    std::fs::remove_file(app.rig.root.join("xmessage.told")).unwrap();
+    app.assert_refused(&run(&mut app.command(&NO_GPU)));
+    assert!(!app.rig.exists("xmessage.told"));
 }
 
 #[test]

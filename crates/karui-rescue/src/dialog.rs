@@ -2,7 +2,7 @@
 //! messages. On Linux they are other programs' dialogs, as this one is linked to no toolkit.
 //! Everything said is on stderr too.
 
-use crate::App;
+use crate::{App, log};
 use crate::install::Target;
 
 #[cfg(target_os = "linux")]
@@ -16,7 +16,7 @@ use windows::{ask, open_page};
 
 /// Chooses an answer without a dialog, for tests: `install`, `try-again` or `quit`. It is the same
 /// answer the user could give, so nothing is checked less.
-const ANSWER_ENV: &str = "KARUI_RESCUE_ANSWER";
+pub const ANSWER_ENV: &str = "KARUI_RESCUE_ANSWER";
 
 /// Why the app can't start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +108,7 @@ fn message_with_address(name: &str, reason: &Reason, page: Option<&str>) -> Stri
 /// Says why the app can't start and where to get the Electron version, on stderr only.
 pub fn report(reason: &Reason) {
     let page = App::current().and_then(|app| app.release_page());
-    eprintln!("{}", message_with_address(&app_name(), reason, page.as_deref()));
+    log(message_with_address(&app_name(), reason, page.as_deref()));
 }
 
 /// Tells the user why the app can't start, and asks what to do about it.
@@ -130,7 +130,7 @@ pub fn offer(reason: &Reason) -> Choice {
         true => message(&name, reason, "You can install the Electron version instead. "),
         false => by_hand.clone(),
     };
-    eprintln!("{text}");
+    log(&text);
 
     let answer = match answer_for_tests() {
         Some(answer) => Some(answer).filter(|answer| choices.contains(answer)).or(Some(Choice::Quit)),
@@ -138,7 +138,7 @@ pub fn offer(reason: &Reason) -> Choice {
     };
     answer.unwrap_or_else(|| {
         if text != by_hand {
-            eprintln!("{by_hand}");
+            log(&by_hand);
         }
         if let Some(page) = &page {
             open_page(page);
@@ -164,15 +164,26 @@ pub fn report_failure(error: &anyhow::Error) {
     say(&name, &format!("The Electron version of {name} couldn't be installed: {error}. The installed version wasn't changed.{page}"));
 }
 
+/// Says that the app couldn't be started again, by this program. `installed`: it is the Electron
+/// version now.
+pub fn report_not_started(installed: bool, error: &std::io::Error) {
+    let name = app_name();
+    let error = plain(&error.to_string());
+    say(&name, &match installed {
+        true => format!("The Electron version of {name} is installed, but it couldn't be started: {error}. Start {name} again."),
+        false => format!("{name} couldn't be started: {error}."),
+    });
+}
+
 /// Says that the user is already being asked, or the Electron version installed.
 pub fn report_busy(windowless: bool) {
     let name = app_name();
     let text = format!("{name} can't start now: another window is already offering or installing its Electron version.");
-    if windowless { eprintln!("{text}") } else { say(&name, &text) }
+    if windowless { log(&text) } else { say(&name, &text) }
 }
 
 fn say(title: &str, text: &str) {
-    eprintln!("{text}");
+    log(text);
     if answer_for_tests().is_none() {
         tell(title, text);
     }
@@ -195,7 +206,7 @@ impl Window {
     pub fn open() -> Window {
         let name = app_name();
         let text = format!("Downloading the Electron version of {name}…");
-        eprintln!("{text}");
+        log(&text);
         #[cfg(target_os = "linux")]
         return Window(linux::Window::open(&name, &text, answer_for_tests().is_none()));
         #[cfg(windows)]
@@ -209,10 +220,14 @@ impl Window {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::fs::File;
     use std::io::Write;
+    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::FileExt;
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Child, Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     use super::{Choice, Shown};
 
@@ -251,7 +266,10 @@ mod linux {
         command
     }
 
-    /// Shows `message` with whichever dialog program the desktop has, and does not wait for it: this
+    /// How long a dialog program that can't show anything may take to end.
+    const FAILING: Duration = Duration::from_secs(3);
+
+    /// Shows `message` with the first dialog program that can. It does not wait for the user: this
     /// app has nothing left to do.
     pub fn tell(title: &str, message: &str) {
         let programs: [(&str, &[&str]); 3] = [
@@ -260,10 +278,34 @@ mod linux {
             ("xmessage", &["-center", message]),
         ];
         for (program, args) in programs {
-            let mut command = outside(program);
-            if command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() {
+            // Not a pipe: writing to one whose reader is gone, as this process soon is, ends a program.
+            let errors = memory_file();
+            let to = errors.as_ref().and_then(|file| file.try_clone().ok()).map_or_else(Stdio::null, Stdio::from);
+            let child = outside(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(to).spawn();
+            let Ok(mut child) = child else { continue };
+            let deadline = Instant::now() + FAILING;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                    _ => return,
+                }
+            };
+            let mut stderr = vec![0; 64 * 1024];
+            // Its place in the file is shared with the program's.
+            let length = errors.and_then(|file| file.read_at(&mut stderr, 0).ok()).unwrap_or(0);
+            stderr.truncate(length);
+            if answer(&Output { status, stdout: Vec::new(), stderr }).is_some() {
                 return;
             }
+        }
+    }
+
+    fn memory_file() -> Option<File> {
+        // SAFETY: the name ends with a NUL, and the descriptor is checked and owned by nobody else.
+        unsafe {
+            let file = libc::memfd_create(c"dialog".as_ptr(), libc::MFD_CLOEXEC);
+            (file >= 0).then(|| File::from_raw_fd(file))
         }
     }
 
@@ -628,6 +670,10 @@ mod tests {
 
         use super::*;
 
+        /// Windows fails with 0x800403E9 when two task dialogs open at the same moment, which the
+        /// rescue never does.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         /// Presses the button `id` of the dialog with this title once it is there.
         fn press(title: &str, id: i32) {
             let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
@@ -649,6 +695,7 @@ mod tests {
         #[test]
         #[ignore = "opens dialogs"]
         fn each_button_is_its_choice_and_closing_is_the_last() {
+            let _turn = ONE_AT_A_TIME.lock();
             let choices = [Choice::InstallElectron, Choice::TryAgain, Choice::Quit];
             for (id, expected) in [(100, choices[0]), (101, choices[1]), (102, choices[2]), (IDCANCEL, choices[2])] {
                 let title = format!("KarUI test {id}");
@@ -662,6 +709,7 @@ mod tests {
         #[test]
         #[ignore = "opens dialogs"]
         fn the_download_window_can_be_cancelled_and_closes_when_dropped() {
+            let _turn = ONE_AT_A_TIME.lock();
             for is_pressed in [true, false] {
                 let title = format!("KarUI test download {is_pressed}");
                 let mut window = windows::Window::open(&title, "Downloading…", true);

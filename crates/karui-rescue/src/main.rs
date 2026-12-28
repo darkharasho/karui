@@ -7,7 +7,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::process::Command;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use karui_rescue::dialog::{self, Shown, Window};
 use karui_rescue::install::{Progress, install_with};
 use karui_rescue::old_app::{Process, is_in_use, wait_for_exit};
-use karui_rescue::{App, Choice, EXIT_CANT_START, Reason, Target, Turn, default_user_data_dir, is_windowless, marker};
+use karui_rescue::{App, Choice, EXIT_CANT_START, Reason, Target, Turn, default_user_data_dir, is_windowless, log, marker};
 
 /// How long the app that is being replaced may take to exit.
 const CLOSING: Duration = Duration::from_secs(30);
@@ -30,7 +30,7 @@ fn main() {
         _ => launcher::start(&args),
         #[cfg(not(target_os = "linux"))]
         _ => {
-            eprintln!("usage: --rescue <reason> [--after <process id>] [-- <arguments>]");
+            log("usage: --rescue <reason> [--after <process id>] [-- <arguments>]");
             2
         }
     };
@@ -45,7 +45,7 @@ fn rescue(args: &[OsString]) -> i32 {
     let mut own = args[..split].iter().skip_while(|arg| *arg != "--after");
     let after = own.nth(1).and_then(|pid| pid.to_str()?.parse().ok()).and_then(Process::running);
     let (Some(reason), Some(app)) = (reason, App::current()) else {
-        eprintln!("--rescue needs a reason, and an app beside this program");
+        log("--rescue needs a reason, and an app beside this program");
         return 2;
     };
     help(&app, &reason, app_args, after)
@@ -70,7 +70,10 @@ fn help(app: &App, reason: &Reason, args: &[OsString], after: Option<Process>) -
         Choice::TryAgain => {
             marker::forget(&app.name());
             drop(turn);
-            return start(&app.launcher(), args);
+            // The same app in the same AppImage, which its environment tells it about.
+            let mut launcher = Command::new(app.launcher());
+            launcher.args(args).env_remove(dialog::ANSWER_ENV);
+            return start(launcher, false);
         }
         Choice::InstallElectron => {}
     }
@@ -80,6 +83,7 @@ fn help(app: &App, reason: &Reason, args: &[OsString], after: Option<Process>) -
         // Cancelled.
         Ok(None) => return EXIT_CANT_START,
         Err(error) => {
+            drop(turn);
             dialog::report_failure(&error);
             return EXIT_CANT_START;
         }
@@ -88,7 +92,14 @@ fn help(app: &App, reason: &Reason, args: &[OsString], after: Option<Process>) -
     marker::forget(&app.name());
     drop(turn);
     match target {
-        Target::AppImage(file) => start(&file, args),
+        Target::AppImage(file) => {
+            #[cfg(target_os = "linux")]
+            let mut electron = dialog::outside(file);
+            #[cfg(not(target_os = "linux"))]
+            let mut electron = Command::new(file);
+            electron.args(args);
+            start(electron, true)
+        }
         // The installer starts it.
         Target::Nsis => 0,
     }
@@ -170,15 +181,16 @@ fn starter(_: &App) -> Option<Process> {
 }
 
 /// Becomes `program`, or, on Windows, starts it. Returns the exit code if there is still one to give.
-fn start(program: &Path, args: &[OsString]) -> i32 {
+/// `installed`: it is the Electron version, just put in place.
+fn start(mut program: Command, installed: bool) -> i32 {
     #[cfg(unix)]
-    let error = std::os::unix::process::CommandExt::exec(dialog::outside(program).args(args));
+    let error = std::os::unix::process::CommandExt::exec(&mut program);
     #[cfg(not(unix))]
-    let error = match std::process::Command::new(program).args(args).env_remove("KARUI_RESCUE_ANSWER").spawn() {
+    let error = match program.spawn() {
         Ok(_) => return 0,
         Err(error) => error,
     };
-    eprintln!("{} can't be started: {error}", program.display());
+    dialog::report_not_started(installed, &error);
     EXIT_CANT_START
 }
 
@@ -192,7 +204,7 @@ mod launcher {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use karui_rescue::{App, Reason, Turn, dialog, is_windowless, marker};
+    use karui_rescue::{App, Reason, Turn, dialog, is_windowless, log, marker};
 
     use super::EXIT_CANT_START;
 
@@ -202,7 +214,7 @@ mod launcher {
     /// Becomes the host. A host that can start is started whatever goes wrong before.
     pub fn start(args: &[OsString]) -> i32 {
         let Ok(exe) = std::env::current_exe() else {
-            eprintln!("this program's own path can't be read");
+            log("this program's own path can't be read");
             return EXIT_CANT_START;
         };
         let mut host = exe.clone().into_os_string();
@@ -232,7 +244,7 @@ mod launcher {
             None => become_host(host, &exe).to_string(),
         };
         let Some(app) = App::current() else {
-            eprintln!("{} can't be started: {detail}", host.display());
+            log(format_args!("{} can't be started: {detail}", host.display()));
             return EXIT_CANT_START;
         };
         super::help(&app, &Reason::CannotLoad(detail), args, None)

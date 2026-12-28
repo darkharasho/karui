@@ -7,7 +7,7 @@ use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 
-use rig::{Rig, Running, run, stderr};
+use rig::{Rig, Running, full, limit_files, run, stderr};
 
 const CANNOT_LOAD: &str = "echo \"$0: /lib64/libc.so.6: version \\`GLIBC_2.99' not found (required by $0)\" >&2\nexit 1\n";
 
@@ -102,6 +102,24 @@ fn a_working_host_starts_whatever_else_fails() {
         assert!(out.status.success(), "{what}: {}", stderr(&out));
         assert!(rig.read("host").ends_with("started\n"), "{what}");
     }
+}
+
+#[test]
+fn a_full_disk_stops_no_host_and_no_offer() {
+    let rig = Rig::new("full-disk");
+    rig.script("mount/hml-host", "[ \"$1\" = --probe ] && echo ok && exit\necho started\n");
+    let out = run(limit_files(&mut rig.command(&[]), 0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "started\n", "{}", stderr(&out));
+
+    rig.script("mount/hml-host", CANNOT_LOAD);
+    let out = run(limit_files(rig.command(&[]).env("KARUI_RESCUE_ANSWER", "quit"), 0));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stderr(&out).contains("GLIBC_2.99' not found"), "{}", stderr(&out));
+
+    // Nor does a log that can't be written to.
+    rig.stand_in("kdialog", "");
+    assert_eq!(run(rig.command(&[]).stderr(full())).status.code(), Some(3));
+    assert!(rig.read("kdialog.told").contains("GLIBC_2.99' not found"));
 }
 
 /// Nobody may be there to answer a dialog, and a script reads the output.

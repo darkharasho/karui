@@ -39,7 +39,7 @@ pub unsafe fn after_update(app_dir: &Path, headless: bool) {
     if let Handoff::StillRunning { .. } = wait_for_old_app(&user_data, karui_electron::update_wait_limit()) {
         let name = crate::packaged::display_name(app_dir);
         let message = format!("{name} is still closing. Close it and start {name} again.");
-        eprintln!("{message}");
+        karui_rescue::log(&message);
         if !headless {
             karui_rescue::dialog::tell(&name, &message);
         }

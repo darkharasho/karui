@@ -13,7 +13,8 @@ const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [app arg
 fn main() {
     // The launcher asks whether this program can be loaded. Reaching this line is the answer.
     if std::env::args_os().skip(1).eq(["--probe"]) {
-        println!("ok");
+        // Not `println!`: a panic would read as a host that can't be loaded.
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), b"ok\n");
         return;
     }
     // This process may only be here to start the app again once another one has ended.
