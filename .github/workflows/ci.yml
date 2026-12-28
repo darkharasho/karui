@@ -52,7 +52,8 @@ jobs:
       # SpiderMonkey (mozjs_sys) needs clang/libclang, make, python3, pkg-config and a C++
       # toolchain; GPUI needs the xkbcommon, wayland, xcb, vulkan, fontconfig and freetype dev
       # libraries; mesa-vulkan-drivers gives wgpu lavapipe (no GPU on the runner); cage and
-      # dbus-x11 give headless Wayland and D-Bus sessions for the host tests.
+      # dbus-x11 give headless Wayland and D-Bus sessions for the host tests; Electron loads libsecret for
+      # the Secret Service.
       - name: Install system packages (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -63,7 +64,7 @@ jobs:
             libxcb-randr0-dev libxcb-xkb-dev libxcb1-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev \
             mesa-vulkan-drivers vulkan-tools libgl1-mesa-dri libegl1 \
-            cage xwayland dbus-x11 xvfb
+            cage xwayland dbus-x11 xvfb libsecret-1-0
 
       - name: Install LLVM and Clang (Windows)
         if: runner.os == 'Windows'
