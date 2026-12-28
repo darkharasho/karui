@@ -288,6 +288,8 @@ fn the_limit_ends_in_still_running() {
 
     // The app says so and does not run. A headless one shows no dialog.
     let app = rig.install("new", MAIN);
+    // As karui-pack writes it. The data folder is still named after the manifest's name.
+    std::fs::write(rig.root.join("new/resources/karui-app.json"), r#"{"name":"The Fixture"}"#).unwrap();
     let told = rig.stub_dialog();
     let path = format!("{}:{}", rig.root.join("bin").display(), std::env::var("PATH").unwrap());
     for headless in [true, false] {
@@ -298,7 +300,7 @@ fn the_limit_ends_in_still_running() {
         let out = finish(command.spawn().unwrap());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(4), "{stderr}");
-        assert!(stderr.contains("fixture is still closing. Close it and start fixture again."), "{stderr}");
+        assert!(stderr.contains("The Fixture is still closing. Close it and start The Fixture again."), "{stderr}");
         assert_eq!(rig.runs(), "");
         if headless {
             assert!(!told.exists());
@@ -310,7 +312,7 @@ fn the_limit_ends_in_still_running() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let told = std::fs::read_to_string(&told).unwrap();
-    assert_eq!(told, "--title\nfixture\n--error\nfixture is still closing. Close it and start fixture again.\n");
+    assert_eq!(told, "--title\nThe Fixture\n--error\nThe Fixture is still closing. Close it and start The Fixture again.\n");
 }
 
 #[test]

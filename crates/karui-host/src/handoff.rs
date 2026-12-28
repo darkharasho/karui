@@ -37,7 +37,7 @@ pub unsafe fn after_update(app_dir: &Path, headless: bool) {
     unsafe { std::env::remove_var(UPDATED_ENV) };
     let user_data = karui_electron::default_user_data_dir(app_dir);
     if let Handoff::StillRunning { .. } = wait_for_old_app(&user_data, limit()) {
-        let name = karui_electron::app_name(app_dir);
+        let name = crate::packaged::display_name(app_dir);
         let message = format!("{name} is still closing. Close it and start {name} again.");
         eprintln!("{message}");
         if !headless {

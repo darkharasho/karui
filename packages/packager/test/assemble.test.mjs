@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { readAppConfig } from '../src/app-config.mjs'
+import { productName, readAppConfig } from '../src/app-config.mjs'
 import { assemble } from '../src/assemble.mjs'
 import { fixtureApp, fixtureHost, tempDir } from './fixture-app.mjs'
 
@@ -27,7 +27,7 @@ describe('assemble', () => {
     expect(readdirSync(dir).sort()).toEqual(['hml', 'lib', 'resources'])
     expect(executable(join(dir, 'hml'))).toBe(true)
     expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1'])
-    expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json'])
+    expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json', 'karui-app.json'])
     // The app's own resources folder is in it too: HML's main process loads its icon from there.
     expect(readdirSync(join(dir, 'resources/app')).sort()).toEqual(['node_modules', 'out', 'package.json', 'resources'])
     expect(readdirSync(join(dir, 'resources/app/resources'))).toEqual(['icon.png'])
@@ -65,6 +65,17 @@ describe('assemble', () => {
   it('refuses a package.json with a productName', () => {
     const app = fixtureApp({ packageJson: { productName: 'HML' } })
     expect(() => assembled({ app })).toThrow(/productName/)
+  })
+
+  it('tells the host the name electron-builder shows for the app', () => {
+    const dir = assembled()
+    expect(json(join(dir, 'resources/karui-app.json'))).toEqual({ name: 'HML' })
+    // The data folder is named after this one.
+    expect(json(join(dir, 'resources/app/package.json'))).not.toHaveProperty('productName')
+    const name = (builder, pkg) => productName({ builder, pkg: { name: 'pkg', ...pkg } })
+    expect(name({ productName: 'Built' }, { productName: 'Manifest' })).toBe('Built')
+    expect(name({}, { productName: 'Manifest' })).toBe('Manifest')
+    expect(name({}, {})).toBe('pkg')
   })
 
   it('gives the app its version, and no scripts or devDependencies', () => {

@@ -57,6 +57,18 @@ pub fn find(exe: &Path, launcher: Option<&OsStr>) -> Option<Packaged> {
     Some(Packaged { app_dir, exec_path })
 }
 
+/// The name to call the packaged app in `app_dir` by in messages to the user: the one karui-pack
+/// put in `resources/karui-app.json`, else `app.getName()`'s. The manifest alone won't do, as its
+/// name is also the data folder's and may not be what users know the app as.
+pub fn display_name(app_dir: &Path) -> String {
+    let packed = || {
+        let text = std::fs::read_to_string(app_dir.parent()?.join("karui-app.json")).ok()?;
+        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+        json.get("name")?.as_str().filter(|name| !name.is_empty()).map(str::to_owned)
+    };
+    packed().unwrap_or_else(|| karui_electron::app_name(app_dir))
+}
+
 /// A packaged launch's arguments without the switches Chromium would have consumed
 /// (electron-builder's AppImage desktop entry passes `--no-sandbox`).
 pub fn app_args(args: &[String]) -> Vec<String> {
@@ -182,6 +194,31 @@ mod tests {
             std::fs::write(dir.join("resources/app/package.json"), manifest).unwrap();
             assert_eq!(window_app_id(&dir.join("resources/app"), Path::new("/opt/Exe-Name")), expected, "{manifest}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_shown_name_is_the_packagers_or_the_manifests() {
+        let dir = folder("shown-name", true);
+        let app = dir.join("resources/app");
+        let ours = dir.join("resources/karui-app.json");
+        std::fs::write(app.join("package.json"), r#"{"name":"hml"}"#).unwrap();
+        assert_eq!(display_name(&app), "hml");
+        for (text, expected) in [
+            (r#"{"name":"HML"}"#, "HML"),
+            (r#"{"name":""}"#, "hml"),
+            (r#"{"name":1}"#, "hml"),
+            ("{}", "hml"),
+            (r#"{"name":"HM"#, "hml"),
+        ] {
+            std::fs::write(&ours, text).unwrap();
+            assert_eq!(display_name(&app), expected, "{text}");
+        }
+        std::fs::remove_file(&ours).unwrap();
+        std::fs::create_dir(&ours).unwrap();
+        assert_eq!(display_name(&app), "hml", "unreadable");
+        std::fs::write(app.join("package.json"), r#"{"name":"hml","productName":"Manifest"}"#).unwrap();
+        assert_eq!(display_name(&app), "Manifest");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

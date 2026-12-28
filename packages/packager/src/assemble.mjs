@@ -2,11 +2,12 @@
 //   hml(.exe)                 the host, under the app's name
 //   lib/                      libraries of the host's and their licences (Linux)
 //   resources/app/            package.json, out/, resources/, production node_modules
+//   resources/karui-app.json  the name the host's own messages call the app by
 //   resources/<...>           electron-builder.yml's extraResources
 // electron-builder adds resources/app-update.yml when it wraps the folder.
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
-import { executableName } from './app-config.mjs'
+import { executableName, productName } from './app-config.mjs'
 import { isElf } from './glibc.mjs'
 
 // libxkbcommon-x11 crashes with a libxkbcommon of another version, so the host must not get one of
@@ -132,6 +133,7 @@ export function assemble({ built, hostDir, appConfig, out, platform }) {
 
   const extra = extraResources(appConfig)
   for (const [from, to] of extra) cpSync(join(dir, from), join(out, 'resources', to), { recursive: true })
+  writeFileSync(join(out, 'resources/karui-app.json'), JSON.stringify({ name: productName(appConfig) }) + '\n')
   // What the app loads from its own resources/ (`?asset` imports), less what went above.
   if (existsSync(join(dir, 'resources'))) {
     const moved = new Set(extra.map(([from]) => join(dir, from)))

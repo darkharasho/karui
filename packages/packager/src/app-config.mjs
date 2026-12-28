@@ -15,6 +15,11 @@ export function readAppConfig(dir, { version } = {}) {
   return { dir, pkg, builder: load(readFileSync(file, 'utf8')), version: version ?? pkg.version }
 }
 
+/** The name users see, as electron-builder resolves it for shortcuts and the desktop entry. */
+export function productName({ builder, pkg }) {
+  return builder.productName ?? pkg.productName ?? pkg.name
+}
+
 /** The app's executable without its extension, named as electron-builder names it. */
 export function executableName({ builder, pkg }, platform) {
   return builder[platform === 'win' ? 'win' : 'linux']?.executableName ?? builder.executableName ?? pkg.name.toLowerCase()
