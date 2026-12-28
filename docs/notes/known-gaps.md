@@ -70,3 +70,10 @@
   electron-updater deletes HML before the copy fails, and HML has to be downloaded again. Later versions
   look for room first. The check compares the file systems' device numbers, so two bind mounts of one
   file system look like one disk, though `mv` has to copy between them.
+- **The published Electron HML 1.12.3 loses links and commands while it updates:** the update renames
+  its AppImage, and its nxm entry and `hml` command name a file that is gone until the new HML has
+  started, after an update on quit until HML is opened by hand. Later versions change them at once.
+- **An HML opened after an `hml` command has the command's environment.** While a command runs without
+  HML, a launched HML hands itself over to it, and the command starts HML when it is done. A command from
+  SSH or cron has no display, so HML's window can't open. If the command runs on Electron and the launched
+  HML on KarUI, it isn't told of the launch at all (see "A second launch" above).
