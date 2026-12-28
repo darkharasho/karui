@@ -61,7 +61,10 @@ fn instance_lock(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpE
     }
     #[cfg(target_os = "linux")]
     if let Some(user_data) = std::path::Path::new(&endpoint).parent() {
-        chromium::wait_for_quitting_karui(user_data, endpoint.as_ref());
+        // Refused, the app does what it does beside a running one: HML quits.
+        if !chromium::wait_for_quitting_karui(user_data, endpoint.as_ref()) {
+            return Ok(OpValue::Bool(false));
+        }
     }
     match imp::acquire(&endpoint, &payload).map_err(failure)? {
         Some(listener) => {
@@ -70,7 +73,7 @@ fn instance_lock(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpE
                 let user_data = std::path::Path::new(&endpoint).parent().unwrap_or(std::path::Path::new("."));
                 match chromium::acquire(user_data) {
                     Ok(Some(lock)) => lock,
-                    // An Electron was faster.
+                    // Another app was faster.
                     other => {
                         imp::cleanup(&endpoint);
                         return other.map(|_| OpValue::Bool(false)).map_err(failure);

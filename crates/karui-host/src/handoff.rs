@@ -1,6 +1,7 @@
 //! Linux: an updated app waits for the old one to exit. electron-updater starts the new AppImage
-//! before the old app has quit, and Electron and KarUI have different single-instance locks, so
-//! without this both would use the data folder, and the keys in it, at once.
+//! before the old app has quit. An old Electron gives its single-instance lock up before its last
+//! writes, so without this both would use the data folder, and the keys in it, at once; and while
+//! it still has the lock, the new app would only quit.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

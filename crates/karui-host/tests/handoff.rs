@@ -176,13 +176,13 @@ impl Rig {
     }
 
     /// Starts an app with [`RUNNING_MAIN`] whose executable is called `name`.
-    fn start_running(&self, name: &str) -> Child {
+    fn start_running(&self, name: &str) -> Running {
         std::fs::write(self.root.join("runs"), "").unwrap();
         let _ = std::fs::remove_file(self.root.join("quit"));
         let app = self.install("running", RUNNING_MAIN);
         let exe = app.with_file_name(name);
         std::fs::rename(app, &exe).unwrap();
-        let child = self.command(&exe, &["--headless"]).spawn().unwrap();
+        let child = Running::from(self.command(&exe, &["--headless"]).spawn().unwrap());
         self.wait_for("running\n");
         child
     }
@@ -242,7 +242,32 @@ fn answer(mut stream: UnixStream) -> String {
     answer
 }
 
-fn finish(mut child: Child) -> Output {
+/// An app that is killed if the test ends before [`finish`] has it.
+struct Running(Option<Child>);
+
+impl From<Child> for Running {
+    fn from(child: Child) -> Running {
+        Running(Some(child))
+    }
+}
+
+impl Running {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn finish(child: impl Into<Running>) -> Output {
+    let mut child = child.into().0.take().unwrap();
     let deadline = Instant::now() + TIMEOUT;
     // The output is a few lines, far less than a pipe holds.
     while child.try_wait().unwrap().is_none() {
@@ -436,7 +461,7 @@ fn an_updated_launch_runs_no_app_code_before_the_old_app_exits() {
     let rig = Rig::new("updated");
     let app = rig.install("new", MAIN);
     let mut old = OldApp::start(&rig);
-    let new = rig.updated(&app, &["--headless"]).spawn().unwrap();
+    let new = Running::from(rig.updated(&app, &["--headless"]).spawn().unwrap());
     std::thread::sleep(LINGER);
     assert_eq!(rig.runs(), "");
     old.quit();
@@ -501,8 +526,9 @@ fn a_new_app_started_by_karui_waits_for_karui_to_exit() {
         command.env("NEW_APP", new).env("NEW_ARGS", args);
         command.env("KARUI_TEST_HANDOFF_MS", TIMEOUT.as_millis().to_string());
         // Until `finish` asks about it, the old app is a zombie, which must not count as running.
-        let old = command.spawn().unwrap();
-        wait_until("the shell that waits", || is_waited_for(old.id(), new));
+        let mut old = Running::from(command.spawn().unwrap());
+        let pid = old.child().id();
+        wait_until("the shell that waits", || is_waited_for(pid, new));
         // The new AppImage is in place already, so a link or an icon starts it, without a shell.
         // Electron must find the old app.
         let stream = notify_as_electron(&rig.user_data(), &["hml", "nxm://game/mods/1"]).expect("a KarUI to talk to");
@@ -538,7 +564,7 @@ fn a_link_or_cli_run_during_an_update_runs_no_second_app() {
     let app = rig.install("new", MAIN);
     let mut old = OldApp::start(&rig);
     let links = rig.links();
-    let new = rig.updated(&app, &["--headless"]).spawn().unwrap();
+    let new = Running::from(rig.updated(&app, &["--headless"]).spawn().unwrap());
     for args in [&["--headless", "nxm://game/mods/1"][..], &["--headless", "--cli", "games"]] {
         let out = finish(rig.command(&app, args).spawn().unwrap());
         assert!(out.status.success(), "{out:?}");
@@ -607,7 +633,7 @@ fn a_karui_that_hangs_does_not_answer() {
     let stream = notify_as_electron(&rig.user_data(), &["hml"]).expect("the socket is still there");
     stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
     assert!((&stream).read(&mut [0]).is_err());
-    app.kill().unwrap();
+    app.child().kill().unwrap();
     finish(app);
 }
 
@@ -616,7 +642,7 @@ fn what_a_crashed_karui_left_blocks_nobody() {
     let rig = Rig::new("crashed");
     let mut app = rig.start_running("hml");
     let left = rig.links();
-    app.kill().unwrap();
+    app.child().kill().unwrap();
     finish(app);
     assert_eq!(rig.links(), left);
     assert!(left.iter().all(Option::is_some));
@@ -635,11 +661,50 @@ fn an_ordinary_launch_waits_for_a_karui_that_is_quitting() {
     let app = rig.install("new", MAIN);
     let mut old = OldApp::with_folder(&rig, "karui-singleton-1");
     assert_eq!(electron_holder(&rig.user_data()), None);
-    let new = rig.command(&app, &["--headless"]).spawn().unwrap();
+    let new = Running::from(rig.command(&app, &["--headless"]).spawn().unwrap());
     std::thread::sleep(LINGER);
     assert_eq!(rig.runs(), "");
     old.quit();
     let out = finish(new);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(rig.runs(), RAN_AFTER);
+}
+
+/// As Chromium does with an app that hangs. Only a test build has another limit than 20 s.
+#[test]
+fn a_karui_that_never_finishes_quitting_is_ended() {
+    let rig = Rig::new("never-quits");
+    let app = rig.install("new", MAIN);
+    let mut old = OldApp::with_folder(&rig, "karui-singleton-1");
+    let out = finish(rig.command(&app, &["--headless"]).env("KARUI_TEST_QUIT_MS", "300").spawn().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stderr.contains(&format!("process {} did not finish quitting and is ended", old.child.id())), "{stderr}");
+    assert_eq!(rig.runs(), RAN_AFTER);
+    let status = old.child.wait().unwrap();
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
+}
+
+/// The number in the lock is another program's, which may not be looked at, while somebody else
+/// has the socket. That program must live, and the data folder is not free.
+#[test]
+fn a_process_that_was_not_seen_with_the_socket_is_never_killed() {
+    let (rig, others) = (Rig::new("not-seen"), Rig::new("not-seen-other"));
+    let app = rig.install("new", MAIN);
+    let mut holder = OldApp::with_folder(&rig, "karui-singleton-1");
+    let mut unrelated = OldApp::with_folder(&others, "unreadable");
+    let lock = rig.user_data().join("SingletonLock");
+    std::fs::remove_file(&lock).unwrap();
+    symlink(format!("{}-{}", host_name(), unrelated.child.id()), &lock).unwrap();
+    let links = rig.links();
+    let out = finish(rig.command(&app, &["--headless"]).env("KARUI_TEST_QUIT_MS", "300").spawn().unwrap());
+    assert!(!unrelated.has_ended(), "an unrelated process was killed");
+    assert!(!holder.has_ended());
+    // It is told that it hasn't got the lock, as beside a running app, and quits.
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rig.runs(), "");
+    assert_eq!(rig.links(), links);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected = format!("process {} may still use {}", unrelated.child.id(), rig.user_data().display());
+    assert!(stderr.contains(&expected), "{stderr}");
 }

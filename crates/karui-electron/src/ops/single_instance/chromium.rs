@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -44,6 +44,8 @@ const LAST_MESSAGES: Duration = Duration::from_millis(250);
 const STARTING: Duration = Duration::from_secs(1);
 /// How long to look whether a starting Electron took the new lock for a stale one.
 const SETTLE: Duration = Duration::from_millis(3);
+/// How long a killed process may take to be gone.
+const DYING: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 
 /// The lock this process has. Process-wide, as it is given up by whichever thread ends the
@@ -93,6 +95,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct Holder {
     pub pid: u32,
     pub is_karui: bool,
+    /// It was seen with the socket. Otherwise its open files may not be looked at, and it may be
+    /// another program: good enough to wait for, never to end.
+    pub is_seen: bool,
 }
 
 /// The process that has Chromium's lock in `user_data`, if it runs.
@@ -114,15 +119,20 @@ pub(super) fn holder(user_data: &Path) -> Option<Holder> {
         .filter_map(|line| line.strip_suffix(&suffix)?.split_whitespace().nth(6))
         .map(|inode| format!("socket:[{inode}]"))
         .collect();
-    let has_it = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
-        Ok(open) => open.flatten().any(|file| {
-            std::fs::read_link(file.path()).is_ok_and(|to| inodes.iter().any(|inode| to.as_os_str() == inode.as_str()))
-        }),
+    let is_seen = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(open) => {
+            let mut targets = open.flatten().filter_map(|file| std::fs::read_link(file.path()).ok());
+            if !targets.any(|to| inodes.iter().any(|inode| to.as_os_str() == inode.as_str())) {
+                return None;
+            }
+            true
+        }
         // It runs but may not be looked at. Somebody has the socket, so assume it does.
-        Err(err) => err.kind() == ErrorKind::PermissionDenied && !inodes.is_empty(),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied && !inodes.is_empty() => false,
+        Err(_) => return None,
     };
     let is_karui = socket.parent().is_some_and(is_karuis);
-    has_it.then_some(Holder { pid, is_karui })
+    Some(Holder { pid, is_karui, is_seen })
 }
 
 fn is_karuis(folder: &Path) -> bool {
@@ -134,28 +144,74 @@ fn lock_pid(target: &Path) -> Option<u32> {
 }
 
 /// Waits for a KarUI that is quitting: it no longer has KarUI's own lock, `endpoint`, but still
-/// this one. If it never ends it is killed, as Chromium does with an app that hangs.
-pub(super) fn wait_for_quitting_karui(user_data: &Path, endpoint: &Path) {
-    let start = Instant::now();
-    let mut is_killed = false;
-    while let Some(Holder { pid, is_karui: true }) = holder(user_data) {
-        if pid == std::process::id() || UnixStream::connect(endpoint).is_ok() {
-            return;
+/// this one. If it never ends it is killed, as Chromium does with an app that hangs. `false` when
+/// it is there even so, or can't be told from another program: the folder is not free then.
+pub(super) fn wait_for_quitting_karui(user_data: &Path, endpoint: &Path) -> bool {
+    let mut deadline = Instant::now() + quit_limit();
+    let mut is_ended = false;
+    while let Some(old) = holder(user_data).filter(|old| old.is_karui) {
+        if old.pid == std::process::id() || UnixStream::connect(endpoint).is_ok() {
+            return true;
         }
-        if start.elapsed() > PATIENCE && !is_killed {
-            eprintln!("single-instance lock: process {pid} did not finish quitting and is ended");
-            // SAFETY: no pointers. `holder` just found that process with this folder's socket.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-            is_killed = true;
-        } else if start.elapsed() > PATIENCE + PATIENCE {
-            return;
+        if Instant::now() >= deadline {
+            if is_ended || !end(user_data, old) {
+                refuse(user_data, old);
+                return false;
+            }
+            is_ended = true;
+            deadline = Instant::now() + DYING;
         }
         std::thread::sleep(POLL);
     }
+    true
+}
+
+fn refuse(user_data: &Path, holder: Holder) {
+    let (pid, folder) = (holder.pid, user_data.display());
+    eprintln!("single-instance lock: process {pid} may still use {folder}, so this one doesn't");
+}
+
+/// Only a test build reads the variable.
+fn quit_limit() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ms) = std::env::var("KARUI_TEST_QUIT_MS").ok().and_then(|ms| ms.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    PATIENCE
+}
+
+/// Kills `old`. `false`, and nothing was killed, unless it was seen with this folder's socket, now
+/// too. A kernel before 5.3 has no pidfd, and without one the number might be another process's by
+/// the time of the kill.
+fn end(user_data: &Path, old: Holder) -> bool {
+    if !old.is_seen {
+        return false;
+    }
+    // SAFETY: takes two integers and makes a new file descriptor, or fails.
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, old.pid as libc::pid_t, 0) };
+    if process < 0 {
+        return false;
+    }
+    // SAFETY: just made, and nobody else's.
+    let process = unsafe { OwnedFd::from_raw_fd(process as RawFd) };
+    // The descriptor stays with one process. That this is the one with the socket is known only by
+    // looking now that it is open.
+    if holder(user_data) != Some(old) {
+        return false;
+    }
+    let no_info = std::ptr::null::<libc::siginfo_t>();
+    // SAFETY: the descriptor is open, and a null `siginfo_t` is allowed. It reaches only the
+    // process the descriptor is for, or none if that one has ended.
+    let sent = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process.as_raw_fd(), libc::SIGKILL, no_info, 0) };
+    if sent != 0 {
+        return false;
+    }
+    eprintln!("single-instance lock: process {} did not finish quitting and is ended", old.pid);
+    true
 }
 
 /// Takes Chromium's lock in `user_data` and answers on its socket from now on. `None` when the
-/// app runs on Electron there. The caller has KarUI's own lock, so no other KarUI does this now.
+/// app runs on Electron there, or a KarUI does not finish quitting. The caller has KarUI's own lock, so no other KarUI does this now.
 pub(super) fn acquire(user_data: &Path) -> io::Result<Option<Arc<Lock>>> {
     let (folder, listener) = listen()?;
     let taken = random().and_then(|cookie| {
@@ -260,7 +316,7 @@ fn listen() -> io::Result<(PathBuf, UnixListener)> {
     result
 }
 
-/// Makes the three links, or none and returns `false` when an Electron has the lock.
+/// Makes the three links, or none and returns `false` when a running app has the lock.
 ///
 /// An Electron that can't connect removes any lock it then sees. So where nothing is left of an
 /// earlier run, the socket's links are made before the lock. Where something is, only having the
@@ -278,7 +334,7 @@ fn take(user_data: &Path, links: &[(&'static str, PathBuf); 3]) -> io::Result<bo
             Ok(found) => {
                 match holder(user_data) {
                     Some(Holder { is_karui: false, .. }) => return Ok(false),
-                    Some(Holder { is_karui: true, pid }) if pid != std::process::id() => {
+                    Some(Holder { is_karui: true, pid, .. }) if pid != std::process::id() => {
                         std::thread::sleep(POLL);
                         continue;
                     }
@@ -316,6 +372,10 @@ fn take(user_data: &Path, links: &[(&'static str, PathBuf); 3]) -> io::Result<bo
             }
         }
         undo(user_data, links);
+    }
+    if let Some(holder) = holder(user_data) {
+        refuse(user_data, holder);
+        return Ok(false);
     }
     Err(io::Error::new(ErrorKind::TimedOut, format!("{}: could not take Chromium's lock", user_data.display())))
 }
@@ -632,7 +692,7 @@ mod tests {
         assert_eq!(folder.names(), [COOKIE, LOCK, SOCKET]);
         let mode = std::fs::metadata(&held.folder).unwrap().permissions();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o700);
-        assert_eq!(holder(&folder.0), Some(Holder { pid: std::process::id(), is_karui: true }));
+        assert_eq!(holder(&folder.0), Some(Holder { pid: std::process::id(), is_karui: true, is_seen: true }));
 
         let client = folder.connect();
         send(&client, b"START\0/\x001\0hml");
