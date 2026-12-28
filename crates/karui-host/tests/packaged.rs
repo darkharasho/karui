@@ -1,6 +1,8 @@
 //! A packaged launch end to end: a renamed copy of `karui` with `resources/app` beside it, started
 //! with no `--app-dir`. HOME and the XDG directories are temp ones.
 
+mod program;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,7 +38,7 @@ impl Install {
         std::fs::write(app.join("package.json"), r#"{"name":"packaged-fixture","version":"1.0.0","main":"main.js"}"#).unwrap();
         std::fs::write(app.join("main.js"), case("js")).unwrap();
         let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(env!("CARGO_BIN_EXE_karui"), &exe).unwrap();
+        program::copy_karui(&exe);
         Install { root, dir, exe }
     }
 
@@ -116,11 +118,9 @@ fn relaunches(install: &Install) {
     // Each stands in for the app: it writes down how it was started.
     let started = install.root.join("started");
     let stand_in = |name: &str| {
-        use std::os::unix::fs::PermissionsExt;
         let file = install.root.join(name);
         let done = started.display();
-        std::fs::write(&file, format!("#!/bin/sh\nprintf '%s|' {name} \"$@\" > '{done}.part'\nmv '{done}.part' '{done}'\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program::write_script(&file, &format!("#!/bin/sh\nprintf '%s|' {name} \"$@\" > '{done}.part'\nmv '{done}.part' '{done}'\n"));
         file
     };
     let (appimage, launcher, other) = (stand_in("new.AppImage"), stand_in("launcher"), stand_in("other"));

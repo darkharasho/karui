@@ -53,12 +53,12 @@ impl Rig {
         self.write("mount/resources/app/package.json", &format!(r#"{{"name":"hml","version":"{version}"}}"#));
     }
 
-    /// A shell script, in which `$ROOT` is this rig's folder. Made under another name: see `new`.
+    /// A shell script, in which `$ROOT` is this rig's folder. Written by another process: see `new`.
     pub fn script(&self, path: &str, body: &str) {
-        let made = self.root.join(format!("{path}.new"));
-        std::fs::write(&made, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::rename(made, self.root.join(path)).unwrap();
+        let write = "printf '%s' \"$2\" > \"$1.new\" && chmod 755 \"$1.new\" && mv \"$1.new\" \"$1\"";
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", write, "sh"]).arg(self.root.join(path)).arg(format!("#!/bin/sh\n{body}"));
+        assert!(shell.status().unwrap().success());
     }
 
     /// A stand-in for a program on PATH: it writes its arguments, one to a line, to `<name>.told`.

@@ -3,8 +3,10 @@
 //! one is the same, or a stand-in for Electron. HOME and the XDG directories are temp ones.
 #![cfg(target_os = "linux")]
 
+mod program;
+
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
@@ -121,9 +123,7 @@ impl Rig {
         std::fs::write(app.join("package.json"), r#"{"name":"fixture","version":"1.0.0","main":"main.js"}"#).unwrap();
         std::fs::write(app.join("main.js"), main).unwrap();
         let exe = self.root.join(folder).join("fixture");
-        // By another process: one started by another test meanwhile would inherit the open file,
-        // and running it would fail with "text file busy".
-        assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_karui")).arg(&exe).status().unwrap().success());
+        program::copy_karui(&exe);
         exe
     }
 
@@ -196,8 +196,7 @@ impl Rig {
         let told = self.root.join("told");
         let stub = self.root.join("bin/kdialog");
         let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\n", told.display());
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program::write_script(&stub, &script);
         told
     }
 }
@@ -521,8 +520,7 @@ fn a_new_app_started_by_karui_waits_for_karui_to_exit() {
     // Electron does not wait by itself. Its path must reach the shell as it is.
     let electron = rig.root.join("new \"app's $(touch injected)\".AppImage");
     let script = "#!/bin/sh\nread -r old < \"$OLD_PIDS\"\nif kill -0 \"$old\" && ! grep -q '^State:.*Z' \"/proc/$old/status\"; then state=true; else state=false; fi\nprintf '%s\\n' \"old=$state $# $1\" >> \"$RUNS\"\n";
-    std::fs::write(&electron, script).unwrap();
-    std::fs::set_permissions(&electron, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program::write_script(&electron, script);
     for (new, args, expected) in [(&electron, r#"["a b"]"#, "old=false 1 a b\n"), (&karui, r#"["--headless"]"#, RAN_AFTER)] {
         std::fs::write(rig.root.join("runs"), "").unwrap();
         let _ = std::fs::remove_file(rig.root.join("quit"));
@@ -552,8 +550,7 @@ fn a_new_app_is_not_started_while_karui_does_not_exit() {
     let rig = Rig::new("stuck");
     let old = rig.install("old", STUCK_MAIN);
     let new = rig.root.join("new.AppImage");
-    std::fs::write(&new, "#!/bin/sh\necho started >> \"$RUNS\"\n").unwrap();
-    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program::write_script(&new, "#!/bin/sh\necho started >> \"$RUNS\"\n");
     let mut command = rig.command(&old, &["--headless"]);
     let out = finish(command.env("NEW_APP", &new).env("KARUI_TEST_HANDOFF_MS", "300").spawn().unwrap());
     assert!(out.status.success(), "{out:?}");
