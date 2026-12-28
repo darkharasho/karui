@@ -1144,6 +1144,7 @@ impl WindowView {
     /// A batch of the page changed the `touched` nodes and the `cascade` inputs: the pieces that
     /// draw them render again, and the view draws.
     pub fn batch_applied(&mut self, touched: &[u64], cascade: Cascade, cx: &mut Context<Self>) {
+        self.enter_current_page();
         self.pieces.invalidate(touched, cascade);
         cx.notify();
     }

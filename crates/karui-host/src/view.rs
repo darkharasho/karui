@@ -119,7 +119,7 @@ pub struct WindowView {
     pub(crate) last_bounds: SharedBounds,
     /// The nodes laid out in the frame being drawn (their bounds in `last_bounds` are current).
     pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
-    /// The page install `Shared::entered` is about (cleared when another page is put in).
+    /// The page install the view's per-page state is about (see `enter_page`).
     entered_page: Option<u64>,
     /// Scroll containers' handles, by node: their offsets, for the layout store and `scrollTop`.
     pub(crate) scroll: ScrollHandles,
@@ -631,6 +631,44 @@ impl WindowView {
         }
     }
 
+    /// Calls [`WindowView::enter_page`] for the page the core shows now. What the backend
+    /// delivers calls this before it applies anything, so that a new page's first requests are
+    /// not taken for the old page's and dropped.
+    pub(crate) fn enter_current_page(&mut self) {
+        let Ok(core) = self.core.try_borrow() else { return };
+        let install = core.page_install(self.wc);
+        drop(core);
+        self.enter_page(install);
+    }
+
+    /// Starts on the page of `install`, if the view is not on it yet. A reloaded page numbers
+    /// its nodes from the start again, so what the view keeps by node id belongs to the old page
+    /// even where an id is reused: it starts again, as in a browser. (The first page keeps what
+    /// was asked before it.)
+    fn enter_page(&mut self, install: Option<u64>) {
+        if install.is_none() || self.entered_page == install {
+            return;
+        }
+        if self.entered_page.is_some() {
+            self.interact = Interact::default();
+            self.scroll.borrow_mut().clear();
+            self.frame_cache.inputs = None;
+            // Where the old page's nodes were: `scrollIntoView()` must wait for the new ones.
+            self.last_bounds.borrow_mut().clear();
+            self.drawn.borrow_mut().clear();
+            self.animator = Default::default();
+            *self.shared.selection.borrow_mut() = Default::default();
+            self.shared.scroll_watch = Default::default();
+            self.shared.dragging.set(None);
+            self.shared.focused.set(None);
+            self.shared.select_open.set(None);
+        }
+        self.entered_page = install;
+        // A new page starts with nothing entered (see `reconcile_entered` for the rest).
+        self.shared.entered.borrow_mut().clear();
+        self.shared.left_unsent.borrow_mut().clear();
+    }
+
     /// Tells the host core what the window looks like now.
     fn sync_window(&self, window: &Window) {
         let size = window.bounds().size;
@@ -681,15 +719,8 @@ impl Render for WindowView {
             store.begin_frame();
         }
         let view_id = cx.entity_id();
-        // A reloaded page numbers its nodes from the start again, so what the view keeps by
-        // node id (fields' text, focus handles, controls, scroll offsets, the frame's cached
-        // passes) belongs to the old page even where an id is reused: it starts again, as in a
-        // browser. (Only on a change of page; the first page keeps what was asked before it.)
-        if self.entered_page.is_some() && self.entered_page != page_install {
-            self.interact = Interact::default();
-            self.scroll.borrow_mut().clear();
-            self.frame_cache.inputs = None;
-        }
+        // Usually done already, when the new page's first batch reached the view.
+        self.enter_page(page_install);
         let viewport = window.viewport_size();
         let viewport_width = f32::from(viewport.width);
         if self.frame_cache.inputs.is_none_or(|l| l.tree_generation != tree.generation()) {
@@ -743,12 +774,6 @@ impl Render for WindowView {
             self.shared.entered.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.left_unsent.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.hover_built.borrow_mut().retain(|id, _| tree.node(*id).is_some());
-        }
-        // A new page starts with nothing entered (see `reconcile_entered` for the rest).
-        if self.entered_page != page_install {
-            self.entered_page = page_install;
-            self.shared.entered.borrow_mut().clear();
-            self.shared.left_unsent.borrow_mut().clear();
         }
         self.interact.markdown.begin_frame();
         self.drawn.borrow_mut().clear();

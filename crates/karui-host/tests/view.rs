@@ -3,9 +3,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Bounds, Pixels, TestAppContext, px};
-use karui_host::commands::HostCore;
-use karui_host::view::{WindowView, warnings};
+use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, px};
+use karui_electron::WindowOp;
+use karui_host::commands::{HostCore, NodeFocus, PageKey, WindowBackend};
+use karui_host::view::{EventSink, WindowView, warnings};
+use karui_renderer::RendererOutput;
 use karui_tree::{StyleTable, Tree, decode_batch};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -965,4 +967,182 @@ fn unitless_line_height_follows_the_final_font_size(cx: &mut TestAppContext) {
     // `text-sm`'s ratio (1.25 / 0.875) keeps enough digits to come out at exactly its 20 px.
     let metrics = cx.update(|window, app| view.read(app).text_metrics_of(7, window));
     assert_eq!(metrics, Some((14.0, 20.0)));
+}
+
+// ---- a reloaded page ----
+
+fn reload_styles() -> StyleTable {
+    StyleTable::from_json(
+        r#"{"classes":{
+            "box":{"variant":"base","order":1,"decl":{"width":{"px":120},"height":{"px":40}}},
+            "scroller":{"variant":"base","order":2,"decl":{"height":{"px":40},"overflowY":"scroll","flexShrink":0}},
+            "tall":{"variant":"base","order":3,"decl":{"height":{"px":200},"flexShrink":0}},
+            "sel":{"variant":"base","order":4,"decl":{"selectText":true,"width":{"px":300}}},
+            "faded":{"variant":"base","order":5,"decl":{"opacity":0.5}},
+            "fades":{"variant":"base","order":6,"decl":{"transition":{"props":["opacity"],"ms":1000}}}
+        },"root":{"fontSize":14,"selectText":false}}"#,
+    )
+    .unwrap()
+}
+
+/// What the backend does with a batch: what it asks of the view, in order.
+#[derive(Default)]
+struct Asked(Vec<u64>, Vec<NodeFocus>);
+
+impl WindowBackend for Asked {
+    fn batch_applied(&mut self, _: u32, touched: &[u64], _: karui_tree::Cascade) {
+        self.0.extend_from_slice(touched);
+    }
+    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+        self.1.push(op);
+    }
+    fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}
+    fn op(&mut self, _: u32, _: WindowOp) {}
+    fn quit(&mut self, _: i32) {}
+}
+
+/// The page commits `json`; the view hears of it as from the backend, all before the next frame.
+fn commit(core: &Rc<RefCell<HostCore>>, view: &gpui::Entity<WindowView>, cx: &mut gpui::VisualTestContext, json: &str) {
+    let mut asked = Asked::default();
+    core.borrow_mut().on_renderer_output(PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut asked);
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.batch_applied(&asked.0, Default::default(), cx);
+            for op in asked.1 {
+                view.node_focus(op, window, cx);
+            }
+        })
+    });
+}
+
+fn draw(cx: &mut gpui::VisualTestContext) {
+    // Twice: a request for a node the frame makes is run after it, and drawn by the next.
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+}
+
+fn scroll_top(core: &Rc<RefCell<HostCore>>, id: u64) -> f32 {
+    let store = core.borrow().layout_store(1).expect("the page has a layout store");
+    store.read(id, 0, std::time::Duration::ZERO).unwrap_or_else(|| panic!("node {id} is published")).scroll_top
+}
+
+/// Scrollers 3 and 5 (child 4 and 6), scroller 8 with a spacer 9 above target 10, input 11 and
+/// dialog 12.
+const RELOADABLE: &str = r#"[["c",3,"div",{"className":"scroller","onScroll":true}],["c",4,"div",{"className":"tall"}],["a",3,4],
+    ["c",5,"div",{"className":"scroller","onScroll":true}],["c",6,"div",{"className":"tall"}],["a",5,6],
+    ["c",8,"div",{"className":"scroller"}],["c",9,"div",{"className":"tall"}],["c",10,"div",{"className":"tall"}],["a",8,9],["a",8,10],
+    ["c",11,"input",{"className":"box"}],["c",12,"dialog",{"className":"box"}],
+    ["a",0,3],["a",0,5],["a",0,8],["a",0,11],["a",0,12]]"#;
+
+#[gpui::test]
+fn a_reloaded_pages_first_commit_keeps_its_focus_scroll_and_dialog(cx: &mut TestAppContext) {
+    let core = core_with(reload_styles(), RELOADABLE);
+    let page = core.clone();
+    let (view, cx) = cx.add_window_view(|_, _| WindowView::new(page, 1));
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    commit(&core, &view, cx, r#"[["p",3,{"__scrollTop":30},[]],["p",5,{"__scrollTop":30},[]]]"#);
+    draw(cx);
+    assert_eq!((scroll_top(&core, 3), scroll_top(&core, 5)), (30.0, 30.0));
+
+    // The reload: a new page, which numbers its nodes from the start again.
+    core.borrow_mut().attach_static_page(1, 1, Tree::new(), reload_styles());
+    let mut first: Vec<serde_json::Value> = serde_json::from_str(RELOADABLE).unwrap();
+    first.extend(
+        serde_json::from_str::<Vec<serde_json::Value>>(
+            r#"[["p",12,{"__open":true},[]],["p",11,{"__focus":true},[]],["p",3,{"__scrollTop":40},[]],["p",10,{"__scrollIntoView":true},[]]]"#,
+        )
+        .unwrap(),
+    );
+    commit(&core, &view, cx, &serde_json::to_string(&first).unwrap());
+    draw(cx);
+    assert_eq!(cx.update(|window, app| view.read(app).focused(window, app)), Some(11), "focus()");
+    assert_eq!(scroll_top(&core, 3), 40.0, "scrollTop = 40");
+    assert_eq!(scroll_top(&core, 8), 200.0, "scrollIntoView()");
+    assert_eq!(view.read_with(cx, |v, _| v.disclosure_open(12)), Some(true), "dialog.show()");
+    assert_eq!(scroll_top(&core, 5), 0.0, "the old page's offset is gone");
+}
+
+#[gpui::test]
+fn a_reloaded_page_starts_without_the_old_pages_focus_selection_or_animations(cx: &mut TestAppContext) {
+    let old = r#"[["c",3,"div",{"className":"scroller","onScroll":true}],["c",4,"div",{"className":"tall"}],["a",3,4],
+        ["c",11,"input",{"className":"box"}],["c",13,"div",{"className":"sel"}],["t",14,"some words to select"],["a",13,14],
+        ["c",15,"div",{"className":"box faded fades"}],["a",0,3],["a",0,11],["a",0,13],["a",0,15]]"#;
+    let core = core_with(reload_styles(), old);
+    let sent: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
+    let (page, seen) = (core.clone(), sent.clone());
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let sink: EventSink = Rc::new(move |json| seen.borrow_mut().push(serde_json::from_str(&json).unwrap()));
+        let mut view = WindowView::new(page, 1).with_sink(sink);
+        view.attach(window, cx);
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    let text = view.read_with(cx, |v, _| v.bounds_of(13)).expect("the text block");
+    let (from, to) = (text.origin + gpui::point(px(1.), px(5.)), text.origin + gpui::point(px(60.), px(5.)));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    commit(&core, &view, cx, r#"[["p",11,{"__focus":true},[]],["p",3,{"__scrollTop":30},[]]]"#);
+    draw(cx);
+    assert_eq!(cx.update(|window, app| view.read(app).focused(window, app)), Some(11));
+    assert!(view.read_with(cx, |v, _| v.selection_rows_painted()) > 0, "selected");
+    assert_eq!(view.read_with(cx, |v, _| v.opacity_of(15)), Some(0.5));
+
+    core.borrow_mut().attach_static_page(1, 1, Tree::new(), reload_styles());
+    sent.borrow_mut().clear();
+    // The same nodes, node 15 no longer faded, and nothing asked for.
+    commit(&core, &view, cx, &old.replace("box faded fades", "box fades"));
+    draw(cx);
+    assert_eq!(cx.update(|window, app| view.read(app).focused(window, app)), None);
+    assert_eq!(view.read_with(cx, |v, _| v.selection_rows_painted()), 0, "no selection");
+    assert_eq!(view.read_with(cx, |v, _| v.opacity_of(15)), Some(1.0), "no transition from the old page's opacity");
+    let news = sent.borrow().iter().filter(|e| e["type"] == "scroll" || e["type"] == "selectionchange").count();
+    assert_eq!(news, 0, "a new page has not scrolled or selected: {:?}", sent.borrow());
+    cx.simulate_keystrokes("a");
+    let sent = sent.borrow();
+    let key = sent.iter().find(|e| e["type"] == "keydown").expect("the page hears the key");
+    assert_ne!(key["target"], 11, "no node has focus: {key}");
+}
+
+#[gpui::test]
+fn a_reloaded_page_is_not_held_by_the_old_pages_open_select_or_range_drag(cx: &mut TestAppContext) {
+    let old = r#"[["c",3,"select",{"className":"box"}],["c",4,"option",{"value":"a"}],["a",3,4],
+        ["c",5,"input",{"className":"box","type":"range","onInput":true}],["a",0,3],["a",0,5]]"#;
+    let core = core_with(reload_styles(), old);
+    let sent: Rc<RefCell<Vec<serde_json::Value>>> = Rc::default();
+    let (page, seen) = (core.clone(), sent.clone());
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let sink: EventSink = Rc::new(move |json| seen.borrow_mut().push(serde_json::from_str(&json).unwrap()));
+        let mut view = WindowView::new(page, 1).with_sink(sink);
+        view.attach(window, cx);
+        view
+    });
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    let reload = |cx: &mut gpui::VisualTestContext| {
+        core.borrow_mut().attach_static_page(1, 1, Tree::new(), reload_styles());
+        commit(&core, &view, cx, old);
+        draw(cx);
+        sent.borrow_mut().clear();
+    };
+    let centre = |cx: &mut gpui::VisualTestContext, id: u64| view.read_with(cx, |v, _| v.bounds_of(id)).expect("laid out").center();
+
+    let select = centre(cx, 3);
+    cx.simulate_click(select, Modifiers::none());
+    draw(cx);
+    reload(cx);
+    cx.simulate_keystrokes("escape");
+    let keys = sent.borrow().iter().filter(|e| e["type"] == "keydown").count();
+    assert_eq!(keys, 1, "the old page's popup is gone: {:?}", sent.borrow());
+
+    let range = centre(cx, 5);
+    cx.simulate_mouse_down(range, MouseButton::Left, Modifiers::none());
+    reload(cx);
+    cx.simulate_mouse_move(range + gpui::point(px(30.), px(0.)), Some(MouseButton::Left), Modifiers::none());
+    let inputs = sent.borrow().iter().filter(|e| e["type"] == "input").count();
+    assert_eq!(inputs, 0, "the drag was on the old page: {:?}", sent.borrow());
 }
