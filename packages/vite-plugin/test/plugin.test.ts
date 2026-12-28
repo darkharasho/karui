@@ -88,7 +88,7 @@ describe('read-only HML guards', () => {
     const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
     const r = spawnSync(process.execPath, [join(repo, 'scripts/stage-hml.mjs'), '--hml', repo], { encoding: 'utf8' })
     expect(r.status).toBe(2)
-    expect(r.stderr).toMatch(/inside HML/)
+    expect(r.stderr).toMatch(/is inside .*, which is read-only/)
   })
 })
 
