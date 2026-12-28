@@ -5,8 +5,8 @@
 // `fsX` on this thread for the sync form, `fsXAsync` on the blocking pool for the callback form,
 // whose callback runs in a later tick.
 //
-// Not here yet: watch/watchFile, opendir/Dir, glob, statfs, readv/writev, chown, lchmod,
-// futimes, lutimes, and `bigint` stats (which throw ERR_FEATURE_UNAVAILABLE_ON_PLATFORM).
+// Not here yet: watch/watchFile, opendir/Dir, glob, readv/writev, chown, lchmod,
+// futimes, lutimes, and `bigint` stats and statfs (which throw ERR_FEATURE_UNAVAILABLE_ON_PLATFORM).
 
 const utils = require('internal/fs/utils');
 const cp = require('internal/fs/cp');

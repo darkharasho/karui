@@ -213,9 +213,9 @@ function getOptions(options, defaults = {}) {
 }
 
 // `bigint: true` is not supported: say so rather than return number stats.
-function checkStatOptions(options) {
+function checkStatOptions(options, name = 'stat') {
   if (options?.bigint) {
-    throw new codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM('stat with { bigint: true }');
+    throw new codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM(`${name} with { bigint: true }`);
   }
 }
 
@@ -301,6 +301,10 @@ Stats.prototype._checkModeProperty = function (property) {
 // A Stats from an op's 14 numbers.
 function statsFrom(fields) {
   return new Stats(...fields);
+}
+
+function StatFs(type, bsize, frsize, blocks, bfree, bavail, files, ffree) {
+  Object.assign(this, { type, bsize, frsize, blocks, bfree, bavail, files, ffree });
 }
 
 const kType = Symbol('type');
@@ -737,6 +741,14 @@ const calls = {
     },
   },
   stat: { op: 'fsStat', arity: 2, prepare: statCall },
+  statfs: {
+    op: 'fsStatfs',
+    arity: 2,
+    prepare: (path, options) => {
+      checkStatOptions(options, 'statfs');
+      return { args: [getValidatedPath(path)], finish: (fields) => new StatFs(...fields) };
+    },
+  },
   symlink: { op: 'fsSymlink', arity: 3, prepare: (target, path, type) => ({ args: symlinkArgs(target, path, type), finish: nothing }) },
   truncate: {
     op: 'fsTruncate',

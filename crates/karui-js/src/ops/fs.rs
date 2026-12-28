@@ -16,7 +16,7 @@
 //!   is one `text::decode` knows; `fsWriteFile(pathOrFd, data, flags, mode)`, where `data` is
 //!   bytes or a string written as UTF-8.
 //! - Metadata: `fsStat(path)`, `fsLstat(path)` -> the 14 numbers of a `Stats`, in Node's field
-//!   order; `fsAccess(path, mode)`, `fsChmod(path, mode)`, `fsUtimes(path, atime, mtime)`
+//!   order; `fsStatfs(path)` -> the 8 of a `StatFs`; `fsAccess(path, mode)`, `fsChmod(path, mode)`, `fsUtimes(path, atime, mtime)`
 //!   (seconds).
 //! - Directories: `fsMkdir(path, recursive, mode, errorPath?)` -> the first directory made
 //!   (recursive) or undefined, `fsMkdtemp(prefix)`, `fsReaddir(path, withFileTypes, recursive,
@@ -62,6 +62,7 @@ pub(super) fn register(registry: &mut OpRegistry) {
         "fsWriteFile" "fsWriteFileAsync" write_file;
         "fsStat" "fsStatAsync" stat;
         "fsLstat" "fsLstatAsync" lstat;
+        "fsStatfs" "fsStatfsAsync" statfs;
         "fsAccess" "fsAccessAsync" access;
         "fsChmod" "fsChmodAsync" chmod;
         "fsUtimes" "fsUtimesAsync" utimes;
@@ -621,6 +622,45 @@ fn stat(args: &mut Args) -> Result<OpValue, OpError> {
 fn lstat(args: &mut Args) -> Result<OpValue, OpError> {
     let path = args.path()?;
     stat_path(&path, false).map_err(|e| sys(e, "lstat", &path))
+}
+
+fn statfs(args: &mut Args) -> Result<OpValue, OpError> {
+    let path = args.path()?;
+    let fields = statfs_path(&path).map_err(|e| sys(e, "statfs", &path))?;
+    Ok(OpValue::Array(fields.into_iter().map(OpValue::Number).collect()))
+}
+
+/// `[type, bsize, frsize, blocks, bfree, bavail, files, ffree]`.
+#[cfg(unix)]
+fn statfs_path(path: &Path) -> io::Result<[f64; 8]> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut out = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the path ends with a NUL, and `out` has room for what is written.
+    if unsafe { libc::statfs(path.as_ptr(), out.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so it is filled in.
+    let s = unsafe { out.assume_init() };
+    #[cfg(target_os = "linux")]
+    let frsize = s.f_frsize as f64;
+    #[cfg(not(target_os = "linux"))]
+    let frsize = s.f_bsize as f64;
+    Ok([
+        s.f_type as f64,
+        s.f_bsize as f64,
+        frsize,
+        s.f_blocks as f64,
+        s.f_bfree as f64,
+        s.f_bavail as f64,
+        s.f_files as f64,
+        s.f_ffree as f64,
+    ])
+}
+
+#[cfg(windows)]
+fn statfs_path(path: &Path) -> io::Result<[f64; 8]> {
+    win::statfs_path(path)
 }
 
 fn access(args: &mut Args) -> Result<OpValue, OpError> {
@@ -1226,8 +1266,8 @@ mod win {
     use std::path::Path;
 
     use windows_sys::Win32::Storage::FileSystem::{
-        FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO,
+        FileAttributeTagInfo, FileBasicInfo, FileStandardInfo, GetDiskFreeSpaceW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO,
         FILE_BASIC_INFO, FILE_STANDARD_INFO,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -1256,6 +1296,26 @@ mod win {
             .custom_flags(flags)
             .open(path)?;
         stats_of(&file, !follow)
+    }
+
+    /// As in Node, Windows has no type and no numbers of files.
+    pub(super) fn statfs_path(path: &Path) -> io::Result<[f64; 8]> {
+        // The volume of a missing path is that of its drive.
+        let path = path.metadata().and_then(|_| std::path::absolute(path))?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // A volume's path is no longer than the path, but for a last separator.
+        let mut volume = vec![0u16; wide.len() + 1];
+        // SAFETY: `wide` ends with a NUL, and the length is that of `volume`.
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (mut sectors, mut bytes, mut free, mut total) = (0, 0, 0, 0);
+        // SAFETY: `volume` was filled in and ends with a NUL; the four pointers are valid.
+        if unsafe { GetDiskFreeSpaceW(volume.as_ptr(), &mut sectors, &mut bytes, &mut free, &mut total) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let cluster = f64::from(sectors) * f64::from(bytes);
+        Ok([0.0, cluster, cluster, total.into(), free.into(), free.into(), 0.0, 0.0])
     }
 
     fn info<T: Default>(file: &File, class: i32) -> io::Result<T> {
