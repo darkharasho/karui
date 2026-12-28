@@ -123,7 +123,10 @@ mod win_command {
 
 #[cfg(windows)]
 mod imp {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     use super::win_command::{command, is_this_app};
 
@@ -131,11 +134,13 @@ mod imp {
         format!(r"HKCU\Software\Classes\{scheme}")
     }
 
-    fn reg(args: &[&str]) -> bool {
-        Command::new("reg")
-            .args(args)
-            .output()
-            .is_ok_and(|out| out.status.success())
+    /// It is a console program, whose window would show beside the app's.
+    fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
+        Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output()
+    }
+
+    fn change(args: &[&str]) -> bool {
+        reg(args).is_ok_and(|out| out.status.success())
     }
 
     pub(super) fn set(scheme: &str, exe: &str, args: &[String], _: &str) -> bool {
@@ -146,23 +151,16 @@ mod imp {
         let command_key = format!(r"{key}\shell\open\command");
         let value = command(exe, args);
         // std escapes the value's own quotes the way reg.exe reads them.
-        reg(&["add", &key, "/ve", "/d", &format!("URL:{scheme}"), "/f"])
-            && reg(&["add", &key, "/v", "URL Protocol", "/d", "", "/f"])
-            && reg(&["add", &command_key, "/ve", "/d", &value, "/f"])
+        change(&["add", &key, "/ve", "/d", &format!("URL:{scheme}"), "/f"])
+            && change(&["add", &key, "/v", "URL Protocol", "/d", "", "/f"])
+            && change(&["add", &command_key, "/ve", "/d", &value, "/f"])
     }
 
     pub(super) fn is_set(scheme: &str, exe: &str, args: &[String], _: &str) -> bool {
         if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
             return false;
         }
-        let output = Command::new("reg")
-            .args([
-                "query",
-                &format!(r"{}\shell\open\command", key(scheme)),
-                "/ve",
-            ])
-            .output();
-        match output {
+        match reg(&["query", &format!(r"{}\shell\open\command", key(scheme)), "/ve"]) {
             Ok(out) if out.status.success() => {
                 is_this_app(&String::from_utf8_lossy(&out.stdout), exe, args)
             }
@@ -177,7 +175,7 @@ mod imp {
         if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
             return false;
         }
-        !is_set(scheme, exe, args, app) || reg(&["delete", &key(scheme), "/f"])
+        !is_set(scheme, exe, args, app) || change(&["delete", &key(scheme), "/f"])
     }
 }
 

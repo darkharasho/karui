@@ -398,7 +398,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          target/release/karui.exe --smoke
+          # PowerShell only waits for a program with windows when its output goes on.
+          target/release/karui.exe --smoke | Out-Default
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   # KarUI HML as an AppImage: the host built against Ubuntu 22.04's glibc (the oldest supported),
@@ -673,7 +674,8 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: |
-          target/release/karui.exe --smoke
+          # PowerShell only waits for a program with windows when its output goes on.
+          target/release/karui.exe --smoke | Out-Default
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Bench header

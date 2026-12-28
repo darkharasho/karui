@@ -1,3 +1,6 @@
+// No console window beside the app's on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use karui_host::headless::{self, HeadlessOptions};
@@ -11,6 +14,8 @@ const NURSERY_MIB: u32 = 1;
 const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [app args…] [--no-renderer] [--bench-report <url> --bench-t0 <unix ms> [--bench-drive <spec.json>]]\n       karui --headless --app-dir <dir> [app args…] [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
+    #[cfg(windows)]
+    karui_host::console::use_parents();
     // The launcher asks whether this program can be loaded. Reaching this line is the answer.
     if std::env::args_os().skip(1).eq(["--probe"]) {
         // Not `println!`: a panic would read as a host that can't be loaded.

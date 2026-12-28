@@ -150,6 +150,17 @@ fn relaunches(install: &Install) {
     std::fs::write(&app, case("js")).unwrap();
 }
 
+/// A console program started from Explorer or a shortcut opens a console window beside the app's.
+#[cfg(windows)]
+#[test]
+fn the_host_opens_no_console_window() {
+    let exe = std::fs::read(env!("CARGO_BIN_EXE_karui")).unwrap();
+    let header = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&exe[header..header + 4], b"PE\0\0");
+    // The optional header's `Subsystem`: 2 is a program with windows, 3 one for the console.
+    assert_eq!(u16::from_le_bytes(exe[header + 92..header + 94].try_into().unwrap()), 2);
+}
+
 // One test for every launch: copying the binary while another thread starts it fails with
 // "text file busy".
 #[test]

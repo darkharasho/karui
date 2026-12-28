@@ -55,7 +55,8 @@ Push-Location $hml
 try { npm ci } finally { Pop-Location }
 npm ci
 node scripts/stage-hml.mjs --hml $hml --ref $HmlSha
-& "$bin\karui.exe" --smoke
+# PowerShell only waits for a program with windows when its output goes on.
+& "$bin\karui.exe" --smoke | Out-Default
 if ($StageOnly) { Write-Output "Built $bin\karui.exe; staged target\stage"; exit 0 }
 
 $out = "results/$OutName"

@@ -4,6 +4,8 @@ pub mod animate;
 pub mod bench;
 pub mod bench_drive;
 pub mod commands;
+#[cfg(windows)]
+pub mod console;
 mod controls;
 pub mod dialog;
 mod disclosure;
