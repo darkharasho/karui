@@ -25,7 +25,13 @@ const file = path.join(dir, 'fh.txt');
   console.log('stat:', (await fh.stat()).size);
   console.log('readFile:', await fh.readFile({ encoding: 'utf8' }));
   await fh.truncate(5);
+  // Windows has only the read-only attribute, so 0o666 or 0o444 there.
+  const isReadOnly = () => (fs.statSync(file).mode & 0o222) === 0;
+  console.log('chmod:', await fh.chmod(0o444), isReadOnly());
+  console.log('chmod, as text:', await fh.chmod('644'), isReadOnly());
+  await fh.chmod('9').catch((err) => console.log('chmod, no mode:', err.code));
   console.log('close:', await fh.close(), fh.fd);
+  await fh.chmod(0o644).catch((err) => console.log('chmod, closed:', err.code, err.syscall));
   console.log('content:', fs.readFileSync(file, 'utf8'));
 
   fs.open(file, 'r+', (err, fd) => {
@@ -50,11 +56,18 @@ function sync() {
   const b = Buffer.alloc(7);
   console.log('readSync:', fs.readSync(fd, b, 0, 7, 0), b.toString());
   console.log('fstatSync:', fs.fstatSync(fd).size);
+  console.log('fchmodSync:', fs.fchmodSync(fd, 0o444), (fs.fstatSync(fd).mode & 0o222) === 0);
+  fs.fchmodSync(fd, 0o644);
   fs.closeSync(fd);
   try {
     fs.closeSync(fd);
   } catch (err) {
     console.log('closeSync twice:', err.code, err.syscall);
+  }
+  try {
+    fs.fchmodSync(fd, 0o644);
+  } catch (err) {
+    console.log('fchmodSync closed:', err.code, err.syscall);
   }
   try {
     fs.openSync(path.join(dir, 'nope', 'x'), 'r');

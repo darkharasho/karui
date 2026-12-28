@@ -617,6 +617,7 @@ const calls = {
     arity: 3,
     prepare: (src, dest, mode) => ({ args: [getValidatedPath(src, 'src'), getValidatedPath(dest, 'dest'), copyMode(mode)], finish: nothing }),
   },
+  fchmod: { op: 'fsFchmod', arity: 2, prepare: (fd, mode) => ({ args: [getValidatedFd(fd), parseFileMode(mode, 'mode')], finish: nothing }) },
   fdatasync: { op: 'fsFdatasync', arity: 1, prepare: (fd) => ({ args: [getValidatedFd(fd)], finish: nothing }) },
   fstat: {
     op: 'fsFstat',

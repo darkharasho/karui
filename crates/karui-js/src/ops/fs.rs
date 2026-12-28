@@ -10,7 +10,7 @@
 //!
 //! - Descriptors: `fsOpen(path, flags, mode)` -> fd, `fsClose(fd)`,
 //!   `fsRead(fd, length, position)` -> bytes, `fsWrite(fd, data, position)` -> bytes written,
-//!   `fsFstat(fd)`, `fsFtruncate(fd, len)`, `fsFsync(fd)`, `fsFdatasync(fd)`.
+//!   `fsFstat(fd)`, `fsFtruncate(fd, len)`, `fsFsync(fd)`, `fsFdatasync(fd)`, `fsFchmod(fd, mode)`.
 //!   Descriptors are the OS's on Unix (so 0, 1 and 2 work too) and a table's on Windows.
 //! - Whole files: `fsReadFile(pathOrFd, flags, encoding)` -> bytes, or a string when `encoding`
 //!   is one `text::decode` knows; `fsWriteFile(pathOrFd, data, flags, mode)`, where `data` is
@@ -57,6 +57,7 @@ pub(super) fn register(registry: &mut OpRegistry) {
         "fsFtruncate" "fsFtruncateAsync" ftruncate;
         "fsFsync" "fsFsyncAsync" fsync;
         "fsFdatasync" "fsFdatasyncAsync" fdatasync;
+        "fsFchmod" "fsFchmodAsync" fchmod;
         "fsReadFile" "fsReadFileAsync" read_file;
         "fsWriteFile" "fsWriteFileAsync" write_file;
         "fsStat" "fsStatAsync" stat;
@@ -468,6 +469,14 @@ fn fdatasync(args: &mut Args) -> Result<OpValue, OpError> {
     Ok(OpValue::Undefined)
 }
 
+fn fchmod(args: &mut Args) -> Result<OpValue, OpError> {
+    let file = get_fd(args.fd()?, "fchmod")?;
+    let mode = args.int()?;
+    let changed = file.metadata().and_then(|meta| file.set_permissions(with_mode(meta.permissions(), mode)));
+    changed.map_err(|e| sys_fd(e, "fchmod"))?;
+    Ok(OpValue::Undefined)
+}
+
 // --- Whole files -------------------------------------------------------------------------------
 
 /// The open file a path-or-fd argument names, and whether it was opened here.
@@ -650,18 +659,21 @@ fn chmod(args: &mut Args) -> Result<OpValue, OpError> {
     Ok(OpValue::Undefined)
 }
 
-#[cfg(unix)]
 fn chmod_path(path: &Path, mode: i64) -> io::Result<()> {
+    fs::set_permissions(path, with_mode(fs::metadata(path)?.permissions(), mode))
+}
+
+#[cfg(unix)]
+fn with_mode(_: fs::Permissions, mode: i64) -> fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode as u32 & 0o7777))
+    fs::Permissions::from_mode(mode as u32 & 0o7777)
 }
 
 /// As libuv: only the owner's write bit counts, and it clears or sets the read-only attribute.
 #[cfg(windows)]
-fn chmod_path(path: &Path, mode: i64) -> io::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
+fn with_mode(mut permissions: fs::Permissions, mode: i64) -> fs::Permissions {
     permissions.set_readonly(mode & 0o200 == 0);
-    fs::set_permissions(path, permissions)
+    permissions
 }
 
 fn utimes(args: &mut Args) -> Result<OpValue, OpError> {

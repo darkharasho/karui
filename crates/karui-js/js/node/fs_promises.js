@@ -148,6 +148,10 @@ class FileHandle extends EventEmitter {
     return utils.runAsync(calls.ftruncate, [this.#checkOpen('ftruncate'), len]);
   }
 
+  async chmod(mode) {
+    return utils.runAsync(calls.fchmod, [this.#checkOpen('fchmod'), mode]);
+  }
+
   async sync() {
     return utils.runAsync(calls.fsync, [this.#checkOpen('fsync')]);
   }
