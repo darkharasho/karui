@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the KarUI host for release on Linux, into a host dir for packages/packager:
 #   target/host-linux/karui  the host, needing glibc 2.35 or older
-#   target/host-linux/lib/   the libraries it needs that a desktop may not have (none today)
+#   target/host-linux/lib/   the libraries it needs that a desktop may not have, and their licences
 # Usage: scripts/build-host-linux.sh [--direct]
 #
 # It builds in a podman ubuntu:22.04 container, which has glibc 2.35. The cargo, rustup and target
@@ -19,13 +19,25 @@ PACKAGES=(
   libssl-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
   libxcb-randr0-dev libxcb-xkb-dev libxcb1-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev
+  bison ninja-build
 )
+
+# libxkbcommon is built here and bundled with libxkbcommon-x11 and libxcb-xkb, because some desktops
+# lack the last two. libxkbcommon-x11 writes structs that libxkbcommon reads, so the two must be of
+# one build: beside another version's, either one crashes. The packager refuses part of the set.
+XKB=(libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1)
+# Every keyboard layout goes through it, so it is upstream's current release and not 22.04's 1.4.
+XKBCOMMON_VERSION=1.13.3
+XKBCOMMON_SHA256=b50339154ec5351fe985cfa874cd3367e1e656b2688a1f23f3ed856fbb94d6f2
+# It needs meson 1.4 (22.04 has 0.61). This is PyPI's wheel, with PyPI's checksum.
+MESON_URL=https://files.pythonhosted.org/packages/03/61/c3c6dffe016ccdbb39811912124207cbc184720c37db79fc16536c738038/meson-1.13.1-py3-none-any.whl
+MESON_SHA256=a00d772ab99f1388b360f9641563927261b27856f61d0f34e3efee791967acf7
 
 # The libraries every desktop has; the system's own are used. zlib is one of them because the
 # system's GPU drivers use it too: an older copy of ours, loaded first, would break them.
-# libxkbcommon-x11 is another, though some desktops lack it (docs/notes/known-gaps.md): it writes
-# structs that libxkbcommon reads, so ours beside the system's libxkbcommon crashes.
-BASE='^(ld-linux.*|lib(c|m|dl|rt|pthread|resolv|util)|libstdc\+\+|libgcc_s|libz|libX11.*|libXau|libXdmcp|libxcb.*|libwayland-.*|libxkbcommon.*|libfontconfig|libfreetype|libvulkan)\.so(\..*)?$'
+# libvulkan is another, though some desktops lack it (docs/notes/known-gaps.md): without a driver,
+# which they lack too, a loader of ours would draw nothing.
+BASE='^(ld-linux.*|lib(c|m|dl|rt|pthread|resolv|util)|libstdc\+\+|libgcc_s|libz|libX11.*|libXau|libXdmcp|libxcb.*|libwayland-.*|libfontconfig|libfreetype|libvulkan)\.so(\..*)?$'
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$repo/target/host-linux"
@@ -67,7 +79,49 @@ collect() {
   done
 }
 
+# Downloads $1 to $3 unless it is there, and checks its sha256 is $2.
+fetch() {
+  [ -f "$3" ] || curl --proto =https --tlsv1.2 --retry 3 -sSfL "$1" -o "$3"
+  if ! echo "$2  $3" | sha256sum --check --quiet; then
+    rm -f "$3"
+    echo "build-host-linux: $1 does not have the pinned sha256" >&2
+    exit 1
+  fi
+}
+
+# Puts the XKB libraries and their licences into lib/.
+bundle_xkb() {
+  local work="$1/xkbcommon" name
+  local archive="$1/xkbcommon-$XKBCOMMON_VERSION.tar.gz" wheel="$1/${MESON_URL##*/}"
+  fetch "https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-$XKBCOMMON_VERSION.tar.gz" \
+    "$XKBCOMMON_SHA256" "$archive"
+  fetch "$MESON_URL" "$MESON_SHA256" "$wheel"
+  rm -rf "$work"
+  mkdir -p "$work/src" "$work/meson"
+  tar --extract --file "$archive" --directory "$work/src" --strip-components 1
+  python3 -I -m zipfile -e "$wheel" "$work/meson"
+  meson() { PYTHONPATH="$work/meson" python3 -m mesonbuild.mesonmain "$@"; }
+  # Layouts and Compose files are the system's. The two .d folders are xkeyboard-config 2.45's
+  # places for added layouts.
+  meson setup "$work/build" "$work/src" --buildtype release --prefix /usr --libdir lib --sysconfdir /etc \
+    -Dxkb-config-root=/usr/share/X11/xkb -Dxkb-config-extra-path=/etc/xkb -Dx-locale-root=/usr/share/X11/locale \
+    -Dxkb-config-versioned-extensions-path=/usr/share/xkeyboard-config-2.d \
+    -Dxkb-config-unversioned-extensions-path=/usr/share/xkeyboard-config.d \
+    -Denable-x11=true -Denable-tools=false -Denable-wayland=false -Denable-xkbregistry=false \
+    -Denable-bash-completion=false -Denable-docs=false
+  meson compile -C "$work/build"
+  meson install -C "$work/build" --destdir "$work/root" --strip
+
+  for name in libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+    cp --dereference "$work/root/usr/lib/$name" "$out/lib/$name"
+  done
+  cp --dereference "$(ldd "$out/lib/libxkbcommon-x11.so.0" | awk '$1 == "libxcb-xkb.so.1" { print $3 }')" "$out/lib/"
+  cp "$work/src/LICENSE" "$out/lib/LICENSE.libxkbcommon.txt"
+  cp /usr/share/doc/libxcb-xkb1/copyright "$out/lib/LICENSE.libxcb-xkb.txt"
+}
+
 direct() {
+  local name path
   cd "$repo"
   # DT_RPATH, not the default DT_RUNPATH: it also covers what the libraries in lib/ need.
   cargo rustc --release --locked -p karui-host --bin karui -- \
@@ -78,7 +132,15 @@ direct() {
   cp "${CARGO_TARGET_DIR:-target}/release/karui" "$out/karui"
   # Function names stay, for readable backtraces.
   strip --strip-debug "$out/karui"
+  bundle_xkb "$(realpath "${CARGO_TARGET_DIR:-target}")"
   collect "$out/karui"
+  for name in "${XKB[@]}"; do
+    path="$(ldd "$out/karui" | awk -v name="$name" '$1 == name { print $3 }')"
+    if [ ! "$path" -ef "$out/lib/$name" ]; then
+      echo "build-host-linux: the host loads $name from '$path', not from lib/" >&2
+      exit 1
+    fi
+  done
   echo "build-host-linux: $(du -h "$out/karui" | cut -f1) karui, bundled: $(ls "$out/lib" | tr '\n' ' ')"
 }
 

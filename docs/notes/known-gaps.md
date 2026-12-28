@@ -34,8 +34,10 @@
   `quitAndInstall`.
 - **`app.relaunch({ args })` of an unpackaged app** has to pass `--app-dir <dir>` among `args`.
   Electron takes the folder alone, as `process.argv.slice(1)` has it. A packaged app needs neither.
-- **The Linux host doesn't start without `libxkbcommon-x11.so.0`,** which Electron doesn't need. On
-  Ubuntu 22.04, `xfce4`, `mate-desktop-environment` and `sway` don't install it. It can't be bundled
-  by itself: libxkbcommon-x11 1.4 beside libxkbcommon 1.13 crashes on X11, and so does the reverse.
-  Bundling the two together with libxcb-xkb ran on Wayland and X11, but then every user's keymaps go
-  through the bundled libxkbcommon.
+- **The Linux host needs the system's Vulkan loader,** `libvulkan.so.1`, to open a window; Electron
+  ships its own. It isn't bundled: a desktop with a Vulkan driver has the loader, and a loader
+  without a driver draws nothing. On Ubuntu 22.04, `mate-desktop-environment` and `sway` install
+  neither.
+- **The Linux host reads keyboard layouts with its own libxkbcommon** (`scripts/build-host-linux.sh`
+  pins the version), not the system's. A keymap in a syntax newer than that version may not load
+  until the pin is raised.

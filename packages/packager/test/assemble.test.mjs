@@ -6,11 +6,11 @@ import { assemble } from '../src/assemble.mjs'
 import { fixtureApp, fixtureHost, tempDir } from './fixture-app.mjs'
 
 /** The fixture app assembled for Linux. */
-function assembled({ app = fixtureApp(), version } = {}) {
+function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version } = {}) {
   const out = join(tempDir('out'), 'unpacked')
   const dir = assemble({
     built: app,
-    hostDir: fixtureHost(),
+    hostDir,
     appConfig: readAppConfig(app, { version }),
     out,
     platform: 'linux'
@@ -50,6 +50,16 @@ describe('assemble', () => {
 
   it('keeps 7za executable', () => {
     expect(executable(join(assembled(), 'resources/app/node_modules/7zip-bin/linux/x64/7za'))).toBe(true)
+  })
+
+  it('takes the XKB libraries together or not at all', () => {
+    const xkb = ['libxcb-xkb.so.1', 'libxkbcommon-x11.so.0', 'libxkbcommon.so.0']
+    const dir = assembled({ hostDir: fixtureHost(xkb) })
+    expect(readdirSync(join(dir, 'lib')).sort()).toEqual(['libextra.so.1', ...xkb])
+    for (const missing of xkb) {
+      const hostDir = fixtureHost(xkb.filter((name) => name !== missing))
+      expect(() => assembled({ hostDir })).toThrow(`without ${missing}`)
+    }
   })
 
   it('refuses a package.json with a productName', () => {

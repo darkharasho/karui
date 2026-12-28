@@ -1,6 +1,6 @@
 // Lays a KarUI app out as an installed one:
 //   hml(.exe)                 the host, under the app's name
-//   lib/                      libraries of the host's (Linux)
+//   lib/                      libraries of the host's and their licences (Linux)
 //   resources/app/            package.json, out/, resources/, production node_modules
 //   resources/<...>           electron-builder.yml's extraResources
 // electron-builder adds resources/app-update.yml when it wraps the folder.
@@ -9,13 +9,28 @@ import { basename, dirname, join, relative } from 'node:path'
 import { executableName } from './app-config.mjs'
 import { isElf } from './glibc.mjs'
 
+// libxkbcommon-x11 crashes with a libxkbcommon of another version, so the host must not get one of
+// these from its lib/ and another from the system.
+const XKB = ['libxkbcommon.so.0', 'libxkbcommon-x11.so.0', 'libxcb-xkb.so.1']
+
+function checkLibraries(lib) {
+  const missing = XKB.filter((name) => !existsSync(join(lib, name)))
+  if (missing.length && missing.length < XKB.length) {
+    throw new Error(`${lib} has part of the XKB libraries, without ${missing.join(' and ')}`)
+  }
+}
+
 /** Puts the host in `out` as what the user starts. */
 function placeHost(hostDir, out, name, platform) {
   const exe = platform === 'win' ? '.exe' : ''
   cpSync(join(hostDir, `karui${exe}`), join(out, `${name}${exe}`))
   if (platform === 'linux') {
     chmodSync(join(out, name), 0o755)
-    if (existsSync(join(hostDir, 'lib'))) cpSync(join(hostDir, 'lib'), join(out, 'lib'), { recursive: true })
+    const lib = join(hostDir, 'lib')
+    if (existsSync(lib)) {
+      checkLibraries(lib)
+      cpSync(lib, join(out, 'lib'), { recursive: true })
+    }
   }
 }
 

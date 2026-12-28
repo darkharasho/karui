@@ -83,11 +83,12 @@ export function fixtureApp({ packageJson = {} } = {}) {
   return dir
 }
 
-export function fixtureHost() {
+/** A host dir, with `libraries` in lib/ besides libextra. */
+export function fixtureHost(libraries = []) {
   const dir = tempDir('host')
   copyFileSync(stubElf, join(dir, 'karui'))
   chmodSync(join(dir, 'karui'), 0o755)
   mkdirSync(join(dir, 'lib'))
-  copyFileSync(stubElf, join(dir, 'lib/libextra.so.1'))
+  for (const name of ['libextra.so.1', ...libraries]) copyFileSync(stubElf, join(dir, 'lib', name))
   return dir
 }
