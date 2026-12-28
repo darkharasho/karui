@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { basename, join } from 'node:path'
 import { FEED_PORT, PUBLISHED } from './builds.mjs'
-import { PATIENCE, dataFolder, hashOf, hmlProcesses, isRunning, isolatedSession, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
+import { PATIENCE, dataFolder, hashOf, hmlProcesses, isRunning, isolatedSession, redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 
 const CHECK = 'hml:update:check'
@@ -46,8 +46,14 @@ class Chain {
   state(events = 12) {
     const running = hmlProcesses().map(({ pid, args }) => `${pid} ${args.join(' ')}`)
     const journal = this.session.journal().slice(-events).map((event) => JSON.stringify(event))
-    const output = this.session.output().split('\n').filter((line) => !line.startsWith('karui: image ')).slice(-15).map((line) => line.slice(0, 300))
+    // Before it is shortened: part of a secret would not be found.
+    const output = redact(this.session.output(), this.confidential()).split('\n').filter((line) => !line.startsWith('karui: image ')).slice(-15).map((line) => line.slice(0, 300))
     return [`running: ${running.join(', ') || 'none'}`, `installed: ${this.installed().join(', ')}`, 'last events:', ...journal, 'last output:', ...output].join('\n    ')
+  }
+
+  /** The secrets of this session, and the wallet's keys. */
+  confidential() {
+    return [...this.secrets.map(({ text }) => text), ...this.session.walletState().entries.map((entry) => entry.password)]
   }
 
   waitFor(fn, what, ms) {
@@ -94,14 +100,17 @@ class Chain {
     assert.equal(downloaded().version, version)
   }
 
-  /** Has the running HML look in `feed`, whose update it can't get, and waits for its error. */
-  async failedUpdate(pid, feed) {
+  /** Has the running HML look in `feed`, whose update it can't get, and waits for the `expected` error. */
+  async failedUpdate(pid, feed, expected) {
     // Whatever its own check at the start came to.
     await this.waitFor(() => ['none', 'error', 'downloaded'].includes(this.session.journal('update').findLast((event) => event.pid === pid)?.status), 'the first check')
     const known = this.session.journal('update').length
     this.feed.dir = feed
+    this.feed.requests.length = 0
     await this.session.ask(pid, 'invoke', { channel: CHECK })
-    await this.waitFor(() => this.session.journal('update').slice(known).some(({ status }) => status === 'error'), 'the update to fail')
+    const { message } = await this.waitFor(() => this.session.journal('update').slice(known).find(({ status }) => status === 'error'), 'the update to fail')
+    assert.match(message, expected)
+    assert.ok(this.feed.requests.some((name) => name.endsWith('.AppImage')), 'the update was not even asked for')
   }
 
   /** Waits until an app that was asked to restart has refused, or has ended. */
@@ -129,8 +138,8 @@ class Chain {
 
   /** Has the running HML encrypt new secrets where HML keeps them. */
   async writeSecrets(pid, secrets = newSecrets(this.session.home)) {
-    for (const { file, text } of secrets) await this.session.ask(pid, 'encrypt', { file, text })
     this.secrets.push(...secrets)
+    for (const { file, text } of secrets) await this.session.ask(pid, 'encrypt', { file, text })
   }
 
   /** The running HML can decrypt every secret, and tells its user that it has them. */
@@ -159,8 +168,7 @@ class Chain {
     const shown = this.session.standIns().filter((line) => /^(kdialog|zenity|xmessage) /.test(line))
     assert.equal(shown.length, dialogs, `dialogs: ${shown.join('; ')}`)
     const said = this.session.output() + JSON.stringify(this.session.journal()) + this.session.standIns().join('\n')
-    const password = this.session.walletState().entries.map((entry) => entry.password)
-    const told = [...this.secrets.map(({ text }) => text), ...password].filter((text) => said.includes(text))
+    const told = this.confidential().filter((text) => said.includes(text))
     assert.equal(told.length, 0, 'a secret or key is in the output')
   }
 }
@@ -206,19 +214,20 @@ export const CASES = {
 
   async overlap(open) {
     // From an old app that takes long to exit, to each engine that may follow it.
-    for (const [from, to, feed] of [
-      ['published', 'karui', 'first'],
-      ['first', 'karui', 'second'],
-      ['first', 'electron', 'back']
+    // With the name it was published with, which the update changes, and with one of the user's.
+    for (const [from, to, feed, name] of [
+      ['published', 'karui', 'first', 'hml.appimage'],
+      ['first', 'karui', 'second', 'hml-1.90.0.AppImage'],
+      ['first', 'karui', 'second', 'hml.appimage'],
+      ['first', 'electron', 'back', 'hml-1.90.0.AppImage'],
+      ['first', 'electron', 'back', 'hml.appimage']
     ]) {
       const chain = await open()
       const { builds, session } = chain
       const [file, ...old] = from === 'published' ? [builds.published, 'electron', PUBLISHED] : [join(builds.first, 'hml-1.90.0.AppImage'), 'karui', '1.90.0']
       const version = feed === 'first' ? '1.90.0' : '1.90.1'
-      const installed = chain.install(file, 'hml.appimage')
-      const pid = await chain.start(installed, ...old)
-      await session.ask(pid, 'invoke', { channel: 'hml:nxRegisterHandler' })
-      await session.ask(pid, 'invoke', { channel: 'hml:installCli' })
+      const pid = await chain.start(chain.install(file, name), ...old)
+      await makeEntries(session, pid)
       await chain.download(pid, builds[feed], version)
       await session.ask(pid, 'delayExit', { seconds: SLOW_EXIT })
       // Its answer may come only when the app is over.
@@ -235,8 +244,10 @@ export const CASES = {
         assert.ok(isRunning(pid), 'the old app still runs')
         const next = await chain.one(to, version)
         await chain.waitFor(() => linksOf(chain, next).includes(link), 'the link to reach the new app')
-        const { code } = await games
-        assert.ok([0, 1].includes(code), `hml games ended with ${code}`)
+        const answer = await games
+        // Without the lock and before the new app answers, it can only say so.
+        if (answer.code === 1) assert.match(answer.stderr, /^hml: HML is running but isn't answering commands/m)
+        else checkGames(answer)
       }
       const next = await chain.one(to, version)
       const over = session.journal('exit-delayed')[0].at + SLOW_EXIT * 1000
@@ -258,8 +269,7 @@ export const CASES = {
       const { builds, session } = chain
       Object.assign(session.env, env)
       let pid = await chain.start(chain.install(builds.published), 'electron', PUBLISHED)
-      await session.ask(pid, 'invoke', { channel: 'hml:nxRegisterHandler' })
-      await session.ask(pid, 'invoke', { channel: 'hml:installCli' })
+      await makeEntries(session, pid)
       for (const [feed, engine, version] of [['first', 'karui', '1.90.0'], ['back', 'electron', '1.90.1']]) {
         pid = await chain.updateByRestart(pid, builds[feed], engine, version)
         const file = join(chain.apps, `hml-${version}.AppImage`)
@@ -276,6 +286,9 @@ export const CASES = {
         await chain.waitFor(() => linksOf(chain, pid).includes(link), 'the link to reach the new app')
       }
       chain.checkAlways()
+    }
+    for (const [image, engine] of [['hml-1.90.0.AppImage', 'karui'], ['hml-electron-1.90.0.AppImage', 'electron']]) {
+      for (const how of ['restart', 'quit']) await moveEntries(open, image, engine, how)
     }
   },
 
@@ -423,7 +436,7 @@ export const CASES = {
       corrupted: {
         async spoil(chain, pid, feed) {
           chain.feed.damage = true
-          await chain.failedUpdate(pid, feed)
+          await chain.failedUpdate(pid, feed, /sha512 checksum mismatch/)
           chain.feed.damage = false
         }
       },
@@ -431,7 +444,7 @@ export const CASES = {
         small: ['cache'],
         async spoil(chain, pid, feed) {
           fillDisk(20 << 20)
-          await chain.failedUpdate(pid, feed)
+          await chain.failedUpdate(pid, feed, /ENOSPC/)
         }
       },
       // The usual layout: HML and the cache are on one disk.
@@ -496,7 +509,74 @@ export const CASES = {
     openLink(session, other)
     await chain.waitFor(() => linksOf(chain, pid).includes(other), "a link by KarUI's own registration to reach HML")
     chain.checkAlways()
+
+    await openAfterMove(open, 'hml-1.90.0.AppImage', 'karui')
+    await openAfterMove(open, 'hml-electron-1.90.0.AppImage', 'electron')
   }
+}
+
+/** The file each of HML's two entries starts. */
+const entriesOf = (session) => [handlerOf(session)[0], /^exec '(.*)' --cli/m.exec(readFileSync(commandOf(session), 'utf8'))[1]]
+
+/** Has the running HML make both entries. */
+async function makeEntries(session, pid) {
+  for (const channel of ['hml:nxRegisterHandler', 'hml:installCli']) await session.ask(pid, 'invoke', { channel })
+}
+
+/** An update that renames `image` of 1.90.0 changes both entries before the old HML has ended. */
+async function moveEntries(open, image, engine, how) {
+  const chain = await open()
+  const { first, second } = chain.builds
+  const { session } = chain
+  const pid = await chain.start(chain.install(join(first, image)), engine, '1.90.0')
+  await makeEntries(session, pid)
+  await chain.download(pid, second, '1.90.1')
+  const file = join(chain.apps, image.replace('1.90.0', '1.90.1'))
+  if (how === 'restart') {
+    await session.ask(pid, 'delayExit', { seconds: 2 })
+    chain.restart(pid).catch(() => {})
+    await chain.waitFor(() => session.journal('exit-delayed').length, 'the old app to be told to quit')
+    const entries = entriesOf(session)
+    assert.ok(isRunning(pid) && session.journal('start').length === 1, 'the old app is still the only one')
+    assert.deepEqual(entries, [file, file])
+  } else {
+    await chain.quit(pid)
+    assert.deepEqual(entriesOf(session), [file, file])
+    checkGames(await runCommand(session, ['games']))
+    const link = nxmLink(1)
+    openLink(session, link)
+    assert.ok(linksOf(chain, await chain.one(engine, '1.90.1')).includes(link), 'the link starts the new file')
+  }
+  chain.checkAlways()
+}
+
+/**
+ * HML is opened while an `hml` command has the lock whose own AppImage an update removed meanwhile.
+ * The command must open the new one, `image`, which it can't be told the path of by `electron`.
+ */
+async function openAfterMove(open, image, engine) {
+  const chain = await open()
+  const { session } = chain
+  const { first } = chain.builds
+  const old = chain.install(join(first, 'hml-1.90.0.AppImage'), 'old.AppImage')
+  const pid = await chain.start(old, 'karui', '1.90.0')
+  await makeEntries(session, pid)
+  await chain.quit(pid)
+  const go = join(session.home, 'go')
+  const games = runCommand(session, ['games'], { HML_CHAIN_HOLD: go })
+  games.catch(() => {})
+  await chain.waitFor(() => session.journal('lock').filter(({ got }) => got).length === 2, 'the command to have the lock')
+  const file = chain.install(join(first, image), 'new.AppImage')
+  rmSync(old)
+  // On KarUI the command is told. If not, it goes by the entry, as the update leaves it.
+  if (engine === 'electron') writeFileSync(commandOf(session), readFileSync(commandOf(session), 'utf8').replace(old, file))
+  const link = nxmLink(1)
+  session.start(file, [link])
+  await chain.waitFor(() => session.journal('second-instance').length, 'the link to reach the command')
+  writeFileSync(go, '')
+  checkGames(await games)
+  assert.ok(linksOf(chain, await chain.one(engine, '1.90.0')).includes(link), 'the link that came during the command')
+  chain.checkAlways()
 }
 
 const SMALL_DISK = '/tmp/small-disk'
@@ -664,35 +744,40 @@ export async function runCases({ only, builds, fakes, realHome }) {
   for (const name of only) {
     const start = Date.now()
     // One session at a time: opening the next one closes the last.
-    let session
+    let chain
     const close = async () => {
-      await session?.close()
-      session = undefined
+      await chain?.session.close()
+      chain = undefined
       Object.assign(context.feed, { dir: nothing, damage: false, requests: [] })
     }
     const open = async (wallet) => {
       await close()
-      const chain = await Chain.open(context, wallet)
-      session = chain.session
+      chain = await Chain.open(context, wallet)
       return chain
     }
-    let failure
+    let failure, message
     try {
       await CASES[name](open)
     } catch (error) {
       failure = error
+      try {
+        message = redact(error.message, chain?.confidential() ?? [])
+      } catch {
+        message = 'the reason is not shown, as its secrets are not known'
+      }
     }
     try {
       await close()
     } catch (error) {
       failure ??= error
+      message ??= error.message
     }
     const seconds = ((Date.now() - start) / 1000).toFixed(1)
     console.log(`${failure ? 'FAIL' : 'ok'} ${name} (${seconds} s)`)
     if (failure) {
       failed += 1
-      console.log(`  ${failure.message}`)
-      console.log(failure.stack.split('\n').filter((line) => line.includes('cases.mjs')).slice(0, 4).join('\n'))
+      console.log(`  ${message}`)
+      console.log(failure.stack.split('\n').filter((line) => /^\s+at .*cases\.mjs/.test(line)).slice(0, 4).join('\n'))
     }
   }
   context.feed.close()

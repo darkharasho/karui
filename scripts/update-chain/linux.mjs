@@ -12,12 +12,12 @@
 // needs no root, but unprivileged user namespaces, cage, dbus-daemon, squashfs-tools, setcap,
 // libfuse 2, libsecret and Mesa's software Vulkan driver.
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { prepare, target } from './builds.mjs'
+import { prepare, removeStale, target } from './builds.mjs'
 import { CASES, runCases } from './cases.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -50,11 +50,7 @@ function buildFakes() {
 
 /** Runs the cases in the sandbox. Resolves to the exit code. */
 function runInSandbox(config) {
-  // What a run that was killed left.
-  for (const name of readdirSync(target)) {
-    const pid = /^run-(\d+)-/.exec(name)?.[1]
-    if (pid && !existsSync(`/proc/${pid}`)) rmSync(join(target, name), { recursive: true, force: true })
-  }
+  removeStale('run-')
   const tmp = mkdtempSync(join(target, `run-${process.pid}-`))
   const home = realpathSync(homedir())
   const node = resolve(process.execPath, '../..')

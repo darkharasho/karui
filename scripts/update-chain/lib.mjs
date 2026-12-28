@@ -36,6 +36,10 @@ export async function waitFor(fn, ms = PATIENCE, what = 'a condition') {
 }
 
 export const sha256 = (data) => createHash('sha256').update(data).digest('hex')
+
+/** `text` without any of `secrets`, for what goes to the terminal. */
+export const redact = (text, secrets) => secrets.filter(Boolean).reduce((rest, secret) => rest.replaceAll(secret, '[secret]'), text)
+
 export const hashOf = (file) => sha256(readFileSync(file))
 
 /** The parts of a `Range` header, as [first, last] pairs. */

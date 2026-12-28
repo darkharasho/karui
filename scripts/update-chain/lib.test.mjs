@@ -42,3 +42,7 @@ test('only the sandbox counts', () => {
     assert.equal(lib.isSandbox({ ...right, ...wrong }), false, JSON.stringify(wrong))
   }
 })
+
+test('what is printed has no secrets', () => {
+  assert.equal(lib.redact('a s3cret, a+/key= and s3cret', ['s3cret', 'a+/key=', '']), 'a [secret], [secret] and [secret]')
+})

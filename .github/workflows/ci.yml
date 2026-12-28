@@ -487,7 +487,7 @@ jobs:
     timeout-minutes: 60
     env:
       # Newer than the other jobs' HML_SHA: it needs HML's own fixes for changing the engine.
-      HML_SHA: 67120a336cd4d241162485dcc69a9028f7c91d81
+      HML_SHA: f96e7f97d19a1a2d8deae30d2ed042df293858ca
     steps:
       - uses: actions/checkout@v4
 
@@ -544,6 +544,7 @@ jobs:
       - name: Run the update chain
         run: |
           chmod +x host-linux/karui host-linux/karui-rescue
+          node --test scripts/update-chain/lib.test.mjs
           node scripts/update-chain/linux.mjs --hml hml --host host-linux
 
   # The whole-app gate on Windows: KarUI against Electron running HML, warm and cold. windows-latest

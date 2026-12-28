@@ -21,13 +21,25 @@ const RELEASES = 'https://github.com/darkharasho/hml/releases/download'
 const run = (command, args, options) => execFileSync(command, args, { stdio: ['ignore', 'inherit', 'inherit'], ...options })
 const read = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim()
 
+/** A folder to make something in. Its name has our process id, for `removeStale`. */
+const partFolder = () => mkdtempSync(join(target, `.part-${process.pid}-`))
+
+/** Removes what runs that were killed left in `target`: folders called `prefix`, a process id and more. */
+export function removeStale(prefix) {
+  for (const name of readdirSync(target)) {
+    if (!name.startsWith(prefix)) continue
+    const pid = /^\d+(?=-)/.exec(name.slice(prefix.length))?.[0]
+    if (!pid || !existsSync(`/proc/${pid}`)) rmSync(join(target, name), { recursive: true, force: true })
+  }
+}
+
 /** Makes the folder `name` with `make(folder)` unless it is there already; an unfinished one never is. */
 function once(name, make) {
   const folder = join(target, name)
   if (existsSync(folder)) return folder
   console.log(`update-chain: making ${name}`)
   mkdirSync(target, { recursive: true })
-  const part = mkdtempSync(join(target, '.part-'))
+  const part = partFolder()
   try {
     make(part)
     renameSync(part, folder)
@@ -139,7 +151,7 @@ function unpackedFiles(asar, archive) {
  */
 async function instrument({ hml, from, to, breakHost = false }) {
   const fromHml = createRequire(join(hml, 'package.json'))
-  const work = mkdtempSync(join(target, '.part-'))
+  const work = partFolder()
   try {
     const folder = join(work, 'app')
     const offset = Number(read(from, ['--appimage-offset']))
@@ -198,7 +210,7 @@ async function feedOf({ hml, from }) {
   const folder = join(target, name)
   if (existsSync(folder)) return folder
   console.log(`update-chain: making ${name}`)
-  const part = mkdtempSync(join(target, '.part-'))
+  const part = partFolder()
   try {
     const out = existsSync(join(from, 'out')) ? join(from, 'out') : from
     const files = readdirSync(out, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
@@ -227,6 +239,7 @@ export async function prepare({ hml, host, checkSources }) {
   if (!existsSync(join(hml, 'node_modules/electron-updater'))) throw new Error(`${hml} is no HML checkout with its packages installed`)
   if (checkSources) checkHost(host)
   mkdirSync(target, { recursive: true })
+  removeStale('.part-')
   const release_ = (version, defaultEngine) => release({ hml, host, version, defaultEngine })
   const old = join(await feedOf({ hml, from: published(hml) }), `hml-${PUBLISHED}.AppImage`)
   const [first, second, back] = [release_('1.90.0', 'karui'), release_('1.90.1', 'karui'), release_('1.90.1', 'electron')]
