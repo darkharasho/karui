@@ -568,7 +568,7 @@ fn electron_started_beside_karui_hands_its_arguments_over() {
         std::fs::write(rig.root.join("quit"), "").unwrap();
         assert!(finish(app).status.success());
         assert_eq!(rig.links(), [None, None, None]);
-        assert_eq!(std::fs::read_dir(rig.root.join("tmp")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(rig.root.join("tmp")).unwrap().count(), 0, "a socket's folder is left");
     }
 }
 
@@ -625,6 +625,7 @@ fn what_a_crashed_karui_left_blocks_nobody() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(rig.runs(), format!("running\n{RAN_AFTER}"));
     assert_eq!(rig.links(), [None, None, None]);
+    assert_eq!(std::fs::read_dir(rig.root.join("tmp")).unwrap().count(), 0, "a socket's folder is left");
 }
 
 /// It has given KarUI's own lock up but still has Chromium's.

@@ -121,9 +121,12 @@ pub(super) fn holder(user_data: &Path) -> Option<Holder> {
         // It runs but may not be looked at. Somebody has the socket, so assume it does.
         Err(err) => err.kind() == ErrorKind::PermissionDenied && !inodes.is_empty(),
     };
-    let folder = socket.parent().and_then(Path::file_name).unwrap_or_default();
-    let is_karui = folder.as_bytes().starts_with(FOLDER_PREFIX.as_bytes());
+    let is_karui = socket.parent().is_some_and(is_karuis);
     has_it.then_some(Holder { pid, is_karui })
+}
+
+fn is_karuis(folder: &Path) -> bool {
+    folder.file_name().is_some_and(|name| name.as_bytes().starts_with(FOLDER_PREFIX.as_bytes()))
 }
 
 fn lock_pid(target: &Path) -> Option<u32> {
@@ -267,6 +270,10 @@ fn take(user_data: &Path, links: &[(&'static str, PathBuf); 3]) -> io::Result<bo
     let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         let path = user_data.join(own.0);
+        // Ready to be renamed: until they are there, an Electron takes the new lock for a stale one.
+        for (name, target) in [socket, cookie] {
+            prepare(user_data, name, target)?;
+        }
         let is_locked = match std::fs::read_link(&path) {
             Ok(found) => {
                 match holder(user_data) {
@@ -292,10 +299,16 @@ fn take(user_data: &Path, links: &[(&'static str, PathBuf); 3]) -> io::Result<bo
             Err(err) => return Err(err),
         };
         if is_locked {
-            for (name, target) in [socket, cookie] {
-                if !is_link_to(&user_data.join(name), target) {
-                    replace(user_data, name, target)?;
-                }
+            // Whoever had this one has ended, or never had the lock.
+            let left = std::fs::read_link(user_data.join(socket.0)).ok().filter(|left| left != &socket.1);
+            // Renaming one link to another with the same target changes nothing.
+            for (name, _) in [socket, cookie] {
+                std::fs::rename(spare(user_data, name), user_data.join(name))?;
+            }
+            if let Some(folder) = left.as_deref().and_then(Path::parent).filter(|folder| is_karuis(folder)) {
+                let _ = std::fs::remove_file(folder.join(SOCKET));
+                let _ = std::fs::remove_file(folder.join(COOKIE));
+                let _ = std::fs::remove_dir(folder);
             }
             std::thread::sleep(SETTLE);
             if links.iter().all(|(name, target)| is_link_to(&user_data.join(name), target)) {
@@ -310,6 +323,7 @@ fn take(user_data: &Path, links: &[(&'static str, PathBuf); 3]) -> io::Result<bo
 fn undo(user_data: &Path, links: &[(&'static str, PathBuf); 3]) {
     for (name, target) in links {
         remove(user_data, name, target);
+        let _ = std::fs::remove_file(spare(user_data, name));
     }
 }
 
@@ -338,19 +352,17 @@ fn spare(user_data: &Path, name: &str) -> PathBuf {
     user_data.join(format!("{name}.karui-{}", std::process::id()))
 }
 
-fn replace(user_data: &Path, name: &str, target: &Path) -> io::Result<()> {
+fn prepare(user_data: &Path, name: &str, target: &Path) -> io::Result<PathBuf> {
     let spare = spare(user_data, name);
     let _ = std::fs::remove_file(&spare);
     symlink(target, &spare)?;
-    std::fs::rename(&spare, user_data.join(name))
+    Ok(spare)
 }
 
 /// Puts a link to `new` in the place of the one to `old`. `false`, and nothing has changed, when
 /// another process replaced it first.
 fn swap(user_data: &Path, name: &str, old: &Path, new: &Path) -> io::Result<bool> {
-    let (path, spare) = (user_data.join(name), spare(user_data, name));
-    let _ = std::fs::remove_file(&spare);
-    symlink(new, &spare)?;
+    let (path, spare) = (user_data.join(name), prepare(user_data, name, new)?);
     let result = match rename(&spare, &path, libc::RENAME_EXCHANGE) {
         Ok(()) if is_link_to(&spare, old) => Ok(true),
         Ok(()) => rename(&spare, &path, libc::RENAME_EXCHANGE).map(|()| false),

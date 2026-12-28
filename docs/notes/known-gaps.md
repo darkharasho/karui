@@ -43,8 +43,10 @@
   until the pin is raised.
 - **A second launch while the same app runs on Electron only quits.** `requestSingleInstanceLock()`
   returns `false`, but the running app gets no `second-instance`, so a link opened that way is lost.
-  Electron does not look for a running KarUI at all: started by hand meanwhile, it opens the same
-  data folder.
+- **Windows: Electron does not look for a running KarUI.** Started while the same app runs on KarUI,
+  it opens the same data folder. On Linux KarUI has Chromium's lock too, so there Electron finds it
+  and hands its arguments over. Its `additionalData` is in a form of V8's that KarUI can't read:
+  `second-instance` gets `{}`.
 - **Windows: an installer doesn't see a running KarUI (M4 Task 12 closes this, in both engines'
   installers).** electron-builder 26.15's check (`allowOnlyOneInstallerInstance.nsh`) finds two or
   more processes in the install folder but not a single one, on Windows PowerShell 5.1, and KarUI is
