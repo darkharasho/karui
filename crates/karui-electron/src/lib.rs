@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use anyhow::Context;
 use karui_js::{ErrorPolicy, Extension, MainEntry, OpRegistry, Runtime, RuntimeOptions};
 
-pub use ops::app::{app_name, default_user_data_dir, update_wait_limit};
+pub use karui_rescue::{app_name, default_user_data_dir};
+pub use ops::app::update_wait_limit;
 pub use ops::shell::{is_openable, open_external};
 #[cfg(unix)]
 pub use ops::single_instance::electron_holder;

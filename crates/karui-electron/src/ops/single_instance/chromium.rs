@@ -25,13 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use karui_rescue::old_app::{Holder, KARUI_FOLDER_PREFIX as FOLDER_PREFIX, LOCK, SOCKET, holder, is_karuis, lock_pid};
 use tokio::sync::Notify;
 
-const LOCK: &str = "SingletonLock";
-const SOCKET: &str = "SingletonSocket";
 const COOKIE: &str = "SingletonCookie";
-/// Starts the name of KarUI's temp folder. Chromium's have other names, which tells the two apart.
-const FOLDER_PREFIX: &str = "karui-singleton-";
 /// How long Chromium waits for an answer before it kills the process that has the lock.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// Electron's limit. A longer message is dropped but answered.
@@ -88,59 +85,6 @@ struct Message {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The process that has Chromium's lock in a folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Holder {
-    pub pid: u32,
-    pub is_karui: bool,
-    /// It was seen with the socket. Otherwise its open files may not be looked at, and it may be
-    /// another program: good enough to wait for, never to end.
-    pub is_seen: bool,
-}
-
-/// The process that has Chromium's lock in `user_data`, if it runs.
-///
-/// `SingletonLock` stays behind when the app is killed; by then the number may be another
-/// process's. Chromium asks whether it can connect. This asks whether that process has the socket
-/// that `SingletonSocket`, made and removed with the lock, points to: that path is random, so no
-/// other process can have it, and unlike the host name it does not change while the app runs.
-pub(super) fn holder(user_data: &Path) -> Option<Holder> {
-    let pid = lock_pid(&std::fs::read_link(user_data.join(LOCK)).ok()?)?;
-    let socket = std::fs::read_link(user_data.join(SOCKET)).ok()?;
-    // `<address>: <count> <protocol> <flags> <type> <state> <inode> <path>`. Reading it, unlike
-    // connecting, can't block on an app that hangs.
-    let sockets = std::fs::read("/proc/net/unix").ok()?;
-    let sockets = String::from_utf8_lossy(&sockets);
-    let suffix = format!(" {}", socket.to_string_lossy());
-    let inodes: Vec<String> = sockets
-        .lines()
-        .filter_map(|line| line.strip_suffix(&suffix)?.split_whitespace().nth(6))
-        .map(|inode| format!("socket:[{inode}]"))
-        .collect();
-    let is_seen = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
-        Ok(open) => {
-            let mut targets = open.flatten().filter_map(|file| std::fs::read_link(file.path()).ok());
-            if !targets.any(|to| inodes.iter().any(|inode| to.as_os_str() == inode.as_str())) {
-                return None;
-            }
-            true
-        }
-        // It runs but may not be looked at. Somebody has the socket, so assume it does.
-        Err(err) if err.kind() == ErrorKind::PermissionDenied && !inodes.is_empty() => false,
-        Err(_) => return None,
-    };
-    let is_karui = socket.parent().is_some_and(is_karuis);
-    Some(Holder { pid, is_karui, is_seen })
-}
-
-fn is_karuis(folder: &Path) -> bool {
-    folder.file_name().is_some_and(|name| name.as_bytes().starts_with(FOLDER_PREFIX.as_bytes()))
-}
-
-fn lock_pid(target: &Path) -> Option<u32> {
-    target.to_str()?.rsplit_once('-')?.1.parse().ok()
 }
 
 /// Waits for a KarUI that is quitting: it no longer has KarUI's own lock, `endpoint`, but still

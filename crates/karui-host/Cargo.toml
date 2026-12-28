@@ -31,6 +31,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 karui-js = { path = "../karui-js" }
 karui-electron = { path = "../karui-electron" }
 karui-renderer = { path = "../karui-renderer" }
+karui-rescue = { path = "../karui-rescue" }
 karui-tree = { path = "../karui-tree" }
 ureq = "2"
 base64 = "0.22"

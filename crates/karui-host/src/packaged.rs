@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use karui_electron::AppSpec;
+pub use karui_rescue::display_name;
 
 /// The variable a launcher in front of the host sets to its own path.
 const LAUNCHER_ENV: &str = "KARUI_LAUNCHER";
@@ -55,18 +56,6 @@ pub fn find(exe: &Path, launcher: Option<&OsStr>) -> Option<Packaged> {
     }
     let exec_path = launcher.filter(|l| !l.is_empty()).map_or(exe, PathBuf::from);
     Some(Packaged { app_dir, exec_path })
-}
-
-/// The name to call the packaged app in `app_dir` by in messages to the user: the one karui-pack
-/// put in `resources/karui-app.json`, else `app.getName()`'s. The manifest alone won't do, as its
-/// name is also the data folder's and may not be what users know the app as.
-pub fn display_name(app_dir: &Path) -> String {
-    let packed = || {
-        let text = std::fs::read_to_string(app_dir.parent()?.join("karui-app.json")).ok()?;
-        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-        json.get("name")?.as_str().filter(|name| !name.is_empty()).map(str::to_owned)
-    };
-    packed().unwrap_or_else(|| karui_electron::app_name(app_dir))
 }
 
 /// A packaged launch's arguments without the switches Chromium would have consumed

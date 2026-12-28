@@ -16,6 +16,8 @@ test-support = []
 [dependencies]
 anyhow = "1"
 karui-js = { path = "../karui-js" }
+# Where an app's folders are and who uses them, which it has to know without the rest of KarUI.
+karui-rescue = { path = "../karui-rescue" }
 serde = { version = "1", features = ["derive"] }
 # `raw_value` keeps the rest of Windows' `Local State` as it was written.
 serde_json = { version = "1", features = ["raw_value"] }

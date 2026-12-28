@@ -110,19 +110,10 @@ pub fn hint_path(xdg_cache: &Path) -> PathBuf {
     xdg_cache.join("karui").join("gpu-adapter")
 }
 
-/// `$XDG_CACHE_HOME`, or `~/.cache` when unset, empty or relative (the spec says to ignore it).
-#[cfg(target_os = "linux")]
-fn cache_root() -> Option<PathBuf> {
-    match std::env::var_os("XDG_CACHE_HOME") {
-        Some(dir) if Path::new(&dir).is_absolute() => Some(PathBuf::from(dir)),
-        _ => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
-    }
-}
-
 /// Path of the hint file for this user, if a cache root is known.
 #[cfg(target_os = "linux")]
 pub fn current_hint_path() -> Option<PathBuf> {
-    cache_root().map(|root| hint_path(&root))
+    karui_rescue::cache_root().map(|root| hint_path(&root))
 }
 
 /// Linux GUI modes: ask the renderer to record its adapter and pin the one recorded last time.

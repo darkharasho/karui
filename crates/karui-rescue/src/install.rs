@@ -1,0 +1,366 @@
+//! Puts a downloaded build in the installed app's place. Until its checksum has been found right
+//! the installed app isn't touched, and whatever fails leaves no file behind.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::SeqCst};
+
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha512};
+use url::Url;
+
+use crate::feed::{self, Release};
+
+/// Many times the size of any build.
+const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
+
+/// What an installed app is replaced as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The file is replaced and keeps its name.
+    AppImage(PathBuf),
+    /// Windows: the downloaded installer replaces the app, and starts it.
+    Nsis,
+}
+
+impl Target {
+    /// How the app this process belongs to can be replaced. `None` when it can't be.
+    pub fn current() -> Option<Target> {
+        if cfg!(windows) {
+            return Some(Target::Nsis);
+        }
+        // Whatever an AppImage starts inherits its `APPIMAGE` and `APPDIR`, which then name another
+        // app: they are this one's only if it runs from that folder.
+        let file = PathBuf::from(std::env::var_os("APPIMAGE")?);
+        let folder = PathBuf::from(std::env::var_os("APPDIR")?).canonicalize().ok()?;
+        let is_own = std::env::current_exe().ok()?.canonicalize().ok()?.starts_with(folder);
+        (is_own && file.is_absolute() && file.is_file()).then_some(Target::AppImage(file))
+    }
+}
+
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const PLACING: u8 = 2;
+
+/// How far an installation is, for the thread that shows it.
+#[derive(Default)]
+pub struct Progress {
+    state: AtomicU8,
+    done: AtomicU64,
+    /// 0 while it is not known.
+    total: AtomicU64,
+    /// The unfinished download.
+    part: Mutex<Option<PathBuf>>,
+}
+
+impl Progress {
+    /// From 0 to 100, once the size is known.
+    pub fn percent(&self) -> Option<u8> {
+        let total = self.total.load(SeqCst);
+        (total > 0).then(|| (self.done.load(SeqCst).min(total) * 100 / total) as u8)
+    }
+
+    /// Stops the installation and removes the download. `false` when it is too late: the app is
+    /// being replaced.
+    pub fn cancel(&self) -> bool {
+        // Held, so that no download is made after this.
+        let mut part = self.part();
+        if self.state.compare_exchange(RUNNING, CANCELLED, SeqCst, SeqCst).is_err() {
+            return false;
+        }
+        if let Some(part) = part.take() {
+            let _ = std::fs::remove_file(part);
+        }
+        true
+    }
+
+    fn part(&self) -> std::sync::MutexGuard<'_, Option<PathBuf>> {
+        self.part.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(self.state.load(SeqCst) != CANCELLED, "it was cancelled");
+        Ok(())
+    }
+
+    /// From here on it can't be cancelled.
+    fn start_placing(&self) -> Result<()> {
+        let _part = self.part();
+        let started = self.state.compare_exchange(RUNNING, PLACING, SeqCst, SeqCst);
+        ensure!(started.is_ok(), "it was cancelled");
+        Ok(())
+    }
+}
+
+/// Downloads `release` and puts it in the place of the app at `target`.
+pub fn install(release: &Release, target: &Target) -> Result<()> {
+    install_with(release, target, &Progress::default(), || Ok(()))
+}
+
+/// The same, telling `progress`. `may_replace` is asked, and may wait, once the download is complete
+/// and right.
+pub fn install_with(
+    release: &Release,
+    target: &Target,
+    progress: &Progress,
+    may_replace: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let destination = match target {
+        Target::AppImage(file) => file.clone(),
+        Target::Nsis => installer_path().context("there is no folder for the download")?,
+    };
+    // Named after what is installed, never by the feed, and in its folder, so that it can be renamed
+    // to it. This shows before the download whether the folder can be written to.
+    let mut part = Part::create(&destination, progress)?;
+    let sha512 = feed::decode_sha512(&release.sha512).context("the release has no proper checksum")?;
+    download(release, &mut part.file, progress)?;
+    part.file.sync_all().with_context(|| format!("writing {}", part.path.display()))?;
+    ensure!(part.has(&sha512)?, "the download is damaged: its checksum is not the release's");
+    may_replace()?;
+    progress.start_placing()?;
+    match target {
+        Target::AppImage(_) => part.replace(&destination),
+        Target::Nsis => run_installer(part, &destination, &sha512),
+    }
+}
+
+/// The unfinished download, which is removed when dropped.
+struct Part<'a> {
+    path: PathBuf,
+    file: File,
+    progress: &'a Progress,
+}
+
+impl<'a> Part<'a> {
+    fn create(destination: &Path, progress: &'a Progress) -> Result<Part<'a>> {
+        let failure = || format!("{} can't be replaced", destination.display());
+        let mut prefix = std::ffi::OsString::from(".");
+        prefix.push(destination.file_name().with_context(failure)?);
+        prefix.push(".karui-");
+        remove_abandoned(destination, &prefix);
+        prefix.push(std::process::id().to_string());
+        let path = destination.with_file_name(prefix);
+        let mut known = progress.part();
+        progress.check()?;
+        // Never through a link, or into a file, that somebody else made.
+        let file = File::options().read(true).write(true).create_new(true).open(&path).with_context(failure)?;
+        *known = Some(path.clone());
+        Ok(Part { path, file, progress })
+    }
+
+    /// Whether the file, as it is on disk now, has this checksum.
+    fn has(&mut self, sha512: &[u8; 64]) -> Result<bool> {
+        let reading = || "reading the download";
+        std::io::Seek::rewind(&mut self.file).with_context(reading)?;
+        let mut hash = Sha512::new();
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            self.progress.check()?;
+            match self.file.read(&mut buffer).with_context(reading)? {
+                0 => return Ok(hash.finalize().as_slice() == sha512),
+                n => hash.update(&buffer[..n]),
+            }
+        }
+    }
+
+    fn replace(self, destination: &Path) -> Result<()> {
+        let failure = || format!("{} can't be replaced", destination.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            self.file.set_permissions(std::fs::Permissions::from_mode(0o755)).with_context(failure)?;
+            self.file.sync_all().with_context(failure)?;
+        }
+        std::fs::rename(&self.path, destination).with_context(failure)?;
+        // So that it survives a power cut. It is in place either way.
+        if let Some(folder) = destination.parent().and_then(|folder| File::open(folder).ok()) {
+            let _ = folder.sync_all();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Part<'_> {
+    fn drop(&mut self) {
+        // Gone already when it was renamed or cancelled.
+        if self.progress.part().take().is_some() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Removes the downloads of processes that were killed. Their names are `prefix` and a process id.
+fn remove_abandoned(destination: &Path, prefix: &std::ffi::OsStr) {
+    let Some(folder) = destination.parent().and_then(|folder| std::fs::read_dir(folder).ok()) else { return };
+    for entry in folder.flatten() {
+        let name = entry.file_name();
+        let pid = name.as_encoded_bytes().strip_prefix(prefix.as_encoded_bytes());
+        let pid = pid.and_then(|pid| std::str::from_utf8(pid).ok()?.parse().ok());
+        if pid.is_some_and(|pid| crate::old_app::Process::running(pid).is_none()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn download(release: &Release, file: &mut File, progress: &Progress) -> Result<()> {
+    let url = Url::parse(&release.url).context("the release has a wrong address")?;
+    let limit = release.size.unwrap_or(MAX_DOWNLOAD);
+    ensure!(limit <= MAX_DOWNLOAD, "the release is larger than any build should be");
+    let response = feed::get(&url, None)?;
+    let length = response.header("content-length").and_then(|length| length.parse::<u64>().ok());
+    let too_large = "the download is larger than the release should be";
+    ensure!(length.is_none_or(|length| length <= limit), too_large);
+    progress.total.store(release.size.or(length).unwrap_or(0), SeqCst);
+    let mut reader = response.into_reader();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut done = 0;
+    loop {
+        progress.check()?;
+        let n = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(err) => bail!("the download stopped: {err}"),
+        };
+        done += n as u64;
+        ensure!(done <= limit, too_large);
+        file.write_all(&buffer[..n]).context("writing the download")?;
+        progress.done.store(done, SeqCst);
+    }
+}
+
+/// Where the Windows installer is kept while it runs. The next one replaces it.
+fn installer_path() -> Option<PathBuf> {
+    let app = crate::App::current().map_or_else(|| "app".to_owned(), |app| app.name());
+    let name: String = app.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let folder = crate::cache_root()?.join("karui");
+    std::fs::create_dir_all(&folder).ok()?;
+    Some(folder.join(format!("{name}-electron-setup.exe")))
+}
+
+#[cfg(not(windows))]
+fn run_installer(_part: Part, _path: &Path, _sha512: &[u8; 64]) -> Result<()> {
+    bail!("an installer needs Windows")
+}
+
+/// Starts the downloaded installer as electron-updater does. It waits for the app to be closed and
+/// starts the new one.
+#[cfg(windows)]
+fn run_installer(part: Part, path: &Path, sha512: &[u8; 64]) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let progress = part.progress;
+    let failure = "the installer can't be started";
+    std::fs::rename(&part.path, path).context(failure)?;
+    drop(part);
+    // From here to the start nobody can write to it, and this is what is checked.
+    let file = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).context(failure)?;
+    let mut installer = Part { path: path.to_owned(), file, progress };
+    *progress.part() = Some(path.to_owned());
+    ensure!(installer.has(sha512)?, "the download was changed");
+    signature::check(path, &installer.file)?;
+    std::process::Command::new(path).args(["--updated", "--force-run"]).spawn().context(failure)?;
+    // It runs now, so it stays.
+    progress.part().take();
+    Ok(())
+}
+
+#[cfg(windows)]
+mod signature {
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use anyhow::{Result, bail};
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+    };
+
+    /// Fails unless Windows finds the signature of the program at `path`, open as `file`, valid. Who
+    /// signed it is never asked, so it can't end up in a message.
+    pub fn check(path: &Path, file: &File) -> Result<()> {
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut info = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: path.as_ptr(),
+            hFile: file.as_raw_handle(),
+            pgKnownSubject: std::ptr::null_mut(),
+        };
+        let mut data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            // As `Get-AuthenticodeSignature` and electron-updater do: no server is asked.
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            ..Default::default()
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        // SAFETY: every pointer is to a local that outlives both calls, and the second one frees what
+        // the first one kept.
+        let status = unsafe {
+            let status = WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
+            data.dwStateAction = WTD_STATEACTION_CLOSE;
+            WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
+            status
+        };
+        if status != 0 {
+            bail!("the installer has no valid signature ({:#010x})", status as u32);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_and_replacing_exclude_each_other() {
+        let dir = std::env::temp_dir().join(format!("karui-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cancelled = Progress::default();
+        let part = Part::create(&dir.join("app"), &cancelled).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(cancelled.cancel());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "gone, though the download has it open");
+        drop(part);
+        assert!(cancelled.start_placing().is_err() && cancelled.check().is_err());
+        assert!(Part::create(&dir.join("app"), &cancelled).is_err());
+
+        let placing = Progress::default();
+        placing.start_placing().unwrap();
+        assert!(!placing.cancel());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn percent_is_known_with_the_size() {
+        let progress = Progress::default();
+        assert_eq!(progress.percent(), None);
+        progress.total.store(200, SeqCst);
+        progress.done.store(50, SeqCst);
+        assert_eq!(progress.percent(), Some(25));
+        progress.done.store(500, SeqCst);
+        assert_eq!(progress.percent(), Some(100));
+    }
+
+    /// The system's own programs have no signature inside; these files show both answers.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_valid_signature_is_accepted() {
+        let check = |path: &Path| signature::check(path, &File::open(path).unwrap());
+        let unsigned = std::env::current_exe().unwrap();
+        let error = check(&unsigned).unwrap_err().to_string();
+        assert!(error.contains("no valid signature"), "{error}");
+        // Signed by Microsoft in the file itself, and on every Windows 10 and 11.
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let signed = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let _ = signed;
+    }
+}

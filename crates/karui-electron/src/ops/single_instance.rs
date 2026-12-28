@@ -233,7 +233,7 @@ fn notify_blocking<S: std::io::Read + std::io::Write>(
 #[cfg(unix)]
 pub fn electron_holder(user_data: &std::path::Path) -> Option<u32> {
     #[cfg(target_os = "linux")]
-    return chromium::holder(user_data).filter(|holder| !holder.is_karui).map(|holder| holder.pid);
+    return karui_rescue::old_app::holder(user_data).filter(|holder| !holder.is_karui).map(|holder| holder.pid);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = user_data;

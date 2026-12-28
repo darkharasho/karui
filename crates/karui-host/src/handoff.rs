@@ -3,9 +3,10 @@
 //! writes, so without this both would use the data folder, and the keys in it, at once; and while
 //! it still has the lock, the new app would only quit.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Duration;
+
+use karui_rescue::old_app::{self, Process};
 
 pub use karui_electron::electron_holder;
 
@@ -14,7 +15,6 @@ pub const EXIT_STILL_CLOSING: i32 = 4;
 
 /// Set by electron-updater for the app it starts.
 const UPDATED_ENV: &str = "APPIMAGE_SILENT_INSTALL";
-const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handoff {
@@ -41,7 +41,7 @@ pub unsafe fn after_update(app_dir: &Path, headless: bool) {
         let message = format!("{name} is still closing. Close it and start {name} again.");
         eprintln!("{message}");
         if !headless {
-            show_dialog(&name, &message);
+            karui_rescue::dialog::tell(&name, &message);
         }
         crate::launch::exit_now(EXIT_STILL_CLOSING);
     }
@@ -51,90 +51,15 @@ pub unsafe fn after_update(app_dir: &Path, headless: bool) {
 /// lock in `user_data`, and the one that started this. Not until the lock is gone, as Electron
 /// writes `Local State` once more after that; which is also why the lock alone won't do.
 pub fn wait_for_old_app(user_data: &Path, limit: Duration) -> Handoff {
-    let deadline = Instant::now() + limit;
-    let old = [electron_holder(user_data), starter()];
-    for process in old.into_iter().flatten().filter_map(Process::running) {
-        while process.is_running() {
-            if Instant::now() >= deadline {
-                return Handoff::StillRunning { pid: process.pid };
-            }
-            std::thread::sleep(POLL);
-        }
+    let old = [electron_holder(user_data).and_then(Process::running), starter()];
+    match old_app::wait_for_exit(old.into_iter().flatten(), limit) {
+        Some(Process { pid, .. }) => Handoff::StillRunning { pid },
+        None => Handoff::Clear,
     }
-    Handoff::Clear
 }
 
-/// The old app, if it started this process and has not exited. electron-updater starts the
-/// AppImage itself, and its runtime and `AppRun` become this process or stay as its parents, so the
-/// old app is an ancestor. It is told by its executable's name, as Chromium does, since the folder
-/// is another mount each time. This app's own launcher may be an ancestor with that name too, but
-/// is in this app's folder.
-fn starter() -> Option<u32> {
+fn starter() -> Option<Process> {
     let own = std::env::current_exe().ok()?;
-    let names = [own.file_name(), crate::packaged::launcher().and_then(Path::file_name)];
-    let mut pid = std::process::id();
-    loop {
-        pid = stat(pid)?.parent;
-        let exe = executable(pid)?;
-        if exe.parent() != own.parent() && exe.file_name().is_some_and(|name| names.contains(&Some(name))) {
-            return Some(pid);
-        }
-    }
-}
-
-/// `None` for a process that is gone or another user's, as the topmost ones are.
-fn executable(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-}
-
-/// A process, and not a later one with the same number.
-struct Process {
-    pid: u32,
-    started: u64,
-}
-
-impl Process {
-    fn running(pid: u32) -> Option<Process> {
-        Some(Process { pid, started: stat(pid)?.started })
-    }
-
-    fn is_running(&self) -> bool {
-        stat(self.pid).is_some_and(|now| now.started == self.started)
-    }
-}
-
-struct Stat {
-    parent: u32,
-    /// In clock ticks since the computer started.
-    started: u64,
-}
-
-/// `None` once the process has exited, though its parent may not have asked about it yet.
-fn stat(pid: u32) -> Option<Stat> {
-    let text = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let text = String::from_utf8_lossy(&text);
-    // `<pid> (<name>) <state> <parent> …`: the name can have spaces and brackets in it.
-    let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
-    if matches!(*fields.first()?, "Z" | "X") {
-        return None;
-    }
-    Some(Stat { parent: fields.get(1)?.parse().ok()?, started: fields.get(19)?.parse().ok()? })
-}
-
-/// Shows `message` with whichever dialog program the desktop has, and does not wait for it: this
-/// app has nothing left to do.
-fn show_dialog(title: &str, message: &str) {
-    let programs: [(&str, &[&str]); 3] = [
-        ("kdialog", &["--title", title, "--error", message]),
-        ("zenity", &["--error", "--no-markup", "--title", title, "--text", message]),
-        ("xmessage", &["-center", message]),
-    ];
-    for (program, args) in programs {
-        let mut command = Command::new(program);
-        // `AppRun` points it into the AppImage, whose libraries are not meant for other programs.
-        command.args(args).env_remove("LD_LIBRARY_PATH");
-        if command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() {
-            return;
-        }
-    }
+    let names: Vec<_> = [own.file_name(), crate::packaged::launcher().and_then(Path::file_name)].into_iter().flatten().collect();
+    old_app::starter(&names)
 }

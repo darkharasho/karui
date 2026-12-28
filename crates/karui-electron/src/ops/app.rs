@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use karui_rescue::{app_data, home};
 use karui_js::{OpError, OpRegistry, OpState, OpValue};
 use serde_json::Value;
 
@@ -24,40 +25,6 @@ fn text(value: impl AsRef<Path>) -> OpValue {
     OpValue::String(value.as_ref().to_string_lossy().into_owned())
 }
 
-fn home() -> PathBuf {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var).map(PathBuf::from).unwrap_or_default()
-}
-
-/// `$XDG_CONFIG_HOME` or `~/.config` on Linux; `%APPDATA%` on Windows; Library/Application Support
-/// on macOS.
-fn app_data() -> PathBuf {
-    if cfg!(windows) {
-        return std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home().join("AppData").join("Roaming"));
-    }
-    if cfg!(target_os = "macos") {
-        return home().join("Library").join("Application Support");
-    }
-    match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
-        _ => home().join(".config"),
-    }
-}
-
-/// What `app.getName()` is until the app sets it: `productName`, else `name`, else `Electron`,
-/// from the `package.json` in `app_dir`.
-pub fn app_name(app_dir: &Path) -> String {
-    let manifest = std::fs::read_to_string(app_dir.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let field = |key: &str| {
-        manifest.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_owned)
-    };
-    field("productName").or_else(|| field("name")).unwrap_or_else(|| "Electron".into())
-}
-
 /// How long an updated app waits for the old one to exit, and the old one's shell before it gives
 /// up starting the new one. Only a test build reads the variable.
 pub fn update_wait_limit() -> Duration {
@@ -66,11 +33,6 @@ pub fn update_wait_limit() -> Duration {
         return Duration::from_millis(ms);
     }
     Duration::from_secs(30)
-}
-
-/// What `app.getPath('userData')` is until the app sets it: the app data folder, then its name.
-pub fn default_user_data_dir(app_dir: &Path) -> PathBuf {
-    app_data().join(app_name(app_dir))
 }
 
 /// A user folder (`Desktop`, `Documents`, `Downloads`): from `user-dirs.dirs` on Linux, else under
