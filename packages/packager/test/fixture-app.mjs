@@ -94,3 +94,45 @@ export function fixtureHost(libraries = []) {
   for (const name of ['libextra.so.1', ...libraries]) copyFileSync(stubElf, join(dir, 'lib', name))
   return dir
 }
+
+/** A 64-bit Windows program that does nothing but need `libraries`. */
+export function stubExe(libraries = []) {
+  const [sectionAt, section] = [0x1000, 0x200]
+  const exe = Buffer.alloc(0x400)
+  exe.write('MZ')
+  exe.writeUInt32LE(0x40, 0x3c)
+  exe.write('PE\0\0', 0x40, 'latin1')
+  exe.writeUInt16LE(0x8664, 0x44)
+  exe.writeUInt16LE(1, 0x46) // sections
+  exe.writeUInt16LE(0xf0, 0x54) // size of the optional header
+  exe.writeUInt16LE(0x0022, 0x56)
+  const optional = 0x58
+  exe.writeUInt16LE(0x20b, optional)
+  exe.writeUInt32LE(0x1000, optional + 32) // section alignment
+  exe.writeUInt32LE(0x200, optional + 36) // file alignment
+  exe.writeUInt32LE(0x2000, optional + 56) // image size
+  exe.writeUInt32LE(0x200, optional + 60) // headers' size
+  exe.writeUInt16LE(3, optional + 68)
+  exe.writeUInt32LE(16, optional + 108)
+  if (libraries.length) exe.writeUInt32LE(sectionAt, optional + 120) // the import table
+  const header = optional + 0xf0
+  exe.write('.rdata', header)
+  for (const [at, value] of [[8, 0x200], [12, sectionAt], [16, 0x200], [20, section], [36, 0x40000040]]) {
+    exe.writeUInt32LE(value, header + at)
+  }
+  libraries.forEach((library, i) => {
+    const name = 0x100 + i * 32
+    exe.writeUInt32LE(sectionAt + name, section + i * 20 + 12)
+    exe.write(library, section + name, 'latin1')
+  })
+  return exe
+}
+
+/** A Windows host dir, whose host needs `libraries`. */
+export function fixtureHostWin({ libraries = ['VCRUNTIME140.dll', 'KERNEL32.dll'], rescue = ['KERNEL32.dll'] } = {}) {
+  const dir = tempDir('host-win')
+  write(join(dir, 'karui.exe'), stubExe(libraries))
+  write(join(dir, 'karui-rescue.exe'), Buffer.concat([stubExe(rescue), Buffer.from('rescue')]))
+  write(join(dir, 'vcruntime140.dll'), 'the runtime')
+  return dir
+}

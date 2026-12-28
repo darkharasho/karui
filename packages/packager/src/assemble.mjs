@@ -3,6 +3,7 @@
 //   hml-host                  the host (Linux)
 //   hml.exe                   the host (Windows)
 //   hml-rescue.exe            karui-rescue, which the host starts (Windows)
+//   *.dll                     the C++ runtime the host needs (Windows)
 //   lib/                      libraries of the host's and their licences (Linux)
 //   resources/app/            package.json, LICENSE, out/, resources/, production node_modules
 //   resources/karui-app.json  the name the host's own messages call the app by
@@ -32,6 +33,8 @@ function placeHost(hostDir, out, name, platform) {
   if (platform === 'win') {
     cpSync(join(hostDir, 'karui.exe'), join(out, `${name}.exe`))
     cpSync(join(hostDir, 'karui-rescue.exe'), join(out, `${name}-rescue.exe`))
+    // Beside the program, where Windows looks first.
+    for (const file of readdirSync(hostDir)) if (/\.dll$/i.test(file)) cpSync(join(hostDir, file), join(out, file))
   } else {
     for (const [from, to] of [['karui-rescue', name], ['karui', `${name}-host`]]) {
       cpSync(join(hostDir, from), join(out, to))

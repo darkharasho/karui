@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util'
 import { readAppConfig } from './app-config.mjs'
 import { assemble } from './assemble.mjs'
 import { UsageError, buildApp, isInside, leavingUnchanged } from './build-app.mjs'
-import { CHANNELS, checkSupported, wrap } from './wrap.mjs'
+import { CHANNELS, wrap } from './wrap.mjs'
 
 const USAGE = `usage: karui-pack --app <checkout> [--ref <commit>] --host <dir> --out <dir> --platform linux|win
                   --channel latest|karui|electron --engine karui|electron [--version <x.y.z>] [--feed <url>] [--sign]`
@@ -31,7 +31,7 @@ function readOptions() {
   oneOf('platform', ['linux', 'win'])
   oneOf('channel', CHANNELS)
   oneOf('engine', ['karui', 'electron'])
-  checkSupported(values)
+  if (values.sign && values.platform !== 'win') throw new UsageError('--sign is for --platform win')
   // The Electron build has no host.
   for (const name of ['app', 'out', ...(values.engine === 'karui' ? ['host'] : [])]) {
     if (!values[name]) throw new UsageError(`--${name} is missing\n${USAGE}`)
@@ -41,9 +41,12 @@ function readOptions() {
     throw new UsageError(`--version ${values.version} is not x.y.z`)
   }
   if (!existsSync(join(values.app, 'package.json'))) throw new UsageError(`${values.app} is not an app checkout`)
-  for (const name of ['karui', 'karui-rescue']) {
+  const programs = values.platform === 'win' ? ['karui.exe', 'karui-rescue.exe'] : ['karui', 'karui-rescue']
+  for (const name of programs) {
     if (values.host && !existsSync(join(values.host, name))) throw new UsageError(`${values.host} has no ${name}`)
   }
+  // Last, so that the rest can be checked anywhere.
+  if (values.platform === 'win' && process.platform !== 'win32') throw new UsageError('--platform win needs Windows')
   return values
 }
 

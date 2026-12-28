@@ -20,20 +20,42 @@ node packages/packager/src/cli.mjs --app ~/src/hml --ref karui --host target/hos
 - The checkout is only read; its `node_modules` must be installed. `--ref` packs a commit instead of
   the working tree.
 - `--host` is what `scripts/build-host-linux.sh` makes: `karui`, `karui-rescue`, and `lib/`, with the
-  libraries some desktops lack and their licences. `--engine electron` needs none.
+  libraries some desktops lack and their licences. On Windows `scripts/build-host-windows.ps1` makes it:
+  `karui.exe`, `karui-rescue.exe` and the C++ runtime. `--engine electron` needs none.
 - `karui-rescue` offers the Electron version, from the `electron` channel, when KarUI can't start the
-  app. On Linux it is the program the user starts (`hml`), and it starts the host (`hml-host`).
+  app. On Linux it is the program the user starts (`hml`), and it starts the host (`hml-host`). On
+  Windows the user starts the host (`hml.exe`), which starts `hml-rescue.exe` when it has to.
 - `--channel` names the files and the update feed the installed app follows. Either engine can go on
   any channel.
 - `--version` replaces the version in the app's `package.json`.
 - `--feed` makes the app update from a plain web server instead of its configured feed, for tests.
-- Nothing is ever published. An `--out` inside the checkout is refused. `--platform win` and `--sign` are not built yet.
+- Nothing is ever published. An `--out` inside the checkout is refused.
+- `--platform win` needs Windows, and `--sign` needs `--platform win`; see [Windows](#windows).
 
-| Channel | Linux files |
-|---|---|
-| `latest` | `hml-<v>.AppImage`, `latest-linux.yml` |
-| `karui` | `hml-karui-<v>.AppImage`, `karui-linux.yml` |
-| `electron` | `hml-electron-<v>.AppImage`, `electron-linux.yml` |
+| Channel | Linux files | Windows files |
+|---|---|---|
+| `latest` | `hml-<v>.AppImage`, `latest-linux.yml` | `hml-<v>-setup.exe`, its `.blockmap`, `latest.yml` |
+| `karui` | `hml-karui-<v>.AppImage`, `karui-linux.yml` | `hml-karui-<v>-setup.exe`, its `.blockmap`, `karui.yml` |
+| `electron` | `hml-electron-<v>.AppImage`, `electron-linux.yml` | `hml-electron-<v>-setup.exe`, its `.blockmap`, `electron.yml` |
+
+## Windows
+
+- **The C++ runtime** (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) is beside `hml.exe`,
+  not linked into it: the prebuilt SpiderMonkey is compiled for the shared one, and the linker refuses
+  the two together. `hml-rescue.exe` has its own linked in, so it runs when those files are the
+  problem. `karui-pack` fails if either is not so.
+- **A running app:** `src/installer.nsh` replaces electron-builder's check in every installer and
+  uninstaller, for both engines. It looks for any program that runs from the install folder, gives it
+  30 seconds to close, ends it, and installs nothing if one is still there. Outside an update the user is
+  asked first. An app's own `nsis.include`, or `build/installer.nsh`, is kept, but can't
+  define `customCheckAppRunning`.
+- **Signing:** `--sign` uses the account in electron-builder.yml's `win.azureSignOptions` and the
+  credentials in `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET`. Every `.exe` is signed
+  and then has to be `Valid` for Windows. `src/sign-win.mjs` does it, for electron-builder too, which
+  can't pin the version of Microsoft's TrustedSigning module it installs. A new version goes in `MODULE_VERSION`.
+- **The name on the certificate** goes into `app-update.yml`, where the updater needs it. It is
+  `WIN_PUBLISHER_NAME`, or else `publisherName` in electron-builder.yml, and is taken out of
+  everything that is printed. An unsigned build has none, so test builds can update to each other.
 
 ## A whole release
 
@@ -67,7 +89,7 @@ It makes `karui-<version>-linux.tar.gz` (or `-win`) and prints its sha256. It is
 
 | In the archive | |
 |---|---|
-| `host/` | what `--host` had: `karui`, `karui-rescue` and `lib/`, or `karui.exe` and `karui-rescue.exe` |
+| `host/` | what `--host` had: `karui`, `karui-rescue` and `lib/`, or `karui.exe`, `karui-rescue.exe` and the C++ runtime's three DLLs |
 | `packages/packager/` | `src/cli.mjs` is `karui-pack`, `src/release-cli.mjs` is `karui-release`; HML's signature check imports `planRelease` from `src/release.mjs` |
 | `packages/`, `apps/` | what a KarUI renderer build needs of this repo |
 | `node_modules/`, `apps/hml/node_modules/` | their packages for that platform, from `package-lock.json` |

@@ -22,7 +22,7 @@ import { parseArgs } from 'node:util'
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const PLATFORMS = {
   linux: { host: ['karui', 'karui-rescue'], npm: ['--os=linux', '--cpu=x64', '--libc=glibc'] },
-  win: { host: ['karui.exe', 'karui-rescue.exe'], npm: ['--os=win32', '--cpu=x64'] }
+  win: { host: ['karui.exe', 'karui-rescue.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'], npm: ['--os=win32', '--cpu=x64'] }
 }
 const SOURCES = [
   'LICENSE', 'package.json', 'package-lock.json', 'apps',

@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { productName, readAppConfig } from '../src/app-config.mjs'
 import { assemble } from '../src/assemble.mjs'
-import { fixtureApp, fixtureHost, tempDir } from './fixture-app.mjs'
+import { fixtureApp, fixtureHost, fixtureHostWin, tempDir } from './fixture-app.mjs'
 
 /** The fixture app assembled, for Linux unless `platform` says otherwise. */
 function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version, platform = 'linux' } = {}) {
@@ -19,7 +19,8 @@ function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version, platf
   return dir
 }
 const json = (file) => JSON.parse(readFileSync(file, 'utf8'))
-const executable = (file) => (statSync(file).mode & 0o111) !== 0
+// Windows keeps no such bit.
+const executable = (file) => process.platform === 'win32' || (statSync(file).mode & 0o111) !== 0
 
 describe('assemble', () => {
   it('lays the app out as the spec says', () => {
@@ -42,11 +43,12 @@ describe('assemble', () => {
       expect(same(join(hostDir, from), join(linux, to))).toBe(true)
       expect(executable(join(linux, to))).toBe(true)
     }
-    for (const name of ['karui', 'karui-rescue']) copyFileSync(join(hostDir, name), join(hostDir, `${name}.exe`))
-    const win = assembled({ hostDir, platform: 'win' })
-    expect(readdirSync(win).sort()).toEqual(['hml-rescue.exe', 'hml.exe', 'resources'])
-    expect(same(join(hostDir, 'karui.exe'), join(win, 'hml.exe'))).toBe(true)
-    expect(same(join(hostDir, 'karui-rescue.exe'), join(win, 'hml-rescue.exe'))).toBe(true)
+    const winHost = fixtureHostWin()
+    const win = assembled({ hostDir: winHost, platform: 'win' })
+    // With the C++ runtime the host needs.
+    expect(readdirSync(win).sort()).toEqual(['hml-rescue.exe', 'hml.exe', 'resources', 'vcruntime140.dll'])
+    expect(same(join(winHost, 'karui.exe'), join(win, 'hml.exe'))).toBe(true)
+    expect(same(join(winHost, 'karui-rescue.exe'), join(win, 'hml-rescue.exe'))).toBe(true)
   })
 
   it('ships production dependencies only', () => {
