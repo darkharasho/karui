@@ -75,10 +75,10 @@ function exportCommit(app, commit, dir) {
 }
 
 // What the builds need of a checkout's working tree. worker/src is imported by HML's src/shared (a
-// relative ../../worker path); the last two are for electron-builder.
+// relative ../../worker path); the last three are for packaging.
 const SOURCES = [
   'src', 'worker/src', 'resources', 'electron.vite.config.ts', 'package.json', 'tsconfig.json', 'tsconfig.node.json',
-  'tsconfig.web.json', 'electron-builder.yml', 'build'
+  'tsconfig.web.json', 'LICENSE', 'electron-builder.yml', 'build'
 ]
 
 /**

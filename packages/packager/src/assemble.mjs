@@ -4,7 +4,7 @@
 //   hml.exe                   the host (Windows)
 //   hml-rescue.exe            karui-rescue, which the host starts (Windows)
 //   lib/                      libraries of the host's and their licences (Linux)
-//   resources/app/            package.json, out/, resources/, production node_modules
+//   resources/app/            package.json, LICENSE, out/, resources/, production node_modules
 //   resources/karui-app.json  the name the host's own messages call the app by
 //   resources/<...>           electron-builder.yml's extraResources
 // electron-builder adds resources/app-update.yml when it wraps the folder.
@@ -133,6 +133,7 @@ export function assemble({ built, hostDir, appConfig, out, platform }) {
 
   const { scripts, devDependencies, ...shipped } = pkg
   writeFileSync(join(app, 'package.json'), JSON.stringify({ ...shipped, version }, null, 2) + '\n')
+  if (existsSync(join(dir, 'LICENSE'))) cpSync(join(dir, 'LICENSE'), join(app, 'LICENSE'))
   cpSync(join(built, 'out'), join(app, 'out'), { recursive: true })
   // Its node_modules can be a link: resolved, so that what is found is relative to one root.
   const modules = realpathSync(join(built, 'node_modules'))

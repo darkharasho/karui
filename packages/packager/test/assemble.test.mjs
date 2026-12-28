@@ -28,7 +28,8 @@ describe('assemble', () => {
     expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1'])
     expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json', 'karui-app.json'])
     // The app's own resources folder is in it too: HML's main process loads its icon from there.
-    expect(readdirSync(join(dir, 'resources/app')).sort()).toEqual(['node_modules', 'out', 'package.json', 'resources'])
+    expect(readdirSync(join(dir, 'resources/app')).sort()).toEqual(['LICENSE', 'node_modules', 'out', 'package.json', 'resources'])
+    expect(readFileSync(join(dir, 'resources/app/LICENSE'), 'utf8')).toBe('the licence')
     expect(readdirSync(join(dir, 'resources/app/resources'))).toEqual(['icon.png'])
     expect(readFileSync(join(dir, 'resources/app/out/renderer/index.html'), 'utf8')).toBe('renderer')
   })

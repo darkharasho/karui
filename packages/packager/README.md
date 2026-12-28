@@ -68,7 +68,7 @@ It makes `karui-<version>-linux.tar.gz` (or `-win`) and prints its sha256. It is
 | In the archive | |
 |---|---|
 | `host/` | what `--host` had: `karui`, `karui-rescue` and `lib/`, or `karui.exe` and `karui-rescue.exe` |
-| `packages/packager/` | `src/cli.mjs` is `karui-pack`, `src/release-cli.mjs` is `karui-release` |
+| `packages/packager/` | `src/cli.mjs` is `karui-pack`, `src/release-cli.mjs` is `karui-release`; HML's signature check imports `planRelease` from `src/release.mjs` |
 | `packages/`, `apps/` | what a KarUI renderer build needs of this repo |
 | `node_modules/`, `apps/hml/node_modules/` | their packages for that platform, from `package-lock.json` |
 

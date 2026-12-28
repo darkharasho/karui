@@ -97,6 +97,7 @@ describe('wrap', () => {
     const archive = join(extract(appImage), 'resources/app.asar')
     const files = asar.listPackage(archive)
     for (const name of Object.keys(appConfig.pkg.dependencies)) expect(files).toContain(`/node_modules/${name}/package.json`)
+    expect(files).toContain('/LICENSE')
     // Only js-yaml needs it.
     expect(files).toContain('/node_modules/argparse/package.json')
     expect(JSON.parse(asar.extractFile(archive, 'package.json').toString()).version).toBe('9.8.7')

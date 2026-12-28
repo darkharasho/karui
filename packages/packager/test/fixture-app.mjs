@@ -63,6 +63,7 @@ export function fixtureApp({ packageJson = {} } = {}) {
     ...packageJson
   })
   write(join(dir, 'electron-builder.yml'), BUILDER_YML)
+  write(join(dir, 'LICENSE'), 'the licence')
   write(join(dir, 'out/main/index.js'), 'main')
   write(join(dir, 'out/renderer/index.html'), 'renderer')
   write(join(dir, 'resources/icon.png'), 'icon')
