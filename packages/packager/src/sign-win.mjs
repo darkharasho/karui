@@ -43,8 +43,8 @@ ${script}`
 
 /**
  * Signs `files` with the account in `azureSignOptions` (electron-builder.yml's), and the credentials
- * in AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET. Throws unless Windows then finds the
- * signature of every file valid. `run` is `powershell`, or a stand-in for it.
+ * in AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET. Throws if that
+ * fails, or Windows then doesn't find the signature of every file valid. `run` is `powershell`, or a stand-in for it.
  */
 export function signFiles(files, azureSignOptions, run = powershell) {
   const { publisherName, endpoint, codeSigningAccountName, certificateProfileName, timestampRfc3161, timestampDigest, fileDigest, ...rest } =
@@ -61,7 +61,7 @@ export function signFiles(files, azureSignOptions, run = powershell) {
       FileDigest: fileDigest ?? 'SHA256'
     }
   })
-  if (signed.status !== 0) console.error(`karui-pack: signing failed (${signed.status})\n${errorCodes(signed.output)}`)
+  if (signed.status !== 0) throw new Error(`signing failed (${signed.status})\n${errorCodes(signed.output)}`)
   const statuses = run(STATUS, { files }).output.split(/\r?\n/)
   const unsigned = files.map((file, i) => [basename(file), statuses[i]?.trim() || 'unknown']).filter(([, status]) => status !== 'Valid')
   if (unsigned.length) throw new Error(`not signed: ${unsigned.map(([name, status]) => `${name} (${status})`).join(', ')}`)

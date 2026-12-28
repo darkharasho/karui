@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { brandExe, loadResedit } from '../src/brand-win.mjs'
 import { powershell, signFiles } from '../src/sign-win.mjs'
 import { tempDir } from './fixture-app.mjs'
@@ -85,13 +85,15 @@ describe('signFiles', () => {
     expect(() => signFiles(files, azure, run)).toThrow(/^not signed: b\.exe \(NotSigned\), c\.exe \(HashMismatch\)$/)
   })
 
+  it('fails when signing did, even if every file has a signature', () => {
+    const { run } = stand({ 'a.exe': 'Valid' }, { status: 1, output: 'Status: 403' })
+    expect(() => signFiles(['a.exe'], azure, run)).toThrow(/^signing failed \(1\)\nStatus: 403$/)
+  })
+
   it('says which error it was, and nothing of what names the certificate', () => {
-    const shown = vi.spyOn(console, 'error').mockImplementation(() => {})
-    onTestFinished(() => shown.mockRestore())
     const output = 'Issued to: Some Person\r\nCN=Some Person, C=US\r\nStatus: 403 (Forbidden)\r\nError: SignerSign() failed 0x80070005 for Some Person'
     const run = (script) => (script.includes('Get-AuthenticodeSignature') ? { status: 1, output: '' } : { status: 1, output })
-    expect(() => signFiles(['a.exe'], azure, run)).toThrow(/^not signed: a\.exe \(unknown\)$/)
-    expect(shown.mock.calls).toEqual([['karui-pack: signing failed (1)\nStatus: 403\nForbidden\n0x80070005']])
+    expect(() => signFiles(['a.exe'], azure, run)).toThrow(/^signing failed \(1\)\nStatus: 403\nForbidden\n0x80070005$/)
   })
 
   it.runIf(process.platform === 'win32')('asks Windows about each file', () => {
