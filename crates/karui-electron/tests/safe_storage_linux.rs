@@ -136,7 +136,8 @@ impl Desktop {
             .env("WLR_RENDERER", "pixman")
             .arg("--")
             .arg(electron)
-            .args(["--no-sandbox", "--disable-gpu"])
+            // Not through Xwayland: Ubuntu's cage can abort when an X11 window goes away.
+            .args(["--no-sandbox", "--disable-gpu", "--ozone-platform=wayland"])
             .arg(self.dir.join("app"));
         let output = finish(&mut command);
         self.checked(&output, steps)
