@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 
 /** For anything an app does. Slow CI runners need most of it, in the cases with two old apps. */
 export const PATIENCE = 90_000
@@ -143,6 +144,36 @@ function processes() {
   return found
 }
 
+export const SANDBOX = fileURLToPath(new URL('sandbox.sh', import.meta.url))
+
+/**
+ * Whether these are the sandbox's: the arguments of the `first` process, where /proc/self leads, and
+ * this process's `pid`. sandbox.sh is the first process of its PID namespace and of no other, and /proc
+ * has to be that namespace's, as its numbers are what gets killed.
+ */
+export const isSandbox = ({ first, self, pid }) => first[0] === 'sh' && first[1] === SANDBOX && self === String(pid)
+
+function requireSandbox() {
+  const first = readFileSync('/proc/1/cmdline', 'utf8').split('\0')
+  if (!isSandbox({ first, self: readlinkSync('/proc/self'), pid: process.pid })) {
+    throw new Error('this is not in the sandbox of sandbox.sh, and a session ends every process it sees: use linux.mjs')
+  }
+}
+
+/** Kills every process in the sandbox but this program. Returns those there were. */
+export function killAll() {
+  requireSandbox()
+  const left = processes()
+  for (const { pid } of left) {
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // It has just ended.
+    }
+  }
+  return left
+}
+
 /** HML's main processes, of either engine, without those of `hml --cli`. */
 export const hmlProcesses = () =>
   // Chromium's processes have their whole command line in the first argument.
@@ -198,6 +229,7 @@ const DESKTOPS = {
  * D-Bus, Wayland display and a fake `wallet`, `kwallet` or `secret-service`. Only one can be open.
  */
 export async function isolatedSession({ root, wallet = 'kwallet', fakes }) {
+  requireSandbox()
   const home = join(root, 'home')
   const [bin, run, tmp, chain] = ['bin', 'run', 'tmp', 'chain'].map((name) => join(root, name))
   for (const folder of [bin, tmp, chain, join(home, '.config'), join(home, '.cache'), join(home, '.local/share')]) mkdirSync(folder, { recursive: true })
@@ -256,18 +288,9 @@ export async function isolatedSession({ root, wallet = 'kwallet', fakes }) {
     output: () => (existsSync(join(chain, 'output')) ? readFileSync(join(chain, 'output'), 'utf8') : ''),
     /** Ends everything in the sandbox but this program: all of it was started for this session. */
     async close() {
+      requireSandbox()
       await waitFor(
-        () => {
-          const left = processes()
-          for (const { pid } of left) {
-            try {
-              process.kill(pid, 'SIGKILL')
-            } catch {
-              // It has just ended.
-            }
-          }
-          return left.length === 0
-        },
+        () => killAll().length === 0,
         20_000,
         () => `these to end: ${processes().map(({ pid, args }) => `${pid} ${args[0]}`).join(', ')}`
       )
