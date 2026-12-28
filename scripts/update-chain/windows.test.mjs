@@ -1,0 +1,143 @@
+// node --test scripts/update-chain/windows.test.mjs
+// The parts of windows.mjs that can be tried on a machine that is kept. Nothing here installs
+// anything, or writes to the registry, the firewall or the certificates.
+import assert from 'node:assert/strict'
+import { execFile, spawn, spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { waitFor } from './lib.mjs'
+import { checkMachine, installRecord, installers, mainProcesses, openChain, ownProcesses, placesOf, processes, signForTest } from './windows-session.mjs'
+
+const onWindows = { skip: process.platform !== 'win32' && 'needs Windows' }
+const places = placesOf(process.platform === 'win32' ? 'C:\\Users\\someone' : '/home/someone')
+let folder
+before(() => (folder = mkdtempSync(join(tmpdir(), 'windows-chain-'))))
+after(() => rmSync(folder, { recursive: true, force: true }))
+
+test('windows.mjs does nothing without KARUI_DISPOSABLE_WINDOWS=1', () => {
+  const { KARUI_DISPOSABLE_WINDOWS, ...env } = process.env
+  for (const more of [{}, { KARUI_DISPOSABLE_WINDOWS: '' }, { KARUI_DISPOSABLE_WINDOWS: 'true' }]) {
+    const run = spawnSync(process.execPath, [fileURLToPath(new URL('windows.mjs', import.meta.url)), '--host', folder, '--hml', folder], { env: { ...env, ...more }, encoding: 'utf8' })
+    assert.equal(run.status, 1)
+    assert.match(run.stderr, /^update-chain: this installs and removes HML/)
+    assert.equal(run.stdout, '')
+  }
+})
+
+test('the variable alone is not enough', () => {
+  const env = { KARUI_DISPOSABLE_WINDOWS: '1' }
+  const none = () => false
+  assert.throws(() => checkMachine({ env, platform: 'linux', places, exists: none }), /needs Windows/)
+  for (const [name, path] of Object.entries(places)) {
+    const check = () => checkMachine({ env, platform: 'win32', places, exists: (file) => file === path })
+    if (name === 'home') check()
+    else assert.throws(check, /there is an HML here/, name)
+  }
+})
+
+test("only HML's own processes are seen as its own", () => {
+  const at = placesOf('C:\\Users\\someone')
+  const local = 'c:\\users\\SOMEONE\\AppData\\Local'
+  const all = [
+    { pid: 1, exe: `${local}\\Programs\\hml\\hml.exe`, command: '"hml.exe"' },
+    { pid: 2, exe: `${local}\\Programs\\hml\\hml.exe`, command: '"hml.exe" --type=gpu-process' },
+    { pid: 3, exe: `${local}\\Programs\\hml\\hml.exe`, command: '"hml.exe" --cli games' },
+    { pid: 4, exe: `${local}\\Programs\\hml\\hml-rescue.exe`, command: 'hml-rescue.exe' },
+    { pid: 5, exe: `${local}\\hml-updater\\pending\\hml-1.90.0-setup.exe`, command: 'x' },
+    { pid: 6, exe: `${local}\\karui\\hml-electron-setup.exe`, command: 'x' },
+    { pid: 7, exe: `${local}\\Programs\\hml-other\\hml.exe`, command: '"hml.exe"' },
+    { pid: 8, exe: 'D:\\hml\\hml.exe', command: '"hml.exe"' }
+  ]
+  const pids = (found) => found.map(({ pid }) => pid)
+  assert.deepEqual(pids(ownProcesses(all, at)), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(pids(mainProcesses(all, at)), [1])
+  assert.deepEqual(pids(installers(all, at)), [5, 6])
+})
+
+// What hook.cjs needs of an app and its engine.
+const ELECTRON = `const { EventEmitter } = require('node:events')
+class BrowserWindow {
+  webContents = Object.assign(new EventEmitter(), { send() {} })
+  async loadFile() { this.webContents.emit('did-finish-load') }
+}
+const app = Object.assign(new EventEmitter(), {
+  getVersion: () => '1.90.0', requestSingleInstanceLock: () => true, releaseSingleInstanceLock() {}, whenReady: async () => {},
+  quit() { app.emit('quit'); process.exit(0) }
+})
+module.exports = { app, BrowserWindow, ipcMain: { handle() {} }, safeStorage: {} }`
+const MAIN = `const { app, BrowserWindow, ipcMain } = require('electron')
+app.requestSingleInstanceLock()
+ipcMain.handle('double', (_event, n) => n * 2)
+new BrowserWindow().loadFile('x')`
+
+/** An app with the hook where windows-builds.mjs puts it. */
+function fakeApp(name, manifest = {}) {
+  const app = join(folder, name)
+  for (const path of ['resources', 'out', 'node_modules/electron']) mkdirSync(join(app, path), { recursive: true })
+  copyFileSync(new URL('hook.cjs', import.meta.url), join(app, 'resources/hook.cjs'))
+  writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'fake', hmlChainMain: './out/main.js', ...manifest }))
+  writeFileSync(join(app, 'out/main.js'), MAIN)
+  writeFileSync(join(app, 'node_modules/electron/index.js'), ELECTRON)
+  return join(app, 'resources/hook.cjs')
+}
+
+test('the hook answers, and notices another one that uses the data folder', { timeout: 60_000 }, async () => {
+  const chain = openChain(join(folder, 'chain'))
+  // By its package.json, as after an installer started it.
+  const hook = fakeApp('app', { hmlChainDir: chain.folder })
+  const { HML_CHAIN_DIR, ...env } = process.env
+  const first = spawn(process.execPath, [hook], { env, stdio: 'ignore' })
+  const ended = new Promise((done) => first.on('exit', done))
+  try {
+    await waitFor(() => chain.journal('listening').length === 1 && chain.journal('loaded').length === 1, 20_000, 'the first app')
+    assert.equal(await chain.ask(first.pid, 'invoke', { channel: 'double', args: [21] }), 42)
+    await assert.rejects(chain.ask(first.pid, 'invoke', { channel: 'none' }), /HML answers no none/)
+    const second = chain.start(process.execPath, [hook])
+    try {
+      await waitFor(() => chain.journal('listening').length === 2, 20_000, 'the second app')
+      assert.deepEqual(chain.journal('lock').map(({ pid, beside }) => ({ pid, beside })), [{ pid: first.pid, beside: [] }, { pid: second, beside: [first.pid] }])
+    } finally {
+      process.kill(second, 'SIGKILL')
+    }
+    await chain.ask(first.pid, 'delayExit', { seconds: 1 })
+    await chain.ask(first.pid, 'quit')
+    assert.equal(await ended, 0)
+    assert.ok(Date.now() - chain.journal('exit-delayed')[0].at >= 1000)
+    // Neither of them runs now: the first one said so, the second one couldn't.
+    const third = chain.start(process.execPath, [hook])
+    try {
+      await waitFor(() => chain.journal('lock').length === 3, 20_000, 'the third app')
+      assert.deepEqual(chain.journal('lock')[2].beside, [])
+    } finally {
+      process.kill(third, 'SIGKILL')
+    }
+  } finally {
+    first.kill('SIGKILL')
+  }
+})
+
+test('without a folder the hook does nothing', async () => {
+  const hook = fakeApp('plain')
+  const { HML_CHAIN_DIR, ...env } = process.env
+  writeFileSync(join(folder, 'plain/out/main.js'), "console.log('the app runs')")
+  const run = await new Promise((done) => execFile(process.execPath, [hook], { env }, (error, stdout) => done({ error, stdout })))
+  assert.deepEqual(run, { error: null, stdout: 'the app runs\n' })
+})
+
+test('Windows says what runs and what is installed', { ...onWindows, timeout: 60_000 }, async () => {
+  const own = (await processes()).find(({ pid }) => pid === process.pid)
+  assert.equal(own.exe.toLowerCase(), process.execPath.toLowerCase())
+  assert.match(own.command, /windows\.test\.mjs/)
+  assert.deepEqual(await installRecord(join(folder, 'nowhere [1]')), { entries: [], shortcuts: [] })
+})
+
+test('a program is signed, by nobody that Windows trusts', { ...onWindows, timeout: 60_000 }, async () => {
+  const file = join(folder, 'signed.exe')
+  copyFileSync(process.execPath, file)
+  const size = readFileSync(file).length
+  assert.match(await signForTest(file, { trust: false }), /^[0-9A-F]{40}$/)
+  assert.notEqual(readFileSync(file).length, size)
+})

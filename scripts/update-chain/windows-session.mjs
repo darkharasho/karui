@@ -1,0 +1,218 @@
+// What windows.mjs asks of Windows: whether it may run here, what is installed and what runs. HML
+// uses the real user's folders and registry there, as Electron takes no others, so everything in
+// them is this program's own only because `checkMachine` found none of it before.
+import { execFile, spawn } from 'node:child_process'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { createConnection } from 'node:net'
+import { join, win32 } from 'node:path'
+import { PATIENCE, dataFolder, waitFor } from './lib.mjs'
+
+/** HML's folders of the user whose home folder is `home`. */
+export function placesOf(home) {
+  const local = join(home, 'AppData/Local')
+  return {
+    home,
+    install: join(local, 'Programs/hml'),
+    data: dataFolder(home),
+    /** electron-updater's downloads, and the copy of the installer that installed HML. */
+    updater: join(local, 'hml-updater'),
+    /** KarUI's record of its launches, and the installer karui-rescue downloaded. */
+    karui: join(local, 'karui'),
+    games: join(home, 'Games')
+  }
+}
+
+/** Throws unless this is a Windows that may be changed and has no HML. Looks at `env` before all else. */
+export function checkMachine({ env, platform, places, exists = existsSync }) {
+  if (env.KARUI_DISPOSABLE_WINDOWS !== '1') {
+    throw new Error("this installs and removes HML, deletes its data, and changes the registry, the firewall and the trusted certificates. It is for a Windows that is thrown away afterwards; there, set KARUI_DISPOSABLE_WINDOWS=1")
+  }
+  if (platform !== 'win32') throw new Error('this needs Windows')
+  const { home, ...own } = places
+  const found = Object.values(own).filter((path) => exists(path))
+  if (found.length) throw new Error(`there is an HML here, or what one left: ${found.join(', ')}. This needs a Windows without`)
+}
+
+/**
+ * Runs `script` in Windows PowerShell with `job` as `$job`, and returns what it writes. It is given
+ * encoded, and the job in the environment, so that nothing needs quoting.
+ */
+export function powershell(script, job = {}) {
+  const text = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$job = $env:HML_CHAIN_JOB | ConvertFrom-Json
+${script}`
+  // PowerShell 7's modules, which it names here, don't load in this one.
+  const { PSModulePath, ...env } = process.env
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')]
+  return new Promise((done, fail) => {
+    const options = { env: { ...env, HML_CHAIN_JOB: JSON.stringify(job) }, windowsHide: true, maxBuffer: 1 << 26 }
+    execFile('powershell.exe', args, options, (error, stdout, stderr) => (error ? fail(new Error(`PowerShell: ${stderr.trim() || error.message}`)) : done(stdout)))
+  })
+}
+
+const ask = async (script, job) => JSON.parse(await powershell(`${script} | ConvertTo-Json -Depth 4 -Compress`, job))
+
+/** Every process whose program Windows tells us: `pid`, `exe` and `command`, its command line. */
+export async function processes() {
+  const found = await ask('@{ all = @(Get-CimInstance Win32_Process | Where-Object ExecutablePath | ForEach-Object { @{ pid = $_.ProcessId; exe = $_.ExecutablePath; command = [string]$_.CommandLine } }) }')
+  return found.all
+}
+
+const isIn = (exe, folder) => win32.normalize(exe).toLowerCase().startsWith(`${win32.normalize(folder).toLowerCase()}\\`)
+
+/** HML's processes of either engine, its installers and its rescue program. */
+export const ownProcesses = (all, places) => all.filter(({ exe }) => [places.install, places.updater, places.karui].some((folder) => isIn(exe, folder)))
+
+/** HML's main processes, of either engine, without those of `hml --cli`. */
+export const mainProcesses = (all, places) =>
+  all.filter(({ exe, command }) => isIn(exe, places.install) && win32.basename(exe).toLowerCase() === 'hml.exe' && !/ --(type=|cli\b)/.test(command))
+
+/** The installers that run, downloaded by an update or by karui-rescue. */
+export const installers = (all, places) => all.filter(({ exe }) => isIn(exe, places.updater) || isIn(exe, places.karui))
+
+/**
+ * What Windows has on record about the HML in `folder`: its `entries` under installed apps, of
+ * this user and of the machine, and the `shortcuts` on the desktop and in the Start menu.
+ */
+export function installRecord(folder) {
+  const script = `
+$roots = 'HKCU:\\Software', 'HKLM:\\Software', 'HKLM:\\Software\\WOW6432Node'
+$isHere = { param($text) ([string]$text).IndexOf($job.folder, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
+$entries = @(foreach ($root in $roots) {
+  Get-ChildItem "$root\\Microsoft\\Windows\\CurrentVersion\\Uninstall" -ErrorAction Ignore | ForEach-Object {
+    $entry = Get-ItemProperty -LiteralPath $_.PSPath
+    if ($entry.DisplayName -like 'HML*' -or (& $isHere $entry.UninstallString)) {
+      @{ key = $_.Name; name = $entry.DisplayName; version = $entry.DisplayVersion; uninstall = $entry.UninstallString }
+    }
+  }
+})
+$shell = New-Object -ComObject WScript.Shell
+$shortcuts = @(foreach ($place in 'Desktop', 'Programs', 'CommonDesktopDirectory', 'CommonPrograms') {
+  $path = [Environment]::GetFolderPath($place)
+  if ($path) {
+    Get-ChildItem -LiteralPath $path -Filter *.lnk -Recurse -ErrorAction Ignore | ForEach-Object {
+      $target = $shell.CreateShortcut($_.FullName).TargetPath
+      if ($_.BaseName -eq 'HML' -or (& $isHere $target)) { @{ place = $place; file = $_.FullName; target = $target } }
+    }
+  }
+})
+@{ entries = $entries; shortcuts = $shortcuts }`
+  return ask(script, { folder: win32.normalize(folder) })
+}
+
+const RULE = 'HML update chain'
+
+/** Keeps every HML in `folder` off the network. Windows never filters 127.0.0.1, where the feed is. */
+export const blockNetwork = (folder) =>
+  powershell(`Set-NetFirewallProfile -All -Enabled True
+New-NetFirewallRule -DisplayName $job.rule -Direction Outbound -Action Block -Program $job.program | Out-Null`, { rule: RULE, program: win32.join(win32.normalize(folder), 'hml.exe') })
+
+export const unblockNetwork = () => powershell('Get-NetFirewallRule | Where-Object DisplayName -eq $job.rule | Remove-NetFirewallRule', { rule: RULE })
+
+/**
+ * Signs `file` with a new certificate, which nobody else has the key of and which this machine
+ * trusts if `trust`. Returns the certificate's thumbprint, for `forget`.
+ */
+export async function signForTest(file, { trust }) {
+  const script = `
+$rsa = [Security.Cryptography.RSA]::Create(2048)
+$request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=HML update chain', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$usage = [Security.Cryptography.OidCollection]::new()
+$usage.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3')) | Out-Null
+$request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($usage, $false))
+$made = $request.CreateSelfSigned([DateTimeOffset]::Now.AddHours(-1), [DateTimeOffset]::Now.AddDays(1))
+$certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($made.Export('Pfx', 'x'), 'x')
+if ($job.trust) {
+  $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+  $store.Open('ReadWrite')
+  $store.Add([Security.Cryptography.X509Certificates.X509Certificate2]::new($certificate.RawData))
+  $store.Close()
+}
+$signature = Set-AuthenticodeSignature -LiteralPath $job.file -Certificate $certificate -HashAlgorithm SHA256
+$result = @{ status = [string]$signature.Status; isSigned = $null -ne $signature.SignerCertificate; thumbprint = $certificate.Thumbprint }
+# Windows keeps the key in a file until then.
+$certificate.Reset()
+$result`
+  const { status, isSigned, thumbprint } = await ask(script, { file: win32.normalize(file), trust })
+  if (!isSigned || (trust && status !== 'Valid')) {
+    if (trust) await forget(thumbprint)
+    throw new Error(`${file} could not be signed: ${status}`)
+  }
+  return thumbprint
+}
+
+/** Has this machine not trust the certificate any more. */
+export const forget = (thumbprint) =>
+  powershell(`$store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+$store.Open('ReadWrite')
+foreach ($certificate in $store.Certificates.Find('FindByThumbprint', $job.thumbprint, $false)) { $store.Remove($certificate) }
+$store.Close()`, { thumbprint })
+
+/** Saves a picture of the whole screen in `file`. */
+export const takePicture = (file) =>
+  powershell(`Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$screen = [Windows.Forms.SystemInformation]::VirtualScreen
+$picture = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
+$graphics = [Drawing.Graphics]::FromImage($picture)
+$graphics.CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $screen.Size)
+$picture.Save($job.file)`, { file: win32.normalize(file) })
+
+/** What the hooks write in `folder`, and what is asked of them. */
+export function openChain(folder) {
+  rmSync(folder, { recursive: true, force: true })
+  mkdirSync(folder, { recursive: true })
+  const text = (name) => (existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8') : '')
+  return {
+    folder,
+    /** Every event so far, or those called `event`. */
+    journal(event) {
+      const all = text('journal').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      return event ? all.filter((entry) => entry.event === event) : all
+    },
+    /** What the programs said that `start` started. An installer's HML says it to nobody. */
+    output: () => text('output'),
+    start(file, args = [], env = {}) {
+      const output = openSync(join(folder, 'output'), 'a')
+      const child = spawn(file, args, { env: { ...process.env, HML_CHAIN_DIR: folder, ...env }, stdio: ['ignore', output, output] })
+      closeSync(output)
+      child.on('error', () => {})
+      child.unref()
+      return child.pid
+    },
+    /** Asks the hook in the HML with process id `pid`. */
+    ask(pid, request, params = {}) {
+      return new Promise((done, fail) => {
+        const connection = createConnection(process.platform === 'win32' ? `\\\\.\\pipe\\hml-chain-${pid}` : join(folder, `${pid}.sock`))
+        let answer = ''
+        connection.setEncoding('utf8')
+        connection.setTimeout(PATIENCE, () => connection.destroy(new Error(`no answer to ${request}`)))
+        connection.on('connect', () => connection.write(JSON.stringify({ request, ...params }) + '\n'))
+        connection.on('data', (chunk) => (answer += chunk))
+        connection.on('error', fail)
+        connection.on('close', () => {
+          if (!answer) return fail(new Error(`the app ended before it answered ${request}`))
+          const { value, error } = JSON.parse(answer)
+          return error === undefined ? done(value) : fail(new Error(`${request}: ${error}`))
+        })
+      })
+    }
+  }
+}
+
+/** Ends the processes `ownProcesses` finds, and waits until there are none. */
+export async function endOwn(places) {
+  await waitFor(async () => {
+    const left = ownProcesses(await processes(), places)
+    for (const { pid } of left) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // It has just ended.
+      }
+    }
+    return left.length === 0
+  }, 60_000, 'HML and its installers to end')
+}

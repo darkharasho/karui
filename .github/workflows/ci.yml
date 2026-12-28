@@ -545,7 +545,7 @@ jobs:
       - name: Run the update chain
         run: |
           chmod +x host-linux/karui host-linux/karui-rescue
-          node --test scripts/update-chain/lib.test.mjs
+          node --test scripts/update-chain/lib.test.mjs scripts/update-chain/windows.test.mjs
           node scripts/update-chain/linux.mjs --hml hml --host host-linux
 
   # The whole-app gate on Windows: KarUI against Electron running HML, warm and cold. windows-latest

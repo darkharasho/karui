@@ -47,11 +47,12 @@
   it opens the same data folder. On Linux KarUI has Chromium's lock too, so there Electron finds it
   and hands its arguments over. Its `additionalData` is in a form of V8's that KarUI can't read:
   `second-instance` gets `{}`.
-- **Windows: an installer doesn't see a running KarUI (M4 Task 12 closes this, in both engines'
-  installers).** electron-builder 26.15's check (`allowOnlyOneInstallerInstance.nsh`) finds two or
-  more processes in the install folder but not a single one, on Windows PowerShell 5.1, and KarUI is
-  one process. Until then, a KarUI that closes slowly during an update back to Electron can still be
-  running when Electron opens the same data folder.
+- **Windows: an `hml` command or link can still start the old HML while an update replaces it.** The
+  installer waits for whatever runs from the install folder, or ends it, once at its start and again
+  just before the old files are moved away. A program started in the moments between that second
+  look and the move can still run then, beside the updated HML. An update from the published 1.12.3 has only
+  electron-builder's check the second time, as that is in 1.12.3's own uninstaller: it doesn't see
+  a single process on Windows PowerShell 5.1.
 - **Offering the Electron version (karui-rescue) uses no proxy** and trusts only Mozilla's root
   certificates, which are built in. Behind a proxy that is required, or one that replaces
   certificates, the download fails and the user gets the release page's address instead.

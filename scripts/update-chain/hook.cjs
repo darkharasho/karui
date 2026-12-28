@@ -1,24 +1,29 @@
 'use strict'
-// Lets linux.mjs drive a real HML AppImage. builds.mjs puts this file in a copy of one and has it
-// run before HML's own main script, which it then loads. It is never part of a normal package, and
-// without HML_CHAIN_DIR it does nothing.
+// Lets linux.mjs and windows.mjs drive a real, packaged HML. builds.mjs and windows-builds.mjs put
+// this file in it and have it run before HML's own main script, which it then loads. It is never part
+// of a normal package, and without a folder it does nothing: HML_CHAIN_DIR, or on Windows, where an
+// installer starts HML without our environment, `hmlChainDir` in the app's package.json.
 //
-// It writes what happens to <HML_CHAIN_DIR>/journal, one JSON line each, and answers requests on
-// <HML_CHAIN_DIR>/<pid>.sock: one JSON line in, one out. A secret never goes to either; they get
-// its SHA-256.
+// It writes what happens to <folder>/journal, one JSON line each, and answers requests on
+// <folder>/<pid>.sock, or \\.\pipe\hml-chain-<pid> on Windows: one JSON line in, one out. A secret
+// never goes to either; they get its SHA-256.
 const { createHash } = require('node:crypto')
 const fs = require('node:fs')
-const { join } = require('node:path')
-const { hmlChainMain } = require('./package.json')
+const { dirname, join } = require('node:path')
 
-const dir = process.env.HML_CHAIN_DIR
+const isWindows = process.platform === 'win32'
+// Beside this file, or above the `resources` it is in.
+const root = fs.existsSync(join(__dirname, 'package.json')) ? __dirname : dirname(__dirname)
+const { hmlChainMain, hmlChainDir } = require(join(root, 'package.json'))
+const dir = process.env.HML_CHAIN_DIR || hmlChainDir
+const PIPES = '\\\\.\\pipe\\'
 if (dir) observe()
 if (dir && process.env.HML_CHAIN_STALL) {
   // An app that never gets as far as a window.
   journal('stalled')
   setInterval(() => {}, 60_000)
 } else {
-  require(hmlChainMain)
+  require(join(root, hmlChainMain))
 }
 
 function journal(event, more) {
@@ -36,6 +41,11 @@ function othersWithLock() {
     if (event === 'release') holders.delete(pid)
   }
   holders.delete(process.pid)
+  // KarUI can't ask whether a process runs, but Windows removes its pipe with it.
+  if (isWindows) {
+    const pipes = new Set(fs.readdirSync(PIPES))
+    return [...holders].filter((pid) => pipes.has(`hml-chain-${pid}`))
+  }
   return [...holders].filter((pid) => {
     try {
       return !/^State:\s+[ZX]/m.test(fs.readFileSync(`/proc/${pid}/status`, 'utf8'))
@@ -122,11 +132,21 @@ function observe() {
     delayExit({ seconds }) {
       app.on('quit', () => {
         journal('exit-delayed')
-        require('node:child_process').execFileSync('sleep', [String(seconds)])
+        // Windows' `timeout` needs a console. The first ping goes out at once.
+        const [program, args] = isWindows ? ['ping.exe', ['-n', String(seconds + 1), '127.0.0.1']] : ['sleep', [String(seconds)]]
+        require('node:child_process').execFileSync(program, args, { stdio: 'ignore' })
       })
     },
     register({ scheme }) {
       return app.setAsDefaultProtocolClient(scheme)
+    },
+    /** Whether `host` can be reached from here. */
+    reach({ host }) {
+      return new Promise((done) => {
+        const connection = require('node:net').connect({ host, port: 443, timeout: 5000 })
+        const say = (reached) => (connection.destroy(), done(reached))
+        connection.on('connect', () => say(true)).on('error', () => say(false)).on('timeout', () => say(false))
+      })
     },
     storage() {
       return { available: safeStorage.isEncryptionAvailable(), backend: safeStorage.getSelectedStorageBackend() }
@@ -164,8 +184,8 @@ function observe() {
     })
   })
   server.on('error', (error) => journal('hook-failed', { message: error.message }))
-  const socket = join(dir, `${process.pid}.sock`)
+  const socket = isWindows ? `${PIPES}hml-chain-${process.pid}` : join(dir, `${process.pid}.sock`)
   // The Electron HML that KarUI's brings back can have its process id.
-  fs.rmSync(socket, { force: true })
+  if (!isWindows) fs.rmSync(socket, { force: true })
   server.listen(socket, () => journal('listening'))
 }

@@ -1,0 +1,474 @@
+#!/usr/bin/env node
+// HML's update chain on Windows with real installers: the published Electron HML, KarUI builds and
+// the way back, each step through the app's own updater. ONLY FOR A WINDOWS THAT IS THROWN AWAY: it
+// installs HML for the real user. It does nothing without KARUI_DISPOSABLE_WINDOWS=1, or where
+// there is an HML already.
+//
+//   node scripts/update-chain/windows.mjs --host <folder> [--hml <checkout>] [--only <case>[,<case>]]
+//
+// `--host` is what scripts/build-host-windows.ps1 makes. `--hml` is an HML checkout of its karui
+// branch with its packages installed, else $HML_DIR; its committed state is packed. It has to run
+// as an administrator, on a desktop: it blocks HML's way to the network, and for `back-by-offer`,
+// where karui-rescue takes only a signed installer, it signs one with a certificate that this
+// machine trusts until the end. Pictures of the screen are left in target/update-chain/pictures.
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { parseArgs, promisify } from 'node:util'
+import { FEED_PORT, PUBLISHED, target } from './builds.mjs'
+import { redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
+import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
+import { CHAIN_DIR, describeAgain, followFeed, hookPublished, prepare } from './windows-builds.mjs'
+import {
+  blockNetwork, checkMachine, endOwn, forget, installRecord, installers, mainProcesses, openChain, ownProcesses, placesOf, powershell, processes,
+  signForTest, takePicture, unblockNetwork
+} from './windows-session.mjs'
+
+const CHECK = 'hml:update:check'
+const RESTART = 'hml:update:restart'
+/** For an installer and the start of what it installed, on a slow runner. */
+const PATIENCE = 240_000
+/** How long an old app stays after it was told to quit, in the case about that. */
+const SLOW_EXIT = 5
+const PICTURES = join(target, 'pictures')
+
+const isRunning = (pid) => {
+  try {
+    return process.kill(pid, 0)
+  } catch {
+    return false
+  }
+}
+
+/** One case's HML, the user's data for it, and what is done with it. */
+class Chain {
+  static async open(context) {
+    const chain = Object.assign(new Chain(), context, { secrets: [], record: undefined })
+    await chain.clean()
+    chain.session = openChain(CHAIN_DIR)
+    seedProfile(chain.places.home)
+    return chain
+  }
+
+  get program() {
+    return join(this.places.install, 'hml.exe')
+  }
+
+  /** Removes HML and everything of its user. */
+  async clean() {
+    const { places } = this
+    await endOwn(places)
+    if (existsSync(join(places.install, 'Uninstall HML.exe'))) await this.uninstall()
+    for (const folder of [places.install, places.data, places.updater, places.karui, places.games]) {
+      rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 })
+    }
+  }
+
+  async uninstall() {
+    const { install } = this.places
+    // It goes on in a copy of itself.
+    await promisify(execFile)(join(install, 'Uninstall HML.exe'), ['/currentuser', '/S'])
+    await waitFor(async () => !existsSync(install) && !(await installRecord(install)).entries.length, PATIENCE, 'HML to be uninstalled')
+  }
+
+  /** Runs the installer `setup` as a user does, but without its window, and without starting HML. */
+  async install(setup) {
+    await promisify(execFile)(setup, ['/S'])
+    if (setup === this.builds.published) {
+      await hookPublished(this.hml, this.places.install, join(target, 'hooking'))
+      followFeed(this.hml, this.places.install)
+    }
+    this.record = await installRecord(this.places.install)
+  }
+
+  /** The files of the installed HML. */
+  files() {
+    const entries = readdirSync(this.places.install, { recursive: true, withFileTypes: true })
+    return entries.filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name).slice(this.places.install.length + 1)).sort()
+  }
+
+  /** One HML is installed, `engine`'s `version`, where Windows had the first one of the case. */
+  async checkInstalled(engine, version) {
+    await this.waitFor(async () => !installers(await processes(), this.places).length, 'the installer to end')
+    const record = await installRecord(this.places.install)
+    assert.equal(record.entries.length, 1, 'the entries under installed apps')
+    assert.equal(record.entries[0].version, version)
+    const lasting = ({ entries, shortcuts }) => ({ entries: entries.map(({ key, name, uninstall }) => ({ key, name, uninstall })), shortcuts })
+    assert.deepEqual(lasting(record), lasting(this.record), 'the entry and the shortcuts')
+    // Nothing of the other engine's is left.
+    const files = this.files()
+    const own = (name) => /(^|\\)(app\.asar|ffmpeg\.dll|[^\\]+\.pak)$/.test(name)
+    if (engine === 'karui') assert.deepEqual(files.filter(own), [], "Electron's files")
+    else assert.deepEqual(files.filter((name) => /^(hml-rescue\.exe|resources\\app\\.*)$/.test(name)), [], "KarUI's files")
+    assert.ok(files.includes(engine === 'karui' ? 'hml-rescue.exe' : 'resources\\app.asar'), `${engine} is not what is installed`)
+  }
+
+  /** What there is to say about a case that waits in vain. */
+  async state(events = 12) {
+    const running = ownProcesses(await processes().catch(() => []), this.places).map(({ pid, command }) => `${pid} ${command}`)
+    const journal = this.session.journal().slice(-events).map((event) => JSON.stringify(event))
+    // Before it is shortened: part of a secret would not be found.
+    const output = redact(this.session.output(), this.confidential()).split('\n').filter((line) => !line.startsWith('karui: image ')).slice(-15).map((line) => line.slice(0, 300))
+    return [`running: ${running.join(', ') || 'none'}`, 'last events:', ...journal, 'last output:', ...output].join('\n    ')
+  }
+
+  confidential() {
+    return this.secrets.map(({ text }) => text)
+  }
+
+  async waitFor(fn, what) {
+    try {
+      return await waitFor(fn, PATIENCE, what)
+    } catch (error) {
+      throw new Error(`${error.message}\n    ${await this.state()}`)
+    }
+  }
+
+  /** Waits until exactly one HML runs, that of `engine` and `version`, with its page loaded. */
+  async one(engine, version) {
+    const what = `one running HML, ${engine} ${version}`
+    const running = async () => mainProcesses(await processes(), this.places).map(({ pid }) => pid)
+    const isLoaded = (pid) => {
+      const events = this.session.journal().filter((event) => event.pid === pid)
+      const last = events.findLastIndex(({ event }) => event === 'start')
+      return events[last]?.engine === engine && events[last].version === version && events.slice(last).some(({ event }) => event === 'loaded')
+    }
+    const pid = await this.waitFor(async () => {
+      // Asking Windows takes long; the journal says when it is worth it.
+      if (!this.session.journal('loaded').some((event) => isLoaded(event.pid))) return false
+      const pids = await running()
+      return pids.length === 1 && isLoaded(pids[0]) && pids[0]
+    }, what)
+    if (engine === 'karui') await this.waitFor(() => this.launches().running.length === 0, `the first frame of KarUI ${version}`)
+    assert.deepEqual(await running(), [pid], what)
+    await this.picture(`${this.name}-${engine}-${version}`)
+    return pid
+  }
+
+  /** What KarUI has on record about its launches. */
+  launches() {
+    return JSON.parse(readFileSync(join(this.places.karui, 'hml/launch.json'), 'utf8'))
+  }
+
+  async picture(name) {
+    mkdirSync(PICTURES, { recursive: true })
+    await takePicture(join(PICTURES, `${name}.png`)).catch((error) => console.log(`  no picture of ${name}: ${error.message}`))
+  }
+
+  async start(engine, version, args, env) {
+    this.session.start(this.program, args, env)
+    const pid = await this.one(engine, version)
+    assert.equal(await this.session.ask(pid, 'reach', { host: 'github.com' }), false, 'HML can reach the network')
+    return pid
+  }
+
+  /** Has the running HML find `version` in the feed's folder `feed` and download it. */
+  async download(pid, feed, version) {
+    this.feed.dir = feed
+    const downloaded = () => this.session.journal('update').find((event) => event.pid === pid && event.status === 'downloaded')
+    // Its own check at the start may be under way or over.
+    await this.waitFor(async () => {
+      const last = this.session.journal('update').findLast((event) => event.pid === pid)
+      if (!last || ['none', 'error'].includes(last.status)) await this.session.ask(pid, 'invoke', { channel: CHECK })
+      return downloaded()
+    }, `HML to download ${version}`)
+    assert.equal(downloaded().version, version)
+  }
+
+  /** Has the running HML look in `feed`, whose update it must not take, and waits for the `expected` error. */
+  async failedUpdate(pid, feed, expected) {
+    // Whatever its own check at the start came to.
+    await this.waitFor(() => ['none', 'error', 'downloaded'].includes(this.session.journal('update').findLast((event) => event.pid === pid)?.status), 'the first check')
+    const known = this.session.journal('update').length
+    this.feed.dir = feed
+    this.feed.requests.length = 0
+    await this.session.ask(pid, 'invoke', { channel: CHECK })
+    const { message } = await this.waitFor(() => this.session.journal('update').slice(known).find(({ status }) => status === 'error'), 'the update to fail')
+    assert.match(message, expected)
+    assert.ok(this.feed.requests.some((name) => name.endsWith('.exe')), 'the update was not even asked for')
+  }
+
+  /** "Restart to update", as the button does it. */
+  async updateByRestart(pid, feed, engine, version) {
+    await this.download(pid, feed, version)
+    // Its answer may come only when the app is over.
+    this.session.ask(pid, 'invoke', { channel: RESTART }).catch(() => {})
+    const next = await this.one(engine, version)
+    assert.notEqual(next, pid)
+    await this.checkInstalled(engine, version)
+    return next
+  }
+
+  async quit(pid) {
+    await this.session.ask(pid, 'quit')
+    await this.waitFor(async () => !isRunning(pid) && !mainProcesses(await processes(), this.places).length, 'HML to quit')
+  }
+
+  /** Has the running HML encrypt new secrets where HML keeps them. */
+  async writeSecrets(pid) {
+    this.secrets.push(...newSecrets(this.places.home))
+    for (const { file, text } of this.secrets) await this.session.ask(pid, 'encrypt', { file, text })
+  }
+
+  /** The running HML can decrypt every secret, and tells its user that it has them. */
+  async checkSecrets(pid) {
+    const unread = []
+    for (const { name, file, text } of this.secrets) {
+      if ((await this.session.ask(pid, 'decrypt', { file })) !== sha256(text)) unread.push(name)
+    }
+    assert.deepEqual(unread, [], 'secrets that do not decrypt')
+    for (const channel of ['hml:ghTokenStatus', 'hml:nxStatus']) {
+      const { set, encryptionAvailable } = await this.session.ask(pid, 'invoke', { channel })
+      assert.deepEqual({ set, encryptionAvailable }, { set: true, encryptionAvailable: true }, channel)
+    }
+  }
+
+  /** The hash of the key that the secrets need, as Windows encrypted it. */
+  keyHash() {
+    return sha256(JSON.parse(readFileSync(join(this.places.data, 'Local State'), 'utf8')).os_crypt.encrypted_key)
+  }
+
+  /** What must be true of any case, whatever was done in it. */
+  async checkAlways() {
+    const overlaps = this.session.journal('lock').filter(({ got, beside }) => got && beside.length)
+    assert.equal(overlaps.length, 0, `an HML opened the data folder while another one used it\n    ${await this.state(40)}`)
+    assert.deepEqual(this.session.journal('hook-failed'), [])
+    const said = this.session.output() + JSON.stringify(this.session.journal())
+    assert.ok(!this.confidential().some((text) => said.includes(text)), 'a secret is in the output')
+  }
+}
+
+const setupOf = (feed, name) => join(feed, `${name}-setup.exe`)
+
+const CASES = {
+  async 'install-shape'(open) {
+    const chain = await open()
+    const { builds, places } = chain
+    await chain.install(builds.published)
+    const { entries, shortcuts } = chain.record
+    assert.equal(entries.length, 1)
+    assert.match(entries[0].key, /^HKEY_CURRENT_USER\\/)
+    assert.deepEqual(shortcuts.map(({ place, target: to }) => [place, to.toLowerCase()]).sort(), ['Desktop', 'Programs'].map((place) => [place, chain.program.replaceAll('/', '\\').toLowerCase()]))
+    // As the user does who downloads the new installer.
+    const lasting = chain.record
+    await chain.install(setupOf(builds.first, 'hml-1.90.0'))
+    chain.record = lasting
+    await chain.checkInstalled('karui', '1.90.0')
+    const updated = chain.files()
+    for (const { place, file } of shortcuts) {
+      await powershell('Start-Process -FilePath $job.file', { file })
+      const pid = await chain.one('karui', '1.90.0')
+      await chain.quit(pid)
+      console.log(`  started from ${place}`)
+    }
+    await chain.checkAlways()
+    const data = snapshot(places.home)
+    await chain.uninstall()
+    assert.deepEqual((await installRecord(places.install)).shortcuts, [], 'shortcuts that are left')
+    assert.deepEqual(snapshot(places.home), data, "the user's data after HML was uninstalled")
+    await chain.install(setupOf(builds.first, 'hml-1.90.0'))
+    assert.deepEqual(updated, chain.files(), 'an update installs what the installer alone does')
+  },
+
+  async restart(open) {
+    const chain = await open()
+    const { builds, session } = chain
+    await chain.install(builds.published)
+    let pid = await chain.start('electron', PUBLISHED)
+    for (const [feed, version] of [[builds.first, '1.90.0'], [builds.second, '1.90.1']]) {
+      // The installer must not touch the old one, nor start the new one, before it is over.
+      await session.ask(pid, 'delayExit', { seconds: SLOW_EXIT })
+      pid = await chain.updateByRestart(pid, feed, 'karui', version)
+      const { at } = session.journal('exit-delayed').at(-1)
+      const start = session.journal('start').find((event) => event.pid === pid && event.version === version)
+      assert.ok(start.at >= at + SLOW_EXIT * 1000, 'the updated HML ran beside the old one')
+    }
+    await session.ask(pid, 'relaunch')
+    await chain.waitFor(() => !isRunning(pid), 'the old app to end')
+    assert.notEqual(await chain.one('karui', '1.90.1'), pid)
+    await chain.checkAlways()
+  },
+
+  async quit(open) {
+    const chain = await open()
+    const { builds, session } = chain
+    await chain.install(builds.published)
+    for (const [engine, version, feed, next] of [['electron', PUBLISHED, builds.first, '1.90.0'], ['karui', '1.90.0', builds.second, '1.90.1']]) {
+      const pid = await chain.start(engine, version)
+      await chain.download(pid, feed, next)
+      await chain.quit(pid)
+      await chain.waitFor(async () => (await installRecord(chain.places.install)).entries[0]?.version === next, `${next} to be installed`)
+      await chain.checkInstalled('karui', next)
+      // Not started: the user quit.
+      assert.ok(!session.journal('start').some((event) => event.version === next))
+    }
+    await chain.start('karui', '1.90.1')
+    await chain.checkAlways()
+  },
+
+  async data(open) {
+    const chain = await open()
+    const { builds, places, session } = chain
+    await chain.install(builds.published)
+    let pid = await chain.start('electron', PUBLISHED)
+    await chain.writeSecrets(pid)
+    const [before, key] = [snapshot(places.home), chain.keyHash()]
+    assert.equal(Object.keys(before).length, 1 + 3 + 3 * 4, 'the files of the seeded profile')
+    for (const [feed, engine, version] of [[builds.first, 'karui', '1.90.0'], [builds.back, 'electron', '1.90.1']]) {
+      pid = await chain.updateByRestart(pid, feed, engine, version)
+      await chain.checkSecrets(pid)
+      // Offline: HML must not give the shared profile up.
+      await session.ask(pid, 'invoke', { channel: 'hml:syncNow', args: [OWNER.game, OWNER.profileId] })
+      assert.deepEqual(snapshot(places.home), before, `the files after the update to ${version}`)
+      assert.equal(chain.keyHash(), key, `the key after the update to ${version}`)
+    }
+    await chain.checkAlways()
+  },
+
+  async 'back-by-offer'(open) {
+    const chain = await open()
+    const { builds, feed, places, session } = chain
+    // karui-rescue installs only what Windows finds signed.
+    const signed = join(target, 'signed')
+    rmSync(signed, { recursive: true, force: true })
+    cpSync(builds.first, signed, { recursive: true })
+    const thumbprint = await signForTest(setupOf(signed, 'hml-electron-1.90.0'), { trust: true })
+    try {
+      await describeAgain(chain.hml, signed, 'electron.yml')
+      await chain.install(setupOf(builds.first, 'hml-1.90.0'))
+      let pid = await chain.start('karui', '1.90.0')
+      await chain.writeSecrets(pid)
+      const before = snapshot(places.home)
+      await chain.quit(pid)
+      feed.dir = signed
+      for (const n of [1, 2]) {
+        session.start(chain.program, [], { HML_CHAIN_STALL: '1' })
+        const stalled = await chain.waitFor(() => session.journal('stalled')[n - 1], `launch ${n}, which draws nothing`)
+        process.kill(stalled.pid, 'SIGKILL')
+        await chain.waitFor(() => !isRunning(stalled.pid), 'it to end')
+      }
+      // What the user is asked, for a picture; nobody answers.
+      session.start(chain.program)
+      const rescue = await chain.waitFor(async () => (await processes()).find(({ exe }) => exe.toLowerCase().endsWith('\\hml-rescue.exe')), 'the offer')
+      await chain.waitFor(async () => (await powershell('[int64](Get-Process -Id $job.pid).MainWindowHandle', { pid: rescue.pid })).trim() !== '0', "the offer's window")
+      await chain.picture('back-by-offer-question')
+      await endOwn(places)
+
+      session.start(chain.program, [], { KARUI_RESCUE_ANSWER: 'install' })
+      pid = await chain.one('electron', '1.90.0')
+      await chain.checkInstalled('electron', '1.90.0')
+      await chain.checkSecrets(pid)
+      feed.requests.length = 0
+      pid = await chain.updateByRestart(pid, builds.second, 'electron', '1.90.1')
+      assert.ok(feed.requests.includes('electron.yml') && !feed.requests.includes('latest.yml'), 'it follows the electron channel')
+      await chain.checkSecrets(pid)
+      assert.deepEqual(snapshot(places.home), before)
+      await chain.checkAlways()
+    } finally {
+      await forget(thumbprint)
+    }
+  },
+
+  async 'back-for-all'(open) {
+    // By then the default channel has Electron again, and the other two have what they always had.
+    for (const [name, engine, next] of [['hml', 'karui', 'electron'], ['hml-karui', 'karui', 'karui'], ['hml-electron', 'electron', 'electron']]) {
+      const chain = await open()
+      const { back, first } = chain.builds
+      await chain.install(setupOf(first, `${name}-1.90.0`))
+      const pid = await chain.start(engine, '1.90.0')
+      await chain.updateByRestart(pid, back, next, '1.90.1')
+      const installer = `${name}-1.90.1-setup.exe`
+      assert.deepEqual([...new Set(chain.feed.requests.filter((file) => /-1\.90\.1-setup\.exe$/.test(file)))], [installer], 'what it downloaded')
+      await chain.checkAlways()
+    }
+  },
+
+  async 'bad-download'(open) {
+    const ways = {
+      corrupted: { spoil: (chain) => (chain.feed.damage = true), says: /sha512 checksum mismatch/ },
+      // Which is what the packages for users ask for.
+      'signed by nobody': { spoil: (chain) => followFeed(chain.hml, chain.places.install, { publisherName: ['Somebody'] }), says: /not signed by the application owner/ }
+    }
+    for (const [from, engine, version, next] of [['published', 'electron', PUBLISHED, 'first'], ['first', 'karui', '1.90.0', 'second']]) {
+      for (const [way, { spoil, says }] of Object.entries(ways)) {
+        const chain = await open()
+        const { builds } = chain
+        const where = `${engine} ${version}, ${way}`
+        await chain.install(from === 'published' ? builds.published : setupOf(builds.first, 'hml-1.90.0'))
+        const files = chain.files()
+        spoil(chain)
+        const pid = await chain.start(engine, version)
+        await chain.failedUpdate(pid, builds[next], says)
+        assert.equal(await chain.one(engine, version), pid, where)
+        await chain.quit(pid)
+        await chain.checkInstalled(engine, version)
+        assert.deepEqual(chain.files(), files, `${where}: the installed files`)
+        await chain.start(engine, version)
+        await chain.checkAlways()
+      }
+    }
+  }
+}
+
+/** Runs the cases called `only`; whether all passed. */
+async function runCases({ only, hml, builds, places }) {
+  // What the feed has until a case says otherwise, so that no app updates before it should.
+  const nothing = join(target, 'no-release')
+  mkdirSync(nothing, { recursive: true })
+  rmSync(PICTURES, { recursive: true, force: true })
+  const context = { hml, builds, places, feed: await serveFeed(nothing, FEED_PORT) }
+  let failed = 0
+  await blockNetwork(places.install)
+  try {
+    for (const name of only) {
+      const start = Date.now()
+      let chain, failure
+      try {
+        await CASES[name](async () => {
+          Object.assign(context.feed, { dir: nothing, damage: false, requests: [] })
+          chain = await Chain.open({ ...context, name })
+          return chain
+        })
+      } catch (error) {
+        failure = error
+        await chain?.picture(`${name}-failed`)
+      }
+      console.log(`${failure ? 'FAIL' : 'ok'} ${name} (${((Date.now() - start) / 1000).toFixed(1)} s)`)
+      if (failure) {
+        failed += 1
+        console.log(`  ${redact(failure.message, chain?.confidential() ?? [])}`)
+        console.log(failure.stack.split('\n').filter((line) => /^\s+at .*windows\.mjs/.test(line)).slice(0, 4).join('\n'))
+      }
+    }
+  } finally {
+    context.feed.close()
+    await Object.assign(new Chain(), context).clean()
+    await unblockNetwork()
+  }
+  return failed === 0
+}
+
+function readOptions() {
+  const text = { type: 'string' }
+  const { values } = parseArgs({ options: { only: text, hml: text, host: text } })
+  const only = values.only?.split(',') ?? Object.keys(CASES)
+  const unknown = only.filter((name) => !Object.hasOwn(CASES, name))
+  if (unknown.length) throw new Error(`no case ${unknown.join(', ')}; there are ${Object.keys(CASES).join(', ')}`)
+  const hml = values.hml ?? process.env.HML_DIR
+  if (!hml || !values.host) throw new Error('--host and --hml are needed')
+  return { only, hml: resolve(hml), host: resolve(values.host) }
+}
+
+try {
+  const places = placesOf(homedir())
+  checkMachine({ env: process.env, platform: process.platform, places })
+  const { only, hml, host } = readOptions()
+  const { versions, ...builds } = prepare({ hml, host })
+  console.log(`update-chain: HML ${versions.hml}, KarUI ${versions.karui}, host ${versions.host}`)
+  process.exitCode = (await runCases({ only, hml, builds, places })) ? 0 : 1
+} catch (error) {
+  console.error(`update-chain: ${error.message}`)
+  process.exitCode = 1
+}

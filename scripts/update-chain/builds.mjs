@@ -6,20 +6,20 @@ import { createHash } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '../..')
-const hook = join(here, 'hook.cjs')
+export const hook = join(here, 'hook.cjs')
 export const target = join(repo, 'target/update-chain')
 
 /** Where the feed is in the sandbox: the port is free there, and the packages have it built in. */
 export const FEED_PORT = 18990
 export const PUBLISHED = '1.12.3'
-const RELEASES = 'https://github.com/darkharasho/hml/releases/download'
+export const RELEASES = 'https://github.com/darkharasho/hml/releases/download'
 
-const run = (command, args, options) => execFileSync(command, args, { stdio: ['ignore', 'inherit', 'inherit'], ...options })
-const read = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim()
+export const run = (command, args, options) => execFileSync(command, args, { stdio: ['ignore', 'inherit', 'inherit'], ...options })
+export const read = (command, args) => execFileSync(command, args, { encoding: 'utf8' }).trim()
 
 /** A folder to make something in. Its name has our process id, for `removeStale`. */
 const partFolder = () => mkdtempSync(join(target, `.part-${process.pid}-`))
@@ -34,7 +34,7 @@ export function removeStale(prefix) {
 }
 
 /** Makes the folder `name` with `make(folder)` unless it is there already; an unfinished one never is. */
-function once(name, make) {
+export function once(name, make) {
   const folder = join(target, name)
   if (existsSync(folder)) return folder
   console.log(`update-chain: making ${name}`)
@@ -50,7 +50,7 @@ function once(name, make) {
 }
 
 /** A short hash of files and folders by path below this repo or as given, and of `more`. */
-function hashOf(paths, more = '') {
+export function hashOf(paths, more = '') {
   const hash = createHash('sha256').update(more)
   const add = (path, name) => {
     if (['node_modules', 'target', 'test', 'README.md'].includes(name)) return
@@ -71,9 +71,9 @@ function checkHost(dir) {
   if (newer) throw new Error(`${host} is older than ${newer}: run scripts/build-host-linux.sh`)
 }
 
-const sha512 = (file) => createHash('sha512').update(readFileSync(file)).digest('base64')
+export const sha512 = (file) => createHash('sha512').update(readFileSync(file)).digest('base64')
 
-function yaml(hml) {
+export function yaml(hml) {
   return createRequire(join(hml, 'package.json'))('js-yaml')
 }
 
@@ -118,7 +118,7 @@ function release({ hml, host, version, defaultEngine }) {
 }
 
 /** Whether a file below `folder`, or in an asar archive there, is hook.cjs or has its text. */
-function hasHook(folder) {
+export function hasHook(folder) {
   const mark = Buffer.from('HML_CHAIN_DIR')
   return readdirSync(folder, { recursive: true, withFileTypes: true }).some(
     (entry) => entry.isFile() && (entry.name === 'hook.cjs' || readFileSync(join(entry.parentPath, entry.name)).includes(mark))
@@ -144,6 +144,25 @@ function unpackedFiles(asar, archive) {
   return found.sort()
 }
 
+/** Puts hook.cjs in the app of the asar `archive`, by way of the new folder `work`. */
+export async function hookArchive(hml, archive, work) {
+  const asar = await import(pathToFileURL(createRequire(join(hml, 'package.json')).resolve('@electron/asar')))
+  const before = unpackedFiles(asar, archive)
+  // An installer leaves out what its unpacker can't read, like the 7-Zip for ARM. HML doesn't need it here.
+  for (const path of before) {
+    const file = join(`${archive}.unpacked`, path)
+    if (existsSync(file)) continue
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, '')
+  }
+  asar.extractAll(archive, work)
+  addHook(work)
+  rmSync(`${archive}.unpacked`, { recursive: true })
+  const unpackDir = `{${[...new Set(before.map((path) => (path.startsWith('/node_modules/') ? path.split('/').slice(1, 3) : path.split('/').slice(1, 2)).join('/')))].join(',')}}`
+  await asar.createPackageWithOptions(work, archive, { unpackDir })
+  if (unpackedFiles(asar, archive).join() !== before.join()) throw new Error(`${archive}: other files are unpacked than before`)
+}
+
 /**
  * Writes the AppImage `from` to `to` with hook.cjs in it, following the local feed. Fails if it
  * already had the hook. `breakHost` makes its KarUI host need a glibc that no system has. Returns the
@@ -161,14 +180,7 @@ async function instrument({ hml, from, to, breakHost = false }) {
     const resources = join(folder, 'resources')
     const archive = join(resources, 'app.asar')
     if (existsSync(archive)) {
-      const asar = await import(fromHml.resolve('@electron/asar'))
-      const before = unpackedFiles(asar, archive)
-      asar.extractAll(archive, join(work, 'asar'))
-      addHook(join(work, 'asar'))
-      rmSync(`${archive}.unpacked`, { recursive: true })
-      const unpackDir = `{${[...new Set(before.map((path) => (path.startsWith('/node_modules/') ? path.split('/').slice(1, 3) : path.split('/').slice(1, 2)).join('/')))].join(',')}}`
-      await asar.createPackageWithOptions(join(work, 'asar'), archive, { unpackDir })
-      if (unpackedFiles(asar, archive).join() !== before.join()) throw new Error(`${from}: other files are unpacked than before`)
+      await hookArchive(hml, archive, join(work, 'asar'))
     } else {
       addHook(join(resources, 'app'))
     }
