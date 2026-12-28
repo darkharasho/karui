@@ -63,3 +63,10 @@
   show a message with a Cancel button.
 - **Only an AppImage, or an app from a Windows installer, can be replaced.** An unpacked Linux build
   gets the release page's address.
+- **No `browser-window-created` event** on `app`. HML's `optimizer.watchWindowShortcuts`
+  (`@electron-toolkit/utils`) is called from it, so it does nothing on KarUI.
+- **The published Electron HML 1.12.3 can lose its AppImage when it updates to the first KarUI
+  release:** if HML is on another disk than `~/.cache` and that disk has no room for the update,
+  electron-updater deletes HML before the copy fails, and HML has to be downloaded again. Later versions
+  look for room first. The check compares the file systems' device numbers, so two bind mounts of one
+  file system look like one disk, though `mv` has to copy between them.
