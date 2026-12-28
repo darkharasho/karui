@@ -548,6 +548,56 @@ jobs:
           node --test scripts/update-chain/lib.test.mjs scripts/update-chain/windows.test.mjs
           node scripts/update-chain/linux.mjs --hml hml --host host-linux
 
+  # What only Windows can show of the packager: its installers, and the check for a running app that is
+  # in them, with electron-builder's NSIS and plugins from HML's node_modules. Installs nothing.
+  packager-windows:
+    name: packager-windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      HML_SHA: c6b247d2d42aa6d6e5d1151470129f8c576dc6ef  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase; the same as bench-windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out HML's karui branch
+        uses: actions/checkout@v4
+        with:
+          repository: darkharasho/hml
+          ref: karui
+          fetch-depth: 0
+          path: hml
+
+      - name: Pin HML to HML_SHA (a commit on its karui branch)
+        shell: pwsh
+        run: |
+          # After a rebase the pinned commit is on no branch that was fetched.
+          git -C hml fetch --quiet origin $env:HML_SHA
+          if ($LASTEXITCODE) { "::error::Cannot fetch HML_SHA $env:HML_SHA from darkharasho/hml: re-pin HML_SHA to the head of its karui branch"; exit 1 }
+          git -C hml checkout --quiet --detach $env:HML_SHA
+          if ($LASTEXITCODE) { "::error::Cannot check out HML_SHA $env:HML_SHA: re-pin HML_SHA to the head of darkharasho/hml's karui branch"; exit 1 }
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+
+      - name: Install HML dependencies
+        working-directory: hml
+        run: npm ci
+
+      - name: Install KarUI dependencies
+        run: npm ci
+
+      # KARUI_REQUIRE_HML makes a missing HML a failure instead of a skip.
+      - name: Test the packager
+        env:
+          KARUI_REQUIRE_HML: "1"
+          HML_DIR: ${{ github.workspace }}/hml
+        run: npx vitest run --maxWorkers=2 packages/packager
+
+      - name: Test the parts of the Windows update chain
+        run: node --test scripts/update-chain/windows.test.mjs
+
   # The whole-app gate on Windows: KarUI against Electron running HML, warm and cold. windows-latest
   # has no GPU, so GPUI runs on the Basic Render Driver (WARP) and Electron on SwiftShader/WARP:
   # every number from this job is "measured on WARP (no GPU)" (ruling C32). It runs on the CI VM's
