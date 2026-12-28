@@ -9,7 +9,9 @@ import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { waitFor } from './lib.mjs'
-import { checkMachine, installRecord, installers, mainProcesses, openChain, ownProcesses, placesOf, processes, signForTest } from './windows-session.mjs'
+import {
+  checkMachine, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, processes, protect, signForTest, withoutDebug
+} from './windows-session.mjs'
 
 const onWindows = { skip: process.platform !== 'win32' && 'needs Windows' }
 const places = placesOf(process.platform === 'win32' ? 'C:\\Users\\someone' : '/home/someone')
@@ -55,6 +57,10 @@ test("only HML's own processes are seen as its own", () => {
   assert.deepEqual(pids(ownProcesses(all, at)), [1, 2, 3, 4, 5, 6])
   assert.deepEqual(pids(mainProcesses(all, at)), [1])
   assert.deepEqual(pids(installers(all, at)), [5, 6])
+  // Behind a link Windows gives the path without it.
+  const linked = placesOf('C:\\Users\\someone', { install: 'D:\\link\\hml', real: 'D:/hml' })
+  assert.deepEqual(pids(mainProcesses(all, linked)), [8])
+  assert.deepEqual(pids(ownProcesses(all, linked)), [8, 5, 6])
 })
 
 // What hook.cjs needs of an app and its engine.
@@ -132,6 +138,26 @@ test('Windows says what runs and what is installed', { ...onWindows, timeout: 60
   assert.equal(own.exe.toLowerCase(), process.execPath.toLowerCase())
   assert.match(own.command, /windows\.test\.mjs/)
   assert.deepEqual(await installRecord(join(folder, 'nowhere [1]')), { entries: [], shortcuts: [] })
+})
+
+test('an app can be made one that an installer sees but cannot end', { ...onWindows, timeout: 60_000 }, async () => {
+  const app = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const ended = new Promise((done) => app.on('exit', done))
+  try {
+    await protect(app.pid)
+    assert.equal(isRunning(app.pid), true)
+    const kill = join(folder, 'kill.cmd')
+    writeFileSync(kill, `@taskkill /F /PID ${app.pid}\r\n`)
+    const { file, args, env } = withoutDebug(kill)
+    const run = spawnSync(file, args, { env: { ...process.env, ...env }, encoding: 'utf8' })
+    assert.notEqual(run.status, 0, run.stdout + run.stderr)
+    assert.equal(isRunning(app.pid), true)
+  } finally {
+    // With the handle it was started with.
+    app.kill()
+  }
+  await ended
+  assert.equal(isRunning(app.pid), false)
 })
 
 test('a program is signed, by nobody that Windows trusts', { ...onWindows, timeout: 60_000 }, async () => {

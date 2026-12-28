@@ -132,9 +132,10 @@ function observe() {
     delayExit({ seconds }) {
       app.on('quit', () => {
         journal('exit-delayed')
-        // Windows' `timeout` needs a console. The first ping goes out at once.
+        // Windows' `timeout` needs a console. The first ping goes out at once. It can outlive the app, so
+        // it must not run in the install folder.
         const [program, args] = isWindows ? ['ping.exe', ['-n', String(seconds + 1), '127.0.0.1']] : ['sleep', [String(seconds)]]
-        require('node:child_process').execFileSync(program, args, { stdio: 'ignore' })
+        require('node:child_process').execFileSync(program, args, { stdio: 'ignore', cwd: '/' })
       })
     },
     register({ scheme }) {

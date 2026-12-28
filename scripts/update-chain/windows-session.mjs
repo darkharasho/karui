@@ -5,14 +5,20 @@ import { execFile, spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join, win32 } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { PATIENCE, dataFolder, waitFor } from './lib.mjs'
 
-/** HML's folders of the user whose home folder is `home`. */
-export function placesOf(home) {
+/**
+ * HML's folders of the user whose home folder is `home`. It is installed in `install`, unless given
+ * where the installer puts it by itself, which without links is `real`.
+ */
+export function placesOf(home, { install = join(home, 'AppData/Local/Programs/hml'), real = install } = {}) {
   const local = join(home, 'AppData/Local')
   return {
     home,
-    install: join(local, 'Programs/hml'),
+    install,
+    real,
     data: dataFolder(home),
     /** electron-updater's downloads, and the copy of the installer that installed HML. */
     updater: join(local, 'hml-updater'),
@@ -28,7 +34,7 @@ export function checkMachine({ env, platform, places, exists = existsSync }) {
     throw new Error("this installs and removes HML, deletes its data, and changes the registry, the firewall and the trusted certificates. It is for a Windows that is thrown away afterwards; there, set KARUI_DISPOSABLE_WINDOWS=1")
   }
   if (platform !== 'win32') throw new Error('this needs Windows')
-  const { home, ...own } = places
+  const { home, real, ...own } = places
   const found = Object.values(own).filter((path) => exists(path))
   if (found.length) throw new Error(`there is an HML here, or what one left: ${found.join(', ')}. This needs a Windows without`)
 }
@@ -62,13 +68,15 @@ export async function processes() {
 }
 
 const isIn = (exe, folder) => win32.normalize(exe).toLowerCase().startsWith(`${win32.normalize(folder).toLowerCase()}\\`)
+// Windows gives a program's path without links, or as it was started.
+const isInstalled = ({ exe }, { install, real }) => isIn(exe, install) || isIn(exe, real)
 
 /** HML's processes of either engine, its installers and its rescue program. */
-export const ownProcesses = (all, places) => all.filter(({ exe }) => [places.install, places.updater, places.karui].some((folder) => isIn(exe, folder)))
+export const ownProcesses = (all, places) => [...all.filter((process) => isInstalled(process, places)), ...installers(all, places)]
 
 /** HML's main processes, of either engine, without those of `hml --cli`. */
 export const mainProcesses = (all, places) =>
-  all.filter(({ exe, command }) => isIn(exe, places.install) && win32.basename(exe).toLowerCase() === 'hml.exe' && !/ --(type=|cli\b)/.test(command))
+  all.filter((process) => isInstalled(process, places) && win32.basename(process.exe).toLowerCase() === 'hml.exe' && !/ --(type=|cli\b)/.test(process.command))
 
 /** The installers that run, downloaded by an update or by karui-rescue. */
 export const installers = (all, places) => all.filter(({ exe }) => isIn(exe, places.updater) || isIn(exe, places.karui))
@@ -105,10 +113,12 @@ $shortcuts = @(foreach ($place in 'Desktop', 'Programs', 'CommonDesktopDirectory
 
 const RULE = 'HML update chain'
 
-/** Keeps every HML in `folder` off the network. Windows never filters 127.0.0.1, where the feed is. */
-export const blockNetwork = (folder) =>
+/** Keeps an HML in any of `folders` off the network. Windows never filters 127.0.0.1, where the feed is. */
+export const blockNetwork = (folders) =>
   powershell(`Set-NetFirewallProfile -All -Enabled True
-New-NetFirewallRule -DisplayName $job.rule -Direction Outbound -Action Block -Program $job.program | Out-Null`, { rule: RULE, program: win32.join(win32.normalize(folder), 'hml.exe') })
+foreach ($program in $job.programs) {
+  New-NetFirewallRule -DisplayName $job.rule -Direction Outbound -Action Block -Program $program | Out-Null
+}`, { rule: RULE, programs: folders.map((folder) => win32.join(win32.normalize(folder), 'hml.exe')) })
 
 export const unblockNetwork = () => powershell('Get-NetFirewallRule | Where-Object DisplayName -eq $job.rule | Remove-NetFirewallRule', { rule: RULE })
 
@@ -159,6 +169,35 @@ $picture = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
 $graphics = [Drawing.Graphics]::FromImage($picture)
 $graphics.CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $screen.Size)
 $picture.Save($job.file)`, { file: win32.normalize(file) })
+
+const guarded = (job) => ({
+  args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('../../packages/packager/test/fixtures/guarded.ps1', import.meta.url))],
+  env: { GUARDED_JOB: JSON.stringify(job) }
+})
+
+/**
+ * What to start so that `program`, and what it starts, has no debug privilege: with that an
+ * administrator may end any process, and so `protect` would do nothing.
+ */
+export const withoutDebug = (program) => ({ file: 'pwsh.exe', ...guarded({ program, arguments: '' }) })
+
+/**
+ * Lets nobody end process `pid`: they see that it is there and no more. That is what a user may do with an
+ * app that runs as administrator.
+ */
+export async function protect(pid) {
+  const { args, env } = guarded({ pid, sddl: 'D:(A;;0x1000;;;WD)' })
+  await promisify(execFile)('pwsh.exe', args, { env: { ...process.env, ...env }, windowsHide: true })
+}
+
+/** Whether process `pid` runs, also if it is one we may not end. */
+export function isRunning(pid) {
+  try {
+    return process.kill(pid, 0)
+  } catch (error) {
+    return error.code === 'EPERM'
+  }
+}
 
 /** What the hooks write in `folder`, and what is asked of them. */
 export function openChain(folder) {

@@ -10,20 +10,22 @@
 // branch with its packages installed, else $HML_DIR; its committed state is packed. It has to run
 // as an administrator, on a desktop: it blocks HML's way to the network, and for `back-by-offer`,
 // where karui-rescue takes only a signed installer, it signs one with a certificate that this
-// machine trusts until the end. Pictures of the screen are left in target/update-chain/pictures.
+// machine trusts until the end. `cannot-be-ended` stands for an HML that runs as administrator while
+// the installer doesn't: a CI user is an administrator already, so there it is another protection
+// that the installer can't get past. Pictures of the screen are left in target/update-chain/pictures.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve, win32 } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { FEED_PORT, PUBLISHED, target } from './builds.mjs'
 import { redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookPublished, prepare } from './windows-builds.mjs'
 import {
-  blockNetwork, checkMachine, endOwn, forget, installRecord, installers, mainProcesses, openChain, ownProcesses, placesOf, powershell, processes,
-  signForTest, takePicture, unblockNetwork
+  blockNetwork, checkMachine, endOwn, forget, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, powershell,
+  processes, protect, signForTest, takePicture, unblockNetwork, withoutDebug
 } from './windows-session.mjs'
 
 const CHECK = 'hml:update:check'
@@ -34,19 +36,26 @@ const PATIENCE = 240_000
 const SLOW_EXIT = 5
 const PICTURES = join(target, 'pictures')
 
-const isRunning = (pid) => {
-  try {
-    return process.kill(pid, 0)
-  } catch {
-    return false
-  }
-}
+/** How long the installer waits for an app that is closing: KARUI_CLOSING_MS in installer.nsh. */
+const CLOSING = 30
+
+const HOME = homedir()
+/** Where HML is installed: by itself, or with `/D=`. */
+const PLACES = placesOf(HOME)
+const OTHER_PLACES = join(target, 'places')
+const LINK = join(OTHER_PLACES, 'link')
+const LINKED = placesOf(HOME, { install: join(LINK, 'hml'), real: join(OTHER_PLACES, 'real/hml') })
+const ODD = placesOf(HOME, { install: join(OTHER_PLACES, "It's a caf\u00e9", 'hml') })
 
 /** One case's HML, the user's data for it, and what is done with it. */
 class Chain {
-  static async open(context) {
-    const chain = Object.assign(new Chain(), context, { secrets: [], record: undefined })
-    await chain.clean()
+  static async open(context, places) {
+    const chain = Object.assign(new Chain(), context, { places, secrets: [], record: undefined })
+    // Whatever was there is the last case's, which removed it; the folder of a link has to be made.
+    if (places === LINKED) {
+      mkdirSync(dirname(places.real), { recursive: true })
+      symlinkSync(dirname(places.real), LINK, 'junction')
+    }
     chain.session = openChain(CHAIN_DIR)
     seedProfile(chain.places.home)
     return chain
@@ -61,7 +70,7 @@ class Chain {
     const { places } = this
     await endOwn(places)
     if (existsSync(join(places.install, 'Uninstall HML.exe'))) await this.uninstall()
-    for (const folder of [places.install, places.data, places.updater, places.karui, places.games]) {
+    for (const folder of [places.install, places.data, places.updater, places.karui, places.games, OTHER_PLACES]) {
       rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 })
     }
   }
@@ -75,7 +84,9 @@ class Chain {
 
   /** Runs the installer `setup` as a user does, but without its window, and without starting HML. */
   async install(setup) {
-    await promisify(execFile)(setup, ['/S'])
+    // NSIS takes the rest of the line as the folder, without quotes.
+    const folder = this.places === PLACES ? [] : [`/D=${win32.normalize(this.places.install)}`]
+    await promisify(execFile)(setup, ['/S', ...folder], { windowsVerbatimArguments: true })
     if (setup === this.builds.published) {
       await hookPublished(this.hml, this.places.install, join(target, 'hooking'))
       followFeed(this.hml, this.places.install)
@@ -157,8 +168,8 @@ class Chain {
     await takePicture(join(PICTURES, `${name}.png`)).catch((error) => console.log(`  no picture of ${name}: ${error.message}`))
   }
 
-  async start(engine, version, args, env) {
-    this.session.start(this.program, args, env)
+  async start(engine, version, { file, args, env } = { file: this.program }) {
+    this.session.start(file, args, env)
     const pid = await this.one(engine, version)
     assert.equal(await this.session.ask(pid, 'reach', { host: 'github.com' }), false, 'HML can reach the network')
     return pid
@@ -242,6 +253,31 @@ class Chain {
 
 const setupOf = (feed, name) => join(feed, `${name}-setup.exe`)
 
+/**
+ * Updates the published HML to 1.90.0 and that to 1.90.1. Each old HML would end `exit` seconds after
+ * it was told to, and is over after `ended` seconds, as the installer waits or ends it. Returns the last one.
+ */
+async function updateSlowly(chain, { exit = SLOW_EXIT, ended = exit } = {}) {
+  const { builds, session } = chain
+  await chain.install(builds.published)
+  let pid = await chain.start('electron', PUBLISHED)
+  for (const [feed, version] of [[builds.first, '1.90.0'], [builds.second, '1.90.1']]) {
+    // The installer must not touch the old one, nor start the new one, before it is over.
+    await session.ask(pid, 'delayExit', { seconds: exit })
+    pid = await chain.updateByRestart(pid, feed, 'karui', version)
+    const { at } = session.journal('exit-delayed').at(-1)
+    const start = session.journal('start').find((event) => event.pid === pid && event.version === version)
+    if (ended < exit) {
+      // The installer may start to count a little before HML says that it was told.
+      const waited = (start.at - at) / 1000
+      assert.ok(waited > ended - 1 && waited < exit, `the updated HML started after ${waited} s`)
+    } else {
+      assert.ok(start.at >= at + exit * 1000, 'the updated HML ran beside the old one')
+    }
+  }
+  return pid
+}
+
 const CASES = {
   async 'install-shape'(open) {
     const chain = await open()
@@ -274,21 +310,61 @@ const CASES = {
 
   async restart(open) {
     const chain = await open()
-    const { builds, session } = chain
-    await chain.install(builds.published)
-    let pid = await chain.start('electron', PUBLISHED)
-    for (const [feed, version] of [[builds.first, '1.90.0'], [builds.second, '1.90.1']]) {
-      // The installer must not touch the old one, nor start the new one, before it is over.
-      await session.ask(pid, 'delayExit', { seconds: SLOW_EXIT })
-      pid = await chain.updateByRestart(pid, feed, 'karui', version)
-      const { at } = session.journal('exit-delayed').at(-1)
-      const start = session.journal('start').find((event) => event.pid === pid && event.version === version)
-      assert.ok(start.at >= at + SLOW_EXIT * 1000, 'the updated HML ran beside the old one')
-    }
+    const { session } = chain
+    const pid = await updateSlowly(chain)
     await session.ask(pid, 'relaunch')
     await chain.waitFor(() => !isRunning(pid), 'the old app to end')
     assert.notEqual(await chain.one('karui', '1.90.1'), pid)
     await chain.checkAlways()
+  },
+
+  // Where a program's path is not the one that the installer knows.
+  async 'behind-a-link'(open) {
+    const chain = await open(LINKED)
+    await updateSlowly(chain)
+    await chain.checkAlways()
+  },
+
+  async 'odd-folder'(open) {
+    const chain = await open(ODD)
+    await updateSlowly(chain)
+    await chain.checkAlways()
+  },
+
+  async hangs(open) {
+    const chain = await open()
+    await updateSlowly(chain, { exit: 4 * CLOSING, ended: CLOSING })
+    await chain.checkAlways()
+  },
+
+  async 'cannot-be-ended'(open) {
+    for (const [from, engine, version, feed, next] of [['published', 'electron', PUBLISHED, 'first', '1.90.0'], ['first', 'karui', '1.90.0', 'second', '1.90.1']]) {
+      const chain = await open()
+      const { builds, places, session } = chain
+      await chain.install(from === 'published' ? builds.published : setupOf(builds.first, 'hml-1.90.0'))
+      const files = chain.files()
+      let pid = await chain.start(engine, version, withoutDebug(chain.program))
+      await chain.download(pid, builds[feed], next)
+      // For as long as the installer may take: it waits, tries to end the app, and gives up.
+      await session.ask(pid, 'delayExit', { seconds: 3 * CLOSING })
+      await protect(pid)
+      // An update when HML is closed has no windows, so nobody is asked.
+      await session.ask(pid, 'quit')
+      const running = async () => installers(await processes(), places).length > 0
+      await chain.waitFor(running, 'the installer to start')
+      await chain.waitFor(async () => !(await running()), 'the installer to give up')
+      assert.ok(isRunning(pid), 'the old HML was ended after all')
+      await chain.waitFor(() => !isRunning(pid), 'the old HML to end')
+      await chain.checkInstalled(engine, version)
+      assert.deepEqual(chain.files(), files, 'the installed files')
+      // It still works, and the update is only late.
+      pid = await chain.start(engine, version)
+      await chain.download(pid, builds[feed], next)
+      await chain.quit(pid)
+      await chain.waitFor(async () => (await installRecord(places.install)).entries[0]?.version === next, `${next} to be installed`)
+      await chain.checkInstalled('karui', next)
+      await chain.checkAlways()
+    }
   },
 
   async quit(open) {
@@ -413,22 +489,24 @@ const CASES = {
 }
 
 /** Runs the cases called `only`; whether all passed. */
-async function runCases({ only, hml, builds, places }) {
+async function runCases({ only, hml, builds }) {
   // What the feed has until a case says otherwise, so that no app updates before it should.
   const nothing = join(target, 'no-release')
   mkdirSync(nothing, { recursive: true })
   rmSync(PICTURES, { recursive: true, force: true })
-  const context = { hml, builds, places, feed: await serveFeed(nothing, FEED_PORT) }
+  const context = { hml, builds, feed: await serveFeed(nothing, FEED_PORT) }
   let failed = 0
-  await blockNetwork(places.install)
+  let chain
+  await blockNetwork([PLACES, LINKED, ODD].flatMap(({ install, real }) => [...new Set([install, real])]))
   try {
     for (const name of only) {
       const start = Date.now()
-      let chain, failure
+      let failure
       try {
-        await CASES[name](async () => {
+        await CASES[name](async (places = PLACES) => {
+          await chain?.clean()
           Object.assign(context.feed, { dir: nothing, damage: false, requests: [] })
-          chain = await Chain.open({ ...context, name })
+          chain = await Chain.open({ ...context, name }, places)
           return chain
         })
       } catch (error) {
@@ -444,7 +522,7 @@ async function runCases({ only, hml, builds, places }) {
     }
   } finally {
     context.feed.close()
-    await Object.assign(new Chain(), context).clean()
+    await chain?.clean()
     await unblockNetwork()
   }
   return failed === 0
@@ -462,12 +540,11 @@ function readOptions() {
 }
 
 try {
-  const places = placesOf(homedir())
-  checkMachine({ env: process.env, platform: process.platform, places })
+  checkMachine({ env: process.env, platform: process.platform, places: PLACES })
   const { only, hml, host } = readOptions()
   const { versions, ...builds } = prepare({ hml, host })
   console.log(`update-chain: HML ${versions.hml}, KarUI ${versions.karui}, host ${versions.host}`)
-  process.exitCode = (await runCases({ only, hml, builds, places })) ? 0 : 1
+  process.exitCode = (await runCases({ only, hml, builds })) ? 0 : 1
 } catch (error) {
   console.error(`update-chain: ${error.message}`)
   process.exitCode = 1
