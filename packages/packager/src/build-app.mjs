@@ -7,14 +7,18 @@ import { spawnSync } from 'node:child_process'
 import { constants, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { withoutSecrets } from './sign-win.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
 /** What the caller asked for can't be done, as opposed to a build that failed. */
 export class UsageError extends Error {}
 
+/** spawnSync without the signing secrets: nothing here signs. */
+const spawn = (cmd, args, { env, ...opts }) => spawnSync(cmd, args, { ...opts, env: withoutSecrets(env) })
+
 function run(cmd, args, opts = {}) {
-  const r = spawnSync(cmd, args, { stdio: 'inherit', ...opts })
+  const r = spawn(cmd, args, { stdio: 'inherit', ...opts })
   if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')} failed (${r.status ?? r.signal})`)
 }
 
@@ -29,7 +33,7 @@ export const isInside = (parent, child) => {
  * collapses.
  */
 function fingerprint(app) {
-  const s = spawnSync('git', ['-C', app, 'status', '--porcelain', '--ignored'], { encoding: 'utf8' })
+  const s = spawn('git', ['-C', app, 'status', '--porcelain', '--ignored'], { encoding: 'utf8' })
   if (s.status !== 0) throw new Error(`git status failed in ${app}: ${s.stderr || s.error}`)
   const mtimes = ['', 'node_modules', 'node_modules/.vite', 'node_modules/.vite-temp', 'node_modules/.cache']
     .map((p) => (existsSync(join(app, p)) ? statSync(join(app, p)).mtimeMs : 'absent'))
@@ -48,7 +52,7 @@ export function leavingUnchanged(app, work) {
 
 /** The commit `ref` (default HEAD) names in the checkout. */
 export function resolveCommit(app, ref) {
-  const commit = spawnSync('git', ['-C', app, 'rev-parse', '--verify', '--quiet', `${ref ?? 'HEAD'}^{commit}`], {
+  const commit = spawn('git', ['-C', app, 'rev-parse', '--verify', '--quiet', `${ref ?? 'HEAD'}^{commit}`], {
     encoding: 'utf8'
   })
   if (commit.status !== 0) {

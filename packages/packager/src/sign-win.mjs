@@ -8,6 +8,14 @@ import { basename } from 'node:path'
 /** How electron-builder's process gets the options `sign` needs. */
 export const OPTIONS_ENV = 'KARUI_SIGN_OPTIONS'
 
+/**
+ * `env` without the secrets of the signing account, for every program that doesn't sign: a build runs
+ * code of many others. In any case, as Windows takes the names.
+ */
+export function withoutSecrets(env = process.env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !/^azure_/i.test(name)))
+}
+
 // It pins the versions of the Microsoft tools it downloads itself.
 const MODULE_VERSION = '0.5.8'
 
@@ -25,8 +33,8 @@ foreach ($file in $job.files) { Invoke-TrustedSigning @options -Files $file }
 `
 const STATUS = 'foreach ($file in $job.files) { [string](Get-AuthenticodeSignature -LiteralPath $file).Status }'
 
-/** Runs `script` with `job` as `$job`. Returns the exit status, null if it can't run, and all output. */
-export function powershell(script, job) {
+/** Runs `script` with `job` as `$job` and `env`. Returns the exit status, null if it can't run, and all output. */
+export function powershell(script, job, env = withoutSecrets()) {
   const text = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -34,8 +42,7 @@ $job = $env:KARUI_SIGN_JOB | ConvertFrom-Json
 ${script}`
   // Encoded, and the paths in the environment, so that nothing needs quoting.
   const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')]
-  const env = { ...process.env, KARUI_SIGN_JOB: JSON.stringify(job) }
-  const run = (program) => spawnSync(program, args, { env, encoding: 'utf8', maxBuffer: 1 << 28 })
+  const run = (program) => spawnSync(program, args, { env: { ...env, KARUI_SIGN_JOB: JSON.stringify(job) }, encoding: 'utf8', maxBuffer: 1 << 28 })
   let result = run('pwsh.exe')
   if (result.error?.code === 'ENOENT') result = run('powershell.exe')
   return { status: result.status, output: `${result.stdout ?? ''}${result.stderr ?? ''}` }
@@ -60,9 +67,9 @@ export function signFiles(files, azureSignOptions, run = powershell) {
       TimestampDigest: timestampDigest ?? 'SHA256',
       FileDigest: fileDigest ?? 'SHA256'
     }
-  })
+  }, process.env)
   if (signed.status !== 0) throw new Error(`signing failed (${signed.status})\n${errorCodes(signed.output)}`)
-  const statuses = run(STATUS, { files }).output.split(/\r?\n/)
+  const statuses = run(STATUS, { files }, withoutSecrets()).output.split(/\r?\n/)
   const unsigned = files.map((file, i) => [basename(file), statuses[i]?.trim() || 'unknown']).filter(([, status]) => status !== 'Valid')
   if (unsigned.length) throw new Error(`not signed: ${unsigned.map(([name, status]) => `${name} (${status})`).join(', ')}`)
 }

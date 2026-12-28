@@ -10,7 +10,7 @@ import { executableName, productName } from './app-config.mjs'
 import { brandExe, loadResedit } from './brand-win.mjs'
 import { compareVersions, isElf, maxGlibc } from './glibc.mjs'
 import { importedDlls } from './pe.mjs'
-import { OPTIONS_ENV, publisherNames, signFiles, withoutPublisher } from './sign-win.mjs'
+import { OPTIONS_ENV, publisherNames, signFiles, withoutPublisher, withoutSecrets } from './sign-win.mjs'
 
 /** Ubuntu 22.04's, the oldest supported system's. */
 const MAX_GLIBC = '2.35'
@@ -156,7 +156,7 @@ export function wrap({ unpacked, appConfig, out, platform, channel, engine, feed
     if (engine === 'karui') args.push('--prepackaged', unpacked)
     // `--publish never` is enough; without tokens a mistake couldn't upload anything either.
     // A certificate in the last two would be used beside Azure's.
-    const { GH_TOKEN, GITHUB_TOKEN, WIN_CSC_LINK, CSC_LINK, ...env } = process.env
+    const { GH_TOKEN, GITHUB_TOKEN, WIN_CSC_LINK, CSC_LINK, ...env } = sign ? process.env : withoutSecrets()
     if (sign) {
       const { publisherName, ...azure } = appConfig.builder.win.azureSignOptions
       env[OPTIONS_ENV] = JSON.stringify(azure)
