@@ -1,9 +1,9 @@
 // installer.nsh's check for a running app, compiled alone into a program that installs nothing. The
 // app is this Node under the app's name, in a folder of the test's own.
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, symlinkSync } from 'node:fs'
+import { copyFileSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { tempDir } from './fixture-app.mjs'
@@ -24,12 +24,22 @@ describe.skipIf(!runs)('the installer\'s check for a running app', { timeout: 60
   const started = []
 
   beforeAll(async () => {
-    const { getMakeNsisPath } = createRequire(join(HML_DIR, 'package.json'))('app-builder-lib/out/toolsets/windows')
+    const builder = createRequire(join(HML_DIR, 'package.json'))
+    const { getMakeNsisPath, getNsisPluginsPath } = builder('app-builder-lib/out/toolsets/windows')
+    const { NsisScriptGenerator } = builder('app-builder-lib/out/targets/nsis/nsisScriptGenerator')
     const nsis = await getMakeNsisPath()
-    checker = join(tempDir('nsis'), 'running-app.exe')
+    const work = tempDir('nsis')
+    checker = join(work, 'running-app.exe')
+    // As NsisTarget.js begins every installer's script.
+    const script = new NsisScriptGenerator()
+    script.include(join(dirname(builder.resolve('app-builder-lib/package.json')), 'templates/nsis/include/StdUtils.nsh'))
+    script.flags(['updated', 'force-run', 'keep-shortcuts', 'no-desktop-shortcut', 'delete-app-data', 'allusers', 'currentuser'])
+    script.addPluginDir('x86-unicode', join(await getNsisPluginsPath(), 'x86-unicode'))
+    const flags = join(work, 'flags.nsh')
+    writeFileSync(flags, '\ufeff' + script.build())
     const plugins = join(nsis.env.NSISDIR, 'Plugins', 'x86-unicode')
     const include = resolve(here, '../src/installer.nsh')
-    const defines = { OUT: checker, PLUGINS: plugins, INCLUDE: include, KARUI_CLOSING_MS: CLOSING_MS }
+    const defines = { OUT: checker, PLUGINS: plugins, INCLUDE: include, FLAGS: flags, KARUI_CLOSING_MS: CLOSING_MS }
     const args = Object.entries(defines).map(([name, value]) => `-D${name}=${value}`)
     const run = spawnSync(nsis.path, ['-WX', '-INPUTCHARSET', 'UTF8', ...args, join(here, 'fixtures/running-app.nsi')], {
       env: { ...process.env, ...nsis.env },
@@ -106,6 +116,17 @@ describe.skipIf(!runs)('the installer\'s check for a running app', { timeout: 60
     const other = await start(dir, STAYS)
     expect(await check(link, '--updated')).toMatchObject({ status: 0 })
     expect(isRunning(other)).toBe(false)
+  })
+
+  // What others may do with it: see that it is there, as with an administrator's app, or not even that.
+  it.each([['ended', 'D:(A;;0x1000;;;WD)'], ['opened', 'D:(D;;GA;;;WD)']])('stops when the app cannot be %s', async (_, sddl) => {
+    const dir = folder()
+    const app = await start(dir, STAYS)
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(here, 'fixtures/guarded.ps1')]
+    const GUARDED_JOB = JSON.stringify({ pid: app.pid, sddl, program: checker, arguments: `--updated /D=${dir}` })
+    const run = spawnSync('pwsh.exe', args, { env: { ...process.env, GUARDED_JOB }, encoding: 'utf8' })
+    expect(run.status, run.stderr).toBe(2)
+    expect(isRunning(app)).toBe(true)
   })
 
   it('leaves programs in other folders alone', async () => {

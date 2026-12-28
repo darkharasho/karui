@@ -11,11 +11,11 @@
 !endif
 
 # Counts the programs that run from the install folder into $R0. ACTION `close` also asks each to
-# close, `end` ends it, and `count` does neither. Uses $R1 to $R7, and needs $R8 and $R9, the folder
-# as given and as the system resolves it, each with a backslash at the end.
+# close, `end` ends it, and `count` does neither. Uses $R1 to $R7, and needs karuiFindFolder's.
 !macro karuiPrograms ACTION
   StrCpy $R0 0
-  System::Alloc 65536
+  # The numbers, and after them the name of a program.
+  System::Alloc 131072
   Pop $R1
   System::Call 'kernel32::K32EnumProcesses(p R1, i 65536, *i 0 R2) i .R3'
   ${If} $R3 = 0
@@ -32,9 +32,27 @@
     # PROCESS_QUERY_LIMITED_INFORMATION, which works for an app run as administrator too. While this
     # is open the number can't become another program's.
     System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i R4) p .R5'
-    ${If} $R5 <> 0
-      StrCpy $R6 ""
+    StrCpy $R6 ""
+    StrCpy $R7 0
+    ${If} $R5 = 0
+      # Another user's, or protected. The system gives its name all the same, as
+      # \Device\HarddiskVolume3\..., with NtQuerySystemInformation's SystemProcessIdInformation.
+      IntOp $R3 $R1 + 65536
+      System::Call '*(p R4, &i2 0, &i2 65534, p R3) p .R5'
+      System::Call 'ntdll::NtQuerySystemInformation(i 88, p R5, i 12, p 0) i .R7'
+      ${If} $R7 = 0
+        System::Call '*$R5(p, &i2 .R7)'
+        IntOp $R7 $R7 & 0xffff
+        IntOp $R7 $R3 + $R7
+        System::Call '*$R7(&i2 0)'
+        System::Call '*$R3(&w${NSIS_MAX_STRLEN} .R6)'
+      ${EndIf}
+      System::Free $R5
       StrCpy $R7 0
+      !insertmacro karuiIsIn $karuiDeviceFolder
+      # It can't be ended either, so it is only counted.
+      IntOp $R0 $R0 + $R7
+    ${Else}
       System::Call 'kernel32::GetExitCodeProcess(p R5, *i 0 R7)'
       # STILL_ACTIVE: a program that has ended is listed for as long as somebody has it open.
       ${If} $R7 = 259
@@ -50,8 +68,8 @@
         ${EndIf}
       ${EndIf}
       StrCpy $R7 0
-      !insertmacro karuiIsIn $R8
-      !insertmacro karuiIsIn $R9
+      !insertmacro karuiIsIn $karuiFolder
+      !insertmacro karuiIsIn $karuiRealFolder
       System::Call 'kernel32::GetCurrentProcessId() i .R3'
       ${If} $R7 = 1
       ${AndIf} $R4 <> $R3
@@ -88,31 +106,44 @@
   ${EndIf}
 !macroend
 
-# Sets $R8 and $R9 for karuiPrograms.
+# Sets the install folder, each with a backslash at the end: $karuiFolder as given, $karuiRealFolder
+# without links in it, as a program's path is given, and $karuiDeviceFolder with the device for the
+# drive. In variables of their own: electron-builder's macros change registers, `isUpdated` $R9.
 !macro karuiFindFolder
-  System::Call 'kernel32::GetLongPathNameW(w "$INSTDIR", w .R8, i ${NSIS_MAX_STRLEN}) i .R3'
+  Var /GLOBAL karuiFolder
+  Var /GLOBAL karuiRealFolder
+  Var /GLOBAL karuiDeviceFolder
+  System::Call 'kernel32::GetLongPathNameW(w "$INSTDIR", w .R6, i ${NSIS_MAX_STRLEN}) i .R3'
   ${If} $R3 = 0
-    StrCpy $R8 $INSTDIR
+    StrCpy $R6 $INSTDIR
   ${EndIf}
-  StrCpy $R9 $R8
-  # Without links in it, as a program's path is given. OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (a
-  # folder) and everybody may share it.
+  StrCpy $karuiFolder $R6
+  StrCpy $karuiRealFolder $R6
+  # No program is there.
+  StrCpy $karuiDeviceFolder "?"
+  # OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (a folder) and everybody may share it.
   System::Call 'kernel32::CreateFileW(w "$INSTDIR", i 0, i 7, p 0, i 3, i 0x02000000, p 0) p .R5'
   ${If} $R5 <> -1
     System::Call 'kernel32::GetFinalPathNameByHandleW(p R5, w .R6, i ${NSIS_MAX_STRLEN}, i 0) i .R3'
-    System::Call 'kernel32::CloseHandle(p R5)'
     ${If} $R3 > 0
       # \\?\C:\... or \\?\UNC\server\...
-      StrCpy $R9 $R6 "" 4
-      StrCpy $R3 $R9 4
+      StrCpy $karuiRealFolder $R6 "" 4
+      StrCpy $R3 $karuiRealFolder 4
       ${If} $R3 == "UNC\"
-        StrCpy $R9 $R9 "" 4
-        StrCpy $R9 "\\$R9"
+        StrCpy $R3 $karuiRealFolder "" 4
+        StrCpy $karuiRealFolder "\\$R3"
       ${EndIf}
     ${EndIf}
+    # VOLUME_NAME_NT
+    System::Call 'kernel32::GetFinalPathNameByHandleW(p R5, w .R6, i ${NSIS_MAX_STRLEN}, i 2) i .R3'
+    ${If} $R3 > 0
+      StrCpy $karuiDeviceFolder $R6
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p R5)'
   ${EndIf}
-  !insertmacro karuiEndWithBackslash $R8
-  !insertmacro karuiEndWithBackslash $R9
+  !insertmacro karuiEndWithBackslash $karuiFolder
+  !insertmacro karuiEndWithBackslash $karuiRealFolder
+  !insertmacro karuiEndWithBackslash $karuiDeviceFolder
 !macroend
 
 !macro karuiEndWithBackslash PATH
@@ -125,7 +156,7 @@
 !macro customCheckAppRunning
   !insertmacro karuiFindFolder
   StrCpy $R0 0
-  StrLen $0 $R8
+  StrLen $0 $karuiFolder
   # Not a whole drive, whose programs are not the app's.
   ${If} $0 > 3
     !insertmacro karuiPrograms count
@@ -162,7 +193,7 @@
       IntOp $0 $0 + 1
       ${If} $R0 > 0
       ${AndIf} $0 >= 3
-        # One of an administrator's, or one that something starts again.
+        # One of an administrator's or another user's, or one that something starts again.
         ${IfNot} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY`
           SetErrorLevel 2
           Quit
