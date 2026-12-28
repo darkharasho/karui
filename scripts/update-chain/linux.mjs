@@ -9,8 +9,8 @@
 // scripts/build-host-linux.sh makes, else target/host-linux, which must not be older than its sources.
 //
 // The cases run in a sandbox (sandbox.sh) without a network, real home folder or real session. It
-// needs no root, but unprivileged user namespaces, cage, dbus-daemon, squashfs-tools, setcap and
-// Mesa's software Vulkan driver.
+// needs no root, but unprivileged user namespaces, cage, dbus-daemon, squashfs-tools, setcap,
+// libfuse 2, libsecret and Mesa's software Vulkan driver.
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'

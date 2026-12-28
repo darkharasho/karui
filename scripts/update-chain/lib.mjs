@@ -3,7 +3,7 @@
 // for the sandbox of sandbox.sh; the rest works anywhere.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 import { basename, join } from 'node:path'
@@ -251,8 +251,8 @@ export async function isolatedSession({ root, wallet = 'kwallet', fakes }) {
     },
     /** Asks the hook in the HML with process id `pid`. */
     ask: (pid, request, params = {}) => ask(join(chain, `${pid}.sock`), { request, ...params }),
-    standIns: (name) => lines(join(chain, 'stand-ins')).filter((line) => !name || line.startsWith(`${name} `)),
-    note: (text) => appendFileSync(join(chain, 'output'), `--- ${text}\n`),
+    /** The stand-ins' calls, a line each. */
+    standIns: () => lines(join(chain, 'stand-ins')),
     output: () => (existsSync(join(chain, 'output')) ? readFileSync(join(chain, 'output'), 'utf8') : ''),
     /** Ends everything in the sandbox but this program: all of it was started for this session. */
     async close() {

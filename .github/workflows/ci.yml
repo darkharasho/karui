@@ -478,6 +478,74 @@ jobs:
           name: karui-host-linux
           path: target/host-linux/
 
+  # HML's updates with real AppImages, from the published Electron version to KarUI and back:
+  # scripts/update-chain. Everything runs in a sandbox without a network.
+  update-chain-linux:
+    name: update-chain-linux
+    needs: package-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Newer than the other jobs' HML_SHA: it needs HML's own fixes for changing the engine.
+      HML_SHA: e652d3d066e1565adc662e39b555b7515e3b19f0
+    steps:
+      - uses: actions/checkout@v4
+
+      # The apps are Chromium and GPUI: the libraries are what both need of a desktop.
+      - name: Install a headless desktop and the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cage dbus-daemon fuse3 libfuse2t64 iproute2 libcap2-bin mesa-vulkan-drivers squashfs-tools \
+            libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libsecret-1-0 fonts-dejavu-core
+
+      # Ubuntu 24.04 lets only programs with an AppArmor profile make them.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cargo
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+
+      - name: Check out HML's karui branch
+        uses: actions/checkout@v4
+        with:
+          repository: darkharasho/hml
+          ref: karui
+          fetch-depth: 0
+          path: hml
+
+      - name: Pin HML to HML_SHA
+        run: |
+          git -C hml fetch --quiet origin "$HML_SHA"
+          git -C hml checkout --quiet --detach "$HML_SHA"
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd hml && npm ci)
+
+      - name: Download the host
+        uses: actions/download-artifact@v4
+        with:
+          name: karui-host-linux
+          path: host-linux
+
+      # An artifact keeps no permissions.
+      - name: Run the update chain
+        run: |
+          chmod +x host-linux/karui host-linux/karui-rescue
+          node scripts/update-chain/linux.mjs --hml hml --host host-linux
+
   # The whole-app gate on Windows: KarUI against Electron running HML, warm and cold. windows-latest
   # has no GPU, so GPUI runs on the Basic Render Driver (WARP) and Electron on SwiftShader/WARP:
   # every number from this job is "measured on WARP (no GPU)" (ruling C32). It runs on the CI VM's
