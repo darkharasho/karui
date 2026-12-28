@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -86,7 +86,12 @@ fn answer(mut stream: TcpStream, table: &Mutex<HashMap<String, Reply>>, log: &Mu
         write!(stream, "{header}\r\n")?;
     }
     stream.write_all(b"\r\n")?;
-    let Some(stalled) = &reply.stall else { return stream.write_all(&reply.body) };
+    let Some(stalled) = &reply.stall else {
+        stream.write_all(&reply.body)?;
+        // Windows can reset a connection that is closed with data on its way: the client closes first.
+        stream.shutdown(Shutdown::Write)?;
+        return std::io::copy(&mut reader, &mut std::io::sink()).map(drop);
+    };
     stream.write_all(&reply.body[..reply.body.len() / 2])?;
     stream.flush()?;
     std::fs::write(stalled, "")?;
