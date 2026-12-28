@@ -418,8 +418,8 @@ export const CASES = {
     }
   },
 
-  'bad-download': (open) =>
-    spoilUpdates(open, {
+  async 'bad-download'(open) {
+    await spoilUpdates(open, {
       corrupted: {
         async spoil(chain, pid, feed) {
           chain.feed.damage = true
@@ -430,12 +430,19 @@ export const CASES = {
       'full disk while downloading': {
         small: ['cache'],
         async spoil(chain, pid, feed) {
-          fillDisk(SMALL_DISK, 20 << 20)
+          fillDisk(20 << 20)
           await chain.failedUpdate(pid, feed)
         }
       },
       // The usual layout: HML and the cache are on one disk.
-      'full disk while installing': { small: ['cache', 'apps'], spoil: installOnFullDisk },
+      'full disk while installing': {
+        small: ['cache', 'apps'],
+        async spoil(chain, pid, feed, version) {
+          await chain.download(pid, feed, version)
+          fillDisk(1 << 20)
+          await chain.restart(pid)
+        }
+      },
       'read-only folder': {
         async spoil(chain, pid, feed, version) {
           await chain.download(pid, feed, version)
@@ -443,7 +450,11 @@ export const CASES = {
           await chain.restart(pid)
         }
       }
-    }),
+    })
+    for (const [image, engine] of [['hml-1.90.0.AppImage', 'karui'], ['hml-electron-1.90.0.AppImage', 'electron']]) {
+      for (const how of ['restart', 'quit']) await installWithoutRoom(open, image, engine, how)
+    }
+  },
 
   async nxm(open) {
     const chain = await open()
@@ -488,21 +499,9 @@ export const CASES = {
   }
 }
 
-/** Cases that fail, with the reason. They run only when `--only` names them. */
-export const KNOWN_FAILURES = {
-  'full-other-disk': {
-    reason: 'electron-updater deletes HML before it copies the update onto a disk that is full',
-    run: (open) => spoilUpdates(open, { 'full disk while installing from another one': { small: ['apps'], spoil: installOnFullDisk } })
-  }
-}
-
 const SMALL_DISK = '/tmp/small-disk'
-
-async function installOnFullDisk(chain, pid, feed, version) {
-  await chain.download(pid, feed, version)
-  fillDisk(SMALL_DISK, 1 << 20)
-  await chain.restart(pid)
-}
+/** What fills it. */
+const BALLAST = join(SMALL_DISK, 'ballast')
 
 /**
  * Updates the published HML to KarUI, and KarUI to KarUI, spoiling it in each of `ways`: `spoil` does
@@ -532,6 +531,49 @@ async function spoilUpdates(open, ways) {
       chain.checkAlways()
     }
   }
+}
+
+/**
+ * Updates `image` of 1.90.0 on a full disk other than the cache's, where electron-updater would
+ * delete HML and then fail to copy the new one. HML must refuse, and install once there is room,
+ * without another download. The published 1.12.3 does not: docs/results/m4.md.
+ */
+async function installWithoutRoom(open, image, engine, how) {
+  const chain = await open()
+  const { feed, session } = chain
+  const { first, second } = chain.builds
+  const old = join(first, image)
+  emptyFolder(SMALL_DISK)
+  chain.apps = SMALL_DISK
+  const file = chain.install(old)
+  const isUntouched = () => assert.equal(hashOf(file), hashOf(old), `${engine}, ${how}: the installed HML`)
+  let pid = await chain.start(file, engine, '1.90.0')
+  await chain.download(pid, second, '1.90.1')
+  fillDisk(1 << 20)
+  feed.requests.length = 0
+  if (how === 'restart') {
+    await chain.restart(pid)
+    const { status, message } = session.journal('update').at(-1)
+    assert.equal(status, 'error')
+    assert.match(message, /^There isn't enough space in \/tmp\/small-disk to install the update\. Free up \d+ MB and try again\.$/)
+    assert.equal(await chain.one(engine, '1.90.0'), pid)
+  } else {
+    await chain.quit(pid)
+    isUntouched()
+    pid = await chain.start(file, engine, '1.90.0')
+    await chain.download(pid, second, '1.90.1')
+  }
+  isUntouched()
+  rmSync(BALLAST)
+  if (how === 'restart') {
+    await chain.restart(pid)
+    await chain.one(engine, '1.90.1')
+  } else {
+    await chain.quit(pid)
+  }
+  chain.checkInstalled(join(second, image.replace('1.90.0', '1.90.1')))
+  assert.deepEqual(feed.requests.filter((name) => name.endsWith('.AppImage')), [], `${engine}, ${how}: downloaded again`)
+  chain.checkAlways()
 }
 
 /** A well-formed download link; `id` tells it from others. HML can't reach Nexus, and says so. */
@@ -584,10 +626,10 @@ const sameKeys = (a, b) => JSON.stringify(a.filter(isKey)) === JSON.stringify(b.
 // Electron writes `Chrome Safe Storage Control` at every start.
 const isKey = ({ name }) => name !== 'Chrome Safe Storage Control'
 
-/** Leaves only `free` bytes on the disk that `folder` is. */
-function fillDisk(folder, free) {
-  const { bavail, bsize } = statfsSync(folder)
-  writeFileSync(join(folder, 'ballast'), Buffer.alloc(Math.max(0, bavail * bsize - free)))
+/** Leaves only `free` bytes on the small disk. */
+function fillDisk(free) {
+  const { bavail, bsize } = statfsSync(SMALL_DISK)
+  writeFileSync(BALLAST, Buffer.alloc(Math.max(0, bavail * bsize - free)))
 }
 
 function emptyFolder(folder) {
@@ -636,7 +678,7 @@ export async function runCases({ only, builds, fakes, realHome }) {
     }
     let failure
     try {
-      await (CASES[name] ?? KNOWN_FAILURES[name].run)(open)
+      await CASES[name](open)
     } catch (error) {
       failure = error
     }
