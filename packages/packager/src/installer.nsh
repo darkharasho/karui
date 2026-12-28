@@ -48,6 +48,16 @@
         System::Call '*$R3(&w${NSIS_MAX_STRLEN} .R6)'
       ${EndIf}
       System::Free $R5
+      # The name as it was started, so maybe a short one (HML~1.EXE): its file knows the long one.
+      # Opened as karuiFindFolder does the folder.
+      System::Call 'kernel32::CreateFileW(w "\\?\GLOBALROOT$R6", i 0, i 7, p 0, i 3, i 0, p 0) p .R5'
+      ${If} $R5 <> -1
+        System::Call 'kernel32::GetFinalPathNameByHandleW(p R5, w .R7, i ${NSIS_MAX_STRLEN}, i 2) i .R3'
+        ${If} $R3 > 0
+          StrCpy $R6 $R7
+        ${EndIf}
+        System::Call 'kernel32::CloseHandle(p R5)'
+      ${EndIf}
       StrCpy $R7 0
       !insertmacro karuiIsIn $karuiDeviceFolder
       # It can't be ended either, so it is only counted.

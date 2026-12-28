@@ -3,7 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { tempDir } from './fixture-app.mjs'
@@ -115,10 +115,25 @@ describe.skipIf(!runs)('the installer\'s check for a running app', { timeout: 60
     expect(isRunning(other)).toBe(false)
   })
 
+  /** The path with short names (LONGNA~1) in it, or as it was on a drive that has none. */
+  function shortPath(path) {
+    const script = '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:LONG_PATH).ShortPath'
+    const run = spawnSync('pwsh.exe', ['-NoProfile', '-Command', script], { env: { ...process.env, LONG_PATH: path }, encoding: 'utf8' })
+    expect(run.status, run.stderr).toBe(0)
+    return run.stdout.trim()
+  }
+
   // What others may do with it: see that it is there, as with an administrator's app, or not even that.
-  it.each([['ended', 'D:(A;;0x1000;;;WD)'], ['opened', 'D:(D;;GA;;;WD)']])('stops when the app cannot be %s', async (_, sddl) => {
-    const dir = folder()
-    const app = await start(dir, STAYS)
+  it.each([
+    ['ended', 'D:(A;;0x1000;;;WD)', false],
+    ['opened', 'D:(D;;GA;;;WD)', false],
+    ['ended, started by its short name', 'D:(A;;0x1000;;;WD)', true],
+    ['opened, started by its short name', 'D:(D;;GA;;;WD)', true]
+  ])('stops when the app cannot be %s', async (_, sddl, short) => {
+    const dir = folder('A long name')
+    const from = short ? shortPath(dir) : dir
+    if (short) expect(basename(from), 'this drive has no short names').toContain('~')
+    const app = await start(from, STAYS)
     const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(here, 'fixtures/guarded.ps1')]
     const GUARDED_JOB = JSON.stringify({ pid: app.pid, sddl, program: checker, arguments: `--updated /D=${dir}` })
     const run = spawnSync('pwsh.exe', args, { env: { ...process.env, GUARDED_JOB }, encoding: 'utf8' })
