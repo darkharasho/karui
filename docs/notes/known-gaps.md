@@ -53,6 +53,12 @@
   look and the move can still run then, beside the updated HML. An update from the published 1.12.3 has only
   electron-builder's check the second time, as that is in 1.12.3's own uninstaller: it doesn't see
   a single process on Windows PowerShell 5.1.
+- **Windows: an app of another user in the install folder stops an installer** that may not end it, as
+  it should; but one that has ended and that some program still holds open looks the same, and stops it
+  too, until that program lets go. "Retry" looks again.
+- **Windows 10 before version 1703 can't start KarUI:** the host uses `icuuc.dll`, Windows' own ICU,
+  which came with 1703. Windows itself says that the file is missing, and nothing offers the Electron
+  version, as the host is what starts karui-rescue.
 - **Offering the Electron version (karui-rescue) uses no proxy** and trusts only Mozilla's root
   certificates, which are built in. Behind a proxy that is required, or one that replaces
   certificates, the download fails and the user gets the release page's address instead.

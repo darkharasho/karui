@@ -59,7 +59,9 @@ Also Claude's calls, made while writing this:
 - `safeStorage` moves from M5 to M4, because the update would otherwise lose secrets (§5.4).
 - Each engine gets its own update channel, and the default channel points at one of them (§5.6). People
   join the beta by downloading its installer; HML gets no channel setting.
-- KarUI HML supports Windows 10 and later, and Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12).
+- KarUI HML supports Windows 10 version 1703 and later, as the host uses `icuuc.dll`, Windows' own ICU, which
+  is there since 1703. Older versions of Windows 10 can't start it. On Linux it needs glibc 2.35 or
+  later (Ubuntu 22.04, Debian 12).
 - HML repairs its own Linux link and command entries when an update renames the AppImage (§5.5).
 - The signed test build runs from a push-triggered workflow on HML's `karui` branch, because HML already
   holds the signing secrets and they shouldn't be copied to this repo.

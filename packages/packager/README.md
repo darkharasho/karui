@@ -43,7 +43,9 @@ node packages/packager/src/cli.mjs --app ~/src/hml --ref karui --host target/hos
 - **The C++ runtime** (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`) is beside `hml.exe`,
   not linked into it: the prebuilt SpiderMonkey is compiled for the shared one, and the linker refuses
   the two together. `hml-rescue.exe` has its own linked in, so it runs when those files are the
-  problem. `karui-pack` fails if either is not so.
+  problem. `karui-pack` fails if either is not so, or if one of the DLLs needs another that isn't there.
+- **Windows 10 version 1703 or later:** the host uses `icuuc.dll`, Windows' own ICU, which older versions
+  don't have.
 - **A running app:** `src/installer.nsh` replaces electron-builder's check in every installer and
   uninstaller, for both engines. It looks for any program that runs from the install folder, gives it
   30 seconds to close, ends it, and installs nothing if one is still there. Outside an update the user is
