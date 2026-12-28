@@ -1,14 +1,25 @@
 'use strict';
 // electron-updater starts the new AppImage and only then quits the app. An Electron app would use
 // the data folder at once, while this process still does, so a shell waits for this process to end
-// (30 s at most) and then becomes the new app. Every other `spawn` is left alone.
+// and then becomes the new app. If it doesn't end in time, the new app is not started: Electron
+// can't wait by itself. Every other `spawn` is left alone.
 
 const childProcess = require('internal/loader').requireBuiltin('child_process');
 
-// $1 is this process, the rest the new app and its arguments. A plain `sleep` may take only whole
-// seconds.
-const WAIT_THEN_START = `pid=$1; shift; n=0
-while [ $n -lt 300 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.1 || sleep 1; n=$((n + 1)); done
+const limit = internal.ops.appInfo().updateWaitMs;
+
+// $1 is this process, $2 the tenths of a second to wait, the rest the new app and its arguments.
+// `kill -0` also finds a process that has ended but whose parent has not asked about it yet. A
+// plain `sleep` may take only whole seconds. Exits with the code of an updated app that gave up
+// waiting (EXIT_STILL_CLOSING in karui-host's handoff.rs).
+const WAIT_THEN_START = `pid=$1; limit=$2; shift 2; n=0
+while kill -0 "$pid" 2>/dev/null && ! grep -q '^State:.*[ZX] ' "/proc/$pid/status" 2>/dev/null; do
+  if [ $n -ge "$limit" ]; then
+    printf 'KarUI: the app is still running, so %s was not started\\n' "$1" >&2
+    exit 4
+  fi
+  if sleep 0.1 2>/dev/null; then n=$((n + 1)); else sleep 1; n=$((n + 10)); fi
+done
 exec "$@"`;
 
 const { spawn } = childProcess;
@@ -17,5 +28,6 @@ childProcess.spawn = function (file, args, options) {
   const settings = Array.isArray(args) ? options : (options ?? args);
   const env = settings?.env;
   if (env?.APPIMAGE_SILENT_INSTALL !== 'true' || env.APPIMAGE_EXIT_AFTER_INSTALL) return spawn(file, args, options);
-  return spawn('/bin/sh', ['-c', WAIT_THEN_START, 'sh', String(process.pid), file, ...list], settings);
+  const waiting = ['-c', WAIT_THEN_START, 'sh', String(process.pid), String(Math.ceil(limit / 100)), file, ...list];
+  return spawn('/bin/sh', waiting, settings);
 };

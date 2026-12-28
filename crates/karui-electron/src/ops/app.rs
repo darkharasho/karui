@@ -1,6 +1,7 @@
 //! `appInfo()`: what `app` needs to know about the app and the machine (paths, `package.json`).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use karui_js::{OpError, OpRegistry, OpState, OpValue};
 use serde_json::Value;
@@ -55,6 +56,16 @@ pub fn app_name(app_dir: &Path) -> String {
         manifest.as_ref().and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_owned)
     };
     field("productName").or_else(|| field("name")).unwrap_or_else(|| "Electron".into())
+}
+
+/// How long an updated app waits for the old one to exit, and the old one's shell before it gives
+/// up starting the new one. Only a test build reads the variable.
+pub fn update_wait_limit() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(ms) = std::env::var("KARUI_TEST_HANDOFF_MS").ok().and_then(|ms| ms.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(30)
 }
 
 /// What `app.getPath('userData')` is until the app sets it: the app data folder, then its name.
@@ -173,6 +184,7 @@ fn app_info(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
         ("downloads", text(user_dir("XDG_DOWNLOAD_DIR", "Downloads"))),
         ("locale", OpValue::String(locale())),
         ("windows", OpValue::Bool(cfg!(windows))),
+        ("updateWaitMs", OpValue::Number(update_wait_limit().as_millis() as f64)),
         (
             "karuiVersion",
             OpValue::String(env!("CARGO_PKG_VERSION").into()),

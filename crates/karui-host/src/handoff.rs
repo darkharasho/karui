@@ -13,7 +13,6 @@ pub const EXIT_STILL_CLOSING: i32 = 4;
 
 /// Set by electron-updater for the app it starts.
 const UPDATED_ENV: &str = "APPIMAGE_SILENT_INSTALL";
-const LIMIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,7 +35,7 @@ pub unsafe fn after_update(app_dir: &Path, headless: bool) {
     // SAFETY: the caller guarantees no other thread exists.
     unsafe { std::env::remove_var(UPDATED_ENV) };
     let user_data = karui_electron::default_user_data_dir(app_dir);
-    if let Handoff::StillRunning { .. } = wait_for_old_app(&user_data, limit()) {
+    if let Handoff::StillRunning { .. } = wait_for_old_app(&user_data, karui_electron::update_wait_limit()) {
         let name = crate::packaged::display_name(app_dir);
         let message = format!("{name} is still closing. Close it and start {name} again.");
         eprintln!("{message}");
@@ -45,14 +44,6 @@ pub unsafe fn after_update(app_dir: &Path, headless: bool) {
         }
         crate::launch::exit_now(EXIT_STILL_CLOSING);
     }
-}
-
-fn limit() -> Duration {
-    #[cfg(feature = "test-support")]
-    if let Some(ms) = std::env::var("KARUI_TEST_HANDOFF_MS").ok().and_then(|ms| ms.parse().ok()) {
-        return Duration::from_millis(ms);
-    }
-    LIMIT
 }
 
 /// Waits, `limit` at most, until the old app's process has exited: the one that has Electron's

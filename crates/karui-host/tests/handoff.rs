@@ -51,6 +51,19 @@ spawn(process.env.NEW_APP, JSON.parse(process.env.NEW_ARGS), { stdio: 'ignore', 
 setTimeout(() => app.quit(), Number(process.env.LINGER));
 "#;
 
+/// The same, but it does not quit before the program it started has ended.
+const STUCK_MAIN: &str = r#"
+const { app } = require('electron');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const env = { ...process.env, APPIMAGE_SILENT_INSTALL: 'true' };
+const child = spawn(process.env.NEW_APP, [], { stdio: ['ignore', 'ignore', 'inherit'], env, detached: true });
+child.on('exit', (code) => {
+  fs.appendFileSync(process.env.RUNS, `ended with ${code}\n`);
+  app.exit(0);
+});
+"#;
+
 /// A temp folder with a home; removed when dropped.
 struct Rig {
     root: PathBuf,
@@ -361,18 +374,37 @@ fn a_new_app_started_by_karui_waits_for_karui_to_exit() {
     let karui = rig.install("new", MAIN);
     // Electron does not wait by itself. Its path must reach the shell as it is.
     let electron = rig.root.join("new \"app's $(touch injected)\".AppImage");
-    let script = "#!/bin/sh\nread -r old < \"$OLD_PIDS\"\nif kill -0 \"$old\"; then state=true; else state=false; fi\nprintf '%s\\n' \"old=$state $# $1\" >> \"$RUNS\"\n";
+    let script = "#!/bin/sh\nread -r old < \"$OLD_PIDS\"\nif kill -0 \"$old\" && ! grep -q '^State:.*Z' \"/proc/$old/status\"; then state=true; else state=false; fi\nprintf '%s\\n' \"old=$state $# $1\" >> \"$RUNS\"\n";
     std::fs::write(&electron, script).unwrap();
     std::fs::set_permissions(&electron, std::fs::Permissions::from_mode(0o755)).unwrap();
     for (new, args, expected) in [(&electron, r#"["a b"]"#, "old=false 1 a b\n"), (&karui, r#"["--headless"]"#, RAN_AFTER)] {
         std::fs::write(rig.root.join("runs"), "").unwrap();
         let mut command = rig.command(&old, &["--headless"]);
         command.env("NEW_APP", new).env("NEW_ARGS", args).env("LINGER", LINGER.as_millis().to_string());
-        let out = finish(command.spawn().unwrap());
-        assert!(out.status.success(), "{out:?}");
+        command.env("KARUI_TEST_HANDOFF_MS", TIMEOUT.as_millis().to_string());
+        // Until `finish` asks about it, the old app is a zombie, which must not count as running.
+        let old = command.spawn().unwrap();
         assert_eq!(rig.wait_for_a_run(), expected, "{new:?}");
+        let out = finish(old);
+        assert!(out.status.success(), "{out:?}");
     }
     assert!(!rig.root.join("injected").exists());
+}
+
+/// A new Electron app would not wait, so it must not be started at all.
+#[test]
+fn a_new_app_is_not_started_while_karui_does_not_exit() {
+    let rig = Rig::new("stuck");
+    let old = rig.install("old", STUCK_MAIN);
+    let new = rig.root.join("new.AppImage");
+    std::fs::write(&new, "#!/bin/sh\necho started >> \"$RUNS\"\n").unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = rig.command(&old, &["--headless"]);
+    let out = finish(command.env("NEW_APP", &new).env("KARUI_TEST_HANDOFF_MS", "300").spawn().unwrap());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rig.runs(), "ended with 4\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr, format!("KarUI: the app is still running, so {} was not started\n", new.display()));
 }
 
 #[test]
