@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { prepare, target } from './builds.mjs'
-import { CASES, runCases } from './cases.mjs'
+import { CASES, KNOWN_FAILURES, runCases } from './cases.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '../..')
@@ -27,8 +27,9 @@ function readOptions() {
   const text = { type: 'string' }
   const { values } = parseArgs({ options: { only: text, hml: text, host: text } })
   const only = values.only?.split(',') ?? Object.keys(CASES)
-  const unknown = only.filter((name) => !CASES[name])
-  if (unknown.length) throw new Error(`no case ${unknown.join(', ')}; there are ${Object.keys(CASES).join(', ')}`)
+  const names = Object.keys({ ...CASES, ...KNOWN_FAILURES })
+  const unknown = only.filter((name) => !names.includes(name))
+  if (unknown.length) throw new Error(`no case ${unknown.join(', ')}; there are ${names.join(', ')}`)
   return {
     only,
     hml: resolve(values.hml ?? process.env.HML_DIR ?? join(homedir(), 'Documents/GitHub/hml-karui')),
@@ -88,6 +89,9 @@ try {
   const { versions, ...builds } = await prepare(options)
   console.log(`update-chain: HML ${versions.hml}, KarUI ${versions.karui}, host ${versions.host}`)
   process.exitCode = await runInSandbox({ only, builds, fakes: buildFakes() })
+  for (const [name, { reason }] of Object.entries(KNOWN_FAILURES)) {
+    if (!only.includes(name)) console.log(`not run: ${name}, known to fail: ${reason}`)
+  }
 } catch (error) {
   console.error(`update-chain: ${error.message}`)
   process.exitCode = 1

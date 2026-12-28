@@ -279,10 +279,15 @@ export async function isolatedSession({ root, wallet = 'kwallet', fakes }) {
       rmSync(root, { recursive: true, force: true })
     }
   }
-  env.DBUS_SESSION_BUS_ADDRESS = await startBus(run)
-  await session.restartWallet()
-  env.WAYLAND_DISPLAY = await startCage(env)
-  return session
+  try {
+    env.DBUS_SESSION_BUS_ADDRESS = await startBus(run)
+    await session.restartWallet()
+    env.WAYLAND_DISPLAY = await startCage(env)
+    return session
+  } catch (error) {
+    await session.close()
+    throw error
+  }
 }
 
 /** Gives folders back the right to remove what is in them; the read-only ones are a case's. */

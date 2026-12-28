@@ -26,12 +26,17 @@ function journal(event, more) {
   fs.appendFileSync(join(dir, 'journal'), JSON.stringify(line) + '\n')
 }
 
-/** The other processes that got HML's lock and still run: those that use the data folder. */
+/** The other processes that got HML's lock and didn't release it: those that use the data folder. */
 function othersWithLock() {
   const file = join(dir, 'journal')
   const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : []
-  const holders = lines.map((line) => JSON.parse(line)).filter(({ event, got, pid }) => event === 'lock' && got && pid !== process.pid)
-  return [...new Set(holders.map(({ pid }) => pid))].filter((pid) => {
+  const holders = new Set()
+  for (const { event, got, pid } of lines.map((line) => JSON.parse(line))) {
+    if (event === 'lock' && got) holders.add(pid)
+    if (event === 'release') holders.delete(pid)
+  }
+  holders.delete(process.pid)
+  return [...holders].filter((pid) => {
     try {
       return !/^State:\s+[ZX]/m.test(fs.readFileSync(`/proc/${pid}/status`, 'utf8'))
     } catch {
@@ -51,6 +56,27 @@ function observe() {
     const got = requestLock(...args)
     journal('lock', { got, beside: othersWithLock() })
     return got
+  }
+  // After its last `quit` listener an app has done its writes, though it runs for some moments more.
+  const { emit } = app
+  app.emit = function (event, ...args) {
+    const had = emit.call(this, event, ...args)
+    if (event === 'quit') journal('release')
+    return had
+  }
+  const releaseLock = app.releaseSingleInstanceLock.bind(app)
+  app.releaseSingleInstanceLock = () => {
+    journal('release')
+    releaseLock()
+  }
+  // An `hml` command that has the lock until this file is there.
+  const hold = process.argv.includes('--cli') && process.env.HML_CHAIN_HOLD
+  if (hold) {
+    const whenReady = app.whenReady.bind(app)
+    app.whenReady = async () => {
+      while (!fs.existsSync(hold)) await new Promise((done) => setTimeout(done, 25))
+      return whenReady()
+    }
   }
   app.on('second-instance', (_event, argv) => journal('second-instance', { argv }))
   app.on('will-quit', () => journal('will-quit'))
@@ -138,5 +164,8 @@ function observe() {
     })
   })
   server.on('error', (error) => journal('hook-failed', { message: error.message }))
-  server.listen(join(dir, `${process.pid}.sock`), () => journal('listening'))
+  const socket = join(dir, `${process.pid}.sock`)
+  // The Electron HML that KarUI's brings back can have its process id.
+  fs.rmSync(socket, { force: true })
+  server.listen(socket, () => journal('listening'))
 }
