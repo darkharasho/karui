@@ -2,6 +2,6 @@ StatFs type: number, bsize: number, frsize: number, blocks: number, bfree: numbe
 sizes: true true true
 callback: null true
 promise, of a file: true
-ENOENT statfs missing ENOENT: no such file or directory, statfs 'missing'
-ENOENT statfs missing ENOENT: no such file or directory, statfs 'missing'
+ENOENT statfs true ENOENT: no such file or directory, statfs '<missing>'
+ENOENT statfs true ENOENT: no such file or directory, statfs '<missing>'
 ERR_INVALID_ARG_TYPE

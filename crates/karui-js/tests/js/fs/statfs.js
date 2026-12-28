@@ -3,6 +3,11 @@
 // How much room a file system has, by each form.
 
 const fs = require('fs');
+const path = require('path');
+
+// Absolute: Node on Windows makes a relative path in an error so.
+const missing = path.resolve('missing');
+const show = (e) => console.log(e.code, e.syscall, e.path === missing, e.message.replace(missing, '<missing>'));
 
 const stats = fs.statfsSync('.');
 console.log(stats.constructor.name, Object.entries(stats).map(([name, value]) => `${name}: ${typeof value}`).join(', '));
@@ -19,11 +24,11 @@ fs.statfs('.', (err, other) => {
   console.log('callback:', err, fixed(other) === fixed(stats));
   fs.promises.statfs(__filename).then(async (file) => {
     console.log('promise, of a file:', fixed(file) === fixed(fs.statfsSync(__filename)));
-    await fs.promises.statfs('missing').catch((e) => console.log(e.code, e.syscall, e.path, e.message));
+    await fs.promises.statfs(missing).catch(show);
     try {
-      fs.statfsSync('missing');
+      fs.statfsSync(missing);
     } catch (e) {
-      console.log(e.code, e.syscall, e.path, e.message);
+      show(e);
     }
     try {
       fs.statfsSync(1);
