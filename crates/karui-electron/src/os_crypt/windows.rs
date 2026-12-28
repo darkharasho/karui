@@ -82,15 +82,27 @@ const LOOKS: usize = 6;
 
 /// The file's bytes, or `None` when it is certainly not there.
 fn read(file: &Path) -> Result<Option<Vec<u8>>, Unusable> {
-    let found = look_repeatedly(|| match fs::read(file) {
+    read_with(file, || match fs::read(file) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if is_missing(&err) => Ok(None),
         Err(err) => Err(failed("reading it", &err)),
-    })?;
-    if found.is_none() {
-        check_missing(file)?;
+    })
+}
+
+/// `look` reads the file once.
+fn read_with(
+    file: &Path,
+    mut look: impl FnMut() -> Result<Option<Vec<u8>>, Unusable>,
+) -> Result<Option<Vec<u8>>, Unusable> {
+    if let Some(found) = look_repeatedly(&mut look)? {
+        return Ok(Some(found));
     }
-    Ok(found)
+    let missing = check_missing(file);
+    // It may have turned up since the last look, for which `check_missing` has no good answer.
+    match look()? {
+        Some(found) => Ok(Some(found)),
+        None => missing.map(|()| None),
+    }
 }
 
 /// Looks until there is something, an error, or no more [`LOOKS`].
@@ -336,6 +348,24 @@ mod tests {
             assert_eq!(look_repeatedly(look).unwrap(), found, "{gone}");
             assert_eq!(looks, LOOKS.min(gone + 1));
         }
+    }
+
+    /// Another first run can write the file after the last look.
+    #[test]
+    fn a_file_that_turns_up_after_the_last_look_is_read() {
+        let dir = folder("late");
+        let file = dir.join("Local State");
+        let mut looks = 0;
+        let found = read_with(&file, || {
+            let found = fs::read(&file).ok();
+            looks += 1;
+            if looks == LOOKS {
+                fs::write(&file, "theirs").unwrap();
+            }
+            Ok(found)
+        });
+        assert_eq!(found.unwrap().as_deref(), Some(&b"theirs"[..]));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
