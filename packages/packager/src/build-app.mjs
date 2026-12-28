@@ -111,6 +111,17 @@ function copySources(app, commit, src, copyModules) {
   }
 }
 
+/**
+ * Makes npm's links to this repo's packages in an unpacked release archive, which holds no links.
+ * Junctions on Windows, as npm's are, need no privilege. Exported for the tests.
+ */
+export function linkPackages(root) {
+  const scope = join(root, 'node_modules/@karui')
+  if (existsSync(scope) || !existsSync(join(root, 'node_modules'))) return
+  mkdirSync(scope)
+  for (const name of ['react-dom', 'vite-plugin']) symlinkSync(join(root, 'packages', name), join(scope, name), 'junction')
+}
+
 /** A new folder for one engine's build: the app's package.json and a link to its node_modules. */
 function prepare(app, src, dir) {
   rmSync(dir, { recursive: true, force: true })
@@ -157,6 +168,7 @@ export function buildApp({ app, ref, out, engines = ['karui', 'electron'], edit,
         // Main and preload are the same build; only the renderer differs.
         cpSync(join(mainBuild, 'out'), join(built.karui, 'out'), { recursive: true })
         rmSync(join(built.karui, 'out/renderer'), { recursive: true, force: true })
+        linkPackages(repo)
         run(process.execPath, [join(dirname(config), 'node_modules/vite/bin/vite.js'), 'build', '--config', config], {
           cwd: repo,
           env: { ...process.env, HML_DIR: src, KARUI_OUT: join(built.karui, 'out/renderer') }

@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "karui-pack": "./src/cli.mjs"
+    "karui-pack": "./src/cli.mjs",
+    "karui-release": "./src/release-cli.mjs"
   },
   "exports": {
     "./build-app": "./src/build-app.mjs"
