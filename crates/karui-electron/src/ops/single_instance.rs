@@ -285,6 +285,8 @@ mod imp {
                     if !path.parent().is_some_and(|dir| super::chromium::wait_for_quitting_karui(dir, path)) {
                         return Ok(None);
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 // Nobody listens: a stale socket file. Remove it and take the lock.
                 Err(err) if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
