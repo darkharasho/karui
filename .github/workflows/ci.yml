@@ -596,10 +596,12 @@ jobs:
       - name: Install Rust toolchain (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Cache cargo and target
+      # Not target: the chain keeps its builds there, and the action empties folders it doesn't know.
+      - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           cache-directories: ~/.cargo
+          cache-targets: false
 
       - name: Install Node
         uses: actions/setup-node@v4
