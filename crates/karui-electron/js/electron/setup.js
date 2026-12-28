@@ -5,6 +5,7 @@
 
 const pump = require('electron/pump');
 require('electron/app');
+if (process.platform === 'linux') require('electron/updater_spawn');
 
 const info = internal.ops.appInfo();
 const define = (target, key, value) =>

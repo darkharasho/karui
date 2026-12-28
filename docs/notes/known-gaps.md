@@ -41,3 +41,7 @@
 - **The Linux host reads keyboard layouts with its own libxkbcommon** (`scripts/build-host-linux.sh`
   pins the version), not the system's. A keymap in a syntax newer than that version may not load
   until the pin is raised.
+- **A second launch while the same app runs on Electron only quits.** `requestSingleInstanceLock()`
+  returns `false`, but the running app gets no `second-instance`, so a link opened that way is lost.
+  Electron does not look for a running KarUI at all: started by hand meanwhile, it opens the same
+  data folder.

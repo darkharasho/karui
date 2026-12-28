@@ -306,10 +306,11 @@ jobs:
         run: cargo test --release -p karui-host --test images --test svg
 
       # Prestart, GPU pin, idle trim, pipeline cache (Linux only; the file is empty elsewhere) and
-      # the bench report. no_gpu and smoke need cage or a display and run elsewhere.
+      # the bench report. handoff (Linux only): an updated app waits for the old one. no_gpu and
+      # smoke need cage or a display and run elsewhere.
       - name: Test karui-host startup and idle (Linux)
         if: runner.os == 'Linux'
-        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile --test deep_link --test dialog
+        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile --test deep_link --test dialog --test handoff
 
       - name: Test karui-host startup and idle (Windows)
         if: runner.os == 'Windows'

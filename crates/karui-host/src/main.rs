@@ -30,6 +30,12 @@ fn main() {
         (args, app_args) = launch::split_packaged_args(&command_line);
     }
     let flag = |name: &str| args.iter().any(|a| a == name);
+    // A launch that ends here has not failed to start the app: count one only after this.
+    #[cfg(target_os = "linux")]
+    if let Some(found) = &installed {
+        // SAFETY: as above.
+        unsafe { karui_host::handoff::after_update(&found.app_dir, flag("--headless")) };
+    }
     #[cfg(target_os = "linux")]
     if flag("--smoke") || (!flag("--headless") && (flag("--app-dir") || installed.is_some())) {
         // SAFETY: first thing in `main`: no other thread exists yet, so nothing can read the

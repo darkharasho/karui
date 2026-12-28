@@ -1,0 +1,7 @@
+silent install: true ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
+no arguments: true ["/nonexistent/$(echo x) \"new'.AppImage"]
+on quit: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
+another value: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
+anything else: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
+no environment: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
+no list of arguments: /bin/sh

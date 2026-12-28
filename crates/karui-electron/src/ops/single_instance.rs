@@ -1,7 +1,8 @@
 //! The single-instance lock. The endpoint is a Unix socket (`<userData>/KaruiSingleton`) or, on
 //! Windows, a loopback listener named by that file; JS picks the path. The first instance listens. A later
 //! one connects, sends one JSON line (`{ argv, cwd, additionalData }`), waits for the line `ok`,
-//! and is told it did not get the lock.
+//! and is told it did not get the lock. The same app running on Electron has the lock too, though
+//! it can't be told.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -41,11 +42,14 @@ fn failure(err: impl std::fmt::Display) -> OpError {
 }
 
 /// `instanceLock(endpoint, payload)`: `true` when this process now holds the lock, `false` when
-/// another instance has it (and has been told about this one).
+/// another instance has it (and has been told about this one, unless it runs on Electron).
 fn instance_lock(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let (endpoint, payload) = (text(&args, 0), text(&args, 1));
     if state.extra::<Lock>().is_some() {
         return Ok(OpValue::Bool(true));
+    }
+    if std::path::Path::new(&endpoint).parent().is_some_and(imp::electron_has) {
+        return Ok(OpValue::Bool(false));
     }
     match imp::acquire(&endpoint, &payload).map_err(failure)? {
         Some(listener) => {
@@ -155,6 +159,35 @@ fn notify_blocking<S: std::io::Read + std::io::Write>(
     Ok(())
 }
 
+/// The process that has the app running on Electron in `user_data`, if there is one.
+///
+/// Chromium's lock there is a symlink `SingletonLock` to `<host>-<pid>`, which stays behind when the
+/// app is killed; by then the number may be another process's. Chromium compares the names of the
+/// two executables. This asks for more: the process has the socket that `SingletonSocket`, made and
+/// removed with the lock, points to. That path is random, so no other process can have it, and
+/// unlike the host name it does not change while the app runs. Linux only: elsewhere it finds none.
+#[cfg(unix)]
+pub fn electron_holder(user_data: &std::path::Path) -> Option<u32> {
+    let lock = std::fs::read_link(user_data.join("SingletonLock")).ok()?;
+    let pid: u32 = lock.to_str()?.rsplit_once('-')?.1.parse().ok()?;
+    let socket = std::fs::read_link(user_data.join("SingletonSocket")).ok()?;
+    // `<address>: <count> <protocol> <flags> <type> <state> <inode> <path>`. Reading it, unlike
+    // connecting, can't block on an app that hangs.
+    let sockets = std::fs::read("/proc/net/unix").ok()?;
+    let sockets = String::from_utf8_lossy(&sockets);
+    let suffix = format!(" {}", socket.to_string_lossy());
+    let inodes: Vec<String> = sockets
+        .lines()
+        .filter_map(|line| line.strip_suffix(&suffix)?.split_whitespace().nth(6))
+        .map(|inode| format!("socket:[{inode}]"))
+        .collect();
+    let mut open = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten();
+    open.any(|file| {
+        std::fs::read_link(file.path()).is_ok_and(|to| inodes.iter().any(|inode| to.as_os_str() == inode.as_str()))
+    })
+    .then_some(pid)
+}
+
 #[cfg(unix)]
 mod imp {
     use std::io::ErrorKind;
@@ -164,6 +197,11 @@ mod imp {
     use super::{converse, notify_blocking, IO_TIMEOUT};
 
     pub(super) type Listener = tokio::net::UnixListener;
+
+    /// Whether the app runs on Electron in `user_data`.
+    pub(super) fn electron_has(user_data: &Path) -> bool {
+        super::electron_holder(user_data).is_some()
+    }
 
     pub(super) fn acquire(endpoint: &str, payload: &str) -> Result<Option<Listener>, String> {
         let path = Path::new(endpoint);
@@ -225,7 +263,8 @@ mod imp {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, FILETIME, HANDLE,
+        STILL_ACTIVE,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
@@ -240,6 +279,13 @@ mod imp {
     pub(super) struct Listener {
         inner: tokio::net::TcpListener,
         token: String,
+    }
+
+    /// Whether the app runs on Electron in `user_data`. Chromium keeps `lockfile` there open and
+    /// lets nobody else write to it; Windows closes it with the process, however that ends.
+    pub(super) fn electron_has(user_data: &Path) -> bool {
+        let opened = std::fs::OpenOptions::new().write(true).open(user_data.join("lockfile"));
+        opened.is_err_and(|err| err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
     }
 
     fn token() -> String {
@@ -417,6 +463,10 @@ mod imp {
 mod imp {
     pub(super) struct Listener;
 
+    pub(super) fn electron_has(_: &std::path::Path) -> bool {
+        false
+    }
+
     pub(super) fn acquire(_: &str, _: &str) -> Result<Option<Listener>, String> {
         Err("the single-instance lock is not supported on this platform".into())
     }
@@ -476,6 +526,25 @@ mod tests {
         child.wait().unwrap();
         // `child` still holds a handle, so the pid can still be opened.
         assert!(!imp::holder_alive(child.id(), created));
+    }
+
+    /// As Chromium opens it: others may read, and it is deleted when closed.
+    #[test]
+    fn electrons_lockfile_counts_while_it_is_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let endpoint = endpoint("electron");
+        let dir = std::path::Path::new(&endpoint).parent().unwrap();
+        assert!(!imp::electron_has(dir), "no lockfile");
+        let mut options = std::fs::OpenOptions::new();
+        let held = options.write(true).create(true).share_mode(1).custom_flags(0x0400_0000).open(dir.join("lockfile"));
+        let held = held.unwrap();
+        assert!(imp::electron_has(dir));
+        drop(held);
+        assert!(!imp::electron_has(dir), "closed");
+        // After a power cut the file is still there.
+        std::fs::write(dir.join("lockfile"), "").unwrap();
+        assert!(!imp::electron_has(dir), "left behind");
     }
 
     #[tokio::test]

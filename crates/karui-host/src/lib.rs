@@ -14,6 +14,8 @@ pub mod events;
 pub mod frame_profile;
 pub mod gradient;
 pub mod gpu_pin;
+#[cfg(target_os = "linux")]
+pub mod handoff;
 pub mod headless;
 pub mod idle;
 pub mod images;

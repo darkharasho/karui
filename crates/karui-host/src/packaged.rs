@@ -29,6 +29,12 @@ pub(crate) fn pass_launcher(command: &mut std::process::Command) {
     }
 }
 
+/// The launcher this process was started by, if any.
+#[cfg(target_os = "linux")]
+pub(crate) fn launcher() -> Option<&'static Path> {
+    LAUNCHER.get().map(Path::new)
+}
+
 pub struct Packaged {
     /// `resources/app`, beside the real executable.
     pub app_dir: PathBuf,
