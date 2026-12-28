@@ -1,4 +1,5 @@
 // A small app shaped like HML, and a host dir whose host is a real ELF file that does nothing.
+import { spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -13,6 +14,14 @@ afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 /** An empty folder of the calling test file's own. */
 export const tempDir = (name) => mkdtempSync(join(root, `${name}-`))
+
+/** The folder's path with short names (LONGNA~1) in it, or as it was on a drive that has none. Windows only. */
+export function shortPath(path) {
+  const script = '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:LONG_PATH).ShortPath'
+  const run = spawnSync('pwsh.exe', ['-NoProfile', '-Command', script], { env: { ...process.env, LONG_PATH: path }, encoding: 'utf8' })
+  if (run.status !== 0) throw new Error(`no short path of ${path}: ${run.stderr}`)
+  return run.stdout.trim()
+}
 
 export function write(file, content, mode = 0o644) {
   mkdirSync(dirname(file), { recursive: true })

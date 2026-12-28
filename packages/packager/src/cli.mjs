@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // karui-pack: an app checkout and a KarUI host in, an installer and its update file out.
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { existsSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { readAppConfig } from './app-config.mjs'
 import { assemble } from './assemble.mjs'
 import { UsageError, buildApp, isInside, leavingUnchanged } from './build-app.mjs'
+import { realPath, workFolder } from './folders.mjs'
 import { CHANNELS, wrap } from './wrap.mjs'
 
 const USAGE = `usage: karui-pack --app <checkout> [--ref <commit>] --host <dir> --out <dir> --platform linux|win
@@ -51,9 +52,11 @@ function readOptions() {
 }
 
 function pack({ app, ref, host, out, platform, channel, engine, version, feed, sign }) {
+  app = realPath(app)
+  out = realPath(out)
   if (isInside(app, out)) throw new UsageError(`${out} is inside ${app}, which is read-only`)
   // Outside any repository: electron-builder looks for a workspace root above the app.
-  const work = mkdtempSync(join(tmpdir(), 'karui-pack-'))
+  const work = workFolder()
   try {
     // buildApp checks the checkout too; electron-builder runs after it.
     return leavingUnchanged(app, () => {

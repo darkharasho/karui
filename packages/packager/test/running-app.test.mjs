@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { tempDir } from './fixture-app.mjs'
+import { shortPath, tempDir } from './fixture-app.mjs'
 import { HML_DIR } from './hml.mjs'
 
 const runs = HML_DIR && process.platform === 'win32'
@@ -114,14 +114,6 @@ describe.skipIf(!runs)('the installer\'s check for a running app', { timeout: 60
     expect(await check(link, '--updated')).toMatchObject({ status: 0 })
     expect(isRunning(other)).toBe(false)
   })
-
-  /** The path with short names (LONGNA~1) in it, or as it was on a drive that has none. */
-  function shortPath(path) {
-    const script = '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:LONG_PATH).ShortPath'
-    const run = spawnSync('pwsh.exe', ['-NoProfile', '-Command', script], { env: { ...process.env, LONG_PATH: path }, encoding: 'utf8' })
-    expect(run.status, run.stderr).toBe(0)
-    return run.stdout.trim()
-  }
 
   // What others may do with it: see that it is there, as with an administrator's app, or not even that.
   it.each([

@@ -44,8 +44,7 @@ const recorded = () => (existsSync(record) ? readFileSync(record, 'utf8').trim()
 /** A checkout whose build tool and electron-builder write down what they were given. */
 function recordingApp() {
   const app = fixtureApp()
-  write(join(app, 'node_modules/.bin/electron-vite'), RECORD, 0o755)
-  write(join(app, 'node_modules/.bin/electron-vite.cmd'), '@node "%~dp0electron-vite" %*\r\n')
+  write(join(app, 'node_modules/electron-vite/bin/electron-vite.js'), RECORD)
   write(join(app, 'node_modules/electron-builder/cli.js'), RECORD)
   expect(spawnSync('git', ['init', '-q', app]).status).toBe(0)
   return app
@@ -67,7 +66,7 @@ describe('the signing secrets', () => {
   it('are not given to KarUI\'s own Vite build', () => {
     const hook = join(tempDir('hook'), 'record.cjs')
     // Vite can't build the fixture, which has no renderer: it only has to be started.
-    write(hook, `if (/vite\\.js$/.test(process.argv[1])) { ${RECORD.replace(/^#!.*\n/, '')}; process.exit(3) }`)
+    write(hook, `if (/[\\\\/]vite\\.js$/.test(process.argv[1])) { ${RECORD.replace(/^#!.*\n/, '')}; process.exit(3) }`)
     vi.stubEnv('NODE_OPTIONS', `--require ${JSON.stringify(hook)}`)
     const build = () => buildApp({ app: recordingApp(), out: tempDir('built'), engines: ['karui'], forPackaging: true })
     expect(build).toThrow(/vite\.js build .* failed \(3\)/)

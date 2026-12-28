@@ -5,11 +5,12 @@
 // node_modules linked, and a guard fails the build if the checkout changed.
 import { spawnSync } from 'node:child_process'
 import { constants, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { realPath } from './folders.mjs'
 import { withoutSecrets } from './sign-win.mjs'
 
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+const repo = realPath(join(dirname(fileURLToPath(import.meta.url)), '../../..'))
 
 /** What the caller asked for can't be done, as opposed to a build that failed. */
 export class UsageError extends Error {}
@@ -146,6 +147,8 @@ function prepare(app, src, dir) {
  * as `source`, which is then also the `electron` folder.
  */
 export function buildApp({ app, ref, out, engines = ['karui', 'electron'], edit, forPackaging = false }) {
+  app = realPath(app)
+  out = realPath(out)
   if (isInside(app, out)) throw new UsageError(`${out} is inside ${app}, which is read-only`)
   const commit = ref && resolveCommit(app, ref)
   const src = join(out, '.src')
@@ -157,10 +160,9 @@ export function buildApp({ app, ref, out, engines = ['karui', 'electron'], edit,
       copySources(app, commit, src, copyModules)
       edit?.(src)
       const mainBuild = forPackaging ? src : prepare(app, src, join(out, 'electron'))
-      run(join(src, 'node_modules/.bin/electron-vite'), ['build', '--outDir', join(mainBuild, 'out')], {
-        cwd: src,
-        shell: process.platform === 'win32'
-      })
+      // Not by its .cmd on Windows, which needs a shell: that would take a space in a path for its end.
+      const electronVite = join(src, 'node_modules/electron-vite/bin/electron-vite.js')
+      run(process.execPath, [electronVite, 'build', '--outDir', join(mainBuild, 'out')], { cwd: src })
       if (forPackaging) built.source = src
       if (engines.includes('electron')) built.electron = mainBuild
 

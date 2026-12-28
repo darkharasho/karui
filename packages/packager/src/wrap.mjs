@@ -1,13 +1,13 @@
 // Turns an app into its installer and update file with the app's own electron-builder, so that app
 // id, desktop entry, icons and update files are the ones its releases have today.
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dump } from 'js-yaml'
 import { executableName, productName } from './app-config.mjs'
 import { brandExe, loadResedit } from './brand-win.mjs'
+import { realPath, workFolder } from './folders.mjs'
 import { compareVersions, isElf, maxGlibc } from './glibc.mjs'
 import { importedDlls } from './pe.mjs'
 import { OPTIONS_ENV, publisherNames, signFiles, withoutPublisher, withoutSecrets } from './sign-win.mjs'
@@ -130,6 +130,8 @@ function finishPrograms(unpacked, appConfig, sign) {
  */
 export function wrap({ unpacked, appConfig, out, platform, channel, engine, feed, sign }) {
   const windows = platform === 'win'
+  if (unpacked) unpacked = realPath(unpacked)
+  appConfig = { ...appConfig, dir: realPath(appConfig.dir) }
   const names = publisherNames(appConfig)
   if (sign && !appConfig.builder.win?.azureSignOptions) throw new Error('electron-builder.yml has no win.azureSignOptions to sign with')
   // Without it an installed app would take an update that anybody signed.
@@ -143,7 +145,7 @@ export function wrap({ unpacked, appConfig, out, platform, channel, engine, feed
     }
   }
   // Outside `out`: it gets a copy of the config, with the signing certificate's name in it.
-  const work = mkdtempSync(join(tmpdir(), 'karui-pack-'))
+  const work = workFolder()
   try {
     const config = join(work, 'electron-builder.json')
     const output = join(work, 'output')
