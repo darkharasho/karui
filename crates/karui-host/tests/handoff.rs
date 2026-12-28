@@ -3,9 +3,9 @@
 //! one is the same, or a stand-in for Electron. HOME and the XDG directories are temp ones.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -17,6 +17,8 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// How long an old app lives on, for a new one that does not wait to show itself.
 const LINGER: Duration = Duration::from_millis(1500);
 const STAND_IN: &str = "KARUI_TEST_STAND_IN";
+/// The stand-in's temp folder. KarUI's own start with `karui-singleton-`.
+const SCOPED: &str = "KARUI_TEST_SCOPED";
 
 /// Does what HML does: takes the lock or quits. With it, writes a line saying whether the
 /// processes in `OLD_PIDS` still run.
@@ -39,16 +41,39 @@ app.exit(0);
 /// The line of an app that ran once the old one had ended.
 const RAN_AFTER: &str = "old=false variable=undefined\n";
 
-/// An old KarUI app that installs an update as electron-updater does, and then takes its time.
+/// An old KarUI app that installs an update as electron-updater does, and quits when it is told.
 const UPDATING_MAIN: &str = r#"
 const { app } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 app.requestSingleInstanceLock();
+app.on('second-instance', () => {});
 fs.writeFileSync(process.env.OLD_PIDS, `${process.pid}\n`);
 const env = { ...process.env, APPIMAGE_SILENT_INSTALL: 'true' };
 spawn(process.env.NEW_APP, JSON.parse(process.env.NEW_ARGS), { stdio: 'ignore', env, detached: true }).unref();
-setTimeout(() => app.quit(), Number(process.env.LINGER));
+setInterval(() => fs.existsSync(process.env.QUIT) && app.quit(), 20);
+"#;
+
+/// Runs until a second instance says how to end: `quit` waits for the file `QUIT` once the app has
+/// nothing left to do but write, `hang` never returns.
+const RUNNING_MAIN: &str = r#"
+const { app } = require('electron');
+const fs = require('fs');
+const log = (line) => fs.appendFileSync(process.env.RUNS, `${line}\n`);
+const sleep = () => require('child_process').spawnSync('sleep', ['0.05']);
+if (!app.requestSingleInstanceLock()) app.exit(1);
+app.on('second-instance', (event, argv, cwd) => {
+  log(JSON.stringify([argv, cwd]));
+  if (argv.includes('hang')) for (;;) sleep();
+  if (argv.includes('quit')) app.quit();
+});
+app.on('quit', () => {
+  log('quitting');
+  while (!fs.existsSync(process.env.QUIT)) sleep();
+  log('last write');
+});
+setInterval(() => {}, 1000);
+log('running');
 "#;
 
 /// The same, but it does not quit before the program it started has ended.
@@ -73,7 +98,7 @@ impl Rig {
     fn new(test: &str) -> Rig {
         let root = std::env::temp_dir().join(format!("karui-handoff-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["config/fixture", "data", "cache", "run", "bin"] {
+        for dir in ["config/fixture", "data", "cache", "run", "bin", "tmp"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("old-pids"), "").unwrap();
@@ -112,6 +137,8 @@ impl Rig {
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env("OLD_PIDS", self.root.join("old-pids"))
             .env("RUNS", self.root.join("runs"))
+            .env("QUIT", self.root.join("quit"))
+            .env("TMPDIR", self.root.join("tmp"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -133,12 +160,31 @@ impl Rig {
     }
 
     fn wait_for_a_run(&self) -> String {
-        let deadline = Instant::now() + TIMEOUT;
-        while !self.runs().ends_with('\n') {
-            assert!(Instant::now() < deadline, "the new app never ran");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.wait_for("\n")
+    }
+
+    /// Waits until the apps' lines end with `end`.
+    fn wait_for(&self, end: &str) -> String {
+        wait_until(end, || self.runs().ends_with(end));
         self.runs()
+    }
+
+    /// What Chromium's lock in the data folder consists of.
+    fn links(&self) -> Vec<Option<PathBuf>> {
+        let names = ["SingletonLock", "SingletonSocket", "SingletonCookie"];
+        names.iter().map(|name| std::fs::read_link(self.user_data().join(name)).ok()).collect()
+    }
+
+    /// Starts an app with [`RUNNING_MAIN`] whose executable is called `name`.
+    fn start_running(&self, name: &str) -> Child {
+        std::fs::write(self.root.join("runs"), "").unwrap();
+        let _ = std::fs::remove_file(self.root.join("quit"));
+        let app = self.install("running", RUNNING_MAIN);
+        let exe = app.with_file_name(name);
+        std::fs::rename(app, &exe).unwrap();
+        let child = self.command(&exe, &["--headless"]).spawn().unwrap();
+        self.wait_for("running\n");
+        child
     }
 
     /// What the dialog program was told, one argument to a line, once it was started.
@@ -156,6 +202,44 @@ impl Drop for Rig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !is_so() {
+        assert!(Instant::now() < deadline, "waited in vain for {what:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a second Electron does first (`ProcessSingleton::NotifyOtherProcessWithTimeout`): looks at
+/// the cookies, connects and sends its arguments. `None` when it can't, which makes it take the
+/// data folder at once.
+fn notify_as_electron(user_data: &Path, argv: &[&str]) -> Option<UnixStream> {
+    let socket = std::fs::read_link(user_data.join("SingletonSocket")).ok()?;
+    let cookie = std::fs::read_link(user_data.join("SingletonCookie")).ok()?;
+    let is_right = || std::fs::read_link(socket.with_file_name("SingletonCookie")).is_ok_and(|other| other == cookie);
+    if !is_right() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(&socket).ok()?;
+    assert!(is_right());
+    let mut message = format!("START\0/some where\0{}", argv.len());
+    for arg in argv {
+        message.push('\0');
+        message.push_str(arg);
+    }
+    stream.write_all(message.as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    Some(stream)
+}
+
+/// Electron reads until the end. An end without an answer makes it kill the app.
+fn answer(mut stream: UnixStream) -> String {
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
 }
 
 fn finish(mut child: Child) -> Output {
@@ -179,9 +263,14 @@ struct OldApp {
 
 impl OldApp {
     fn start(rig: &Rig) -> OldApp {
+        OldApp::with_folder(rig, "scoped dir")
+    }
+
+    fn with_folder(rig: &Rig, scoped: &str) -> OldApp {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["stand_in_for_electron", "--exact", "--nocapture"])
             .env(STAND_IN, &rig.root)
+            .env(SCOPED, scoped)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -218,11 +307,16 @@ fn host_name() -> String {
 #[test]
 fn stand_in_for_electron() {
     let Some(root) = std::env::var_os(STAND_IN).map(PathBuf::from) else { return };
-    let (user_data, scoped) = (root.join("config/fixture"), root.join("scoped dir"));
+    let (user_data, scoped) = (root.join("config/fixture"), root.join(std::env::var(SCOPED).unwrap()));
     std::fs::create_dir_all(&scoped).unwrap();
     symlink(format!("{}-{}", host_name(), std::process::id()), user_data.join("SingletonLock")).unwrap();
     symlink(scoped.join("SingletonSocket"), user_data.join("SingletonSocket")).unwrap();
     let _listener = UnixListener::bind(scoped.join("SingletonSocket")).unwrap();
+    // No other process, not even this user's, may look at its open files then.
+    if scoped.ends_with("unreadable") {
+        // SAFETY: no pointers.
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
     println!("holding");
     let _ = std::io::stdin().read_line(&mut String::new());
     // Before the test harness prints more: nobody reads it.
@@ -254,6 +348,15 @@ fn a_host_name_that_changed_does_not_hide_a_live_lock() {
     std::fs::remove_file(&lock).unwrap();
     symlink(format!("some-other-host-{}", old.child.id()), &lock).unwrap();
     assert_eq!(electron_holder(&rig.user_data()), Some(old.child.id()));
+}
+
+#[test]
+fn a_lock_whose_process_can_t_be_looked_at_counts() {
+    let rig = Rig::new("unreadable");
+    let old = OldApp::with_folder(&rig, "unreadable");
+    let pid = old.child.id();
+    assert!(std::fs::read_dir(format!("/proc/{pid}/fd")).is_err(), "this test runs as root");
+    assert_eq!(electron_holder(&rig.user_data()), Some(pid));
 }
 
 #[test]
@@ -367,6 +470,20 @@ fn an_updated_launch_waits_for_the_app_that_started_it_without_a_lock() {
     }
 }
 
+/// Whether a shell that `pid` started is there to start `new`.
+fn is_waited_for(pid: u32, new: &Path) -> bool {
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+    let others = std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten();
+    let others = others.filter_map(|task| std::fs::read_to_string(task.path().join("children")).ok());
+    others.chain([children]).any(|children| {
+        children.split_whitespace().any(|child| {
+            let command = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+            let mut args = command.split(|&b| b == 0);
+            args.next() == Some(b"/bin/sh") && args.any(|arg| arg == new.as_os_str().as_encoded_bytes())
+        })
+    })
+}
+
 #[test]
 fn a_new_app_started_by_karui_waits_for_karui_to_exit() {
     let rig = Rig::new("from-karui");
@@ -379,11 +496,19 @@ fn a_new_app_started_by_karui_waits_for_karui_to_exit() {
     std::fs::set_permissions(&electron, std::fs::Permissions::from_mode(0o755)).unwrap();
     for (new, args, expected) in [(&electron, r#"["a b"]"#, "old=false 1 a b\n"), (&karui, r#"["--headless"]"#, RAN_AFTER)] {
         std::fs::write(rig.root.join("runs"), "").unwrap();
+        let _ = std::fs::remove_file(rig.root.join("quit"));
         let mut command = rig.command(&old, &["--headless"]);
-        command.env("NEW_APP", new).env("NEW_ARGS", args).env("LINGER", LINGER.as_millis().to_string());
+        command.env("NEW_APP", new).env("NEW_ARGS", args);
         command.env("KARUI_TEST_HANDOFF_MS", TIMEOUT.as_millis().to_string());
         // Until `finish` asks about it, the old app is a zombie, which must not count as running.
         let old = command.spawn().unwrap();
+        wait_until("the shell that waits", || is_waited_for(old.id(), new));
+        // The new AppImage is in place already, so a link or an icon starts it, without a shell.
+        // Electron must find the old app.
+        let stream = notify_as_electron(&rig.user_data(), &["hml", "nxm://game/mods/1"]).expect("a KarUI to talk to");
+        assert_eq!(answer(stream), "ACK");
+        assert_eq!(rig.runs(), "");
+        std::fs::write(rig.root.join("quit"), "").unwrap();
         assert_eq!(rig.wait_for_a_run(), expected, "{new:?}");
         let out = finish(old);
         assert!(out.status.success(), "{out:?}");
@@ -412,12 +537,106 @@ fn a_link_or_cli_run_during_an_update_runs_no_second_app() {
     let rig = Rig::new("link");
     let app = rig.install("new", MAIN);
     let mut old = OldApp::start(&rig);
+    let links = rig.links();
     let new = rig.updated(&app, &["--headless"]).spawn().unwrap();
     for args in [&["--headless", "nxm://game/mods/1"][..], &["--headless", "--cli", "games"]] {
         let out = finish(rig.command(&app, args).spawn().unwrap());
         assert!(out.status.success(), "{out:?}");
         assert_eq!(rig.runs(), "", "{args:?}");
+        assert_eq!(rig.links(), links, "a live Electron's lock was touched");
     }
+    old.quit();
+    let out = finish(new);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rig.runs(), RAN_AFTER);
+}
+
+/// Task 9 puts the app behind a launcher, and calls it `hml-host`.
+#[test]
+fn electron_started_beside_karui_hands_its_arguments_over() {
+    let rig = Rig::new("beside");
+    for name in ["hml", "hml-host"] {
+        let app = rig.start_running(name);
+        let link = ["hml", "--no-sandbox", "--xdg-activation-token=x", "nxm://game/mods/1"];
+        assert_eq!(answer(notify_as_electron(&rig.user_data(), &link).unwrap()), "ACK");
+        rig.wait_for("[[\"hml\",\"--no-sandbox\",\"nxm://game/mods/1\"],\"/some where\"]\n");
+        // Another KarUI still finds it by KarUI's own lock.
+        let second = rig.root.join("running").join(name);
+        let out = finish(rig.command(&second, &["--headless", "quit"]).spawn().unwrap());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        rig.wait_for("quitting\n");
+        std::fs::write(rig.root.join("quit"), "").unwrap();
+        assert!(finish(app).status.success());
+        assert_eq!(rig.links(), [None, None, None]);
+        assert_eq!(std::fs::read_dir(rig.root.join("tmp")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn electron_gets_no_answer_before_a_quitting_karui_s_last_write() {
+    let rig = Rig::new("quitting");
+    let app = rig.start_running("hml");
+    assert_eq!(answer(notify_as_electron(&rig.user_data(), &["hml", "quit"]).unwrap()), "ACK");
+    rig.wait_for("quitting\n");
+    // Two links: were they only cut off, each would kill the process in the lock.
+    let waiting = [1, 2].map(|_| notify_as_electron(&rig.user_data(), &["hml", "nxm://game/mods/1"]).unwrap());
+    let user_data = rig.user_data();
+    let runs = rig.root.join("runs");
+    let waiting = waiting.map(|stream| {
+        let (lock, runs) = (user_data.join("SingletonLock"), runs.clone());
+        std::thread::spawn(move || (answer(stream), lock.is_symlink(), std::fs::read_to_string(runs).unwrap()))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(waiting.iter().all(|client| !client.is_finished()));
+    std::fs::write(rig.root.join("quit"), "").unwrap();
+    for client in waiting {
+        let (answer, is_locked, runs) = client.join().unwrap();
+        assert_eq!((answer.as_str(), is_locked), ("SHUTDOWN", false));
+        assert!(runs.ends_with("last write\n"), "{runs}");
+    }
+    assert!(finish(app).status.success());
+}
+
+/// Electron kills an app that does not answer for 20 s.
+#[test]
+fn a_karui_that_hangs_does_not_answer() {
+    let rig = Rig::new("hang");
+    let mut app = rig.start_running("hml");
+    assert_eq!(answer(notify_as_electron(&rig.user_data(), &["hml", "hang"]).unwrap()), "ACK");
+    rig.wait_for("\"/some where\"]\n");
+    let stream = notify_as_electron(&rig.user_data(), &["hml"]).expect("the socket is still there");
+    stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    assert!((&stream).read(&mut [0]).is_err());
+    app.kill().unwrap();
+    finish(app);
+}
+
+#[test]
+fn what_a_crashed_karui_left_blocks_nobody() {
+    let rig = Rig::new("crashed");
+    let mut app = rig.start_running("hml");
+    let left = rig.links();
+    app.kill().unwrap();
+    finish(app);
+    assert_eq!(rig.links(), left);
+    assert!(left.iter().all(Option::is_some));
+    assert!(notify_as_electron(&rig.user_data(), &["hml"]).is_none());
+    let out = finish(rig.command(&rig.install("new", MAIN), &["--headless"]).spawn().unwrap());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(rig.runs(), format!("running\n{RAN_AFTER}"));
+    assert_eq!(rig.links(), [None, None, None]);
+}
+
+/// It has given KarUI's own lock up but still has Chromium's.
+#[test]
+fn an_ordinary_launch_waits_for_a_karui_that_is_quitting() {
+    let rig = Rig::new("quitting-karui");
+    let app = rig.install("new", MAIN);
+    let mut old = OldApp::with_folder(&rig, "karui-singleton-1");
+    assert_eq!(electron_holder(&rig.user_data()), None);
+    let new = rig.command(&app, &["--headless"]).spawn().unwrap();
+    std::thread::sleep(LINGER);
+    assert_eq!(rig.runs(), "");
     old.quit();
     let out = finish(new);
     assert!(out.status.success(), "{out:?}");

@@ -1,7 +1,9 @@
-silent install: true ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
-no arguments: true ["/nonexistent/$(echo x) \"new'.AppImage"]
-on quit: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
-another value: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
-anything else: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
-no environment: false ["/nonexistent/$(echo x) \"new'.AppImage","--flag","a b"]
+silent install: true ["<dir>/$(echo x) \"new'.AppImage","--flag","a b"]
+no arguments: true ["<dir>/$(echo x) \"new'.AppImage"]
+on quit: false ["<dir>/$(echo x) \"new'.AppImage","--flag","a b"]
+another value: false ["<dir>/$(echo x) \"new'.AppImage","--flag","a b"]
+anything else: false ["<dir>/$(echo x) \"new'.AppImage","--flag","a b"]
+no environment: false ["<dir>/$(echo x) \"new'.AppImage","--flag","a b"]
 no list of arguments: /bin/sh
+a missing file: ENOENT
+a file that may not be run: EACCES

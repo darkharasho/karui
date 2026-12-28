@@ -1,0 +1,700 @@
+//! Linux: Chromium's own single-instance lock, held next to KarUI's so that the same app started
+//! on Electron in this data folder finds KarUI as it would find itself. Written from
+//! `chrome/browser/process_singleton_posix.cc` of Chromium 152.0.7977.167 with Electron 44.8's
+//! patches to it, and checked against that Electron.
+//!
+//! In the data folder `SingletonLock` links to `<host>-<pid>`, `SingletonSocket` to a socket in a
+//! private temp folder, and `SingletonCookie` to a random number that a link in that folder has
+//! too. A second process connects, sends its folder and arguments, and closes its sending side:
+//!
+//! - `ACK`: it gives up, as the first one has its arguments.
+//! - `SHUTDOWN`: it takes the lock, so the links must be gone by then.
+//! - No answer in 20 s, or an end without one: it kills the process in `SingletonLock`.
+//! - It can't connect: it takes the lock at once, unless that process is called `chrome`. So the
+//!   socket must be there whenever the lock is.
+
+use std::collections::VecDeque;
+use std::ffi::{CString, OsStr, OsString};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use tokio::sync::Notify;
+
+const LOCK: &str = "SingletonLock";
+const SOCKET: &str = "SingletonSocket";
+const COOKIE: &str = "SingletonCookie";
+/// Starts the name of KarUI's temp folder. Chromium's have other names, which tells the two apart.
+const FOLDER_PREFIX: &str = "karui-singleton-";
+/// How long Chromium waits for an answer before it kills the process that has the lock.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// Electron's limit. A longer message is dropped but answered.
+const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+/// Clients that are read from or wait for an answer; more stay in the socket's queue.
+const MAX_CLIENTS: usize = 16;
+/// A client writes as soon as it has connected, so at exit this is plenty.
+const LAST_MESSAGES: Duration = Duration::from_millis(250);
+/// A new Electron has the lock for a moment before it has the socket.
+const STARTING: Duration = Duration::from_secs(1);
+/// How long to look whether a starting Electron took the new lock for a stale one.
+const SETTLE: Duration = Duration::from_millis(3);
+const POLL: Duration = Duration::from_millis(10);
+
+/// The lock this process has. Process-wide, as it is given up by whichever thread ends the
+/// process.
+static HELD: Mutex<Holding> = Mutex::new(Holding { lock: None, over: false });
+
+struct Holding {
+    lock: Option<Arc<Lock>>,
+    /// The process is ending: the lock can't be taken any more.
+    over: bool,
+}
+
+pub(super) struct Lock {
+    user_data: PathBuf,
+    folder: PathBuf,
+    /// What the three links in the data folder say.
+    links: [(&'static str, PathBuf); 3],
+    listener: UnixListener,
+    inbox: Mutex<Inbox>,
+    /// A message came, or the lock is no longer answered for.
+    news: Notify,
+    /// One client fewer, or the listener is done.
+    fewer: Condvar,
+}
+
+#[derive(Default)]
+struct Inbox {
+    messages: VecDeque<Message>,
+    readers: usize,
+    listening: bool,
+    /// Messages stay unanswered until the process ends.
+    quitting: bool,
+    released: bool,
+}
+
+struct Message {
+    payload: String,
+    client: UnixStream,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The process that has Chromium's lock in a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Holder {
+    pub pid: u32,
+    pub is_karui: bool,
+}
+
+/// The process that has Chromium's lock in `user_data`, if it runs.
+///
+/// `SingletonLock` stays behind when the app is killed; by then the number may be another
+/// process's. Chromium asks whether it can connect. This asks whether that process has the socket
+/// that `SingletonSocket`, made and removed with the lock, points to: that path is random, so no
+/// other process can have it, and unlike the host name it does not change while the app runs.
+pub(super) fn holder(user_data: &Path) -> Option<Holder> {
+    let pid = lock_pid(&std::fs::read_link(user_data.join(LOCK)).ok()?)?;
+    let socket = std::fs::read_link(user_data.join(SOCKET)).ok()?;
+    // `<address>: <count> <protocol> <flags> <type> <state> <inode> <path>`. Reading it, unlike
+    // connecting, can't block on an app that hangs.
+    let sockets = std::fs::read("/proc/net/unix").ok()?;
+    let sockets = String::from_utf8_lossy(&sockets);
+    let suffix = format!(" {}", socket.to_string_lossy());
+    let inodes: Vec<String> = sockets
+        .lines()
+        .filter_map(|line| line.strip_suffix(&suffix)?.split_whitespace().nth(6))
+        .map(|inode| format!("socket:[{inode}]"))
+        .collect();
+    let has_it = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(open) => open.flatten().any(|file| {
+            std::fs::read_link(file.path()).is_ok_and(|to| inodes.iter().any(|inode| to.as_os_str() == inode.as_str()))
+        }),
+        // It runs but may not be looked at. Somebody has the socket, so assume it does.
+        Err(err) => err.kind() == ErrorKind::PermissionDenied && !inodes.is_empty(),
+    };
+    let folder = socket.parent().and_then(Path::file_name).unwrap_or_default();
+    let is_karui = folder.as_bytes().starts_with(FOLDER_PREFIX.as_bytes());
+    has_it.then_some(Holder { pid, is_karui })
+}
+
+fn lock_pid(target: &Path) -> Option<u32> {
+    target.to_str()?.rsplit_once('-')?.1.parse().ok()
+}
+
+/// Waits for a KarUI that is quitting: it no longer has KarUI's own lock, `endpoint`, but still
+/// this one. If it never ends it is killed, as Chromium does with an app that hangs.
+pub(super) fn wait_for_quitting_karui(user_data: &Path, endpoint: &Path) {
+    let start = Instant::now();
+    let mut is_killed = false;
+    while let Some(Holder { pid, is_karui: true }) = holder(user_data) {
+        if pid == std::process::id() || UnixStream::connect(endpoint).is_ok() {
+            return;
+        }
+        if start.elapsed() > PATIENCE && !is_killed {
+            eprintln!("single-instance lock: process {pid} did not finish quitting and is ended");
+            // SAFETY: no pointers. `holder` just found that process with this folder's socket.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            is_killed = true;
+        } else if start.elapsed() > PATIENCE + PATIENCE {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Takes Chromium's lock in `user_data` and answers on its socket from now on. `None` when the
+/// app runs on Electron there. The caller has KarUI's own lock, so no other KarUI does this now.
+pub(super) fn acquire(user_data: &Path) -> io::Result<Option<Arc<Lock>>> {
+    let (folder, listener) = listen()?;
+    let taken = random().and_then(|cookie| {
+        let links = [
+            (SOCKET, folder.join(SOCKET)),
+            (COOKIE, PathBuf::from(cookie)),
+            (LOCK, PathBuf::from(own_lock())),
+        ];
+        symlink(&links[1].1, folder.join(COOKIE))?;
+        let taken = take(user_data, &links);
+        if !matches!(taken, Ok(true)) {
+            undo(user_data, &links);
+        }
+        Ok(taken?.then_some(links))
+    });
+    let links = match taken {
+        Ok(Some(links)) => links,
+        other => {
+            // An Electron may have connected already. It has the lock, or will try for it.
+            let _ = listener.set_nonblocking(true);
+            let _ = std::fs::remove_dir_all(&folder);
+            while let Ok((client, _)) = listener.accept() {
+                let _ = read_message(&client, Instant::now() + LAST_MESSAGES);
+                answer(&client, b"SHUTDOWN");
+            }
+            return other.map(|_| None);
+        }
+    };
+    let inbox = Mutex::new(Inbox { listening: true, ..Inbox::default() });
+    let user_data = user_data.to_owned();
+    let new = Arc::new(Lock { user_data, folder, links, listener, inbox, news: Notify::new(), fewer: Condvar::new() });
+    let server = new.clone();
+    if let Err(err) = std::thread::Builder::new().name("singleton".into()).spawn(move || server.serve()) {
+        lock(&new.inbox).listening = false;
+        new.release();
+        return Err(err);
+    }
+    let mut held = lock(&HELD);
+    if held.over {
+        new.release();
+        return Ok(None);
+    }
+    if let Some(old) = held.lock.replace(new.clone()) {
+        old.release();
+    }
+    Ok(Some(new))
+}
+
+/// Stops answering, for a process that is about to end: Chromium's clients then wait until
+/// [`release`], and none of them takes the folder before.
+pub(super) fn hold_until_exit() {
+    if let Some(held) = &lock(&HELD).lock {
+        lock(&held.inbox).quitting = true;
+        held.news.notify_waiters();
+    }
+}
+
+/// Gives the lock up. `at_exit`: for good, since the process ends now.
+pub(super) fn release(at_exit: bool) {
+    let mut held = lock(&HELD);
+    held.over |= at_exit;
+    if let Some(lock) = held.lock.take() {
+        lock.release();
+    }
+}
+
+fn own_lock() -> OsString {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is valid for its length, less one byte that stays 0.
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let mut target = name.iter().copied().take_while(|&b| b != 0).collect::<Vec<u8>>();
+    target.extend(format!("-{}", std::process::id()).bytes());
+    OsString::from_vec(target)
+}
+
+fn random() -> io::Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).map_err(|err| io::Error::other(err.to_string()))?;
+    Ok(u64::from_ne_bytes(bytes).to_string())
+}
+
+/// A socket in a new folder only this user can open.
+fn listen() -> io::Result<(PathBuf, UnixListener)> {
+    let mut result = Err(ErrorKind::NotFound.into());
+    // A long `TMPDIR` makes a path that a socket can't have.
+    for parent in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+        let template = parent.join(format!("{FOLDER_PREFIX}XXXXXX"));
+        let mut template = CString::new(template.into_os_string().into_vec())?.into_bytes_with_nul();
+        // SAFETY: a NUL-terminated buffer that `mkdtemp` may write to. It makes the folder 0700.
+        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+            result = Err(io::Error::last_os_error());
+            continue;
+        }
+        template.pop();
+        let folder = PathBuf::from(OsString::from_vec(template));
+        match UnixListener::bind(folder.join(SOCKET)) {
+            Ok(listener) => return Ok((folder, listener)),
+            Err(err) => result = Err(err),
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    result
+}
+
+/// Makes the three links, or none and returns `false` when an Electron has the lock.
+///
+/// An Electron that can't connect removes any lock it then sees. So where nothing is left of an
+/// earlier run, the socket's links are made before the lock. Where something is, only having the
+/// lock allows replacing them: they may be those of an Electron that just started.
+fn take(user_data: &Path, links: &[(&'static str, PathBuf); 3]) -> io::Result<bool> {
+    let [socket, cookie, own] = links;
+    let deadline = Instant::now() + PATIENCE;
+    while Instant::now() < deadline {
+        let path = user_data.join(own.0);
+        let is_locked = match std::fs::read_link(&path) {
+            Ok(found) => {
+                match holder(user_data) {
+                    Some(Holder { is_karui: false, .. }) => return Ok(false),
+                    Some(Holder { is_karui: true, pid }) if pid != std::process::id() => {
+                        std::thread::sleep(POLL);
+                        continue;
+                    }
+                    _ if is_starting(&path, &found) => {
+                        std::thread::sleep(POLL);
+                        continue;
+                    }
+                    _ => {}
+                }
+                swap(user_data, own.0, &found, &own.1)?
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                for (name, target) in [socket, cookie] {
+                    new_link(target, &user_data.join(name))?;
+                }
+                new_link(&own.1, &path)?
+            }
+            Err(err) => return Err(err),
+        };
+        if is_locked {
+            for (name, target) in [socket, cookie] {
+                if !is_link_to(&user_data.join(name), target) {
+                    replace(user_data, name, target)?;
+                }
+            }
+            std::thread::sleep(SETTLE);
+            if links.iter().all(|(name, target)| is_link_to(&user_data.join(name), target)) {
+                return Ok(true);
+            }
+        }
+        undo(user_data, links);
+    }
+    Err(io::Error::new(ErrorKind::TimedOut, format!("{}: could not take Chromium's lock", user_data.display())))
+}
+
+fn undo(user_data: &Path, links: &[(&'static str, PathBuf); 3]) {
+    for (name, target) in links {
+        remove(user_data, name, target);
+    }
+}
+
+/// Whether the lock is so new that its process may not have made the socket yet.
+fn is_starting(path: &Path, target: &Path) -> bool {
+    let pid = lock_pid(target).filter(|&pid| pid != std::process::id());
+    let age = std::fs::symlink_metadata(path).and_then(|link| link.modified()).map(|made| SystemTime::now().duration_since(made));
+    pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists()) && age.is_ok_and(|age| age.is_ok_and(|age| age < STARTING))
+}
+
+fn is_link_to(path: &Path, target: &Path) -> bool {
+    std::fs::read_link(path).is_ok_and(|to| to == target)
+}
+
+/// Whether the link was made, rather than there already.
+fn new_link(target: &Path, path: &Path) -> io::Result<bool> {
+    match symlink(target, path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// A name no other process uses.
+fn spare(user_data: &Path, name: &str) -> PathBuf {
+    user_data.join(format!("{name}.karui-{}", std::process::id()))
+}
+
+fn replace(user_data: &Path, name: &str, target: &Path) -> io::Result<()> {
+    let spare = spare(user_data, name);
+    let _ = std::fs::remove_file(&spare);
+    symlink(target, &spare)?;
+    std::fs::rename(&spare, user_data.join(name))
+}
+
+/// Puts a link to `new` in the place of the one to `old`. `false`, and nothing has changed, when
+/// another process replaced it first.
+fn swap(user_data: &Path, name: &str, old: &Path, new: &Path) -> io::Result<bool> {
+    let (path, spare) = (user_data.join(name), spare(user_data, name));
+    let _ = std::fs::remove_file(&spare);
+    symlink(new, &spare)?;
+    let result = match rename(&spare, &path, libc::RENAME_EXCHANGE) {
+        Ok(()) if is_link_to(&spare, old) => Ok(true),
+        Ok(()) => rename(&spare, &path, libc::RENAME_EXCHANGE).map(|()| false),
+        // Gone, or a file system that can't exchange two names.
+        Err(_) => {
+            remove(user_data, name, old);
+            new_link(new, &path)
+        }
+    };
+    let _ = std::fs::remove_file(&spare);
+    result
+}
+
+/// Removes the link if it is still the one to `target`, and never another process's.
+fn remove(user_data: &Path, name: &str, target: &Path) {
+    let (path, spare) = (user_data.join(name), user_data.join(format!("{name}.karui-old-{}", std::process::id())));
+    if !is_link_to(&path, target) || std::fs::rename(&path, &spare).is_err() {
+        return;
+    }
+    if is_link_to(&spare, target) || rename(&spare, &path, libc::RENAME_NOREPLACE).is_err() {
+        let _ = std::fs::remove_file(&spare);
+    }
+}
+
+fn rename(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
+    let (from, to) = (CString::new(from.as_os_str().as_bytes())?, CString::new(to.as_os_str().as_bytes())?);
+    // SAFETY: two NUL-terminated paths that outlive the call.
+    match unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+impl Lock {
+    /// The next second instance's message as `{ argv, cwd, additionalData }`, which is then
+    /// answered; `None` once the lock is no longer answered for.
+    ///
+    /// Answered here, by the thread that runs the app, and not where it is read: an app that
+    /// hangs must not look alive for ever.
+    pub(super) async fn next_message(&self) -> Option<String> {
+        loop {
+            let news = self.news.notified();
+            tokio::pin!(news);
+            // Register for the notification before looking.
+            news.as_mut().enable();
+            {
+                let mut inbox = lock(&self.inbox);
+                if inbox.quitting || inbox.released {
+                    return None;
+                }
+                if let Some(message) = inbox.messages.pop_front() {
+                    answer(&message.client, b"ACK");
+                    self.fewer.notify_all();
+                    return Some(message.payload);
+                }
+            }
+            news.await;
+        }
+    }
+
+    fn serve(self: Arc<Self>) {
+        // `release` shuts the socket down, which ends this once nobody is left in the queue.
+        loop {
+            let client = match self.listener.accept() {
+                Ok((client, _)) => client,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) if lock(&self.inbox).released => break,
+                // Out of files, say.
+                Err(_) => {
+                    std::thread::sleep(POLL);
+                    continue;
+                }
+            };
+            let mut inbox = lock(&self.inbox);
+            while !inbox.released && inbox.readers + inbox.messages.len() >= MAX_CLIENTS {
+                inbox = self.fewer.wait(inbox).unwrap_or_else(PoisonError::into_inner);
+            }
+            inbox.readers += 1;
+            drop(inbox);
+            let lock = self.clone();
+            let reader = std::thread::Builder::new().name("singleton client".into());
+            if reader.spawn(move || lock.receive(client)).is_err() {
+                self.reader_done();
+            }
+        }
+        lock(&self.inbox).listening = false;
+        self.fewer.notify_all();
+    }
+
+    fn receive(&self, client: UnixStream) {
+        let message = read_message(&client, Instant::now() + PATIENCE);
+        let mut inbox = lock(&self.inbox);
+        if inbox.released {
+            answer(&client, b"SHUTDOWN");
+        } else {
+            match message {
+                Ok(Some(payload)) => {
+                    inbox.messages.push_back(Message { payload, client });
+                    self.news.notify_waiters();
+                }
+                // Too long: a client without an answer would kill this process.
+                Ok(None) => answer(&client, b"ACK"),
+                Err(_) => {}
+            }
+        }
+        drop(inbox);
+        self.reader_done();
+    }
+
+    fn reader_done(&self) {
+        lock(&self.inbox).readers -= 1;
+        self.fewer.notify_all();
+    }
+
+    /// Removes the links, then tells every client still waiting to go ahead. In this order: a
+    /// client that is told so while the lock is there gives up. And they must be told: one that
+    /// only sees the connection end kills the process in the lock, by then perhaps the next app.
+    fn release(&self) {
+        undo(&self.user_data, &self.links);
+        let _ = std::fs::remove_dir_all(&self.folder);
+        lock(&self.inbox).released = true;
+        self.news.notify_waiters();
+        self.fewer.notify_all();
+        // SAFETY: the listener is open. New connections are refused, those waiting are served.
+        unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        let inbox = lock(&self.inbox);
+        let left = |inbox: &mut Inbox| inbox.listening || inbox.readers > 0;
+        let (mut inbox, _) = self.fewer.wait_timeout_while(inbox, LAST_MESSAGES, left).unwrap_or_else(PoisonError::into_inner);
+        for message in inbox.messages.drain(..) {
+            answer(&message.client, b"SHUTDOWN");
+        }
+    }
+}
+
+/// The client reads until the end, so an answer without one is none.
+fn answer(mut client: &UnixStream, token: &[u8]) {
+    let _ = client.write_all(token);
+    let _ = client.shutdown(Shutdown::Write);
+}
+
+/// Reads until the client has said everything. `None` for a message that is too long.
+fn read_message(mut client: &UnixStream, deadline: Instant) -> io::Result<Option<String>> {
+    let (mut message, mut is_too_long) = (Vec::new(), false);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        client.set_read_timeout(Some(left))?;
+        match client.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(_) if is_too_long => {}
+            Ok(n) if message.len() + n > MAX_MESSAGE => {
+                is_too_long = true;
+                message = Vec::new();
+            }
+            Ok(n) => message.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if is_too_long {
+        return Ok(None);
+    }
+    parse(&message).map(Some).ok_or_else(|| ErrorKind::InvalidData.into())
+}
+
+/// `START`, the working directory, the number of arguments and the arguments, each but the last
+/// followed by a 0 byte. Then, if the app passed any, the length of `additionalData` and the data,
+/// in a form of V8's that KarUI can't read; it is left out.
+fn parse(message: &[u8]) -> Option<String> {
+    let mut fields = message.split(|&b| b == 0);
+    if fields.next()? != b"START" {
+        return None;
+    }
+    let cwd = OsStr::from_bytes(fields.next()?).to_string_lossy();
+    let count: usize = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let argv: Vec<_> = fields.take(count).map(String::from_utf8_lossy).collect();
+    if argv.len() != count {
+        return None;
+    }
+    // Chromium adds it to its own arguments for this message only, and takes it out again.
+    let argv: Vec<_> = argv.iter().filter(|arg| !arg.starts_with("--xdg-activation-token=")).collect();
+    Some(serde_json::json!({ "argv": argv, "cwd": cwd, "additionalData": {} }).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// There is one lock to a process.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(test: &str) -> Folder {
+            let folder = std::env::temp_dir().join(format!("karui-chromium-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            Folder(folder)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+
+        fn connect(&self) -> UnixStream {
+            UnixStream::connect(std::fs::read_link(self.0.join(SOCKET)).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn send(mut client: &UnixStream, message: &[u8]) {
+        client.write_all(message).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+    }
+
+    fn reply(mut client: UnixStream) -> String {
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        reply
+    }
+
+    #[test]
+    fn messages_are_parsed_as_electron_sends_them() {
+        let parsed = |message: &[u8]| parse(message).map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap());
+        let expected = |argv: &[&str]| Some(serde_json::json!({ "argv": argv, "cwd": "/a b", "additionalData": {} }));
+        assert_eq!(parsed(b"START\0/a b\x002\0hml\0nxm://x"), expected(&["hml", "nxm://x"]));
+        assert_eq!(parsed(b"START\0/a b\x003\0hml\0--xdg-activation-token=t\0\x005\0\xff\0x\0y"), expected(&["hml", ""]));
+        assert_eq!(parsed(b"START\0/a b\x001\0\xff"), expected(&["\u{fffd}"]));
+        for wrong in [&b""[..], b"START", b"START\0/", b"STOP\0/\x001\0x", b"START\0/\x003\0x\0y", b"START\0/\0-1\0x", b"START\0/\x0099999999999999999999\0x"] {
+            assert_eq!(parsed(wrong), None, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn another_process_s_links_are_left_alone() {
+        let folder = Folder::new("others");
+        let path = folder.0.join(LOCK);
+        symlink("live-1", &path).unwrap();
+        remove(&folder.0, LOCK, Path::new("mine-2"));
+        assert!(is_link_to(&path, Path::new("live-1")));
+        // It was `stale-3` when it was looked at.
+        assert!(!swap(&folder.0, LOCK, Path::new("stale-3"), Path::new("mine-2")).unwrap());
+        assert!(is_link_to(&path, Path::new("live-1")));
+        assert!(swap(&folder.0, LOCK, Path::new("live-1"), Path::new("mine-2")).unwrap());
+        assert!(is_link_to(&path, Path::new("mine-2")));
+        remove(&folder.0, LOCK, Path::new("mine-2"));
+        assert!(folder.names().is_empty(), "{:?}", folder.names());
+    }
+
+    #[tokio::test]
+    async fn only_the_app_s_own_thread_answers() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("answers");
+        let held = acquire(&folder.0).unwrap().unwrap();
+        assert_eq!(folder.names(), [COOKIE, LOCK, SOCKET]);
+        let mode = std::fs::metadata(&held.folder).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o700);
+        assert_eq!(holder(&folder.0), Some(Holder { pid: std::process::id(), is_karui: true }));
+
+        let client = folder.connect();
+        send(&client, b"START\0/\x001\0hml");
+        // Another that says nothing keeps nobody waiting.
+        let silent = folder.connect();
+        while lock(&held.inbox).messages.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        client.set_nonblocking(true).unwrap();
+        assert_eq!((&client).read(&mut [0]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        client.set_nonblocking(false).unwrap();
+        assert!(held.next_message().await.unwrap().contains("hml"));
+        assert_eq!(reply(client), "ACK");
+
+        drop(silent);
+        let nonsense = folder.connect();
+        send(&nonsense, b"GET / HTTP/1.1");
+        assert_eq!(reply(nonsense), "");
+        let long = folder.connect();
+        let writing = std::thread::spawn(move || {
+            send(&long, &vec![b'x'; MAX_MESSAGE + 1]);
+            reply(long)
+        });
+        assert_eq!(writing.join().unwrap(), "ACK");
+        release(false);
+        assert!(folder.names().is_empty());
+        assert!(held.next_message().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn clients_of_a_quitting_app_hear_nothing_until_the_links_are_gone() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("quitting");
+        let held = acquire(&folder.0).unwrap().unwrap();
+        let early = folder.connect();
+        send(&early, b"START\0/\x001\0early");
+        while lock(&held.inbox).messages.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        hold_until_exit();
+        assert!(held.next_message().await.is_none());
+        let late = folder.connect();
+        send(&late, b"START\0/\x001\0late");
+        let path = folder.0.clone();
+        let waiting = [early, late].map(|client| {
+            let path = path.clone();
+            std::thread::spawn(move || (reply(client), path.join(LOCK).is_symlink()))
+        });
+        assert_eq!(folder.names(), [COOKIE, LOCK, SOCKET]);
+        release(false);
+        for client in waiting {
+            assert_eq!(client.join().unwrap(), ("SHUTDOWN".to_owned(), false));
+        }
+        assert!(!held.folder.exists());
+    }
+
+    #[test]
+    fn links_that_were_left_behind_are_replaced() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        // The last one runs, and might be an Electron that has not got its socket yet.
+        for pid in [ended.id(), std::process::id(), 1] {
+            let folder = Folder::new("stale");
+            symlink(format!("host-{pid}"), folder.0.join(LOCK)).unwrap();
+            symlink("/nonexistent/SingletonSocket", folder.0.join(SOCKET)).unwrap();
+            symlink("1", folder.0.join(COOKIE)).unwrap();
+            let start = Instant::now();
+            let held = acquire(&folder.0).unwrap().unwrap();
+            assert!(pid != 1 || start.elapsed() > STARTING / 2);
+            assert_eq!(folder.names(), [COOKIE, LOCK, SOCKET]);
+            assert!(held.links.iter().all(|(name, target)| is_link_to(&folder.0.join(name), target)));
+            release(false);
+            assert!(folder.names().is_empty());
+        }
+    }
+}

@@ -2,7 +2,11 @@
 //! Windows, a loopback listener named by that file; JS picks the path. The first instance listens. A later
 //! one connects, sends one JSON line (`{ argv, cwd, additionalData }`), waits for the line `ok`,
 //! and is told it did not get the lock. The same app running on Electron has the lock too, though
-//! it can't be told.
+//! it can't be told. On Linux KarUI also has Chromium's lock, so that an Electron started
+//! later finds it (`chromium.rs`).
+
+#[cfg(target_os = "linux")]
+mod chromium;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,7 +22,9 @@ pub(crate) fn register(registry: &mut OpRegistry) {
     registry.sync("instanceLock", instance_lock);
     // Weak: the lock alone does not keep the process alive (the app's UI link does).
     registry.async_op_weak("instanceAccept", instance_accept);
+    registry.async_op_weak("instanceAcceptElectron", instance_accept_electron);
     registry.sync("instanceRelease", instance_release);
+    registry.sync("instanceQuit", instance_quit);
 }
 
 /// What the first instance holds.
@@ -28,6 +34,8 @@ struct Lock {
     endpoint: String,
     released: Rc<Notify>,
     is_released: Rc<std::cell::Cell<bool>>,
+    #[cfg(target_os = "linux")]
+    chromium: std::sync::Arc<chromium::Lock>,
 }
 
 fn text(args: &[OpValue], i: usize) -> String {
@@ -51,13 +59,31 @@ fn instance_lock(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpE
     if std::path::Path::new(&endpoint).parent().is_some_and(imp::electron_has) {
         return Ok(OpValue::Bool(false));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(user_data) = std::path::Path::new(&endpoint).parent() {
+        chromium::wait_for_quitting_karui(user_data, endpoint.as_ref());
+    }
     match imp::acquire(&endpoint, &payload).map_err(failure)? {
         Some(listener) => {
+            #[cfg(target_os = "linux")]
+            let chromium = {
+                let user_data = std::path::Path::new(&endpoint).parent().unwrap_or(std::path::Path::new("."));
+                match chromium::acquire(user_data) {
+                    Ok(Some(lock)) => lock,
+                    // An Electron was faster.
+                    other => {
+                        imp::cleanup(&endpoint);
+                        return other.map(|_| OpValue::Bool(false)).map_err(failure);
+                    }
+                }
+            };
             state.put_extra(Lock {
                 listener: Some(listener),
                 endpoint,
                 released: Rc::new(Notify::new()),
                 is_released: Rc::new(std::cell::Cell::new(false)),
+                #[cfg(target_os = "linux")]
+                chromium,
             });
             Ok(OpValue::Bool(true))
         }
@@ -65,15 +91,55 @@ fn instance_lock(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpE
     }
 }
 
-/// `instanceRelease()`: gives the lock up; a pending `instanceAccept` resolves with `null`.
+/// `instanceRelease()`: gives the lock up; a pending accept resolves with `null`.
 fn instance_release(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    #[cfg(target_os = "linux")]
+    chromium::release(false);
+    release_own(state);
+    Ok(OpValue::Undefined)
+}
+
+/// `instanceQuit()`: gives KarUI's own lock up, as the app is about to end. Chromium's is kept
+/// until [`leave_data_folder`], and nobody who asks for it meanwhile gets an answer before that.
+fn instance_quit(state: &mut OpState, _: Vec<OpValue>) -> Result<OpValue, OpError> {
+    #[cfg(target_os = "linux")]
+    chromium::hold_until_exit();
+    release_own(state);
+    Ok(OpValue::Undefined)
+}
+
+/// Lets the next app have the data folder. For the last moment of the process, after everything
+/// it writes there; the lock can't be taken again.
+pub fn leave_data_folder() {
+    #[cfg(target_os = "linux")]
+    chromium::release(true);
+}
+
+fn release_own(state: &mut OpState) {
     if let Some(lock) = state.take_extra::<Lock>() {
         lock.is_released.set(true);
         lock.released.notify_waiters();
         imp::cleanup(&lock.endpoint);
         drop(lock.listener);
     }
-    Ok(OpValue::Undefined)
+}
+
+/// `instanceAcceptElectron()`: as `instanceAccept`, for a second instance that runs on Electron.
+/// An op of its own, as an accept that lost a race against another one could lose its message.
+fn instance_accept_electron(
+    _state: Rc<RefCell<OpState>>,
+    _: Vec<OpValue>,
+) -> LocalBoxFuture<'static, Result<OpValue, OpError>> {
+    Box::pin(async move {
+        #[cfg(target_os = "linux")]
+        {
+            let lock = _state.borrow_mut().extra::<Lock>().map(|lock| lock.chromium.clone());
+            if let Some(lock) = lock {
+                return Ok(lock.next_message().await.map_or(OpValue::Null, OpValue::String));
+            }
+        }
+        Ok(OpValue::Null)
+    })
 }
 
 /// `instanceAccept()`: the payload line of the next second instance, or `null` after release.
@@ -159,33 +225,17 @@ fn notify_blocking<S: std::io::Read + std::io::Write>(
     Ok(())
 }
 
-/// The process that has the app running on Electron in `user_data`, if there is one.
-///
-/// Chromium's lock there is a symlink `SingletonLock` to `<host>-<pid>`, which stays behind when the
-/// app is killed; by then the number may be another process's. Chromium compares the names of the
-/// two executables. This asks for more: the process has the socket that `SingletonSocket`, made and
-/// removed with the lock, points to. That path is random, so no other process can have it, and
-/// unlike the host name it does not change while the app runs. Linux only: elsewhere it finds none.
+/// The process that has the app running on Electron in `user_data`, if there is one. Not a KarUI,
+/// though it has the same lock. Linux only: elsewhere it finds none.
 #[cfg(unix)]
 pub fn electron_holder(user_data: &std::path::Path) -> Option<u32> {
-    let lock = std::fs::read_link(user_data.join("SingletonLock")).ok()?;
-    let pid: u32 = lock.to_str()?.rsplit_once('-')?.1.parse().ok()?;
-    let socket = std::fs::read_link(user_data.join("SingletonSocket")).ok()?;
-    // `<address>: <count> <protocol> <flags> <type> <state> <inode> <path>`. Reading it, unlike
-    // connecting, can't block on an app that hangs.
-    let sockets = std::fs::read("/proc/net/unix").ok()?;
-    let sockets = String::from_utf8_lossy(&sockets);
-    let suffix = format!(" {}", socket.to_string_lossy());
-    let inodes: Vec<String> = sockets
-        .lines()
-        .filter_map(|line| line.strip_suffix(&suffix)?.split_whitespace().nth(6))
-        .map(|inode| format!("socket:[{inode}]"))
-        .collect();
-    let mut open = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.flatten();
-    open.any(|file| {
-        std::fs::read_link(file.path()).is_ok_and(|to| inodes.iter().any(|inode| to.as_os_str() == inode.as_str()))
-    })
-    .then_some(pid)
+    #[cfg(target_os = "linux")]
+    return chromium::holder(user_data).filter(|holder| !holder.is_karui).map(|holder| holder.pid);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = user_data;
+        None
+    }
 }
 
 #[cfg(unix)]

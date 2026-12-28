@@ -3710,6 +3710,7 @@ dependencies = [
  "image",
  "karui-js",
  "karui-secret-fakes",
+ "libc",
  "notify-rust",
  "pbkdf2",
  "serde",

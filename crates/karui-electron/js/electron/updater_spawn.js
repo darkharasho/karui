@@ -2,9 +2,21 @@
 // electron-updater starts the new AppImage and only then quits the app. An Electron app would use
 // the data folder at once, while this process still does, so a shell waits for this process to end
 // and then becomes the new app. If it doesn't end in time, the new app is not started: Electron
-// can't wait by itself. Every other `spawn` is left alone.
+// can't wait by itself. Every other `spawn` is left alone, and so is one of a file that can't be
+// run: electron-updater must get its `error`.
 
 const childProcess = require('internal/loader').requireBuiltin('child_process');
+
+const { accessSync, constants } = require('internal/loader').requireBuiltin('fs');
+
+const canRun = (file) => {
+  try {
+    accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const limit = internal.ops.appInfo().updateWaitMs;
 
@@ -27,7 +39,7 @@ childProcess.spawn = function (file, args, options) {
   const list = Array.isArray(args) ? args : [];
   const settings = Array.isArray(args) ? options : (options ?? args);
   const env = settings?.env;
-  if (env?.APPIMAGE_SILENT_INSTALL !== 'true' || env.APPIMAGE_EXIT_AFTER_INSTALL) return spawn(file, args, options);
+  if (env?.APPIMAGE_SILENT_INSTALL !== 'true' || env.APPIMAGE_EXIT_AFTER_INSTALL || !canRun(file)) return spawn(file, args, options);
   const waiting = ['-c', WAIT_THEN_START, 'sh', String(process.pid), String(Math.ceil(limit / 100)), file, ...list];
   return spawn('/bin/sh', waiting, settings);
 };

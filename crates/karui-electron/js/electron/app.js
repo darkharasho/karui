@@ -122,9 +122,13 @@ class App extends EventEmitter {
     return child.pid !== undefined;
   }
 
-  // Ends the process at once, without `before-quit` or `will-quit`.
+  // Ends the process at once, without `before-quit` or `will-quit`. A new instance waits until
+  // the process has done its last writes.
   exit(code = 0) {
-    this.releaseSingleInstanceLock();
+    if (this._lockHeld) {
+      this._lockHeld = false;
+      ops.instanceQuit();
+    }
     pump.send({ type: 'quit', code });
     process.exit(code);
   }
@@ -185,7 +189,7 @@ class App extends EventEmitter {
 
   // The lock: a Unix socket in userData (Linux), or a file there naming a loopback port and a
   // token (Windows). The first instance listens and gets `second-instance`; a later one tells it
-  // and gets `false`.
+  // and gets `false`. On Linux that includes one that runs on Electron.
   requestSingleInstanceLock(additionalData) {
     if (this._lockHeld) return true;
     const userData = getPath('userData');
@@ -194,14 +198,15 @@ class App extends EventEmitter {
     const acquired = ops.instanceLock(endpoint, payload);
     if (acquired) {
       this._lockHeld = true;
-      this._watchLock();
+      this._watchLock(ops.instanceAccept);
+      this._watchLock(ops.instanceAcceptElectron);
     }
     return acquired;
   }
 
-  async _watchLock() {
+  async _watchLock(accept) {
     for (;;) {
-      const text = await ops.instanceAccept();
+      const text = await accept();
       if (text === null) return;
       try {
         const { argv, cwd, additionalData } = JSON.parse(text);

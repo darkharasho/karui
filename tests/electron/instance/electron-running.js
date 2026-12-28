@@ -17,8 +17,8 @@ child.on('close', () => {
   console.log('its files left behind:', fs.readdirSync(dir).join(' '));
   console.log('after it was killed:', app.requestSingleInstanceLock());
   app.releaseSingleInstanceLock();
+  console.log('after release:', fs.readdirSync(dir).join(' ') || 'nothing');
   // The number is another process's now, one that runs.
-  fs.unlinkSync(path.join(dir, 'SingletonLock'));
   fs.symlinkSync(`${os.hostname()}-${process.pid}`, path.join(dir, 'SingletonLock'));
   console.log('its pid reused:', app.requestSingleInstanceLock());
   app.exit(0);

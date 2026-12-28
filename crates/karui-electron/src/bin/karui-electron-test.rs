@@ -38,6 +38,7 @@ fn main() {
     };
     // The fake UI ends its pages (and their JS engines) before the process exits.
     let _ = ui.join();
+    karui_electron::leave_data_folder();
     match result {
         Ok(code) => exit(code),
         Err(err) => {

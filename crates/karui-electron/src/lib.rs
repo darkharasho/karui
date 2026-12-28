@@ -23,6 +23,7 @@ pub use ops::app::{app_name, default_user_data_dir, update_wait_limit};
 pub use ops::shell::{is_openable, open_external};
 #[cfg(unix)]
 pub use ops::single_instance::electron_holder;
+pub use ops::single_instance::leave_data_folder;
 #[cfg(any(test, feature = "test-support"))]
 pub use ops::shell::blocked_openers;
 pub use port::{channel, UiHandle, UiPort};

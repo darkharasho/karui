@@ -80,6 +80,9 @@ fn retry_unpinned() {
         command.arg0(argv0);
     }
     crate::packaged::pass_launcher(&mut command);
+    // Else an Electron waiting for an answer would take the end of its connection for a crash and
+    // kill the new image, which has this pid.
+    karui_electron::leave_data_folder();
     let err = command
         .args(std::env::args_os().skip(1))
         .env("KARUI_GPU_UNPINNED", "1")
@@ -113,8 +116,10 @@ fn clear_failed_marker_after_first_frame(window: &mut Window) {
 /// process's runtime (or a prestarted renderer's) is alive on another thread: exit 139, not 3.
 /// Unix: `_exit` after flushing. Windows: `TerminateProcess` on ourselves, because `ExitProcess`
 /// would still run the DLL detach teardown (the same static destructors).
+/// Until now another instance could not have the data folder, so nothing may write there after.
 pub fn exit_now(code: i32) -> ! {
     use std::io::Write;
+    karui_electron::leave_data_folder();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     #[cfg(unix)]

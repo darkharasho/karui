@@ -1,4 +1,5 @@
 while Electron runs: false false
 its files left behind: SingletonLock SingletonSocket
 after it was killed: true
+after release: nothing
 its pid reused: true
