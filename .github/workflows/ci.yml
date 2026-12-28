@@ -29,14 +29,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The commit of darkharasho/hml's karui branch that every job uses; re-pin after a rebase. A commit
+  # there that only pins a KarUI build in karui.json needs none.
+  HML_SHA: 420442defe7466a55f2a8b64889da2c51ab55d06
 
 jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 180
-    env:
-      HML_SHA: c6b247d2d42aa6d6e5d1151470129f8c576dc6ef  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase; the same as bench-windows
     strategy:
       fail-fast: false
       matrix:
@@ -195,6 +196,11 @@ jobs:
           git -C hml fetch --quiet origin "$HML_SHA" || { echo "::error::Cannot fetch HML_SHA $HML_SHA from darkharasho/hml: re-pin HML_SHA to the head of its karui branch"; exit 1; }
           git -C hml checkout --quiet --detach "$HML_SHA" || { echo "::error::Cannot check out HML_SHA $HML_SHA: re-pin HML_SHA to the head of darkharasho/hml's karui branch"; exit 1; }
           git -C hml merge-base --is-ancestor "$HML_SHA" origin/karui || echo "::warning::HML_SHA $HML_SHA is not on darkharasho/hml's karui branch (rebased?): pin its new head"
+
+      # electron-builder.yml has the name on the certificate, a person's.
+      - name: Hide the publisher's name (Linux)
+        if: runner.os == 'Linux'
+        run: node hml/scripts/publisherName.mjs mask
 
       - name: Stage HML (Linux)
         if: runner.os == 'Linux'
@@ -402,6 +408,20 @@ jobs:
           target/release/karui.exe --smoke | Out-Default
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      # Here, where most of it is built already. For `archives`.
+      - name: Build the host for release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/build-host-windows.ps1
+
+      - name: Upload the host (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: karui-host-windows
+          path: target/host-win/
+          if-no-files-found: error
+
   # KarUI HML as an AppImage: the host built against Ubuntu 22.04's glibc (the oldest supported),
   # packed by packages/packager with the pinned HML, and started. Nothing is published; the host is
   # kept as an artifact.
@@ -409,8 +429,6 @@ jobs:
     name: package-linux
     runs-on: ubuntu-22.04
     timeout-minutes: 120
-    env:
-      HML_SHA: c6b247d2d42aa6d6e5d1151470129f8c576dc6ef  # the same as in build
     steps:
       - uses: actions/checkout@v4
 
@@ -447,8 +465,12 @@ jobs:
       # fetched, so fetch it by SHA first.
       - name: Pin HML to HML_SHA
         run: |
-          git -C hml fetch --quiet origin "$HML_SHA"
+          git -C hml fetch --quiet origin "$HML_SHA" || { echo "::error::Cannot fetch HML_SHA $HML_SHA from darkharasho/hml: push it, or re-pin HML_SHA to the head of its karui branch"; exit 1; }
           git -C hml checkout --quiet --detach "$HML_SHA"
+
+      # electron-builder.yml has the name on the certificate, a person's.
+      - name: Hide the publisher's name
+        run: node hml/scripts/publisherName.mjs mask
 
       - name: Install dependencies
         run: |
@@ -479,6 +501,73 @@ jobs:
           name: karui-host-linux
           path: target/host-linux/
 
+  # The two archives an app's release workflow pins, of the hosts that passed the jobs above. HML's
+  # test build takes the Windows one from here; what is pinned is the file uploaded, as another build
+  # of it has other bytes.
+  archives:
+    name: archives
+    needs: [build, package-linux]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: 0.4.0  # karui.json's in HML
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+
+      - name: Download the Linux host
+        uses: actions/download-artifact@v4
+        with:
+          name: karui-host-linux
+          path: hosts/linux
+
+      - name: Download the Windows host
+        uses: actions/download-artifact@v4
+        with:
+          name: karui-host-windows
+          path: hosts/win
+
+      - name: Make the archives
+        run: |
+          for platform in linux win; do
+            node scripts/build-release-archive.mjs --host "hosts/$platform" --platform "$platform" --version "$VERSION" --out archives
+          done
+
+      - name: Upload the Linux archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: karui-archive-linux
+          path: archives/karui-*-linux.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload the Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: karui-archive-win
+          path: archives/karui-*-win.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+      # Last, so that what it says to pin is there.
+      - name: Say what to pin
+        run: |
+          cd archives
+          {
+            echo "### Release archives of \`${GITHUB_SHA::7}\`"
+            echo
+            echo "For \`karui.json\` in HML: \`\"ciRun\": $GITHUB_RUN_ID\`"
+            echo
+            echo '| File | sha256 |'
+            echo '| --- | --- |'
+            sha256sum -- *.tar.gz | while read -r sum name; do echo "| $name | \`$sum\` |"; done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   # HML's updates with real AppImages, from the published Electron version to KarUI and back:
   # scripts/update-chain. Everything runs in a sandbox without a network.
   update-chain-linux:
@@ -486,9 +575,6 @@ jobs:
     needs: package-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      # Newer than the other jobs' HML_SHA: it needs HML's own fixes for changing the engine.
-      HML_SHA: f96e7f97d19a1a2d8deae30d2ed042df293858ca
     steps:
       - uses: actions/checkout@v4
 
@@ -527,8 +613,12 @@ jobs:
 
       - name: Pin HML to HML_SHA
         run: |
-          git -C hml fetch --quiet origin "$HML_SHA"
+          git -C hml fetch --quiet origin "$HML_SHA" || { echo "::error::Cannot fetch HML_SHA $HML_SHA from darkharasho/hml: push it, or re-pin HML_SHA to the head of its karui branch"; exit 1; }
           git -C hml checkout --quiet --detach "$HML_SHA"
+
+      # electron-builder.yml has the name on the certificate, a person's.
+      - name: Hide the publisher's name
+        run: node hml/scripts/publisherName.mjs mask
 
       - name: Install dependencies
         run: |
@@ -554,8 +644,6 @@ jobs:
     name: packager-windows
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      HML_SHA: c6b247d2d42aa6d6e5d1151470129f8c576dc6ef  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase; the same as bench-windows
     steps:
       - uses: actions/checkout@v4
 
@@ -575,6 +663,10 @@ jobs:
           if ($LASTEXITCODE) { "::error::Cannot fetch HML_SHA $env:HML_SHA from darkharasho/hml: re-pin HML_SHA to the head of its karui branch"; exit 1 }
           git -C hml checkout --quiet --detach $env:HML_SHA
           if ($LASTEXITCODE) { "::error::Cannot check out HML_SHA $env:HML_SHA: re-pin HML_SHA to the head of darkharasho/hml's karui branch"; exit 1 }
+
+      # electron-builder.yml has the name on the certificate, a person's.
+      - name: Hide the publisher's name
+        run: node hml/scripts/publisherName.mjs mask
 
       - name: Install Node
         uses: actions/setup-node@v4
@@ -610,7 +702,6 @@ jobs:
     timeout-minutes: 120
     env:
       RESULTS: results/2026-12-m1-windows
-      HML_SHA: c6b247d2d42aa6d6e5d1151470129f8c576dc6ef  # a commit on darkharasho/hml's karui branch (O3); re-pin after a rebase
     steps:
       - uses: actions/checkout@v4
 
@@ -634,6 +725,10 @@ jobs:
           git -C hml merge-base --is-ancestor $env:HML_SHA origin/karui
           if ($LASTEXITCODE) { "::warning::HML_SHA $env:HML_SHA is not on darkharasho/hml's karui branch (rebased?): pin its new head" }
           exit 0
+
+      # electron-builder.yml has the name on the certificate, a person's.
+      - name: Hide the publisher's name
+        run: node hml/scripts/publisherName.mjs mask
 
       # HML's KarUI adaptations stay under 10% of its renderer lines (main..HML_SHA).
       - name: HML adaptation size
