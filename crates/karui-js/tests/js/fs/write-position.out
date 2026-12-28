@@ -5,7 +5,6 @@ Infinity | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
 -Infinity | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
 1.5 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
 -1 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
--7 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
 9007199254740992 | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
 '1' | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY
 1n | write abcdXY | options abcdXY | writeSync abcdXY | FileHandle abcdXY

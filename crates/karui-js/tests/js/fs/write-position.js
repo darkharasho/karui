@@ -13,7 +13,8 @@ const { makeTmp } = require('./_tmp');
 
 const dir = makeTmp('write-position');
 const file = path.join(dir, 'file');
-const POSITIONS = [undefined, null, NaN, Infinity, -Infinity, 1.5, -1, -7, 2 ** 53, '1', 1n, {}, -0, 1];
+// Not below -1: Node refuses those on Windows and takes them as -1 elsewhere, as KarUI does everywhere.
+const POSITIONS = [undefined, null, NaN, Infinity, -Infinity, 1.5, -1, 2 ** 53, '1', 1n, {}, -0, 1];
 const name = (position) => util.inspect(position);
 
 async function attempt(write) {
