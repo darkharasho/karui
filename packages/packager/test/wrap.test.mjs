@@ -144,6 +144,7 @@ describe('wrap', () => {
 
   it.each([
     [{ libraries: ['MSVCP140.dll', 'VCRUNTIME140.dll'] }, /^hml\.exe needs MSVCP140\.dll, which is not beside it$/],
+    [{ runtime: ['VCRUNTIME140_1.dll'] }, /^vcruntime140\.dll needs VCRUNTIME140_1\.dll, which is not beside it$/],
     // It is there to help when the host's own files are the problem.
     [{ rescue: ['VCRUNTIME140.dll'] }, /^hml-rescue\.exe must need no library beside it, and needs VCRUNTIME140\.dll$/]
   ])('refuses a Windows host whose C++ runtime is missing: %j', (host, message) => {

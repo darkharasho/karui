@@ -128,11 +128,11 @@ export function stubExe(libraries = []) {
   return exe
 }
 
-/** A Windows host dir, whose host needs `libraries`. */
-export function fixtureHostWin({ libraries = ['VCRUNTIME140.dll', 'KERNEL32.dll'], rescue = ['KERNEL32.dll'] } = {}) {
+/** A Windows host dir, whose host needs `libraries`, and the library beside it `runtime`. */
+export function fixtureHostWin({ libraries = ['VCRUNTIME140.dll', 'KERNEL32.dll'], rescue = ['KERNEL32.dll'], runtime = ['KERNEL32.dll'] } = {}) {
   const dir = tempDir('host-win')
   write(join(dir, 'karui.exe'), stubExe(libraries))
   write(join(dir, 'karui-rescue.exe'), Buffer.concat([stubExe(rescue), Buffer.from('rescue')]))
-  write(join(dir, 'vcruntime140.dll'), 'the runtime')
+  write(join(dir, 'vcruntime140.dll'), stubExe(runtime))
   return dir
 }

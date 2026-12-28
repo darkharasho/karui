@@ -90,12 +90,18 @@ function checkGlibc(unpacked) {
   }
 }
 
-/** Fails unless the C++ runtime `name`.exe needs is beside it. The rescue program must need none. */
+/**
+ * Fails unless the C++ runtime that `name`.exe and the libraries beside it need is beside it too. The
+ * rescue program must need none.
+ */
 function checkRuntime(unpacked, name) {
-  const runtime = (exe) => importedDlls(join(unpacked, exe)).filter((dll) => /^(vcruntime|msvcp|concrt|vcomp|vccorlib)\d/i.test(dll))
-  const beside = new Set(readdirSync(unpacked).map((file) => file.toLowerCase()))
-  const missing = runtime(`${name}.exe`).find((dll) => !beside.has(dll.toLowerCase()))
-  if (missing) throw new Error(`${name}.exe needs ${missing}, which is not beside it`)
+  const runtime = (file) => importedDlls(join(unpacked, file)).filter((dll) => /^(vcruntime|msvcp|concrt|vcomp|vccorlib)\d/i.test(dll))
+  const files = readdirSync(unpacked)
+  const beside = new Set(files.map((file) => file.toLowerCase()))
+  for (const file of [`${name}.exe`, ...files.filter((file) => /\.dll$/i.test(file))]) {
+    const missing = runtime(file).find((dll) => !beside.has(dll.toLowerCase()))
+    if (missing) throw new Error(`${file} needs ${missing}, which is not beside it`)
+  }
   const [extra] = runtime(`${name}-rescue.exe`)
   if (extra) throw new Error(`${name}-rescue.exe must need no library beside it, and needs ${extra}`)
 }
