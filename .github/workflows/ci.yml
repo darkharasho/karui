@@ -31,7 +31,7 @@ env:
   CARGO_TERM_COLOR: always
   # The commit of darkharasho/hml's karui branch that every job uses; re-pin after a rebase. A commit
   # there that only pins a KarUI build in karui.json needs none.
-  HML_SHA: 420442defe7466a55f2a8b64889da2c51ab55d06
+  HML_SHA: 8e29fc0b484a02a5ae112467e87495a027cdeab5
 
 jobs:
   build:
@@ -510,8 +510,6 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      VERSION: 0.4.0  # karui.json's in HML
     steps:
       - uses: actions/checkout@v4
 
@@ -532,10 +530,14 @@ jobs:
           name: karui-host-windows
           path: hosts/win
 
+      # HML looks for the version in its karui.json, so that is the one they get.
       - name: Make the archives
         run: |
+          url="https://raw.githubusercontent.com/darkharasho/hml/$HML_SHA/karui.json"
+          version="$(curl --fail --silent --show-error --location --proto '=https' --retry 3 "$url" | jq --exit-status --raw-output .version)" ||
+            { echo "::error::Cannot read the version in karui.json of darkharasho/hml at HML_SHA $HML_SHA"; exit 1; }
           for platform in linux win; do
-            node scripts/build-release-archive.mjs --host "hosts/$platform" --platform "$platform" --version "$VERSION" --out archives
+            node scripts/build-release-archive.mjs --host "hosts/$platform" --platform "$platform" --version "$version" --out archives
           done
 
       - name: Upload the Linux archive
