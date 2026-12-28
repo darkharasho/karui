@@ -32,7 +32,7 @@ fn styles() -> StyleTable {
 struct NoWindows(Vec<(u32, EditCommand)>);
 
 impl WindowBackend for NoWindows {
-    fn node_focus(&mut self, _: u32, _: NodeFocus) {}
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, _: NodeFocus) {}
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
     fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}

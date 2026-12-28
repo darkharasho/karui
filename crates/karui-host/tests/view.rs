@@ -287,7 +287,7 @@ fn variant_styles() -> StyleTable {
 struct NoWindows;
 
 impl karui_host::commands::WindowBackend for NoWindows {
-    fn node_focus(&mut self, _: u32, _: karui_host::commands::NodeFocus) {}
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, _: karui_host::commands::NodeFocus) {}
     fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}
     fn op(&mut self, _: u32, _: karui_electron::WindowOp) {}
     fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
@@ -852,7 +852,7 @@ impl karui_host::commands::WindowBackend for Focus {
     fn op(&mut self, _: u32, _: karui_electron::WindowOp) {}
     fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
     fn quit(&mut self, _: i32) {}
-    fn node_focus(&mut self, _: u32, op: karui_host::commands::NodeFocus) {
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, op: karui_host::commands::NodeFocus) {
         self.0.push(op);
     }
 }
@@ -993,7 +993,7 @@ impl WindowBackend for Asked {
     fn batch_applied(&mut self, _: u32, touched: &[u64], _: karui_tree::Cascade) {
         self.0.extend_from_slice(touched);
     }
-    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, op: NodeFocus) {
         self.1.push(op);
     }
     fn create(&mut self, _: u32, _: u32, _: &serde_json::Value) {}

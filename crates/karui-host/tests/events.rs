@@ -60,7 +60,7 @@ struct Rig {
 struct NoWindows(Vec<NodeFocus>, Vec<(u32, EditCommand)>);
 
 impl WindowBackend for NoWindows {
-    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, op: NodeFocus) {
         self.0.push(op);
     }
     fn edit(&mut self, wc: u32, command: EditCommand) {

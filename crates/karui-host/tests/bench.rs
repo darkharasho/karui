@@ -85,7 +85,7 @@ mod drive {
     struct Touched(Vec<u64>, karui_tree::Cascade);
 
     impl WindowBackend for Touched {
-        fn node_focus(&mut self, _: u32, _: NodeFocus) {}
+        fn node_focus(&mut self, _: karui_host::commands::PageKey, _: NodeFocus) {}
         fn edit(&mut self, _: u32, _: EditCommand) {}
         fn create(&mut self, _: u32, _: u32, _: &Value) {}
         fn op(&mut self, _: u32, _: WindowOp) {}

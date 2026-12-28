@@ -61,7 +61,7 @@ impl WindowBackend for Backend {
         self.touched.push((touched.to_vec(), cascade));
     }
     fn quit(&mut self, _: i32) {}
-    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, op: NodeFocus) {
         self.focus.push(op);
     }
 }

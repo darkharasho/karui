@@ -33,7 +33,7 @@ fn styles() -> StyleTable {
 struct Backend(Vec<NodeFocus>);
 
 impl WindowBackend for Backend {
-    fn node_focus(&mut self, _: u32, op: NodeFocus) {
+    fn node_focus(&mut self, _: karui_host::commands::PageKey, op: NodeFocus) {
         self.0.push(op);
     }
     fn create(&mut self, _: u32, _: u32, _: &Value) {}

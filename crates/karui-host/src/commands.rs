@@ -83,8 +83,9 @@ pub trait WindowBackend {
     /// [`Applied::cascade`]: karui_tree::Applied::cascade
     fn batch_applied(&mut self, wc: u32, touched: &[u64], cascade: karui_tree::Cascade);
     fn quit(&mut self, code: i32);
-    /// The page of `wc` asked to focus, blur or select a node. The node may be gone by now.
-    fn node_focus(&mut self, _wc: u32, _op: NodeFocus) {}
+    /// `page` asked to focus, blur or select a node. The node may be gone by now, and so may
+    /// the page (a reload): node ids start again with each.
+    fn node_focus(&mut self, _page: PageKey, _op: NodeFocus) {}
     /// Run an editing command (`webContents.copy()` and the like) on what has focus in `wc`.
     fn edit(&mut self, _wc: u32, _command: EditCommand) {}
     /// The page of `wc` uses the clipboard. Returns the answer when it is known at once (the
@@ -992,38 +993,38 @@ impl HostCore {
                         ui.batch_applied(wc, &applied.touched, applied.cascade);
                         // Before the focus requests: `dialog.show(); input.focus()` in one commit.
                         for (id, open, close) in applied.open {
-                            ui.node_focus(wc, NodeFocus::SetOpen(id, open, close));
+                            ui.node_focus(key, NodeFocus::SetOpen(id, open, close));
                         }
                         if let Some(id) = applied.blur {
-                            ui.node_focus(wc, NodeFocus::Blur(id));
+                            ui.node_focus(key, NodeFocus::Blur(id));
                         }
                         if let Some(id) = applied.focus {
-                            ui.node_focus(wc, NodeFocus::Focus(id));
+                            ui.node_focus(key, NodeFocus::Focus(id));
                         }
                         if let Some(id) = applied.select {
-                            ui.node_focus(wc, NodeFocus::Select(id));
+                            ui.node_focus(key, NodeFocus::Select(id));
                         }
                         for (id, seq, value) in applied.answers {
-                            ui.node_focus(wc, NodeFocus::Answer(id, seq, value));
+                            ui.node_focus(key, NodeFocus::Answer(id, seq, value));
                         }
                         for (id, value) in applied.restore {
-                            ui.node_focus(wc, NodeFocus::Restore(id, value));
+                            ui.node_focus(key, NodeFocus::Restore(id, value));
                         }
                         for (id, checked) in applied.restore_checked {
-                            ui.node_focus(wc, NodeFocus::RestoreChecked(id, checked));
+                            ui.node_focus(key, NodeFocus::RestoreChecked(id, checked));
                         }
                         if let Some((press, prevented)) = applied.press {
-                            ui.node_focus(wc, NodeFocus::Press(press, prevented));
+                            ui.node_focus(key, NodeFocus::Press(press, prevented));
                         }
                         // After `el.focus()`: Tab moves on from where the handler put focus.
                         if let Some(direction) = applied.focus_next {
-                            ui.node_focus(wc, NodeFocus::FocusNext(direction));
+                            ui.node_focus(key, NodeFocus::FocusNext(direction));
                         }
                         for (id, top) in applied.scroll_top {
-                            ui.node_focus(wc, NodeFocus::ScrollTop(id, top));
+                            ui.node_focus(key, NodeFocus::ScrollTop(id, top));
                         }
                         for id in applied.scroll_into_view {
-                            ui.node_focus(wc, NodeFocus::ScrollIntoView(id));
+                            ui.node_focus(key, NodeFocus::ScrollIntoView(id));
                         }
                         if let Some(at) = received {
                             crate::bench_drive::trace_batch_applied(wc, at, &page.tree, page.generation);

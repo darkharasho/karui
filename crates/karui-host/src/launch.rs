@@ -401,7 +401,8 @@ struct Effects {
     dirty: HashSet<u32>,
     /// What the batches applied this turn touched, by web contents (for the cached pieces).
     touched: HashMap<u32, (Vec<u64>, Cascade)>,
-    focus: Vec<(u32, NodeFocus)>,
+    /// By the page that asked: a reload installed in the same turn must not get these.
+    focus: Vec<(PageKey, NodeFocus)>,
     edits: Vec<(u32, EditCommand)>,
     clipboard: Vec<(u32, u32, ClipboardRequest)>,
     dialogs: Vec<DialogRequest>,
@@ -427,8 +428,8 @@ impl WindowBackend for Effects {
     fn quit(&mut self, code: i32) {
         self.quit = Some(code);
     }
-    fn node_focus(&mut self, wc: u32, op: NodeFocus) {
-        self.focus.push((wc, op));
+    fn node_focus(&mut self, page: PageKey, op: NodeFocus) {
+        self.focus.push((page, op));
     }
     fn edit(&mut self, wc: u32, command: EditCommand) {
         self.edits.push((wc, command));
@@ -594,7 +595,12 @@ impl Ui {
         if self.bench.borrow().is_some() {
             self.report_first_screen(&effects.dirty, cx);
         }
-        for (wc, op) in effects.focus {
+        for (page, op) in effects.focus {
+            let wc = page.wc;
+            // Node ids start again with each page.
+            if self.core.borrow().page_key(wc) != Some(page) {
+                continue;
+            }
             let view = self.shown.borrow().get(&wc).map(|s| (s.handle, s.view.clone()));
             if let Some((handle, view)) = view {
                 let _ = handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.node_focus(op, window, cx)));
@@ -1036,5 +1042,139 @@ mod split_args_tests {
         let (own, app) = split("--headless --no-sandbox --smoke --bench-t0 1 --close-after-first-screen nxm://a --headless");
         assert_eq!(own, ["--headless", "--close-after-first-screen"]);
         assert_eq!(app, ["--smoke", "--bench-t0", "1", "nxm://a", "--headless"]);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use karui_electron::UiCommand;
+    use karui_renderer::RendererOutput;
+    use karui_tree::{StyleTable, Tree, decode_batch};
+
+    use super::*;
+    use crate::commands::join_retired;
+
+    /// Scrollers 3 and 5, inputs 11 and 13, dialogs 12 and 14.
+    const NODES: &str = r#"[["c",3,"div",{"className":"scroller"}],["c",4,"div",{"className":"tall"}],["a",3,4],
+        ["c",5,"div",{"className":"scroller"}],["c",6,"div",{"className":"tall"}],["a",5,6],
+        ["c",11,"input",{}],["c",13,"input",{}],["c",12,"dialog",{}],["c",14,"dialog",{}],
+        ["a",0,3],["a",0,5],["a",0,11],["a",0,13],["a",0,12],["a",0,14]]"#;
+    const OLD_ASKS: &str = r#"[["p",11,{"__focus":true},[]],["p",3,{"__scrollTop":30},[]],["p",12,{"__open":true},[]]]"#;
+    const NEW_ASKS: &str = r#"[["p",13,{"__focus":true},[]],["p",5,{"__scrollTop":40},[]],["p",14,{"__open":true},[]]]"#;
+    const STYLES: &str = r#"{"classes":{
+        "scroller":{"variant":"base","order":1,"decl":{"height":{"px":40},"overflowY":"scroll","flexShrink":0}},
+        "tall":{"variant":"base","order":2,"decl":{"height":{"px":200},"flexShrink":0}}
+    },"root":{"fontSize":14}}"#;
+
+    /// What the page shows of the requests: focus, the scrollers' offsets, the dialogs' state.
+    #[derive(Debug, PartialEq)]
+    struct Shows {
+        focused: Option<u64>,
+        scrolled: [f32; 2],
+        open: [Option<bool>; 2],
+    }
+
+    /// One drain turn in which the page on screen asks for focus, scroll and a dialog and its
+    /// reload is installed. `turn` puts the messages in order, from the old page's requests, the
+    /// load that finished and the new page's batch (with the new page's key).
+    fn reload_in_one_turn(
+        cx: &mut TestAppContext,
+        name: &str,
+        new_batch: &str,
+        turn: impl FnOnce(Msg, Msg, Msg) -> Vec<Msg>,
+    ) -> Shows {
+        let dir = std::env::temp_dir().join(format!("karui-reload-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html><html><body></body></html>").unwrap();
+        std::fs::write(dir.join("karui-styles.json"), STYLES).unwrap();
+
+        let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+        let mut core = HostCore::new(events.clone(), Arc::new(|_, _| {}));
+        let (prepared, loads) = mpsc::channel();
+        core.set_prepared_sink(Arc::new(move |key, result| {
+            let _ = prepared.send((key, result));
+        }));
+        let mut tree = Tree::new();
+        tree.apply(decode_batch(NODES).unwrap()).unwrap();
+        core.attach_static_page(1, 1, tree, StyleTable::from_json(STYLES).unwrap());
+        let core = Rc::new(RefCell::new(core));
+
+        let page = core.clone();
+        let (view, vcx) = cx.add_window_view(|_, _| WindowView::new(page, 1));
+        vcx.update(|window, _| window.activate_window());
+        draw(vcx);
+        let handle = vcx.update(|window, _| window.window_handle());
+
+        let url = format!("file://{}", dir.join("index.html").display());
+        let mut effects = Effects::default();
+        core.borrow_mut().handle(UiCommand::LoadUrl { web_contents_id: 1, url }, &mut effects);
+        let (key, result) = loads.recv_timeout(Duration::from_secs(20)).expect("the page loads");
+
+        let (wake, _inbox) = async_channel::unbounded();
+        let (_commands, commands) = mpsc::channel();
+        let shown = HashMap::from([(1, Shown { window_id: 1, handle, view: view.clone() })]);
+        let ui = Ui {
+            core: core.clone(),
+            events,
+            commands,
+            shown: Rc::new(RefCell::new(shown)),
+            closed: Rc::default(),
+            titles: Rc::default(),
+            app_id: "karui".to_owned(),
+            dialogs: Arc::new(GpuiPicker),
+            exit: Rc::default(),
+            bench: RefCell::new(None),
+            waiting: Cell::new(None),
+            wake,
+            quiet: RefCell::default(),
+            quiet_task: Cell::new(false),
+            ops_seen: RefCell::default(),
+        };
+        let msgs = turn(
+            Msg::Output(PageKey::static_page(1), RendererOutput::Batch(OLD_ASKS.into())),
+            Msg::PagePrepared(key, Box::new(result)),
+            Msg::Output(key, RendererOutput::Batch(new_batch.into())),
+        );
+        cx.update(|cx| ui.drain(msgs, cx));
+        let vcx = VisualTestContext::from_window(handle, cx).into_mut();
+        draw(vcx);
+
+        let store = core.borrow().layout_store(1).expect("the page has a layout store");
+        let top = |id| store.read(id, 0, Duration::ZERO).expect("published").scroll_top;
+        let shows = Shows {
+            focused: vcx.update(|window, app| view.read(app).focused(window, app)),
+            scrolled: [top(3), top(5)],
+            open: view.read_with(vcx, |v, _| [v.disclosure_open(12), v.disclosure_open(14)]),
+        };
+        core.borrow_mut().close_all();
+        assert!(join_retired(Duration::from_secs(3)));
+        let _ = std::fs::remove_dir_all(&dir);
+        shows
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn an_old_pages_requests_are_dropped_by_the_turn_that_installs_the_new_page(cx: &mut TestAppContext) {
+        let shows = reload_in_one_turn(cx, "old", NODES, |old, load, new| vec![old, load, new]);
+        assert_eq!(shows, Shows { focused: None, scrolled: [0.0, 0.0], open: [Some(false), Some(false)] });
+    }
+
+    #[gpui::test]
+    fn a_new_pages_requests_from_before_its_install_are_kept(cx: &mut TestAppContext) {
+        let mut ops: Vec<Value> = serde_json::from_str(NODES).unwrap();
+        ops.extend(serde_json::from_str::<Vec<Value>>(NEW_ASKS).unwrap());
+        let batch = serde_json::to_string(&ops).unwrap();
+        let shows = reload_in_one_turn(cx, "new", &batch, |old, load, new| vec![old, new, load]);
+        assert_eq!(shows, Shows { focused: Some(13), scrolled: [0.0, 40.0], open: [Some(false), Some(true)] });
     }
 }
