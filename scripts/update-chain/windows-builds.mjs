@@ -6,7 +6,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { createRequire } from 'node:module'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { FEED_PORT, PUBLISHED, RELEASES, hasHook, hashOf, hook, hookArchive, once, read, run, sha512, target, yaml } from './builds.mjs'
+import { FEED_PORT, PUBLISHED, RELEASES, addHook, hasHook, hashOf, hook, hookArchive, once, read, run, sha512, target, yaml } from './builds.mjs'
 import { hashOf as hashOfFile } from './lib.mjs'
 
 const repo = fileURLToPath(new URL('../..', import.meta.url))
@@ -69,13 +69,17 @@ function release({ hml, host, version, defaultEngine }) {
   })
 }
 
-/** Has the installed HML in `folder` follow the local feed, on its own channel, or `more` in its file. */
+/**
+ * Has the installed HML in `folder` follow the local feed, on its own channel, or `more` in its file.
+ * Returns the publisher it took updates from until now, if any. Never print it.
+ */
 export function followFeed(hml, folder, more = {}) {
   const file = join(folder, 'resources/app-update.yml')
   const { load, dump } = yaml(hml)
-  const { channel, updaterCacheDirName } = load(readFileSync(file, 'utf8'))
+  const { channel, updaterCacheDirName, publisherName } = load(readFileSync(file, 'utf8'))
   // Without a publisher's name, as nobody signed what is in the feed.
   writeFileSync(file, dump({ ...FEED, ...(channel && { channel }), updaterCacheDirName, ...more }))
+  return publisherName
 }
 
 /** Puts hook.cjs in the published HML installed in `folder`, by way of the new folder `work`. */
@@ -88,6 +92,15 @@ export async function hookPublished(hml, folder, work) {
     rmSync(work, { recursive: true, force: true })
   }
   if (!hasHook(resources)) throw new Error('the check for hook.cjs does not find it')
+}
+
+/** Puts hook.cjs in the KarUI HML installed in `folder`, which then says that it is `version`. */
+export function hookKarui(folder, version) {
+  const app = join(folder, 'resources/app')
+  if (hasHook(app)) throw new Error(`${app} has the tests' hook.cjs in it, and must not`)
+  addHook(app)
+  const file = join(app, 'package.json')
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), version }))
 }
 
 /** Has the update file `yml` in `feed`, and the blockmap, say what its installer is like now. */

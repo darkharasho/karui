@@ -126,7 +126,7 @@ export function hasHook(folder) {
 }
 
 /** Puts hook.cjs in front of the main script of the app in `folder`. */
-function addHook(folder) {
+export function addHook(folder) {
   const file = join(folder, 'package.json')
   const pkg = JSON.parse(readFileSync(file, 'utf8'))
   cpSync(hook, join(folder, 'hook.cjs'))

@@ -4,7 +4,7 @@
 // installs HML for the real user. It does nothing without KARUI_DISPOSABLE_WINDOWS=1, or where
 // there is an HML already.
 //
-//   node scripts/update-chain/windows.mjs --host <folder> [--hml <checkout>] [--only <case>[,<case>]]
+//   node scripts/update-chain/windows.mjs --host <folder> [--hml <checkout>] [--signed <folder>] [--only <case>[,<case>]]
 //
 // `--host` is what scripts/build-host-windows.ps1 makes. `--hml` is an HML checkout of its karui
 // branch with its packages installed, else $HML_DIR; its committed state is packed. It has to run
@@ -13,16 +13,20 @@
 // machine trusts until the end. `cannot-be-ended` stands for an HML that runs as administrator while
 // the installer doesn't: a CI user is an administrator already, so there it is another protection
 // that the installer can't get past. Pictures of the screen are left in target/update-chain/pictures.
+//
+// `--signed` is the `karui` folder of what karui-release makes with --sign, of a version above the
+// published one. The case `signed` needs it, and is left out without it. Its files name the publisher,
+// a person, so nothing here may print what they, or an updater that refuses them, say about that.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, win32 } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
-import { FEED_PORT, PUBLISHED, target } from './builds.mjs'
+import { FEED_PORT, PUBLISHED, target, yaml } from './builds.mjs'
 import { redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
-import { CHAIN_DIR, describeAgain, followFeed, hookPublished, prepare } from './windows-builds.mjs'
+import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
   blockNetwork, checkMachine, endOwn, forget, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, powershell,
   processes, protect, signForTest, takePicture, unblockNetwork, withoutDebug
@@ -89,7 +93,7 @@ class Chain {
     await promisify(execFile)(setup, ['/S', ...folder], { windowsVerbatimArguments: true })
     if (setup === this.builds.published) {
       await hookPublished(this.hml, this.places.install, join(target, 'hooking'))
-      followFeed(this.hml, this.places.install)
+      this.publisher = followFeed(this.hml, this.places.install)
     }
     this.record = await installRecord(this.places.install)
   }
@@ -119,7 +123,9 @@ class Chain {
   /** What there is to say about a case that waits in vain. */
   async state(events = 12) {
     const running = ownProcesses(await processes().catch(() => []), this.places).map(({ pid, command }) => `${pid} ${command}`)
-    const journal = this.session.journal().slice(-events).map((event) => JSON.stringify(event))
+    // An updater that refuses a signature says all that is in it.
+    const journal = this.session.journal().slice(-events).map((event) => JSON.stringify({ ...event, message: event.message?.replace(/publisherNames:.*/s, '...') }))
+    if (this.name === 'signed') return [`running: ${running.join(', ') || 'none'}`, 'last events:', ...journal].join('\n    ')
     // Before it is shortened: part of a secret would not be found.
     const output = redact(this.session.output(), this.confidential()).split('\n').filter((line) => !line.startsWith('karui: image ')).slice(-15).map((line) => line.slice(0, 300))
     return [`running: ${running.join(', ') || 'none'}`, 'last events:', ...journal, 'last output:', ...output].join('\n    ')
@@ -403,6 +409,44 @@ const CASES = {
     await chain.checkAlways()
   },
 
+  // The packages as users get them, taken by updaters that check who signed them.
+  async signed(open) {
+    const chain = await open()
+    const { builds, feed, hml, places, signed } = chain
+    const { version } = yaml(hml).load(readFileSync(join(signed, 'karui.yml'), 'utf8'))
+    await chain.install(builds.published)
+    // The one that the published HML has built in.
+    assert.ok(chain.publisher?.length, 'the published HML checks no publisher')
+    followFeed(hml, places.install, { channel: 'karui', publisherName: chain.publisher })
+    let pid = await chain.start('electron', PUBLISHED)
+    await chain.download(pid, signed, version)
+    await chain.quit(pid)
+    await chain.waitFor(async () => (await installRecord(places.install)).entries[0]?.version === version, `${version} to be installed`)
+    await chain.checkInstalled('karui', version)
+    const programs = ['hml.exe', 'hml-rescue.exe', 'Uninstall HML.exe'].map((name) => win32.join(win32.normalize(places.install), name))
+    const statuses = await powershell('foreach ($file in $job.programs) { [string](Get-AuthenticodeSignature -LiteralPath $file).Status }', { programs })
+    assert.deepEqual(statuses.trim().split(/\r?\n/), programs.map(() => 'Valid'), 'the signatures of the installed programs')
+
+    // KarUI's turn to check one: it says that it is older, so the same installer is an update.
+    const older = '1.89.0'
+    hookKarui(places.install, older)
+    const publisher = followFeed(hml, places.install)
+    assert.ok(publisher?.length && String(publisher) === String(chain.publisher), 'KarUI expects another publisher than the published HML')
+    followFeed(hml, places.install, { publisherName: publisher })
+    // An installer that is there already would not be checked again.
+    rmSync(join(places.updater, 'pending'), { recursive: true, force: true })
+    feed.requests.length = 0
+    pid = await chain.start('karui', older)
+    await chain.download(pid, signed, version)
+    assert.ok(feed.requests.some((name) => name.endsWith('.exe')), 'the update was not downloaded')
+    await chain.quit(pid)
+    await chain.waitFor(() => !existsSync(join(places.install, 'resources/app/hook.cjs')) && existsSync(chain.program), `${version} to be installed again`)
+    await chain.checkInstalled('karui', version)
+    hookKarui(places.install, version)
+    await chain.start('karui', version)
+    await chain.checkAlways()
+  },
+
   async 'back-by-offer'(open) {
     const chain = await open()
     const { builds, feed, places, session } = chain
@@ -489,12 +533,12 @@ const CASES = {
 }
 
 /** Runs the cases called `only`; whether all passed. */
-async function runCases({ only, hml, builds }) {
+async function runCases({ only, hml, builds, signed }) {
   // What the feed has until a case says otherwise, so that no app updates before it should.
   const nothing = join(target, 'no-release')
   mkdirSync(nothing, { recursive: true })
   rmSync(PICTURES, { recursive: true, force: true })
-  const context = { hml, builds, feed: await serveFeed(nothing, FEED_PORT) }
+  const context = { hml, builds, signed, feed: await serveFeed(nothing, FEED_PORT) }
   let failed = 0
   let chain
   await blockNetwork([PLACES, LINKED, ODD].flatMap(({ install, real }) => [...new Set([install, real])]))
@@ -530,21 +574,23 @@ async function runCases({ only, hml, builds }) {
 
 function readOptions() {
   const text = { type: 'string' }
-  const { values } = parseArgs({ options: { only: text, hml: text, host: text } })
-  const only = values.only?.split(',') ?? Object.keys(CASES)
+  const { values } = parseArgs({ options: { only: text, hml: text, host: text, signed: text } })
+  const only = values.only?.split(',') ?? Object.keys(CASES).filter((name) => name !== 'signed' || values.signed)
   const unknown = only.filter((name) => !Object.hasOwn(CASES, name))
   if (unknown.length) throw new Error(`no case ${unknown.join(', ')}; there are ${Object.keys(CASES).join(', ')}`)
   const hml = values.hml ?? process.env.HML_DIR
   if (!hml || !values.host) throw new Error('--host and --hml are needed')
-  return { only, hml: resolve(hml), host: resolve(values.host) }
+  const signed = values.signed && resolve(values.signed)
+  if (only.includes('signed') && !(signed && existsSync(join(signed, 'karui.yml')))) throw new Error('the case signed needs --signed, a folder with karui.yml')
+  return { only, hml: resolve(hml), host: resolve(values.host), signed }
 }
 
 try {
   checkMachine({ env: process.env, platform: process.platform, places: PLACES })
-  const { only, hml, host } = readOptions()
+  const { only, hml, host, signed } = readOptions()
   const { versions, ...builds } = prepare({ hml, host })
   console.log(`update-chain: HML ${versions.hml}, KarUI ${versions.karui}, host ${versions.host}`)
-  process.exitCode = (await runCases({ only, hml, builds })) ? 0 : 1
+  process.exitCode = (await runCases({ only, hml, builds, signed })) ? 0 : 1
 } catch (error) {
   console.error(`update-chain: ${error.message}`)
   process.exitCode = 1

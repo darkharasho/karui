@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { waitFor } from './lib.mjs'
+import { followFeed, hookKarui } from './windows-builds.mjs'
 import {
   checkMachine, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, processes, protect, signForTest, withoutDebug
 } from './windows-session.mjs'
@@ -131,6 +132,20 @@ test('without a folder the hook does nothing', async () => {
   writeFileSync(join(folder, 'plain/out/main.js'), "console.log('the app runs')")
   const run = await new Promise((done) => execFile(process.execPath, [hook], { env }, (error, stdout) => done({ error, stdout })))
   assert.deepEqual(run, { error: null, stdout: 'the app runs\n' })
+})
+
+test('an installed KarUI HML gets the hook and another version, and says whom it takes updates from', () => {
+  const [repo, install] = [fileURLToPath(new URL('../..', import.meta.url)), join(folder, 'installed')]
+  const [app, config] = [join(install, 'resources/app'), join(install, 'resources/app-update.yml')]
+  mkdirSync(app, { recursive: true })
+  writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'fake', version: '1.90.0', main: './out/main.js' }))
+  writeFileSync(config, 'provider: github\nowner: someone\nchannel: karui\nupdaterCacheDirName: fake-updater\npublisherName:\n  - Somebody\n')
+  hookKarui(install, '1.89.0')
+  assert.deepEqual(JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')), { name: 'fake', version: '1.89.0', main: './hook.cjs', hmlChainMain: './out/main.js' })
+  assert.throws(() => hookKarui(install, '1.89.0'), /must not/)
+  assert.deepEqual(followFeed(repo, install), ['Somebody'])
+  assert.equal(followFeed(repo, install, { publisherName: ['Somebody'] }), undefined)
+  assert.match(readFileSync(config, 'utf8'), /^provider: generic\nurl: http:\/\/127\.0\.0\.1:\d+\nchannel: karui\nupdaterCacheDirName: fake-updater\npublisherName:\n  - Somebody\n$/)
 })
 
 test('Windows says what runs and what is installed', { ...onWindows, timeout: 60_000 }, async () => {
