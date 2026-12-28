@@ -412,6 +412,19 @@ fn write_at(file: &File, buf: &[u8], position: u64) -> io::Result<usize> {
     })
 }
 
+/// Windows denies access to a descriptor that wasn't opened for a read or write. libuv says, as other
+/// systems do, that it is a bad one (EBADF).
+fn not_open_for_it(error: io::Error) -> io::Error {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_FLAGS};
+        if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            return io::Error::from_raw_os_error(ERROR_INVALID_FLAGS as i32);
+        }
+    }
+    error
+}
+
 fn read(args: &mut Args) -> Result<OpValue, OpError> {
     let file = get_fd(args.fd()?, "read")?;
     let length = args.int()?.max(0) as usize;
@@ -421,7 +434,7 @@ fn read(args: &mut Args) -> Result<OpValue, OpError> {
         Some(position) => read_at(&file, &mut buf, position as u64),
         None => (&**file).read(&mut buf),
     }
-    .map_err(|e| sys_fd(e, "read"))?;
+    .map_err(|e| sys_fd(not_open_for_it(e), "read"))?;
     buf.truncate(n);
     Ok(OpValue::Bytes(buf))
 }
@@ -442,7 +455,7 @@ fn write(args: &mut Args) -> Result<OpValue, OpError> {
         Some(position) => write_at(&file, &data, position as u64),
         None => (&**file).write(&data),
     }
-    .map_err(|e| sys_fd(e, "write"))?;
+    .map_err(|e| sys_fd(not_open_for_it(e), "write"))?;
     Ok(OpValue::Number(n as f64))
 }
 
