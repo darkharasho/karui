@@ -7,13 +7,10 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { tempDir } from './fixture-app.mjs'
+import { HML_DIR } from './hml.mjs'
 
-const HML_DIR = process.env.HML_DIR
 const runs = HML_DIR && process.platform === 'win32'
-if (!runs) {
-  if (process.env.KARUI_REQUIRE_HML === '1' && process.platform === 'win32') throw new Error('needs HML_DIR (KARUI_REQUIRE_HML=1)')
-  console.log('SKIPPED: HML_DIR not set, or not Windows')
-}
+if (!HML_DIR && process.platform === 'win32' && process.env.KARUI_REQUIRE_HML === '1') throw new Error('needs HML_DIR (KARUI_REQUIRE_HML=1)')
 const here = fileURLToPath(new URL('.', import.meta.url))
 const CLOSING_MS = 4000
 const STAYS = 'setInterval(() => {}, 1000)'

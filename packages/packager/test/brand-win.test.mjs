@@ -4,16 +4,10 @@ import { describe, expect, it } from 'vitest'
 import { brandExe, loadResedit } from '../src/brand-win.mjs'
 import { powershell, signFiles } from '../src/sign-win.mjs'
 import { tempDir } from './fixture-app.mjs'
-
-const HML_DIR = process.env.HML_DIR
+import { HML_DIR, hmlIt } from './hml.mjs'
 
 describe('brandExe', () => {
-  it('gives a program the app\'s icon, name and version', () => {
-    if (!HML_DIR) {
-      if (process.env.KARUI_REQUIRE_HML === '1') throw new Error('needs HML_DIR (KARUI_REQUIRE_HML=1)')
-      console.log('SKIPPED: HML_DIR not set')
-      return
-    }
+  hmlIt()('gives a program the app\'s icon, name and version', () => {
     const resedit = loadResedit(HML_DIR)
     const { NtExecutable, NtExecutableResource, Resource, Data } = resedit
     const exe = join(tempDir('exe'), 'hml.exe')

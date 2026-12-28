@@ -11,32 +11,11 @@ import { publisherNames, withoutPublisher } from '../src/sign-win.mjs'
 import { builderConfig, installerInclude, updateConfig, wrap } from '../src/wrap.mjs'
 import { loadResedit } from '../src/brand-win.mjs'
 import { fixtureApp, fixtureHost, fixtureHostWin, tempDir, write } from './fixture-app.mjs'
+import { HML_DIR, hmlIt } from './hml.mjs'
 
-const HML_DIR = process.env.HML_DIR
-
-/** A test that wraps with HML's electron-builder: it skips without HML_DIR on Linux. */
-function builderIt(name, fn) {
-  it(name, { timeout: 300_000 }, () => {
-    if (!HML_DIR || process.platform !== 'linux') {
-      if (process.env.KARUI_REQUIRE_HML === '1') throw new Error('needs HML_DIR and Linux (KARUI_REQUIRE_HML=1)')
-      console.log('SKIPPED: HML_DIR not set, or not Linux')
-      return
-    }
-    fn()
-  })
-}
-
-/** The same on Windows. */
-function windowsIt(name, fn) {
-  it.runIf(process.platform === 'win32')(name, { timeout: 600_000 }, () => {
-    if (!HML_DIR) {
-      if (process.env.KARUI_REQUIRE_HML === '1') throw new Error('needs HML_DIR (KARUI_REQUIRE_HML=1)')
-      console.log('SKIPPED: HML_DIR not set')
-      return
-    }
-    fn()
-  })
-}
+/** Tests that wrap with HML's electron-builder, which makes each platform's files on that platform. */
+const builderIt = (name, fn) => hmlIt('linux')(name, { timeout: 300_000 }, fn)
+const windowsIt = (name, fn) => hmlIt('win32')(name, { timeout: 600_000 }, fn)
 
 /** What an NSIS installer would install: the 7-Zip archive in it, which 7za finds by itself. */
 function unpackInstaller(installer) {
