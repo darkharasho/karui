@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -38,6 +39,12 @@ describe('karui-pack', () => {
     const { status, stderr } = run(options)
     expect(stderr).toMatch(message)
     expect(status).toBe(2)
+  })
+
+  it('refuses a host dir without the rescue program', () => {
+    const host = fixtureHost()
+    rmSync(join(host, 'karui-rescue'))
+    expect(run({ host })).toEqual({ status: 2, stderr: `karui-pack: ${host} has no karui-rescue\n` })
   })
 
   it('refuses to write into the checkout', () => {

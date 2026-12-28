@@ -47,6 +47,38 @@ pub fn wait_for_exit(processes: impl IntoIterator<Item = Process>, limit: Durati
     None
 }
 
+/// Whether the app runs in the data folder `user_data`, on either engine.
+pub fn is_in_use(user_data: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return holder(user_data).is_some();
+    #[cfg(windows)]
+    return karui_holder(user_data).is_some() || electron_has(user_data);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = user_data;
+        false
+    }
+}
+
+/// The KarUI that has its single-instance lock in `user_data`, if it runs. The file, which
+/// karui-electron's `single_instance.rs` writes, ends with its process id and when it started.
+#[cfg(windows)]
+pub fn karui_holder(user_data: &std::path::Path) -> Option<Process> {
+    let text = std::fs::read_to_string(user_data.join("KaruiSingleton")).ok()?;
+    let [_port, _token, pid, started] = text.split_whitespace().collect::<Vec<_>>()[..] else { return None };
+    let holder = Process { pid: pid.parse().ok()?, started: started.parse().ok()? };
+    holder.is_running().then_some(holder)
+}
+
+/// Whether the app runs on Electron in `user_data`. Chromium keeps `lockfile` there open and
+/// lets nobody else write to it; Windows closes it with the process, however that ends.
+#[cfg(windows)]
+pub fn electron_has(user_data: &std::path::Path) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    let opened = std::fs::OpenOptions::new().write(true).open(user_data.join("lockfile"));
+    opened.is_err_and(|err| err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+}
+
 #[cfg(target_os = "linux")]
 fn started(pid: u32) -> Option<u64> {
     linux::stat(pid).map(|stat| stat.started)

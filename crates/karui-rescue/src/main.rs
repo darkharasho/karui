@@ -14,8 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use karui_rescue::dialog::{self, Shown, Window};
 use karui_rescue::install::{Progress, install_with};
-use karui_rescue::old_app::{Process, wait_for_exit};
-use karui_rescue::{App, Choice, EXIT_CANT_START, Reason, Target, Turn, is_windowless, marker};
+use karui_rescue::old_app::{Process, is_in_use, wait_for_exit};
+use karui_rescue::{App, Choice, EXIT_CANT_START, Reason, Target, Turn, default_user_data_dir, is_windowless, marker};
 
 /// How long the app that is being replaced may take to exit.
 const CLOSING: Duration = Duration::from_secs(30);
@@ -132,7 +132,7 @@ fn download(app: &App, target: &Target, progress: &Progress, old: Vec<Process>) 
 /// not start beside another process of the app.
 fn wait_for_old_app(app: &App, old: Vec<Process>) -> Result<()> {
     let running = old.into_iter().chain(holder(app));
-    if wait_for_exit(running, CLOSING).is_some() || holder(app).is_some() {
+    if wait_for_exit(running, CLOSING).is_some() || is_in_use(&default_user_data_dir(&app.folder())) {
         let name = app.display_name();
         bail!("{name} is still running. Close it and start {name} again");
     }
@@ -142,7 +142,7 @@ fn wait_for_old_app(app: &App, old: Vec<Process>) -> Result<()> {
 /// The process that uses the app's data folder.
 #[cfg(target_os = "linux")]
 fn holder(app: &App) -> Option<Process> {
-    let holder = karui_rescue::old_app::holder(&karui_rescue::default_user_data_dir(&app.folder()))?;
+    let holder = karui_rescue::old_app::holder(&default_user_data_dir(&app.folder()))?;
     Process::running(holder.pid)
 }
 
@@ -153,12 +153,17 @@ fn starter(app: &App) -> Option<Process> {
     karui_rescue::old_app::starter(&[launcher.file_name()?, host.file_name()?])
 }
 
-/// The installer waits for every process in the app's folder.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn holder(app: &App) -> Option<Process> {
+    karui_rescue::old_app::karui_holder(&default_user_data_dir(&app.folder()))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn holder(_: &App) -> Option<Process> {
     None
 }
 
+/// An installer, not the app, starts the new version there.
 #[cfg(not(target_os = "linux"))]
 fn starter(_: &App) -> Option<Process> {
     None

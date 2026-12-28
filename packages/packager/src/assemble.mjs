@@ -1,5 +1,8 @@
 // Lays a KarUI app out as an installed one:
-//   hml(.exe)                 the host, under the app's name
+//   hml                       karui-rescue, which starts the host (Linux)
+//   hml-host                  the host (Linux)
+//   hml.exe                   the host (Windows)
+//   hml-rescue.exe            karui-rescue, which the host starts (Windows)
 //   lib/                      libraries of the host's and their licences (Linux)
 //   resources/app/            package.json, out/, resources/, production node_modules
 //   resources/karui-app.json  the name the host's own messages call the app by
@@ -21,12 +24,19 @@ function checkLibraries(lib) {
   }
 }
 
-/** Puts the host in `out` as what the user starts. */
+/**
+ * Puts the host and karui-rescue in `out`. The user starts the one called `name`: on Linux that is
+ * karui-rescue, as the system may be too old to load the host. They find each other by these names.
+ */
 function placeHost(hostDir, out, name, platform) {
-  const exe = platform === 'win' ? '.exe' : ''
-  cpSync(join(hostDir, `karui${exe}`), join(out, `${name}${exe}`))
-  if (platform === 'linux') {
-    chmodSync(join(out, name), 0o755)
+  if (platform === 'win') {
+    cpSync(join(hostDir, 'karui.exe'), join(out, `${name}.exe`))
+    cpSync(join(hostDir, 'karui-rescue.exe'), join(out, `${name}-rescue.exe`))
+  } else {
+    for (const [from, to] of [['karui-rescue', name], ['karui', `${name}-host`]]) {
+      cpSync(join(hostDir, from), join(out, to))
+      chmodSync(join(out, to), 0o755)
+    }
     const lib = join(hostDir, 'lib')
     if (existsSync(lib)) {
       checkLibraries(lib)

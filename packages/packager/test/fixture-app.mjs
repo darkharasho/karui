@@ -1,5 +1,5 @@
 // A small app shaped like HML, and a host dir whose host is a real ELF file that does nothing.
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -87,7 +87,8 @@ export function fixtureApp({ packageJson = {} } = {}) {
 export function fixtureHost(libraries = []) {
   const dir = tempDir('host')
   copyFileSync(stubElf, join(dir, 'karui'))
-  chmodSync(join(dir, 'karui'), 0o755)
+  // npm's and CI's archives can lose the executable bit.
+  write(join(dir, 'karui-rescue'), Buffer.concat([readFileSync(stubElf), Buffer.from('rescue')]))
   mkdirSync(join(dir, 'lib'))
   for (const name of ['libextra.so.1', ...libraries]) copyFileSync(stubElf, join(dir, 'lib', name))
   return dir

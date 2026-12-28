@@ -41,7 +41,9 @@ function readOptions() {
     throw new UsageError(`--version ${values.version} is not x.y.z`)
   }
   if (!existsSync(join(values.app, 'package.json'))) throw new UsageError(`${values.app} is not an app checkout`)
-  if (values.host && !existsSync(join(values.host, 'karui'))) throw new UsageError(`${values.host} has no karui`)
+  for (const name of ['karui', 'karui-rescue']) {
+    if (values.host && !existsSync(join(values.host, name))) throw new UsageError(`${values.host} has no ${name}`)
+  }
   return values
 }
 

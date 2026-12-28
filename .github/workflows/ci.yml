@@ -131,6 +131,17 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --release -p karui-tree
 
+      # The way back to Electron. On Linux also the launcher in front of the host, with a feed on a
+      # loopback port and stand-ins for every dialog.
+      - name: Test karui-rescue (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --release -p karui-rescue
+
+      - name: Test karui-rescue (Windows)
+        if: runner.os == 'Windows'
+        # The ignored tests open real task dialogs, on the CI VM's own desktop.
+        run: cargo test --release -p karui-rescue -- --include-ignored
+
       # Release throughout, so SpiderMonkey is compiled once and shared by every step.
       # KARUI_REQUIRE_NODE=1 makes a missing or wrong Node a failure instead of a skip.
       - name: Test karui-js (Linux)
@@ -307,14 +318,14 @@ jobs:
 
       # Prestart, GPU pin, idle trim, pipeline cache (Linux only; the file is empty elsewhere) and
       # the bench report. packaged: the renamed host with an app beside it. handoff (Linux only): an
-      # updated app waits for the old one. no_gpu and smoke need cage or a display and run elsewhere.
+      # updated app waits for the old one. smoke needs a display and runs elsewhere.
       - name: Test karui-host startup and idle (Linux)
         if: runner.os == 'Linux'
         run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile --test deep_link --test dialog --test packaged --test handoff
 
       - name: Test karui-host startup and idle (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile --test deep_link --test dialog --test packaged
+        run: cargo test --release -p karui-host --test prestart --test gpu_pin --test idle --test pipeline_cache --test bench --test frame_profile --test deep_link --test dialog --test packaged --test rescue_windows
 
       - name: Test karui-bench (Linux)
         if: runner.os == 'Linux'
@@ -365,6 +376,14 @@ jobs:
         env:
           WLR_RENDERER: pixman
         run: cargo test --release -p karui-host --test window_identity
+
+      # No GPU, and launches that crash: an installed app then starts its rescue program. In cage, as
+      # above.
+      - name: Test karui-host without a GPU (Linux)
+        if: runner.os == 'Linux'
+        env:
+          WLR_RENDERER: pixman
+        run: cargo test --release -p karui-host --test no_gpu
 
       - name: Build release (Linux)
         if: runner.os == 'Linux'

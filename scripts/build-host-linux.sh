@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Builds the KarUI host for release on Linux, into a host dir for packages/packager:
-#   target/host-linux/karui  the host, needing glibc 2.35 or older
-#   target/host-linux/lib/   the libraries it needs that a desktop may not have, and their licences
+#   target/host-linux/karui         the host, needing glibc 2.35 or older
+#   target/host-linux/karui-rescue  what starts it, linked to nothing: it must run where the host
+#                                   can't
+#   target/host-linux/lib/          the libraries the host needs that a desktop may not have, and
+#                                   their licences
 # Usage: scripts/build-host-linux.sh [--direct]
 #
 # It builds in a podman ubuntu:22.04 container, which has glibc 2.35. The cargo, rustup and target
@@ -20,7 +23,11 @@ PACKAGES=(
   libxcb-randr0-dev libxcb-xkb-dev libxcb1-dev libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev
   libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev
   bison ninja-build
+  musl-tools
 )
+
+# karui-rescue is linked to musl, statically.
+MUSL=x86_64-unknown-linux-musl
 
 # libxkbcommon is built here and bundled with libxkbcommon-x11 and libxcb-xkb, because some desktops
 # lack the last two. libxkbcommon-x11 writes structs that libxkbcommon reads, so the two must be of
@@ -126,10 +133,17 @@ direct() {
   # DT_RPATH, not the default DT_RUNPATH: it also covers what the libraries in lib/ need.
   cargo rustc --release --locked -p karui-host --bin karui -- \
     -C 'link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib'
+  rustup target add "$MUSL"
+  cargo build --profile rescue --locked -p karui-rescue --target "$MUSL"
   mkdir -p "$out"
-  rm -rf "$out/karui" "$out/lib"
+  rm -rf "$out/karui" "$out/karui-rescue" "$out/lib"
   mkdir "$out/lib"
   cp "${CARGO_TARGET_DIR:-target}/release/karui" "$out/karui"
+  cp "${CARGO_TARGET_DIR:-target}/$MUSL/rescue/karui-rescue" "$out/karui-rescue"
+  if readelf --program-headers --dynamic "$out/karui-rescue" | grep -E 'INTERP|NEEDED'; then
+    echo 'build-host-linux: karui-rescue is not a static program' >&2
+    exit 1
+  fi
   # Function names stay, for readable backtraces.
   strip --strip-debug "$out/karui"
   bundle_xkb "$(realpath "${CARGO_TARGET_DIR:-target}")"
@@ -141,7 +155,7 @@ direct() {
       exit 1
     fi
   done
-  echo "build-host-linux: $(du -h "$out/karui" | cut -f1) karui, bundled: $(ls "$out/lib" | tr '\n' ' ')"
+  echo "build-host-linux: $(du -h "$out/karui" | cut -f1) karui, $(du -h "$out/karui-rescue" | cut -f1) karui-rescue, bundled: $(ls "$out/lib" | tr '\n' ' ')"
 }
 
 case "${1:-}" in

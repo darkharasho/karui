@@ -13,3 +13,11 @@ edition = "2021"
 gpui = { path = "vendor/gpui" }
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+
+# karui-rescue as it ships: small, but unwinding, as its launcher starts the host even after a panic.
+[profile.rescue]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

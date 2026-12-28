@@ -19,8 +19,10 @@ node packages/packager/src/cli.mjs --app ~/src/hml --ref karui --host target/hos
 
 - The checkout is only read; its `node_modules` must be installed. `--ref` packs a commit instead of
   the working tree.
-- `--host` is what `scripts/build-host-linux.sh` makes: `karui` and `lib/`, with the libraries some
-  desktops lack and their licences. `--engine electron` needs none.
+- `--host` is what `scripts/build-host-linux.sh` makes: `karui`, `karui-rescue`, and `lib/`, with the
+  libraries some desktops lack and their licences. `--engine electron` needs none.
+- `karui-rescue` offers the Electron version, from the `electron` channel, when KarUI can't start the
+  app. On Linux it is the program the user starts (`hml`), and it starts the host (`hml-host`).
 - `--channel` names the files and the update feed the installed app follows. Either engine can go on
   any channel.
 - `--version` replaces the version in the app's `package.json`.

@@ -6,7 +6,7 @@ use crate::App;
 use crate::install::Target;
 
 #[cfg(target_os = "linux")]
-pub use linux::{outside, tell};
+pub use linux::{has_display, outside, tell};
 #[cfg(target_os = "linux")]
 use linux::{ask, open_page};
 #[cfg(windows)]
@@ -137,7 +137,9 @@ pub fn offer(reason: &Reason) -> Choice {
         None => ask(&format!("{name} can't start"), &text, &choices),
     };
     answer.unwrap_or_else(|| {
-        eprintln!("{by_hand}");
+        if text != by_hand {
+            eprintln!("{by_hand}");
+        }
         if let Some(page) = &page {
             open_page(page);
         }
@@ -265,7 +267,7 @@ mod linux {
         }
     }
 
-    fn has_display() -> bool {
+    pub fn has_display() -> bool {
         ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
     }
 
@@ -410,13 +412,14 @@ mod windows {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
     use std::thread::JoinHandle;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
+    use windows_sys::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, S_OK, WPARAM};
     use windows_sys::Win32::UI::Controls::{
         PBST_NORMAL, TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_ERROR_ICON, TDCBF_CANCEL_BUTTON,
         TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_SHOW_MARQUEE_PROGRESS_BAR, TDM_CLICK_BUTTON,
         TDM_SET_MARQUEE_PROGRESS_BAR, TDM_SET_PROGRESS_BAR_MARQUEE, TDM_SET_PROGRESS_BAR_POS,
-        TDM_SET_PROGRESS_BAR_STATE, TDN_CREATED, TDN_TIMER, TaskDialogIndirect,
+        TDM_SET_PROGRESS_BAR_STATE, TDN_CREATED, TDN_TIMER,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDCANCEL, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL, SendMessageW,
@@ -448,6 +451,28 @@ mod windows {
         }
     }
 
+    /// `TaskDialogIndirect`, which only Common Controls 6 has. A program whose manifest doesn't ask
+    /// for that version wouldn't start if it were linked, so it is looked up here.
+    ///
+    /// # Safety
+    /// What `config` points to must outlive the call.
+    unsafe fn task_dialog(config: &TASKDIALOGCONFIG, pressed: &mut i32) -> HRESULT {
+        type TaskDialogIndirect =
+            unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> HRESULT;
+        let library = wide("comctl32.dll");
+        // SAFETY: the names end with a NUL, a missing library or function is checked, and the
+        // function found under this name has this type. The library stays loaded.
+        unsafe {
+            let library = LoadLibraryExW(library.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if library.is_null() {
+                return E_NOTIMPL;
+            }
+            let Some(found) = GetProcAddress(library, c"TaskDialogIndirect".as_ptr().cast()) else { return E_NOTIMPL };
+            let call = std::mem::transmute::<unsafe extern "system" fn() -> isize, TaskDialogIndirect>(found);
+            call(config, pressed, std::ptr::null_mut(), std::ptr::null_mut())
+        }
+    }
+
     /// `None` if no dialog could be shown. The last of `choices` is what closing it means.
     pub fn ask(title: &str, text: &str, choices: &[Choice]) -> Option<Choice> {
         let (title, text) = (wide(title), wide(text));
@@ -467,7 +492,7 @@ mod windows {
         };
         let mut pressed = 0;
         // SAFETY: the config points to locals that outlive the call.
-        let result = unsafe { TaskDialogIndirect(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()) };
+        let result = unsafe { task_dialog(&config, &mut pressed) };
         let chosen = usize::try_from(pressed - FIRST_ID).ok().and_then(|i| choices.get(i));
         (result == S_OK).then(|| chosen.or(choices.last()).copied()).flatten()
     }
@@ -534,7 +559,7 @@ mod windows {
         let mut pressed = 0;
         // SAFETY: the config points to what outlives the call, and only the callback, called during
         // it, uses the state behind the pointer.
-        let result = unsafe { TaskDialogIndirect(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()) };
+        let result = unsafe { task_dialog(&config, &mut pressed) };
         // The callback closes it with the same button once the download is over.
         if result == S_OK && !state.is_over.load(SeqCst) {
             state.is_cancelled.store(true, SeqCst);
@@ -542,14 +567,14 @@ mod windows {
     }
 
     /// Called about five times a second.
-    unsafe extern "system" fn on_event(window: HWND, event: i32, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
+    unsafe extern "system" fn on_event(window: HWND, event: u32, _: WPARAM, _: LPARAM, data: isize) -> HRESULT {
         // SAFETY: `show` passed a `State` that outlives the dialog.
         let state = unsafe { &*(data as *const State) };
         // SAFETY: messages to the dialog that is calling, with plain numbers.
         let send = |message: i32, w: usize, l: isize| unsafe { SendMessageW(window, message as u32, w, l) };
-        if event == TDN_CREATED {
+        if event == TDN_CREATED as u32 {
             send(TDM_SET_PROGRESS_BAR_MARQUEE, 1, 0);
-        } else if event == TDN_TIMER {
+        } else if event == TDN_TIMER as u32 {
             let percent = state.percent.load(SeqCst);
             if state.is_over.load(SeqCst) {
                 send(TDM_CLICK_BUTTON, IDCANCEL as usize, 0);
@@ -590,5 +615,72 @@ mod tests {
                         The Electron version is at https://example.com/x . Your mods and settings are kept.";
         assert_eq!(by_hand, expected);
         assert!(message_with_address("HML", &Reason::KeepsFailing, None).ends_with("opened. Your mods and settings are kept."));
+    }
+
+    /// These open real dialogs, for a computer whose desktop nobody uses, or a session without one:
+    /// `cargo test -p karui-rescue --lib -- --ignored`.
+    #[cfg(windows)]
+    mod shown {
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::UI::Controls::TDM_CLICK_BUTTON;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IDCANCEL, PostMessageW};
+
+        use super::*;
+
+        /// Presses the button `id` of the dialog with this title once it is there.
+        fn press(title: &str, id: i32) {
+            let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                // SAFETY: the title ends with a NUL, and the message carries plain numbers.
+                unsafe {
+                    let window = FindWindowW(std::ptr::null(), title.as_ptr());
+                    if !window.is_null() {
+                        PostMessageW(window, TDM_CLICK_BUTTON as u32, id as usize, 0);
+                        return;
+                    }
+                }
+                assert!(Instant::now() < deadline, "no dialog");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        #[ignore = "opens dialogs"]
+        fn each_button_is_its_choice_and_closing_is_the_last() {
+            let choices = [Choice::InstallElectron, Choice::TryAgain, Choice::Quit];
+            for (id, expected) in [(100, choices[0]), (101, choices[1]), (102, choices[2]), (IDCANCEL, choices[2])] {
+                let title = format!("KarUI test {id}");
+                let asked = title.clone();
+                let answer = std::thread::spawn(move || windows::ask(&asked, "A question", &choices));
+                press(&title, id);
+                assert_eq!(answer.join().unwrap(), Some(expected));
+            }
+        }
+
+        #[test]
+        #[ignore = "opens dialogs"]
+        fn the_download_window_can_be_cancelled_and_closes_when_dropped() {
+            for is_pressed in [true, false] {
+                let title = format!("KarUI test download {is_pressed}");
+                let mut window = windows::Window::open(&title, "Downloading…", true);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for percent in [None, Some(10), Some(60)] {
+                    assert_eq!(window.show(percent), Shown::Open);
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                if is_pressed {
+                    press(&title, IDCANCEL);
+                    while window.show(None) == Shown::Open {
+                        assert!(Instant::now() < deadline, "still open");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    assert_eq!(window.show(None), Shown::Cancelled);
+                }
+                // Would not return if the dialog stayed.
+                drop(window);
+            }
+        }
     }
 }

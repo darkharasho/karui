@@ -11,6 +11,11 @@ const NURSERY_MIB: u32 = 1;
 const USAGE: &str = "usage: karui --smoke\n       karui --app-dir <dir> [app args…] [--no-renderer] [--bench-report <url> --bench-t0 <unix ms> [--bench-drive <spec.json>]]\n       karui --headless --app-dir <dir> [app args…] [--exit-after-first-screen] [--close-after-first-screen]";
 
 fn main() {
+    // The launcher asks whether this program can be loaded. Reaching this line is the answer.
+    if std::env::args_os().skip(1).eq(["--probe"]) {
+        println!("ok");
+        return;
+    }
     // This process may only be here to start the app again once another one has ended.
     karui_electron::relaunch::run_if_waiting();
     // Before any thread starts, so none of them gets an arena of its own beyond the cap.
@@ -30,11 +35,14 @@ fn main() {
         (args, app_args) = launch::split_packaged_args(&command_line);
     }
     let flag = |name: &str| args.iter().any(|a| a == name);
-    // A launch that ends here has not failed to start the app: count one only after this.
     #[cfg(target_os = "linux")]
     if let Some(found) = &installed {
         // SAFETY: as above.
         unsafe { karui_host::handoff::after_update(&found.app_dir, flag("--headless")) };
+    }
+    // After that wait: a launch that gives up there has not failed to start the app.
+    if installed.is_some() {
+        launch::begin_packaged(&command_line);
     }
     #[cfg(target_os = "linux")]
     if flag("--smoke") || (!flag("--headless") && (flag("--app-dir") || installed.is_some())) {

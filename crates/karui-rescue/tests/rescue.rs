@@ -233,6 +233,7 @@ fn without_an_appimage_of_its_own_only_the_address_is_given() {
         let told = app.rig.read("kdialog.told");
         assert!(told.contains(&app.server.url("/feed")), "{told}");
         assert!(!told.contains("nstall the Electron version"), "{told}");
+        assert_eq!(stderr(&out).matches("couldn't start").count(), 1, "{}", stderr(&out));
     }
 }
 

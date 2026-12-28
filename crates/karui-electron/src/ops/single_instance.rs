@@ -316,8 +316,7 @@ mod imp {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, FILETIME, HANDLE,
-        STILL_ACTIVE,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, FILETIME, HANDLE, STILL_ACTIVE,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
@@ -334,12 +333,7 @@ mod imp {
         token: String,
     }
 
-    /// Whether the app runs on Electron in `user_data`. Chromium keeps `lockfile` there open and
-    /// lets nobody else write to it; Windows closes it with the process, however that ends.
-    pub(super) fn electron_has(user_data: &Path) -> bool {
-        let opened = std::fs::OpenOptions::new().write(true).open(user_data.join("lockfile"));
-        opened.is_err_and(|err| err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
-    }
+    pub(super) use karui_rescue::old_app::electron_has;
 
     fn token() -> String {
         let state = std::collections::hash_map::RandomState::new();

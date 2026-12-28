@@ -112,7 +112,7 @@ describe('wrap', () => {
     const unpacked = assemble({ built: app, hostDir, appConfig, out: join(tempDir('out'), 'unpacked'), platform: 'linux' })
     const out = join(tempDir('artifacts'), 'out')
     expect(() => wrap({ unpacked, appConfig, out, platform: 'linux', channel: 'karui', engine: 'karui' })).toThrow(
-      /hml needs glibc 2\.38.*2\.35/
+      /hml-host needs glibc 2\.38.*2\.35/
     )
     expect(existsSync(out)).toBe(false)
   })

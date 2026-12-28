@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -15,6 +15,7 @@ use gpui::{Bounds, QuitMode, WindowBounds};
 use karui_electron::{EditCommand, UiEvent, WindowOp, channel, run_main_process};
 use karui_js::{MainEntry, Runtime, RuntimeOptions};
 use karui_renderer::RendererOutput;
+use karui_rescue::{Marker, Reason};
 use karui_tree::Cascade;
 use serde_json::Value;
 
@@ -25,8 +26,8 @@ use crate::dialog::{self, DialogBackend, DialogRequest, GpuiPicker};
 use crate::prestart::{PageError, PreparedPage, Prestarter};
 use crate::view::WindowView;
 
-/// Exit code when no usable GPU was found.
-pub const EXIT_NO_GPU: i32 = 3;
+/// Exit code when no usable GPU was found, or a packaged app can't start for another reason.
+pub const EXIT_NO_GPU: i32 = karui_rescue::EXIT_CANT_START;
 
 /// What the user sees when the GPU can't start.
 pub fn gpu_error_message(detail: &str) -> String {
@@ -35,16 +36,98 @@ pub fn gpu_error_message(detail: &str) -> String {
     )
 }
 
-/// Prints the GPU message to stderr, shows it in a message box on Windows (GUI apps have no
-/// console), and exits with `EXIT_NO_GPU`.
+/// Offers a packaged app's Electron version. Otherwise prints the GPU message to stderr, shows it in
+/// a message box on Windows (GUI apps have no console), and exits with `EXIT_NO_GPU`.
 fn exit_no_gpu(detail: &str) -> ! {
     #[cfg(target_os = "linux")]
     retry_unpinned();
+    if let Some(packaged) = PACKAGED.get() {
+        // The user is told, so this is not a launch that failed for no known reason.
+        packaged.left_cleanly();
+        // As in `retry_unpinned`.
+        karui_electron::leave_data_folder();
+        packaged.rescue(&Reason::NoGpu(detail.to_owned()));
+    }
     let message = gpu_error_message(detail);
     eprintln!("{message}");
     #[cfg(windows)]
     show_message_box(&message);
     exit_now(EXIT_NO_GPU)
+}
+
+/// The packaged app this process runs, if it has a rescue program beside it.
+static PACKAGED: OnceLock<PackagedLaunch> = OnceLock::new();
+
+struct PackagedLaunch {
+    app: karui_rescue::App,
+    args: Vec<String>,
+    /// `None` for a launch without a window, which says nothing about whether the app can start.
+    marker: Option<Marker>,
+}
+
+/// How many launches in a row may fail before the user is asked.
+const MAX_FAILED: u32 = 2;
+
+/// Records a packaged launch, for the next ones to know whether it worked. If the last ones didn't,
+/// offers the Electron version and does not return. Call it before any thread starts, and not before
+/// an old app has the data folder no more. `args` is the whole command line.
+pub fn begin_packaged(args: &[String]) {
+    let Some(app) = karui_rescue::App::current() else { return };
+    // On Linux a host that has the launcher's own name has none.
+    if !app.rescue().is_file() || app.rescue() == app.host() || std::env::current_exe().is_ok_and(|exe| exe == app.rescue()) {
+        return;
+    }
+    let is_windowless = karui_rescue::is_windowless(args);
+    if karui_rescue::Turn::is_taken(&app.name()) {
+        karui_rescue::dialog::report_busy(is_windowless);
+        exit_now(EXIT_NO_GPU);
+    }
+    // Over ssh, say, no app could open a window.
+    #[cfg(target_os = "linux")]
+    let has_window = !is_windowless && karui_rescue::dialog::has_display();
+    #[cfg(not(target_os = "linux"))]
+    let has_window = !is_windowless;
+    let (marker, failed) = has_window.then(|| Marker::begin(&app.name())).unzip();
+    let packaged = PACKAGED.get_or_init(|| PackagedLaunch { app, args: args.to_vec(), marker });
+    if failed.is_some_and(|failed| failed >= MAX_FAILED) && !packaged.is_running() {
+        packaged.rescue(&Reason::KeepsFailing);
+    }
+}
+
+impl PackagedLaunch {
+    /// Whether the app runs already, on either engine. This launch then only hands its arguments over.
+    fn is_running(&self) -> bool {
+        karui_rescue::old_app::is_in_use(&karui_electron::default_user_data_dir(&self.app.folder()))
+    }
+
+    fn left_cleanly(&self) {
+        if let Some(marker) = &self.marker {
+            marker.left_cleanly();
+        }
+    }
+
+    /// Has the rescue program tell the user about `reason`. Only returns if that can't be started.
+    /// This process must be gone before Electron opens the data folder: on Linux it becomes the
+    /// rescue program, on Windows that waits for its end.
+    fn rescue(&self, reason: &Reason) {
+        use std::io::Write;
+        let mut command = std::process::Command::new(self.app.rescue());
+        command.arg("--rescue").arg(reason.to_arg());
+        #[cfg(windows)]
+        command.args(["--after", &std::process::id().to_string()]);
+        command.arg("--").args(&self.args);
+        karui_js::scrub_gpu_pin(&mut command, &|name| std::env::var(name).ok());
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        #[cfg(unix)]
+        let error = std::os::unix::process::CommandExt::exec(&mut command);
+        #[cfg(not(unix))]
+        let error = match command.spawn() {
+            Ok(_) => exit_now(EXIT_NO_GPU),
+            Err(error) => error,
+        };
+        eprintln!("karui: {} can't be started: {error}", self.app.rescue().display());
+    }
 }
 
 /// Linux: when this launch pinned the Vulkan driver from a remembered adapter, the pin may be
@@ -92,19 +175,24 @@ fn retry_unpinned() {
     eprintln!("karui: couldn't restart without the GPU pin: {err}");
 }
 
-/// Linux: on a pinned launch, clears the failed-adapter marker once `window` has presented its
-/// first frame. Asked for once per process; other launches and later windows do nothing.
-#[cfg(target_os = "linux")]
-fn clear_failed_marker_after_first_frame(window: &mut Window) {
+/// Once `window` has presented its first frame, records that this launch works, and the Vulkan
+/// driver it pinned, if any. Asked for once per process; later windows do nothing.
+fn record_first_frame(window: &mut Window) {
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if std::env::var("KARUI_GPU_PINNED").as_deref() != Ok("1") || ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     // Next-frame callbacks run before that frame is presented, so the second one is the first to
     // run after a present.
     window.on_next_frame(|window, _| {
         window.on_next_frame(|_, _| {
-            if let Some(hint) = crate::gpu_pin::current_hint_path() {
+            if let Some(marker) = PACKAGED.get().and_then(|packaged| packaged.marker.as_ref()) {
+                marker.drew();
+            }
+            #[cfg(target_os = "linux")]
+            if std::env::var("KARUI_GPU_PINNED").as_deref() == Ok("1")
+                && let Some(hint) = crate::gpu_pin::current_hint_path()
+            {
                 crate::gpu_pin::pinned_launch_drew(&hint);
             }
         });
@@ -650,8 +738,7 @@ impl Ui {
                 view.attach(window, cx);
                 view
             });
-            #[cfg(target_os = "linux")]
-            clear_failed_marker_after_first_frame(window);
+            record_first_frame(window);
             shown.borrow_mut().insert(wc, Shown { window_id: id, handle: window.window_handle(), view: view.clone() });
             view
         });
@@ -916,6 +1003,12 @@ pub fn run(options: AppOptions) -> anyhow::Result<i32> {
             let (ui, inbox) = (host.ui.clone(), host.inbox.clone());
             move |cx: &mut App| Host::pump(ui, inbox, cx)
         });
+    // The app quit, or the user closed it, perhaps before it drew. An error's code is not 0.
+    if host.exited() == Some(0)
+        && let Some(packaged) = PACKAGED.get()
+    {
+        packaged.left_cleanly();
+    }
     Ok(host.finish())
 }
 

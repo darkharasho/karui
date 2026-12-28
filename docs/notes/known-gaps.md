@@ -52,3 +52,14 @@
   more processes in the install folder but not a single one, on Windows PowerShell 5.1, and KarUI is
   one process. Until then, a KarUI that closes slowly during an update back to Electron can still be
   running when Electron opens the same data folder.
+- **Offering the Electron version (karui-rescue) uses no proxy** and trusts only Mozilla's root
+  certificates, which are built in. Behind a proxy that is required, or one that replaces
+  certificates, the download fails and the user gets the release page's address instead.
+- **It counts how launches end, not why.** A launch that a signal, a logout or a power cut ends
+  before its first frame counts as failed. After two in a row the next one asks; "Try again" starts
+  the app and the count over.
+- **Its dialogs on Linux are kdialog's, zenity's or xmessage's.** With none of them the text is only
+  on stderr, and the release page opens in the browser. Only zenity shows a progress bar; the others
+  show a message with a Cancel button.
+- **Only an AppImage, or an app from a Windows installer, can be replaced.** An unpacked Linux build
+  gets the release page's address.

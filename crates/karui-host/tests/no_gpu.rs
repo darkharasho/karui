@@ -1,11 +1,14 @@
 //! With no usable GPU the process prints the GPU message and exits with code 3, never crashes
 //! (a crash in SpiderMonkey's static destructors gave 139). Forced by hiding the Vulkan drivers,
-//! inside headless cage (nothing shows on a desktop); skipped when cage is absent.
+//! inside headless cage (nothing shows on a desktop); skipped when cage is absent. An installed app
+//! then starts its rescue program, as it does after launches that crashed.
 #![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
+use karui_bench::headless::Headless;
 use karui_secret_fakes::PrivateBus;
 
 fn repo() -> PathBuf {
@@ -105,4 +108,152 @@ fn no_gpu_exits_3_with_a_prestart_in_flight() {
     .unwrap();
     assert_exit_3("prestart", &dir, true);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An installed app: a copy of karui as `app-host`, and a stand-in for the rescue as `app`, which
+/// writes down how it was started.
+struct Installed {
+    session: Headless,
+    root: PathBuf,
+}
+
+/// Leaves a line for each run, and lets a script end as a crash does.
+const RECORD_RUN: &str = "const { app } = require('electron');\nrequire('fs').appendFileSync(process.env.RUNS, 'ran\\n');\n\
+    const crash = () => require('child_process').spawnSync('/bin/sh', ['-c', 'kill -KILL $PPID']);\n";
+
+impl Installed {
+    fn new(test: &str) -> Option<Installed> {
+        if !have_cage() {
+            println!("SKIPPED: cage is not installed");
+            return None;
+        }
+        let root = std::env::temp_dir().join(format!("karui-rescued-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app/resources/app")).unwrap();
+        std::fs::write(root.join("app/resources/app/package.json"), r#"{"name":"rescued","version":"1.0.0","main":"main.js"}"#).unwrap();
+        let script = "#!/bin/sh\nprintf '%s|' \"$@\" \"$VK_LOADER_DRIVERS_SELECT$GPUI_ADAPTER_HINT_FILE\" >> \"$OFFERED\"\nexit 3\n";
+        std::fs::write(root.join("rescue"), script).unwrap();
+        // By another process: one started by another test meanwhile would inherit the open file, and
+        // running it would fail with "text file busy".
+        for (from, to) in [(Path::new(env!("CARGO_BIN_EXE_karui")), "app/app-host"), (&root.join("rescue"), "app/app")] {
+            assert!(Command::new("install").args(["-m", "755"]).arg(from).arg(root.join(to)).status().unwrap().success());
+        }
+        Some(Installed { session: Headless::start().expect("a headless session"), root })
+    }
+
+    fn main(&self, script: &str) {
+        std::fs::write(self.root.join("app/resources/app/main.js"), format!("{RECORD_RUN}{script}")).unwrap();
+    }
+
+    fn launch(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("timeout");
+        command
+            .args(["-k", "5", "60"])
+            .arg(self.root.join("app/app-host"))
+            .args(args)
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .envs(self.session.env())
+            .env("RUNS", self.root.join("runs"))
+            .env("OFFERED", self.root.join("offered"))
+            .env_remove("KARUI_RESCUE_ANSWER");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.launch(args).output().unwrap()
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.root.join(file)).unwrap_or_default()
+    }
+
+    /// `(failed, whether any launch is still on record)`.
+    fn record(&self) -> (u64, bool) {
+        let json: serde_json::Value = serde_json::from_str(&self.read("cache/karui/rescued/launch.json")).unwrap();
+        (json["failed"].as_u64().unwrap(), json["running"] != serde_json::json!([]))
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        self.session.shutdown();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn a_packaged_app_without_a_gpu_offers_the_rescue() {
+    let Some(app) = Installed::new("no-gpu") else { return };
+    app.main("app.whenReady().then(() => new (require('electron').BrowserWindow)({}));");
+    for args in [&["nxm://a b"][..], &["--cli", "games"]] {
+        let _ = std::fs::remove_file(app.root.join("offered"));
+        let out = app.launch(args).env("VK_DRIVER_FILES", "/nonexistent.json").env("VK_ICD_FILENAMES", "/nonexistent.json").output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+        let offered = app.read("offered");
+        assert!(offered.starts_with("--rescue|no-gpu:"), "{offered}");
+        // Without the pin, which is this process's own.
+        assert!(offered.ends_with(&format!("|--|{}||", args.join("|"))), "{offered}");
+    }
+    // The user was told, so it is no launch that failed for no known reason.
+    assert_eq!(app.record(), (0, false));
+}
+
+#[test]
+fn the_third_launch_after_two_crashes_asks_first() {
+    let Some(app) = Installed::new("crashes") else { return };
+    // Ways to end that say nothing about whether the app can start, crashes of a command among them.
+    app.main("if (process.argv.includes('--cli')) crash(); else app.whenReady().then(() => app.quit());");
+    for args in [&["--cli"][..], &["--cli"], &["--cli"], &[], &[]] {
+        app.run(args);
+    }
+    assert_eq!(app.record(), (0, false));
+
+    app.main("crash();");
+    app.run(&[]);
+    app.main("app.exit(1);");
+    app.run(&[]);
+    assert_eq!(app.read("offered"), "");
+    std::fs::remove_file(app.root.join("runs")).unwrap();
+    let out = app.run(&["nxm://x"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(app.read("offered"), "--rescue|keeps-failing|--|nxm://x||");
+    assert_eq!(app.read("runs"), "", "none of the app's code ran");
+    // A command still runs.
+    app.run(&["--cli"]);
+    assert_eq!(app.read("runs"), "ran\n");
+
+    // Without the rescue program the app is started all the same.
+    std::fs::remove_file(app.root.join("app/app")).unwrap();
+    app.run(&[]);
+    assert_eq!(app.read("runs"), "ran\nran\n");
+}
+
+#[test]
+fn a_drawn_window_clears_the_record_while_the_app_runs() {
+    let Some(app) = Installed::new("drawn") else { return };
+    app.main("crash();");
+    app.run(&[]);
+    app.main(
+        "app.whenReady().then(() => new (require('electron').BrowserWindow)({ width: 300, height: 200 }));\n\
+         const stop = process.env.RUNS + '.stop';\nsetInterval(() => require('fs').existsSync(stop) && crash(), 20);",
+    );
+    let mut child = app.launch(&[]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(50);
+    while app.record() != (0, false) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let record = app.record();
+    std::fs::write(app.root.join("runs.stop"), "").unwrap();
+    child.wait().unwrap();
+    assert_eq!(record, (0, false));
+}
+
+/// What the launcher asks before it starts the host.
+#[test]
+fn the_probe_answers_before_anything_else() {
+    let out = Command::new(env!("CARGO_BIN_EXE_karui")).arg("--probe").env_clear().output().unwrap();
+    assert_eq!((out.status.code(), out.stdout.as_slice(), out.stderr.as_slice()), (Some(0), &b"ok\n"[..], &b""[..]));
 }

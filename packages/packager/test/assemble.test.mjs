@@ -1,19 +1,19 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { productName, readAppConfig } from '../src/app-config.mjs'
 import { assemble } from '../src/assemble.mjs'
 import { fixtureApp, fixtureHost, tempDir } from './fixture-app.mjs'
 
-/** The fixture app assembled for Linux. */
-function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version } = {}) {
+/** The fixture app assembled, for Linux unless `platform` says otherwise. */
+function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version, platform = 'linux' } = {}) {
   const out = join(tempDir('out'), 'unpacked')
   const dir = assemble({
     built: app,
     hostDir,
     appConfig: readAppConfig(app, { version }),
     out,
-    platform: 'linux'
+    platform
   })
   expect(dir).toBe(out)
   return dir
@@ -24,14 +24,28 @@ const executable = (file) => (statSync(file).mode & 0o111) !== 0
 describe('assemble', () => {
   it('lays the app out as the spec says', () => {
     const dir = assembled()
-    expect(readdirSync(dir).sort()).toEqual(['hml', 'lib', 'resources'])
-    expect(executable(join(dir, 'hml'))).toBe(true)
+    expect(readdirSync(dir).sort()).toEqual(['hml', 'hml-host', 'lib', 'resources'])
     expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1'])
     expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json', 'karui-app.json'])
     // The app's own resources folder is in it too: HML's main process loads its icon from there.
     expect(readdirSync(join(dir, 'resources/app')).sort()).toEqual(['node_modules', 'out', 'package.json', 'resources'])
     expect(readdirSync(join(dir, 'resources/app/resources'))).toEqual(['icon.png'])
     expect(readFileSync(join(dir, 'resources/app/out/renderer/index.html'), 'utf8')).toBe('renderer')
+  })
+
+  it('has the rescue program start the host on Linux, and the host start it on Windows', () => {
+    const hostDir = fixtureHost()
+    const same = (a, b) => readFileSync(a).equals(readFileSync(b))
+    const linux = assembled({ hostDir })
+    for (const [from, to] of [['karui-rescue', 'hml'], ['karui', 'hml-host']]) {
+      expect(same(join(hostDir, from), join(linux, to))).toBe(true)
+      expect(executable(join(linux, to))).toBe(true)
+    }
+    for (const name of ['karui', 'karui-rescue']) copyFileSync(join(hostDir, name), join(hostDir, `${name}.exe`))
+    const win = assembled({ hostDir, platform: 'win' })
+    expect(readdirSync(win).sort()).toEqual(['hml-rescue.exe', 'hml.exe', 'resources'])
+    expect(same(join(hostDir, 'karui.exe'), join(win, 'hml.exe'))).toBe(true)
+    expect(same(join(hostDir, 'karui-rescue.exe'), join(win, 'hml-rescue.exe'))).toBe(true)
   })
 
   it('ships production dependencies only', () => {

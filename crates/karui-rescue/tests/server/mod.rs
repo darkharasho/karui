@@ -1,4 +1,6 @@
 //! A web server on a loopback port that answers fixed paths.
+// Not every test uses all of it.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

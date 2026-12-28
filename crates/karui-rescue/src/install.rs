@@ -117,7 +117,7 @@ pub fn install_with(
     let sha512 = feed::decode_sha512(&release.sha512).context("the release has no proper checksum")?;
     download(release, &mut part.file, progress)?;
     part.file.sync_all().with_context(|| format!("writing {}", part.path.display()))?;
-    ensure!(part.has(&sha512)?, "the download is damaged: its checksum is not the release's");
+    ensure!(has_checksum(&mut part.file, &sha512, progress)?, "the download is damaged: its checksum is not the release's");
     may_replace()?;
     progress.start_placing()?;
     match target {
@@ -150,21 +150,6 @@ impl<'a> Part<'a> {
         Ok(Part { path, file, progress })
     }
 
-    /// Whether the file, as it is on disk now, has this checksum.
-    fn has(&mut self, sha512: &[u8; 64]) -> Result<bool> {
-        let reading = || "reading the download";
-        std::io::Seek::rewind(&mut self.file).with_context(reading)?;
-        let mut hash = Sha512::new();
-        let mut buffer = vec![0; 256 * 1024];
-        loop {
-            self.progress.check()?;
-            match self.file.read(&mut buffer).with_context(reading)? {
-                0 => return Ok(hash.finalize().as_slice() == sha512),
-                n => hash.update(&buffer[..n]),
-            }
-        }
-    }
-
     fn replace(self, destination: &Path) -> Result<()> {
         let failure = || format!("{} can't be replaced", destination.display());
         #[cfg(unix)]
@@ -187,6 +172,21 @@ impl Drop for Part<'_> {
         // Gone already when it was renamed or cancelled.
         if self.progress.part().take().is_some() {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Whether the file, as it is on disk now, has this checksum.
+fn has_checksum(file: &mut File, sha512: &[u8; 64], progress: &Progress) -> Result<bool> {
+    let reading = || "reading the download";
+    std::io::Seek::rewind(file).with_context(reading)?;
+    let mut hash = Sha512::new();
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        progress.check()?;
+        match file.read(&mut buffer).with_context(reading)? {
+            0 => return Ok(hash.finalize().as_slice() == sha512),
+            n => hash.update(&buffer[..n]),
         }
     }
 }
@@ -255,16 +255,20 @@ fn run_installer(part: Part, path: &Path, sha512: &[u8; 64]) -> Result<()> {
     let failure = "the installer can't be started";
     std::fs::rename(&part.path, path).context(failure)?;
     drop(part);
-    // From here to the start nobody can write to it, and this is what is checked.
-    let file = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).context(failure)?;
-    let mut installer = Part { path: path.to_owned(), file, progress };
-    *progress.part() = Some(path.to_owned());
-    ensure!(installer.has(sha512)?, "the download was changed");
-    signature::check(path, &installer.file)?;
-    std::process::Command::new(path).args(["--updated", "--force-run"]).spawn().context(failure)?;
-    // It runs now, so it stays.
-    progress.part().take();
-    Ok(())
+    let start = || {
+        // From here to the start nobody can write to it, and this is what is checked.
+        let mut file = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).context(failure)?;
+        ensure!(has_checksum(&mut file, sha512, progress)?, "the download was changed");
+        signature::check(path, &file)?;
+        std::process::Command::new(path).args(["--updated", "--force-run"]).spawn().context(failure)?;
+        Ok(())
+    };
+    let started = start();
+    // Its file is closed again, or this would fail.
+    if started.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    started
 }
 
 #[cfg(windows)]
@@ -350,17 +354,26 @@ mod tests {
         assert_eq!(progress.percent(), Some(100));
     }
 
-    /// The system's own programs have no signature inside; these files show both answers.
+    /// Windows' own programs have no signature inside; Node's has one.
     #[cfg(windows)]
     #[test]
     fn only_a_valid_signature_is_accepted() {
         let check = |path: &Path| signature::check(path, &File::open(path).unwrap());
-        let unsigned = std::env::current_exe().unwrap();
-        let error = check(&unsigned).unwrap_err().to_string();
+        let error = check(&std::env::current_exe().unwrap()).unwrap_err().to_string();
         assert!(error.contains("no valid signature"), "{error}");
-        // Signed by Microsoft in the file itself, and on every Windows 10 and 11.
-        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        let signed = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let _ = signed;
+        let path = std::env::var_os("PATH").unwrap();
+        let Some(signed) = std::env::split_paths(&path).map(|dir| dir.join("node.exe")).find(|file| file.is_file()) else {
+            println!("SKIPPED: Node is not on PATH");
+            return;
+        };
+        check(&signed).unwrap();
+        let mut bytes = std::fs::read(&signed).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        let changed = std::env::temp_dir().join(format!("karui-changed-{}.exe", std::process::id()));
+        std::fs::write(&changed, bytes).unwrap();
+        let error = check(&changed).unwrap_err().to_string();
+        std::fs::remove_file(&changed).unwrap();
+        assert!(error.contains("no valid signature"), "{error}");
     }
 }
