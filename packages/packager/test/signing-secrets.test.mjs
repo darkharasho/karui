@@ -34,6 +34,8 @@ beforeEach(() => {
   vi.stubEnv('RECORD_TO', record)
   vi.stubEnv('RECORD_MARKER', 'kept')
   vi.stubEnv('WIN_PUBLISHER_NAME', 'Some Person')
+  // GitHub's Windows runners have some of their own, such as AZURE_CONFIG_DIR.
+  for (const name of secretNames(process.env)) vi.stubEnv(name, undefined)
   for (const name of SECRETS) vi.stubEnv(name, 'dummy')
   onTestFinished(() => vi.unstubAllEnvs())
 })
