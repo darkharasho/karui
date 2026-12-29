@@ -138,7 +138,8 @@ $(if ($result) { $result } else { 'none' })`, { scheme }).then((found) => (found
 }
 
 export const forgetHandler = (scheme) =>
-  powershell('Remove-Item -LiteralPath "HKCU:\\Software\\Classes\\$($job.scheme)" -Recurse -ErrorAction Ignore', { scheme })
+  // Removing one that isn't there would fail, whatever -ErrorAction says.
+  powershell('$key = "HKCU:\\Software\\Classes\\$($job.scheme)"; if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse }', { scheme })
 
 /** Has Windows open `link`, as a browser does: it finds the program by itself. */
 export const openLink = (link) => powershell('Start-Process -FilePath $job.link', { link })
