@@ -48,7 +48,8 @@ cached with the kept set, so a frame that reuses every piece does no work for it
 published. GPUI prepaints a raised box (fixed, or positioned with a z-index: a dialog) after the
 tree, so a reused piece inside one is not drawn yet and the pass skips it. The second pass runs at
 paint, after every prepaint, over the skipped pieces: it puts their nodes into the drawn set (Tab
-order reads it) and into `last_bounds`. It is too late for that frame's publish, so the published
+order reads it) and into `last_bounds`. Then it checks the scrollbars of every box (see "A scrollbar
+that may go" below). It is too late for that frame's publish, so the published
 bounds of a moved piece inside a raised box lag one frame.
 
 A piece is a page subtree drawn as a GPUI cached view (`crates/karui-host/src/piece.rs`). A cached
@@ -115,14 +116,20 @@ outside the piece reaches the screen.
   and that can be too much (its content wraps there) or too little (a cover as high as it is wide)
   for the box without one. So GPUI keeps an `auto` scrollbar while its box holds a cached piece, and
   only a frame that measures the box's pieces settles it (`piece::Gutters`):
-  - A page update inside the box measures them in its own frame.
+  - A page update inside the box measures them in its own frame, if the content was less than four
+    times the box before it.
   - After any other change (the box or its content has another size, one piece was measured alone),
-    `Fixup` asks for the frame. It remembers the sizes at which the scrollbar turned out to be
-    needed, so it asks once.
-  - Neither happens while the content is four times the box or more. What wraps can take three times
-    the lines beside a scrollbar, not more, so it can't fit; a long list scrolls and takes updates
-    with its pieces cached. Boxes that wrap inside boxes that wrap could in theory shrink more: such
-    a scrollbar would stay until the content gets shorter.
+    `Fixup` asks for the frame, so the old scrollbar shows for one frame. That includes a page update
+    in the box that shortens content of four times the box or more. `Fixup` checks this in its second
+    pass, when raised boxes are drawn too. It remembers the sizes at which the scrollbar turned out
+    to be needed, so it asks once.
+  - Neither happens while the content is four times the box or more: a long list scrolls and takes
+    updates with its pieces cached. The limit is chosen for cost and is not exact. Items of a fixed
+    size take at most three lines beside a scrollbar for one without. Items whose height follows
+    their width can grow more: two square pieces in a 312 px wide auto-fill grid are 148 px high in
+    one row and 620 px in two. So can boxes that wrap inside boxes that wrap. In a box of less than a
+    quarter of that height, a scrollbar that isn't needed stays until the content gets shorter or the
+    box higher.
 
 No other case takes a correction frame. A piece whose root has its own size is never re-laid for
 its parent's width, in either case. A piece whose root has an explicit height (or a percentage

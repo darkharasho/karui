@@ -585,7 +585,8 @@ impl Pieces {
     }
 
     /// Measures the pieces in a box whose scrollbar may not be needed any more, in this frame:
-    /// those the last fix-up asked for, and those in a box the page update changed something in.
+    /// those the last fix-up asked for, and those in a box the page update changed something in. (If
+    /// the box's content was far too long until this update, the fix-up finds it, a frame later.)
     /// See [`Gutters`].
     fn check_scrollbars(&self, touched: &[u64], tree: &Tree, scroll: &HashMap<u64, gpui::ScrollHandle>) {
         let mut gutters = self.gutters.borrow_mut();
@@ -1103,10 +1104,11 @@ impl Room {
         near(self.port, other.port) && near(self.content, other.content) && near(self.gutters, other.gutters)
     }
 
-    /// Whether the content would overflow without the scrollbars too, so the pieces need no
-    /// measuring. What wraps takes at most three lines beside a scrollbar for one without (the
-    /// box being wider than a scrollbar), so four times the box is too long either way. Only
-    /// boxes that wrap inside boxes that wrap could shrink more.
+    /// Whether the content is so long that it is taken to overflow without the scrollbars too, so
+    /// the pieces aren't measured. Four times the box is a limit chosen for cost, not a proof. Items
+    /// of a fixed size take at most three lines beside a scrollbar for one without. But items whose
+    /// height follows their width can grow more (two square ones in an auto-fill grid that loses a
+    /// column: 148 px without the scrollbar, 620 with it), and so can what wraps inside what wraps.
     fn surely_overflows(&self) -> bool {
         (self.gutters.width <= px(0.) || self.content.height >= self.port.height * 4.)
             && (self.gutters.height <= px(0.) || self.content.width >= self.port.width * 4.)
@@ -1147,11 +1149,10 @@ impl Fixup {
     /// box, which GPUI prepaints after the tree, is not drawn yet: see [`Fixup::run_raised`].
     pub(crate) fn run(&self, window: &mut Window) {
         self.timed(window, self.placed.iter().copied().collect());
-        self.check_scrollbars(window);
     }
 
     /// Asks for a frame that measures the pieces of each box whose scrollbar may not be needed any
-    /// more (see [`Gutters`]).
+    /// more (see [`Gutters`]). Run at paint: a box or a piece inside a raised box is drawn by then.
     fn check_scrollbars(&self, window: &mut Window) {
         let (records, scroll, drawn) = (self.records.borrow(), self.scroll.borrow(), self.drawn.borrow());
         let mut ask = false;
@@ -1191,12 +1192,15 @@ impl Fixup {
     }
 
     /// Run again at paint, after every deferred box's prepaint: the pieces [`Fixup::run`] found
-    /// not drawn.
+    /// not drawn, then the scrollbars of every box.
     pub(crate) fn run_raised(&self, window: &mut Window) {
         let skipped = std::mem::take(&mut *self.skipped.borrow_mut());
         if !skipped.is_empty() {
             self.timed(window, skipped.into());
         }
+        let start = Instant::now();
+        self.check_scrollbars(window);
+        self.time.set(self.time.get() + start.elapsed());
     }
 
     fn timed(&self, window: &mut Window, queue: std::collections::VecDeque<u64>) {
