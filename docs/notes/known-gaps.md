@@ -4,8 +4,8 @@
   Action Center until Windows dismisses it. `tauri-winrt-notification` 0.8.1 hands out no toast
   object and sets no tag, so there is nothing to hide. Closing it needs the toast built with the
   `windows` crate.
-- **No scrollbar is drawn.** A scrolling box in KarUI keeps the space for one as Chromium does, but
-  the space stays empty.
+- **Scrollbars** have no buttons at the ends, `scrollbar-width`, `scrollbar-color` and `scrollbar-gutter` do nothing,
+  and a press on one sends the page no `mousedown` (in Chromium the scrolling box gets it).
 - **No letter spacing.** GPUI has none, so `tracking-tight` headings are about 6 px wider than in
   Chromium (`tests/parity.rs` allows 7 px there).
 - **`net.request` drops `Authorization` on a redirect to another origin** (scheme, host or port),

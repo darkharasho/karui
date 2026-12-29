@@ -154,3 +154,13 @@ A change marked `KarUI` in `src/style.rs`, `src/styled.rs`, `src/taffy.rs`, `src
 - **The scroll range leaves out the borders** too. Stock GPUI counts them as room for the content, so a box with borders stopped short of the end by their width.
 - **Cost.** In the scroll bench (HML's grid of 369 cards, against the commit before this change) frame p95 doesn't change: 16.02 to 16.04 ms. As first written, every scroll frame that drew a new card laid the tree out twice, and layout and work per scroll frame rose: layout p95 from 1.95-2.12 to 2.41-2.50 ms, work p95 from 4.94-5.63 to 5.42-6.76 ms (6 runs each). Since the grid keeps its gutter while it holds cached cards, nearly every frame takes one pass (all but 4 of 4,496 layouts in a run). In a later session with 6 runs each, layout p95 was 2.27-2.91 ms before the change and 2.33-2.69 with it, work p95 5.49-6.53 and 5.52-6.25. Layout p50 is up slightly, from 1.88-2.05 to 1.98-2.12 ms. A frame that changes a box with a gutter and no cached box in it still takes a second pass.
 - **Tests:** `taffy::tests` (`a_gutter_*`, `both_axes_get_a_gutter`, `scrolling_takes_one_pass`, `a_nested_gutter_goes_with_the_one_that_caused_it`, `a_cached_box_holds_its_gutter`, ...), counted with `Window::layout_pass_count`; the host's `tests/layout.rs`, `tests/pieces.rs` (`scrollbar_*`) and `tests/parity.rs`.
+
+## A layer over what scrolls (M5 Task 3)
+
+A change marked `KarUI` in `src/elements/div.rs` and `src/window.rs`, for the scrollbars the host draws (`crates/karui-host/src/scrollbar.rs`).
+
+- **`StatefulInteractiveElement::scroll_overlay(overlay)`** lays `overlay` out in the box's padding box, after the children are prepainted, so it reads the scroll range of the same frame. It isn't moved by the scroll offset, and is painted over the children and inside the box's clip.
+- **The children of a box with an overlay** are clipped where a scrollbar's space begins, as in Chromium. The edge is a whole device pixel, or a cached view in the box could not be replayed where it moved.
+- **`Window::karui_insert_cover(bounds)`** is `karui_cover` for a hitbox without an element: the content under a scrollbar isn't hovered, the box around it still is, and it still gets the wheel.
+- **`Window::karui_hitbox_bounds(id)`** is where a hitbox is in the frame on screen. A listener in a replayed view has the bounds of the frame that painted it.
+- **Tests:** `scroll_overlay_stays_over_the_padding_box`, and the host's `tests/scrollbar.rs` (`a_box_in_a_cached_piece_that_moved_is_used_where_it_is` for the last one).

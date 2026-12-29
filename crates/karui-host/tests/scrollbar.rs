@@ -388,7 +388,7 @@ fn the_scrollbar_takes_no_focus_selects_no_text_and_passes_no_click(cx: &mut Tes
 }
 
 #[gpui::test]
-fn a_box_that_takes_no_pointer_has_a_thumb_that_takes_none(cx: &mut TestAppContext) {
+fn the_scrollbar_of_a_box_that_takes_no_pointer_does_nothing(cx: &mut TestAppContext) {
     let mut rig = open(cx, &BOX.replace("auto-y", "auto-y none"));
     rig.click(95.0, 99.0);
     near(rig.top(4), 0.0);

@@ -91,6 +91,9 @@ impl Scrolls for ScrollHandle {
     }
 }
 
+/// Where a thumb was painted, and its colour.
+type PaintedThumb = (Bounds<Pixels>, Hsla);
+
 /// What the mouse does with the bars of one box, between frames.
 #[derive(Default)]
 pub(crate) struct Interaction {
@@ -100,7 +103,7 @@ pub(crate) struct Interaction {
     /// Repeats a press in the track. Only while it is held.
     repeat: RefCell<Option<Task<()>>>,
     /// The thumbs as last painted, vertical and horizontal (tests).
-    painted: Cell<[Option<(Bounds<Pixels>, Hsla)>; 2]>,
+    painted: Cell<[Option<PaintedThumb>; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +121,7 @@ enum Grab {
 }
 
 impl Interaction {
-    pub(crate) fn painted(&self, axis: Axis) -> Option<(Bounds<Pixels>, Hsla)> {
+    pub(crate) fn painted(&self, axis: Axis) -> Option<PaintedThumb> {
         self.painted.get()[axis as usize]
     }
 
@@ -128,6 +131,7 @@ impl Interaction {
     }
 
     /// The left button went down on the bar of `axis`, whose track is at `track`.
+    #[allow(clippy::too_many_arguments)]
     fn press(self: &Rc<Self>, target: &Rc<dyn Scrolls>, axis: Axis, track: Bounds<Pixels>, at: Pixels, view: EntityId, window: &mut Window, cx: &mut App) {
         let extent = target.extent(axis);
         let in_track = f32::from(at - track.origin.along(axis));
