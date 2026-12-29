@@ -3,7 +3,8 @@
 //!
 //! Electron keeps other things in that file and rewrites all of it, perhaps while KarUI looks. And
 //! what a replaced key encrypted is lost for good. So a key is added only to a file that is not
-//! there or that clearly has none, and any other file is left exactly as it is.
+//! there, that is empty, as after a power cut, or that clearly has none. Any other file is left
+//! exactly as it is.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -156,7 +157,8 @@ fn fields(file: Option<&[u8]>) -> Result<LocalState, Unusable> {
     let object = |json: &[u8]| {
         serde_json::from_slice::<Fields>(json).map_err(|_| Unusable("it is not in the expected form".into()))
     };
-    let all = file.map(object).transpose()?.unwrap_or_default();
+    let text = file.filter(|text| !text.trim_ascii().is_empty());
+    let all = text.map(object).transpose()?.unwrap_or_default();
     let os_crypt = all.get("os_crypt").map(|json| object(json.get().as_bytes()));
     Ok(LocalState { os_crypt: os_crypt.transpose()?.unwrap_or_default(), all })
 }

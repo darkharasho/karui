@@ -91,7 +91,9 @@ So KarUI writes a new password under a name of its own (`KarUI <32 hex digits>`)
 only if one `entryList` answer has that name and not the real one. Then it reads the entry back and
 uses what it reads. On any failure it asks KWallet to remove the temporary entry. That can fail too, and
 KarUI may be killed in between: then the entry stays, and nothing uses it. The next time such a list
-proves that there is no entry, KarUI also removes every `KarUI <32 hex digits>` in it. What is left: another app creates the entry after the list was
+proves that there is no entry, KarUI also removes every other `KarUI <32 hex digits>` in it, up to the first
+that KWallet does not remove. While there is an entry KarUI makes no such list, so then a leftover stays. What is
+left: another app creates the entry after the list was
 read, and `renameEntry`'s own search fails too. KarUI also cannot stop another Chromium app
 from replacing KarUI's new entry, as they write without these checks.
 
@@ -160,7 +162,8 @@ value is returned once the key is on the disk and read back.
 |---|---|---|
 | missing, or an object without `encrypted_key` | adds a key, keeps the other fields | the same |
 | `CryptUnprotectData` fails | **replaces the key** | unavailable; file untouched |
-| not JSON, or empty | **moves it to `Local State.bad`**, new key | unavailable; file untouched |
+| empty, or only white space (a power cut can leave it so) | **moves it to `Local State.bad`**, new key | adds a key, as if it were missing |
+| anything else that is not JSON | **moves it to `Local State.bad`**, new key | unavailable; file untouched |
 | cannot be opened (another program holds it) | uses a new key | unavailable; file untouched |
 | cannot be reached (its drive or share is away) | (not recorded) | unavailable |
 | an array, or `os_crypt` is not an object | "available", with a key it does not save | unavailable; file untouched |

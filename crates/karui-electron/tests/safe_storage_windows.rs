@@ -283,13 +283,30 @@ fn an_unreadable_local_state_or_key_is_unavailable_and_left_alone() {
         ("os_crypt is not an object", r#"{"os_crypt":5}"#.into()),
         ("not an object", "[1]".into()),
         ("cut off", r#"{"a":"#.into()),
-        ("empty", String::new()),
+        ("zeros", "\0\0\0\0".into()),
+        ("only a byte order mark", "\u{feff}".into()),
     ] {
         let desktop = Desktop::with_local_state(&text);
         let results = desktop.karui(&["available", "encrypt:probe", "decrypt:", "decrypt:763130"]);
         assert_eq!(results, ["false", UNAVAILABLE, UNREADABLE, UNREADABLE], "{what}");
         assert!(std::fs::read_to_string(desktop.local_state()).unwrap() == text, "{what}");
         desktop.assert_no_leftovers();
+    }
+}
+
+/// A power cut can leave the file without its text. No key is lost with it that wasn't already.
+#[test]
+fn an_empty_local_state_gets_a_key_as_a_missing_one_does() {
+    for text in ["", " \r\n\t\n"] {
+        let desktop = Desktop::with_local_state(text);
+        // Asking is not enough to change it.
+        assert_eq!(desktop.karui(&["available", "decrypt:"]), ["true", "\"\""], "{text:?}");
+        assert_eq!(std::fs::read_to_string(desktop.local_state()).unwrap(), text);
+        let ours = desktop.karui(&["encrypt:probe"]).remove(0);
+        assert!(ours.starts_with("763130"), "{text:?}: {ours}");
+        assert_eq!(desktop.key().len(), 32);
+        desktop.assert_no_leftovers();
+        assert_eq!(desktop.karui(&[&format!("decrypt:{ours}")]), ["\"probe\""], "{text:?}");
     }
 }
 
