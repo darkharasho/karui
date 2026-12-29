@@ -366,6 +366,13 @@ impl WindowView {
         Some(self.interact.inputs.get(&id)?.entity.read(cx).caret())
     }
 
+    /// The thumb of node `id`'s scrollbar along `axis` as painted in the last frame, and its colour
+    /// (tests; an open select's is its list's).
+    #[doc(hidden)]
+    pub fn scrollbar_thumb(&self, id: u64, axis: gpui::Axis) -> Option<(Bounds<Pixels>, Hsla)> {
+        self.interact.scrollbars.get(&id)?.painted(axis)
+    }
+
     /// Hooks the view to its window: key events, window size and focus changes. Call once, when
     /// the window opens.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -889,6 +896,10 @@ impl Render for WindowView {
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id) || kept.contains(id));
         self.finish_images(frame_images, &kept, window, cx);
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id) || kept.contains(id));
+        let open_select = self.shared.select_open.get();
+        self.interact.scrollbars.retain(|id, _| {
+            seen_scroll.contains(id) || seen_inputs.contains(id) || kept.contains(id) || open_select == Some(*id)
+        });
         self.interact.controls.prune();
         self.interact.selects.prune(&self.shared);
         self.interact.focus.retain(|id, _| seen_focus.contains(id) || seen_inputs.contains(id) || kept.contains(id));
@@ -1900,6 +1911,18 @@ impl Builder<'_, '_> {
                 style.size.height = Some(px(h).into());
             }
         }
+        // A textarea scrolls inside its box itself, so its scrollbar is not the box's.
+        let field = self.interact.inputs.get(&id).map(|state| state.entity.clone()).filter(|_| *tag == Tag::Textarea);
+        if let Some(field) = &field {
+            let mode = match decl.overflow_y {
+                Some(karui_tree::Overflow::Hidden) => gpui::ScrollbarMode::Never,
+                Some(karui_tree::Overflow::Scroll) => gpui::ScrollbarMode::Always,
+                _ => gpui::ScrollbarMode::Auto,
+            };
+            let width = px(self.styles.scrollbar().width);
+            field.update(self.cx, |field, cx| field.set_scrollbar(mode, width, cx));
+            style.overflow = gpui::PointRefinement { x: Some(gpui::Overflow::Hidden), y: Some(gpui::Overflow::Hidden) };
+        }
         crate::style_map::scrollbars(&mut style, decl, self.styles.scrollbar());
         let (scroll_x, scroll_y) = (
             style.overflow.x == Some(gpui::Overflow::Scroll),
@@ -1966,6 +1989,22 @@ impl Builder<'_, '_> {
         }
         if scroll_y {
             el = el.overflow_y_scroll();
+        }
+
+        let scrolls: Option<Rc<dyn crate::scrollbar::Scrolls>> = match &field {
+            Some(field) => {
+                // Here and not in the field, for the wheel over the padding and the scrollbar.
+                let wheel = field.clone();
+                el = el.on_scroll(move |ev, _, cx| wheel.update(cx, |field, cx| field.on_scroll_wheel(ev, cx)));
+                field.read(self.cx).text_scroll().map(|scroll| scroll as _)
+            }
+            None => handle.as_ref().map(|handle| Rc::new(handle.clone()) as _),
+        };
+        if let Some(scrolls) = scrolls
+            && !decl.visibility_hidden.unwrap_or(self.invisible)
+        {
+            let state = (!pointer_none).then(|| self.interact.scrollbars.entry(id).or_default().clone());
+            el = el.scroll_overlay(crate::scrollbar::scrollbars(scrolls, self.styles.scrollbar(), &self.ctx, state));
         }
 
         // Interaction states. The refinements hold only what the variant sets; GPUI lays them

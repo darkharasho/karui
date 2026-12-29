@@ -22,7 +22,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, ElementId, Hsla, KeyDownEvent, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels,
-    Point, ScrollHandle, SharedString, canvas, div, point, px,
+    Point, ScrollHandle, ScrollbarMode, Scrollbars, SharedString, canvas, div, point, px,
 };
 use karui_tree::{Node, NodeKind, Props, Tag, Tree};
 
@@ -312,6 +312,11 @@ impl Builder<'_, '_> {
         let measured = open.measured.clone();
         let scroll = open.scroll.clone();
 
+        let look = self.styles.scrollbar();
+        let space = Scrollbars { x: ScrollbarMode::Never, y: ScrollbarMode::Auto, width: px(look.width), height: px(look.height) };
+        let state = self.interact.scrollbars.entry(open_id).or_default().clone();
+        let bars = crate::scrollbar::scrollbars(Rc::new(scroll.clone()), look, &self.ctx, Some(state));
+
         let mut rows = Vec::new();
         for (i, choice) in list.iter().enumerate() {
             let mut row = div()
@@ -366,7 +371,9 @@ impl Builder<'_, '_> {
             .flex_col()
             .py(px(POPUP_PAD))
             .overflow_y_scroll()
+            .scrollbars(space)
             .track_scroll(&scroll)
+            .scroll_overlay(bars)
             .children(rows);
         let mut el = div()
             .id("karui-select-popup")

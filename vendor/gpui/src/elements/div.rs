@@ -16,8 +16,8 @@
 //! constructed by combining these two systems into an all-in-one element.
 
 use crate::{
-    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
-    DispatchPhase, Display, Edges, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, AvailableSpace, BackGestureEvent, Bounds,
+    ClickEvent, ContentMask, DispatchPhase, Display, Edges, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
     HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
@@ -1604,6 +1604,14 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// KarUI: `overlay` is laid out in this box's padding box, on top of the children and inside
+    /// the box's clip, and doesn't scroll with them. The children are clipped to what the
+    /// scrollbars leave of the box: their space is the overlay's.
+    fn scroll_overlay(mut self, overlay: AnyElement) -> Self {
+        self.interactivity().scroll_overlay = Some(overlay);
+        self
+    }
+
     /// Track the scroll state of this element with the given handle.
     fn anchor_scroll(mut self, scroll_anchor: Option<ScrollAnchor>) -> Self {
         self.interactivity().scroll_anchor = scroll_anchor;
@@ -2132,7 +2140,12 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
-        self.interactivity.prepaint(
+        // KarUI: out of the way of the borrow below, and put back for `paint`.
+        let mut overlay = self.interactivity.scroll_overlay.take();
+        let clip = overlay
+            .as_ref()
+            .and_then(|_| self.interactivity.gutter_clip(bounds, window));
+        let hitbox = self.interactivity.prepaint(
             global_id,
             inspector_id,
             bounds,
@@ -2146,19 +2159,21 @@ impl Element for Div {
                 }
 
                 window.with_image_cache(image_cache, |window| {
-                    window.with_element_offset(scroll_offset, |window| {
-                        if let Some(order_fn) = &self.prepaint_order_fn {
-                            let order = order_fn(window, cx);
-                            for idx in order {
-                                if let Some(child) = self.children.get_mut(idx) {
+                    window.with_content_mask(clip, |window| {
+                        window.with_element_offset(scroll_offset, |window| {
+                            if let Some(order_fn) = &self.prepaint_order_fn {
+                                let order = order_fn(window, cx);
+                                for idx in order {
+                                    if let Some(child) = self.children.get_mut(idx) {
+                                        child.prepaint(window, cx);
+                                    }
+                                }
+                            } else {
+                                for child in &mut self.children {
                                     child.prepaint(window, cx);
                                 }
                             }
-                        } else {
-                            for child in &mut self.children {
-                                child.prepaint(window, cx);
-                            }
-                        }
+                        })
                     });
 
                     if let Some(listener) = self.prepaint_listener.as_ref() {
@@ -2166,9 +2181,17 @@ impl Element for Div {
                     }
                 });
 
+                if let Some(overlay) = &mut overlay {
+                    let origin = bounds.origin + point(borders.left, borders.top);
+                    let space = (bounds.size - edges_size(&borders)).map(AvailableSpace::Definite);
+                    overlay.prepaint_as_root(origin, space, window, cx);
+                }
+
                 hitbox
             },
-        )
+        );
+        self.interactivity.scroll_overlay = overlay;
+        hitbox
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -2187,6 +2210,11 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
+        // KarUI: as in `prepaint`.
+        let mut overlay = self.interactivity.scroll_overlay.take();
+        let clip = overlay
+            .as_ref()
+            .and_then(|_| self.interactivity.gutter_clip(bounds, window));
         window.with_image_cache(image_cache, |window| {
             self.interactivity.paint(
                 global_id,
@@ -2201,8 +2229,13 @@ impl Element for Div {
                         return;
                     }
 
-                    for child in &mut self.children {
-                        child.paint(window, cx);
+                    window.with_content_mask(clip, |window| {
+                        for child in &mut self.children {
+                            child.paint(window, cx);
+                        }
+                    });
+                    if let Some(overlay) = &mut overlay {
+                        overlay.paint(window, cx);
                     }
                 },
             )
@@ -2256,6 +2289,8 @@ pub struct Interactivity {
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
+    /// KarUI: see `StatefulInteractiveElement::scroll_overlay`.
+    pub(crate) scroll_overlay: Option<AnyElement>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
@@ -2565,6 +2600,24 @@ impl Interactivity {
             || !self.drag_over_styles.is_empty()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
+    }
+
+    /// KarUI: what clips the children where a scrollbar takes space from the box, in whole
+    /// device pixels.
+    fn gutter_clip(&self, bounds: Bounds<Pixels>, window: &Window) -> Option<ContentMask<Pixels>> {
+        if self.gutters == Size::default() {
+            return None;
+        }
+        let mut end = bounds.bottom_right();
+        if self.gutters.width > px(0.) {
+            end.x = window.pixel_snap(end.x - self.borders.right - self.gutters.width);
+        }
+        if self.gutters.height > px(0.) {
+            end.y = window.pixel_snap(end.y - self.borders.bottom - self.gutters.height);
+        }
+        Some(ContentMask {
+            bounds: Bounds::from_corners(bounds.origin, end),
+        })
     }
 
     fn clamp_scroll_position(
@@ -6058,6 +6111,78 @@ mod tests {
             .unwrap();
 
         assert_eq!(scroll_handle.max_offset().y, px(0.));
+    }
+
+    /// KarUI: an overlay covers the box inside its borders and stays there when the box scrolls;
+    /// the children are cut off where the scrollbar's space begins.
+    #[gpui::test]
+    fn scroll_overlay_stays_over_the_padding_box(cx: &mut TestAppContext) {
+        type Seen = Rc<Cell<(Bounds<Pixels>, Bounds<Pixels>)>>;
+        struct Scroller {
+            scroll_handle: ScrollHandle,
+            overlay: Seen,
+            child: Seen,
+        }
+
+        fn probe(seen: &Seen) -> crate::Canvas<()> {
+            let seen = seen.clone();
+            canvas(
+                move |bounds, window, _| seen.set((bounds, window.content_mask().bounds)),
+                |_, _, _, _| (),
+            )
+        }
+
+        impl Render for Scroller {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("scroller")
+                        .w(px(100.))
+                        .h(px(60.))
+                        .border_2()
+                        .border_color(crate::red())
+                        .p(px(5.))
+                        .overflow_x_hidden()
+                        .overflow_y_scroll()
+                        .scrollbars(Scrollbars {
+                            x: ScrollbarMode::Never,
+                            y: ScrollbarMode::Auto,
+                            width: px(10.),
+                            height: px(10.),
+                        })
+                        .track_scroll(&self.scroll_handle)
+                        .scroll_overlay(probe(&self.overlay).size_full().into_any_element())
+                        .child(probe(&self.child).w(px(200.)).h(px(300.))),
+                )
+            }
+        }
+
+        let (scroll_handle, overlay, child) =
+            (ScrollHandle::new(), Seen::default(), Seen::default());
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (scroll_handle, overlay, child) =
+                    (scroll_handle.clone(), overlay.clone(), child.clone());
+                move |_, _| Scroller {
+                    scroll_handle,
+                    overlay,
+                    child,
+                }
+            })
+            .into();
+        let mut draw = || {
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let inside = Bounds::new(point(px(2.), px(2.)), size(px(96.), px(56.)));
+        draw();
+        assert_eq!(overlay.get(), (inside, inside));
+        assert_eq!(child.get().0.origin, point(px(7.), px(7.)));
+        assert_eq!(child.get().1.right(), px(88.));
+        scroll_handle.set_offset(point(px(0.), px(-30.)));
+        draw();
+        assert_eq!(child.get().0.origin, point(px(7.), px(-23.)));
+        assert_eq!(overlay.get(), (inside, inside));
     }
 
     #[gpui::test]

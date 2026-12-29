@@ -87,6 +87,8 @@ pub(crate) struct Interact {
     pub(crate) selects: crate::select::Selects,
     /// Details and dialogs and whether each is open (see `disclosure`).
     pub(crate) disclosure: crate::disclosure::Disclosures,
+    /// What the mouse does with the scrollbars of each node that has any (see `scrollbar`).
+    pub(crate) scrollbars: HashMap<u64, Rc<crate::scrollbar::Interaction>>,
     /// `karui-markdown` documents, their details' state and what they drew (see `markdown`).
     pub(crate) markdown: crate::markdown::MarkdownState,
 }

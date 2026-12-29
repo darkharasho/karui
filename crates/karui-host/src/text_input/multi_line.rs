@@ -6,12 +6,14 @@
 //! without its growing to `max_lines`: a textarea is as tall as its box, at least `rows` lines.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Context, Div, ElementId, ElementInputHandler, Entity, GlobalElementId, Hsla, LayoutId,
-    MouseMoveEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextRun, UnderlineStyle,
-    Window, WrappedLine, actions, fill, point, prelude::*, px, relative, size,
+    Axis, MouseMoveEvent, PaintQuad, Pixels, Point, ScrollEvent, ScrollbarMode, SharedString, Style, TextRun,
+    UnderlineStyle, Window, WrappedLine, actions, fill, point, prelude::*, px, relative, size,
 };
 
 use gpui::EntityInputHandler as _;
@@ -19,6 +21,7 @@ use gpui::EntityInputHandler as _;
 use super::TextInput;
 #[cfg(test)]
 use super::CONTEXT;
+use crate::scrollbar::{Extent, Scrolls};
 
 actions!(
     karui_textarea,
@@ -75,6 +78,36 @@ pub(crate) fn unix_breaks(text: &str) -> Cow<'_, str> {
     if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(text) }
 }
 
+/// Where a multi-line field is scrolled to, shared with its scrollbar.
+#[derive(Default)]
+pub(crate) struct TextScroll {
+    /// How far the content is scrolled up.
+    top: Cell<Pixels>,
+    content_h: Cell<Pixels>,
+    /// How much of the content shows.
+    view_h: Cell<Pixels>,
+    /// The space beside the text for the scrollbar, as last laid out.
+    gutter: Cell<Pixels>,
+}
+
+impl Scrolls for TextScroll {
+    fn extent(&self, axis: Axis) -> Extent {
+        match axis {
+            Axis::Vertical => Extent {
+                client: self.view_h.get().into(),
+                content: self.content_h.get().into(),
+                offset: self.top.get().into(),
+                gutter: self.gutter.get().into(),
+            },
+            Axis::Horizontal => Extent::default(),
+        }
+    }
+
+    fn scroll_to(&self, _: Axis, offset: f32) {
+        self.top.set(px(offset));
+    }
+}
+
 /// What a multi-line field keeps between frames.
 pub(super) struct Multi {
     /// Minimum height, in lines.
@@ -83,9 +116,9 @@ pub(super) struct Multi {
     /// content, before scrolling) and its wrapped layout. Empty while the placeholder shows.
     lines: Vec<(usize, Pixels, WrappedLine)>,
     line_height: Pixels,
-    /// How far the content is scrolled up.
-    scroll_y: Pixels,
-    content_h: Pixels,
+    scroll: Rc<TextScroll>,
+    /// When the scrollbar takes space, and how much.
+    scrollbar: (ScrollbarMode, Pixels),
     /// Scroll the caret into view at the next frame (it moved, or the text changed).
     autoscroll: bool,
     /// The x Up/Down keep to while moving through shorter lines.
@@ -101,8 +134,8 @@ impl Multi {
             rows: DEFAULT_ROWS,
             lines: Vec::new(),
             line_height: px(16.),
-            scroll_y: px(0.),
-            content_h: px(0.),
+            scroll: Rc::default(),
+            scrollbar: (ScrollbarMode::Never, px(0.)),
             autoscroll: false,
             goal_x: None,
             upstream: false,
@@ -132,7 +165,7 @@ impl Multi {
     /// last line: the end of the text.
     fn index(&self, pos: Point<Pixels>, len: usize) -> (usize, bool) {
         let Some(first) = self.lines.first() else { return (0, false) };
-        if pos.y >= self.content_h {
+        if pos.y >= self.scroll.content_h.get() {
             return (len, false);
         }
         let lh = self.line_height;
@@ -184,9 +217,30 @@ impl TextInput {
         }
     }
 
+    /// When a `<textarea>`'s scrollbar takes space beside the text, and how much.
+    pub(crate) fn set_scrollbar(&mut self, mode: ScrollbarMode, width: Pixels, cx: &mut Context<Self>) {
+        if let Some(multi) = &mut self.multi
+            && multi.scrollbar != (mode, width)
+        {
+            multi.scrollbar = (mode, width);
+            cx.notify();
+        }
+    }
+
+    /// What a multi-line field's scrollbar shows and moves.
+    pub(crate) fn text_scroll(&self) -> Option<Rc<TextScroll>> {
+        self.multi.as_ref().map(|m| m.scroll.clone())
+    }
+
     /// How far the field's text is scrolled up (0 for a single-line field).
     pub fn scroll_top(&self) -> Pixels {
-        self.multi.as_ref().map_or(px(0.), |m| m.scroll_y)
+        self.multi.as_ref().map_or(px(0.), |m| m.scroll.top.get())
+    }
+
+    /// How tall the field's wrapped text is (0 for a single-line field).
+    #[doc(hidden)]
+    pub fn content_height(&self) -> Pixels {
+        self.multi.as_ref().map_or(px(0.), |m| m.scroll.content_h.get())
     }
 
     /// The logical line holding `offset` (without its `\n`); the whole text in a single-line field.
@@ -238,7 +292,7 @@ impl TextInput {
         if self.content.is_empty() {
             return (0, false);
         }
-        let local = point(position.x - bounds.left(), position.y - bounds.top() + multi.scroll_y);
+        let local = point(position.x - bounds.left(), position.y - bounds.top() + multi.scroll.top.get());
         multi.index(local, self.content.len())
     }
 
@@ -268,7 +322,7 @@ impl TextInput {
     pub(super) fn wrapped_bounds(&self, range: Range<usize>, bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
         let multi = self.multi.as_ref()?;
         let lh = multi.line_height;
-        let origin = bounds.origin - point(px(0.), multi.scroll_y);
+        let origin = bounds.origin - point(px(0.), multi.scroll.top.get());
         let (a, b) = (multi.position(range.start, false), multi.position(range.end, false));
         let end = if b.y > a.y { point(bounds.size.width, a.y + lh) } else { point(b.x, b.y + lh) };
         Some(Bounds::from_corners(origin + a, origin + end))
@@ -343,20 +397,21 @@ impl TextInput {
         self.select_to(self.content.len(), cx);
     }
 
-    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(multi), Some(b)) = (self.multi.as_mut(), self.last_bounds) else { return };
-        let max = (multi.content_h - b.size.height).max(px(0.));
+    /// The wheel over the field's box.
+    pub(crate) fn on_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(multi) = self.multi.as_mut() else { return };
+        let (top, max) = (multi.scroll.top.get(), (multi.scroll.content_h.get() - multi.scroll.view_h.get()).max(px(0.)));
         if max <= px(0.) {
             // Nothing to scroll: the page behind scrolls.
             return;
         }
         let dy = event.delta.pixel_delta(multi.line_height).y;
-        let next = (multi.scroll_y - dy).max(px(0.)).min(max);
-        if next == multi.scroll_y {
+        let next = (top - dy).max(px(0.)).min(max);
+        if next == top {
             // At the end already: let the page behind scroll.
             return;
         }
-        multi.scroll_y = next;
+        multi.scroll.top.set(next);
         multi.autoscroll = false;
         cx.stop_propagation();
         cx.notify();
@@ -381,7 +436,6 @@ impl TextInput {
             .on_action(cx.listener(Self::text_end))
             .on_action(cx.listener(Self::select_text_start))
             .on_action(cx.listener(Self::select_text_end))
-            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(MultiLineElement { input: cx.entity() })
     }
 }
@@ -426,7 +480,6 @@ struct MultiPrepaint {
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
     scroll: Pixels,
-    content_h: Pixels,
     line_height: Pixels,
 }
 
@@ -490,7 +543,7 @@ impl Element for MultiLineElement {
         let caret = style.color;
         let input = self.input.read(cx);
         let Some(multi) = input.multi.as_ref() else {
-            return MultiPrepaint { lines: Vec::new(), cursor: None, selection: Vec::new(), scroll: px(0.), content_h: px(0.), line_height: lh };
+            return MultiPrepaint { lines: Vec::new(), cursor: None, selection: Vec::new(), scroll: px(0.), line_height: lh };
         };
         let placeholder = input.content.is_empty();
         let (text, color): (SharedString, Hsla) = if placeholder {
@@ -501,24 +554,43 @@ impl Element for MultiLineElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let marked = if placeholder { None } else { input.marked_range.as_ref() };
         let runs = runs(text.len(), style.font(), color, marked);
-        let shaped = window.text_system().shape_text(text, font_size, &runs, Some(bounds.size.width), None).unwrap_or_default();
-        let mut lines = Vec::with_capacity(shaped.len());
-        let (mut y, mut start) = (px(0.), 0);
-        for line in shaped {
-            let h = line.size(lh).height.max(lh);
-            let len = line.len();
-            lines.push((start, y, line));
-            y += h;
-            // The `\n` shape_text split on.
-            start += len + 1;
+        let view_h = bounds.size.height;
+        let lay_out = |width: Pixels| {
+            let shaped = window.text_system().shape_text(text.clone(), font_size, &runs, Some(width), None).unwrap_or_default();
+            let mut lines = Vec::with_capacity(shaped.len());
+            let (mut y, mut start) = (px(0.), 0);
+            for line in shaped {
+                let h = line.size(lh).height.max(lh);
+                let len = line.len();
+                lines.push((start, y, line));
+                y += h;
+                // The `\n` shape_text split on.
+                start += len + 1;
+            }
+            (lines, y.max(lh))
+        };
+        // As for a box (`docs/notes/vendor-gpui.md`): the scrollbar takes its space once the text
+        // overflows by 1 px without it.
+        let overflows = |content_h: Pixels| content_h >= view_h + px(1.);
+        let (mode, thickness) = multi.scrollbar;
+        let beside = (bounds.size.width - thickness).max(px(1.));
+        // Text with too many line breaks needs no layout without it.
+        let known = match mode {
+            ScrollbarMode::Never => false,
+            ScrollbarMode::Auto => overflows(lh * text.split('\n').count() as f32),
+            ScrollbarMode::Always => true,
+        };
+        let (mut gutter, mut width) = if known { (thickness, beside) } else { (px(0.), bounds.size.width) };
+        let (mut lines, mut content_h) = lay_out(width);
+        if !known && mode == ScrollbarMode::Auto && overflows(content_h) {
+            (gutter, width) = (thickness, beside);
+            (lines, content_h) = lay_out(width);
         }
-        let content_h = y.max(lh);
         // Positions in the content, from this frame's layout.
         let pos = |offset: usize| locate(&lines, offset, lh, false);
         // The caret keeps to the row it ends at a soft wrap when it went there that way.
         let caret_at = locate(&lines, input.cursor_offset(), lh, multi.upstream);
-        let view_h = bounds.size.height;
-        let mut scroll = multi.scroll_y;
+        let mut scroll = multi.scroll.top.get();
         if multi.autoscroll && !placeholder {
             let c = caret_at.y;
             if c < scroll {
@@ -528,6 +600,11 @@ impl Element for MultiLineElement {
             }
         }
         let scroll = scroll.min((content_h - view_h).max(px(0.))).max(px(0.));
+        // Before the scrollbar is laid out: the box around the field does that after it.
+        multi.scroll.top.set(scroll);
+        multi.scroll.content_h.set(content_h);
+        multi.scroll.view_h.set(view_h);
+        multi.scroll.gutter.set(gutter);
         let origin = bounds.origin - point(px(0.), scroll);
         let sel = input.selected_range.clone();
         let mut selection = Vec::new();
@@ -538,7 +615,7 @@ impl Element for MultiLineElement {
         } else {
             let (a, b) = (pos(sel.start), pos(sel.end));
             let color = Hsla { a: 0.35, ..caret };
-            let right = bounds.size.width;
+            let right = width;
             if a.y == b.y {
                 selection.push(fill(Bounds::from_corners(origin + a, origin + point(b.x, b.y + lh)), color));
             } else {
@@ -549,7 +626,7 @@ impl Element for MultiLineElement {
                 selection.push(fill(Bounds::from_corners(origin + point(px(0.), b.y), origin + point(b.x, b.y + lh)), color));
             }
         }
-        MultiPrepaint { lines, cursor, selection, scroll, content_h, line_height: lh }
+        MultiPrepaint { lines, cursor, selection, scroll, line_height: lh }
     }
 
     fn paint(
@@ -599,15 +676,12 @@ impl Element for MultiLineElement {
         });
         let placeholder = self.input.read(cx).content.is_empty();
         let lines = std::mem::take(&mut prepaint.lines);
-        let (scroll, content_h) = (prepaint.scroll, prepaint.content_h);
         self.input.update(cx, |input, _| {
             input.last_bounds = Some(bounds);
             input.last_layout = None;
             if let Some(multi) = &mut input.multi {
                 multi.lines = if placeholder { Vec::new() } else { lines };
                 multi.line_height = lh;
-                multi.scroll_y = scroll;
-                multi.content_h = content_h;
                 multi.autoscroll = false;
             }
         });

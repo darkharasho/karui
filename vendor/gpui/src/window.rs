@@ -7128,6 +7128,20 @@ impl Window {
         index
     }
 
+    /// KarUI: a hitbox that covers what is behind it except the boxes around it, as
+    /// `InteractiveElement::karui_cover` does for an element. Call it in prepaint.
+    pub fn karui_insert_cover(&mut self, bounds: Bounds<Pixels>) -> Hitbox {
+        let hitbox = self.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.karui_open_hitbox(true);
+        hitbox
+    }
+
+    /// KarUI: where hitbox `id` is in the frame on screen. A listener's own copy stays where it
+    /// was painted when its cached view is replayed somewhere else.
+    pub fn karui_hitbox_bounds(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        self.rendered_frame.hitboxes.iter().find(|h| h.id == id).map(|h| h.bounds)
+    }
+
     /// KarUI (M3 Task 25): the element of hitbox `index` has prepainted its subtree.
     pub(crate) fn karui_close_hitbox(&mut self, index: usize) {
         let below = self.next_frame.hitboxes.len().saturating_sub(index + 1);

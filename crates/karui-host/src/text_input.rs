@@ -1231,14 +1231,15 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::copy))
             // As in a browser, a press outside the focused field blurs it, unless the press
             // focused something else (checked once its dispatch is done) or the page prevents
-            // the mousedown (`interact::Press` then holds the change for the page's answer).
+            // the mousedown (`interact::Press` then holds the change for the page's answer), or the
+            // press was on a scrollbar.
             .on_mouse_down_out({
                 let handle = self.focus_handle.clone();
                 move |_, window, cx| {
                     if handle.is_focused(window) {
                         let handle = handle.clone();
                         window.defer(cx, move |window, cx| {
-                            if handle.is_focused(window) {
+                            if handle.is_focused(window) && !window.default_prevented() {
                                 window.blur(cx);
                             }
                         });

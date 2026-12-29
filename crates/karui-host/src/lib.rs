@@ -31,6 +31,7 @@ pub mod prestart;
 mod piece;
 mod publish;
 mod scroll_events;
+mod scrollbar;
 mod select;
 mod selection;
 mod stacking;
