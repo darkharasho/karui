@@ -105,19 +105,11 @@ mod win_command {
         value
     }
 
-    /// The default value in `reg query <key> /ve` output.
-    pub(super) fn stored(reg_output: &str) -> Option<&str> {
-        reg_output.lines().find_map(|line| {
-            let (_, rest) = line.split_once(" REG_SZ")?;
-            Some(rest.strip_prefix("    ")?.trim_end_matches(['\r', '\n']))
-        })
-    }
-
     /// Whether the stored command is this app's: exactly what `set` writes, as Electron
     /// compares it (`browser_win.cc`). Another app, or another KarUI app on the same binary
     /// with its own `--app-dir`, is not this one.
-    pub(super) fn is_this_app(reg_output: &str, exe: &str, args: &[String]) -> bool {
-        stored(reg_output) == Some(command(exe, args).as_str())
+    pub(super) fn is_this_app(stored: &str, exe: &str, args: &[String]) -> bool {
+        stored == command(exe, args)
     }
 }
 
@@ -125,7 +117,10 @@ mod win_command {
 mod imp {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::ptr;
 
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     use super::win_command::{command, is_this_app};
@@ -160,12 +155,35 @@ mod imp {
         if scheme.is_empty() || scheme.contains(['\\', '/', ' ', '"']) {
             return false;
         }
-        match reg(&["query", &format!(r"{}\shell\open\command", key(scheme)), "/ve"]) {
-            Ok(out) if out.status.success() => {
-                is_this_app(&String::from_utf8_lossy(&out.stdout), exe, args)
-            }
-            _ => false,
+        stored(scheme).is_some_and(|command| is_this_app(&command, exe, args))
+    }
+
+    /// The command stored for the scheme. Not by `reg query`, which writes it in the console's code
+    /// page: a user's name with an accent in it would not come back as it is.
+    fn stored(scheme: &str) -> Option<String> {
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let key = wide(&format!(r"Software\Classes\{scheme}\shell\open\command"));
+        // Longer than any command line.
+        let mut value = vec![0u16; 32768];
+        let mut bytes = (value.len() * 2) as u32;
+        // SAFETY: the key is NUL-terminated, a null name is the default value, and the call writes
+        // at most `bytes` into `value` and sets it to what it wrote.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                ptr::null(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                value.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
         }
+        value.truncate(bytes as usize / 2);
+        String::from_utf16(value.strip_suffix(&[0]).unwrap_or(&value)).ok()
     }
 
     /// Deletes the scheme's key only when it opens this app, so another app's handler is left
@@ -564,17 +582,10 @@ mod imp {
 
 #[cfg(test)]
 mod win_command_tests {
-    use super::win_command::{command, is_this_app, stored};
+    use super::win_command::{command, is_this_app};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_owned()).collect()
-    }
-
-    /// `reg query <key> /ve` output holding `value`.
-    fn reg_output(value: &str) -> String {
-        format!(
-            "\r\nHKEY_CURRENT_USER\\Software\\Classes\\nxm\\shell\\open\\command\r\n    (Default)    REG_SZ    {value}\r\n\r\n"
-        )
     }
 
     const EXE: &str = r"C:\Program Files\KarUI\karui.exe";
@@ -592,23 +603,16 @@ mod win_command_tests {
     }
 
     #[test]
-    fn the_stored_value_is_read_from_reg_output() {
-        let value = r#""C:\x y\karui.exe" "%1""#;
-        assert_eq!(stored(&reg_output(value)), Some(value));
-        assert_eq!(stored("ERROR: The system was unable to find the specified registry key"), None);
-    }
-
-    #[test]
     fn this_apps_own_command_matches() {
         let list = args(&["--app-dir", r"C:\apps\hml"]);
-        assert!(is_this_app(&reg_output(&command(EXE, &list)), EXE, &list));
+        assert!(is_this_app(&command(EXE, &list), EXE, &list));
     }
 
     #[test]
     fn another_app_on_the_same_binary_is_not_this_one() {
         let ours = args(&["--app-dir", r"C:\apps\hml"]);
         let theirs = args(&["--app-dir", r"C:\apps\other"]);
-        assert!(!is_this_app(&reg_output(&command(EXE, &theirs)), EXE, &ours));
+        assert!(!is_this_app(&command(EXE, &theirs), EXE, &ours));
     }
 
     #[test]
@@ -617,14 +621,38 @@ mod win_command_tests {
         // Electron HML's own handler, and a wrapper that names our path.
         let electron = r#""C:\Users\me\AppData\Local\Programs\HML\HML.exe" "%1""#;
         let wrapper = format!(r#""C:\wrap.exe" {} "%1""#, command(EXE, &list));
-        assert!(!is_this_app(&reg_output(electron), EXE, &list));
-        assert!(!is_this_app(&reg_output(&wrapper), EXE, &list));
+        assert!(!is_this_app(electron, EXE, &list));
+        assert!(!is_this_app(&wrapper, EXE, &list));
     }
 
     #[test]
     fn the_match_is_exact_not_case_folded() {
         let list = args(&["--app-dir", r"C:\apps\hml"]);
         let upper = command(&EXE.to_uppercase(), &list);
-        assert!(!is_this_app(&reg_output(&upper), EXE, &list));
+        assert!(!is_this_app(&upper, EXE, &list));
+    }
+}
+
+#[cfg(all(windows, test))]
+mod registry_tests {
+    use super::imp::{is_set, remove, set};
+
+    /// A user's folder has the user's name in it. The scheme is this run's own.
+    #[test]
+    fn a_program_in_a_folder_with_any_name_is_known_again() {
+        let scheme = format!("karui-test-any-name-{}", std::process::id());
+        let mut wrong = Vec::new();
+        for exe in ["C:\\Users\\Jos\u{e9}\\hml.exe", "C:\\\u{65e5}\u{672c}\\It's a\\hml.exe"] {
+            let (set, known) = (set(&scheme, exe, &[], ""), is_set(&scheme, exe, &[], ""));
+            let removed = remove(&scheme, exe, &[], "") && !is_set(&scheme, exe, &[], "");
+            if !(set && known && removed) {
+                wrong.push((exe, set, known, removed));
+            }
+        }
+        let left = std::process::Command::new("reg")
+            .args(["delete", &format!(r"HKCU\Software\Classes\{scheme}"), "/f"])
+            .output();
+        assert!(wrong.is_empty(), "(program, set, known, removed): {wrong:?}");
+        assert!(!left.unwrap().status.success(), "remove left the scheme");
     }
 }
