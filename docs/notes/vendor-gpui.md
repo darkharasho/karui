@@ -165,3 +165,7 @@ A change marked `KarUI` in `src/elements/div.rs` and `src/window.rs`, for the sc
 - **`Window::karui_hitbox_bounds(id)`** is where a hitbox is in the frame on screen. A listener in a replayed view has the bounds of the frame that painted it.
 - **`Window::karui_hold_pointer(cover)`** makes that cover and the boxes around it all that is hit, wherever the pointer is, until it is called with `None`. `capture_pointer` only adds its hitbox to what is hovered. A cover gets a new id each time it is prepainted, so the host calls it again then; an id that is in no frame holds nothing.
 - **Tests:** `scroll_overlay_stays_over_the_padding_box`, and the host's `tests/scrollbar.rs` (`a_box_in_a_cached_piece_that_moved_is_used_where_it_is` for `karui_hitbox_bounds`, `only_the_scrolling_box_is_hovered_while_its_scrollbar_is_held` for `karui_hold_pointer`).
+
+## Whether a frame has deferred draws (M5 Task 3b)
+
+A change marked `KarUI` in `src/window.rs`: `Window::karui_has_deferred_draws()` says whether the frame being drawn has deferred draws, replayed ones too, other than those anchored with `karui_anchor_deferred`. The host asks it when the root's children are prepainted: if there are any, what is in them is prepainted later, and the page's layout waits for them. Tests: the host's `tests/places/mod.rs` and the tests that use it.

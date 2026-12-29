@@ -13,6 +13,8 @@ use karui_tree::{StyleTable, Tree, decode_batch};
 use serde_json::Value;
 use tokio::sync::mpsc::unbounded_channel;
 
+mod places;
+
 fn styles() -> StyleTable {
     StyleTable::from_json(
         r#"{"classes":{
@@ -41,7 +43,8 @@ fn styles() -> StyleTable {
             "gap-200":{"variant":"base","order":49,"decl":{"width":{"px":200},"height":{"px":200},"flexShrink":0}},
             "gap-60":{"variant":"base","order":50,"decl":{"width":{"px":60},"height":{"px":60},"flexShrink":0}},
             "scroller-x":{"variant":"base","order":51,"decl":{"display":"flex","width":{"px":100},"height":{"px":100},"overflowX":"scroll"}},
-            "bordered":{"variant":"base","order":52,"decl":{"borderTopWidth":10,"borderRightWidth":10,"borderBottomWidth":10,"borderLeftWidth":10}}
+            "bordered":{"variant":"base","order":52,"decl":{"borderTopWidth":10,"borderRightWidth":10,"borderBottomWidth":10,"borderLeftWidth":10}},
+            "fades":{"variant":"base","order":53,"decl":{"transition":{"props":["backgroundColor"],"ms":150,"ease":"linear"}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -57,7 +60,7 @@ struct Rig {
 }
 
 #[derive(Default)]
-struct NoWindows(Vec<NodeFocus>, Vec<(u32, EditCommand)>);
+struct NoWindows(Vec<NodeFocus>, Vec<(u32, EditCommand)>, Vec<u64>);
 
 impl WindowBackend for NoWindows {
     fn node_focus(&mut self, _: karui_host::commands::PageKey, op: NodeFocus) {
@@ -68,7 +71,9 @@ impl WindowBackend for NoWindows {
     }
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
+    fn batch_applied(&mut self, _: u32, touched: &[u64], _: karui_tree::Cascade) {
+        self.2.extend(touched);
+    }
     fn quit(&mut self, _: i32) {}
 }
 
@@ -1866,4 +1871,152 @@ fn a_radio_group_the_page_kept_shows_its_old_choice(cx: &mut TestAppContext) {
     redraw(cx);
     click(cx, 4);
     assert_eq!(rig.events("change").len(), 1, "4 shows checked again, so a click changes nothing: {:?}", rig.sent.borrow());
+}
+
+/// One frame, as a notify draws it: what can be reused is.
+fn frame(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext) {
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+/// The page commits `json`, and the view draws it: cached pieces hear what it touched.
+fn commit(view: &gpui::Entity<WindowView>, cx: &mut VisualTestContext, rig: &Rig, json: &str) {
+    let mut backend = NoWindows::default();
+    rig.core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
+    view.update(cx, |v, cx| v.batch_applied(&backend.2, Default::default(), cx));
+    for op in backend.0 {
+        cx.update(|window, app| view.update(app, |v, cx| v.node_focus(op, window, cx)));
+    }
+    cx.run_until_parked();
+}
+
+/// The boxes of a dialog scroll as the page's do: one event a frame, with the new numbers, which the
+/// page can read by then.
+#[gpui::test]
+fn scroll_events_come_from_raised_boxes_as_from_the_page(cx: &mut TestAppContext) {
+    for (place, put) in places::places(3) {
+        let (view, cx, rig) = open(cx, &SCROLLER.replace(r#"["a",0,3]"#, &put));
+        frame(&view, cx);
+        let at = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+        let scrolls = |rig: &Rig| {
+            let events = rig.sent.borrow_mut().split_off(0);
+            let scrolls = events.iter().filter(|e| e["type"] == "scroll");
+            let seen = scrolls.map(|e| ["target", "scrollTop", "scrollHeight", "clientHeight"].map(|k| e[k].as_f64().unwrap()));
+            (seen.collect::<Vec<_>>(), std::mem::take(&mut *rig.store_at_send.borrow_mut()))
+        };
+        assert_eq!(scrolls(&rig), (vec![], vec![]), "{place}: at rest");
+        wheel_steps(cx, at, &[40., 40., 40.]);
+        assert_eq!(scrolls(&rig), (vec![[3., 120., 1000., 100.]], vec![120.]), "{place}: the wheel");
+        frame(&view, cx);
+        assert_eq!(scrolls(&rig), (vec![], vec![]), "{place}: after the wheel");
+        commit(&view, cx, &rig, r#"[["p",3,{"__scrollTop":300},[]]]"#);
+        assert_eq!(scrolls(&rig), (vec![[3., 300., 1000., 100.]], vec![300.]), "{place}: scrollTop = 300");
+        // The content shrinks under it.
+        commit(&view, cx, &rig, r#"[["p",4,{"style":{"height":200}},[]]]"#);
+        assert_eq!(scrolls(&rig), (vec![[3., 100., 200., 100.]], vec![100.]), "{place}: less content");
+        // Then the window is idle.
+        let draws = cx.update(|window, _| window.karui_draws());
+        assert_eq!(cx.update(|window, app| window.simulate_next_frame(app)), 0, "{place}: asks for no frame");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, _| window.karui_draws()), draws, "{place}");
+    }
+}
+
+/// What an event that waits for the layout finds, in a dialog too.
+#[gpui::test]
+fn toggle_in_a_raised_box_finds_the_body_laid_out(cx: &mut TestAppContext) {
+    for (place, put) in places::places(3) {
+        let batch = format!(
+            r#"[["c",3,"details",{{}}],["c",4,"summary",{{"className":"box"}}],["c",5,"div",{{"className":"box"}}],["a",3,4],["a",3,5],{put}]"#
+        );
+        let (view, cx, rig) = open(cx, &batch);
+        let at = view.read_with(cx, |v, _| v.bounds_of(4)).unwrap().center();
+        for _ in 0..2 {
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        }
+        assert_eq!(*rig.body_visible.borrow(), [true, false], "{place}");
+    }
+}
+
+/// Runs the frames the page asks for until it asks for none (a transition's, say).
+fn run_frames(cx: &mut VisualTestContext) {
+    for _ in 0..60 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        if cx.update(|window, app| window.simulate_next_frame(app)) == 0 {
+            return;
+        }
+        cx.run_until_parked();
+    }
+    panic!("it asks for frames without end");
+}
+
+/// The `mouseenter`s and `mouseleave`s of node 3, put on the page by `put`, step by step.
+fn hovers(cx: &mut TestAppContext, class: &str, put: &str) -> Vec<(&'static str, Vec<String>)> {
+    let batch = format!(
+        r#"[["c",2,"div",{{}}],["c",3,"div",{{"className":"box {class}","onMouseEnter":true,"onMouseLeave":true}}],["a",2,3],
+        ["c",5,"div",{{"className":"box"}}],["c",4,"div",{{}}],["c",6,"div",{{}}],["a",6,2],["a",6,5],["a",6,4],{put}]"#
+    );
+    let (view, cx, rig) = open(cx, &batch);
+    let mut heard = Vec::new();
+    let mut hear = |step| {
+        let events = rig.sent.borrow_mut().split_off(0);
+        let hovers = events.iter().filter(|e| e["type"] == "mouseenter" || e["type"] == "mouseleave");
+        heard.push((step, hovers.map(|e| format!("{} {}", e["type"].as_str().unwrap(), e["target"])).collect()));
+    };
+    let to = |cx: &mut VisualTestContext, at| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        run_frames(cx);
+        frame(&view, cx);
+    };
+    let batch = |cx: &mut VisualTestContext, json: &str| {
+        commit(&view, cx, &rig, json);
+        run_frames(cx);
+    };
+    to(cx, off_the_node());
+    rig.sent.borrow_mut().clear();
+    let on = view.read_with(cx, |v, _| v.bounds_of(3)).unwrap().center();
+    to(cx, on);
+    hear("on it");
+    // Past the time a node that changed stays a piece of its own.
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    redraw(cx);
+    run_frames(cx);
+    to(cx, on + gpui::point(gpui::px(2.), gpui::px(1.)));
+    hear("still on it");
+    to(cx, off_the_node());
+    hear("off it");
+    to(cx, on);
+    batch(cx, r#"[["a",4,3]]"#);
+    hear("on it, and it moves away");
+    batch(cx, r#"[["a",2,3]]"#);
+    to(cx, on);
+    hear("it comes back");
+    batch(cx, r#"[["p",2,{"className":"hidden"},[]]]"#);
+    to(cx, off_the_node());
+    batch(cx, r#"[["p",2,{"className":""},[]]]"#);
+    to(cx, on);
+    hear("it hides, and is shown again");
+    batch(cx, r#"[["r",2,3]]"#);
+    to(cx, off_the_node());
+    hear("it is removed");
+    heard
+}
+
+#[gpui::test]
+fn hovers_in_a_raised_box_pair_up_as_in_the_page(cx: &mut TestAppContext) {
+    // The second one has a hover colour that fades in: it becomes a cached piece, and GPUI says again
+    // that it is hovered.
+    for class in ["", "bg-panel hover:bg-raised fades"] {
+        let mut in_page = None;
+        for (place, put) in places::places(6) {
+            let heard = hovers(cx, class, &put);
+            assert_eq!(heard[..3], [
+                ("on it", vec!["mouseenter 3".to_owned()]),
+                ("still on it", vec![]),
+                ("off it", vec!["mouseleave 3".to_owned()]),
+            ], "{place}, {class:?}");
+            assert_eq!(&heard, in_page.get_or_insert_with(|| heard.clone()), "{place}, {class:?}");
+        }
+    }
 }

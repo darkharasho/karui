@@ -19,6 +19,8 @@ use karui_tree::{Cascade, StyleTable, Tree, decode_batch};
 use serde_json::Value;
 use tokio::sync::mpsc::unbounded_channel;
 
+mod places;
+
 fn styles() -> StyleTable {
     StyleTable::from_json(
         r##"{"classes":{
@@ -742,4 +744,26 @@ fn the_thumb_follows_a_theme_change(cx: &mut TestAppContext) {
     assert_eq!(rig.painted(3, Axis::Vertical).unwrap().1, red);
     rig.batch(r##"[["v","--color-line","#0000ff"]]"##);
     assert_eq!(rig.painted(3, Axis::Vertical).unwrap().1, blue);
+}
+
+#[gpui::test]
+fn the_page_hears_a_scrollbar_in_a_raised_box(cx: &mut TestAppContext) {
+    for (place, put) in places::places(3) {
+        let mut rig = open(cx, &BOX.replace(r#"["a",0,3]"#, &put));
+        rig.frame();
+        let origin = rig.view.read_with(rig.cx, |v, _| v.bounds_of(3)).unwrap().origin;
+        let (x, y) = (f32::from(origin.x), f32::from(origin.y));
+        rig.down(x + 95.0, y + 10.0);
+        rig.drag(x + 95.0, y + 40.0);
+        assert_eq!(rig.scroll_tops(3), [120.0], "{place}: a drag");
+        rig.drag(x + 95.0, y + 25.0);
+        rig.up(x + 95.0, y + 25.0);
+        rig.frame();
+        assert_eq!(rig.scroll_tops(3), [120.0, 60.0], "{place}: once a move");
+        rig.click(x + 95.0, y + 95.0);
+        assert_eq!(rig.scroll_tops(3), [120.0, 60.0, 160.0], "{place}: a page");
+        let store = rig.core.borrow().layout_store(1).unwrap();
+        let l = store.read(3, 0, Duration::ZERO).unwrap();
+        assert_eq!((l.scroll_top, l.scroll_height, l.client_width, l.client_height), (160.0, 400.0, 90.0, 100.0), "{place}");
+    }
 }

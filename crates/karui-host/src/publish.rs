@@ -1,5 +1,6 @@
-//! What a frame publishes once it is laid out: every element's layout to the page's layout
-//! store, then the events that wait for that layout (`toggle`, `scroll`).
+//! What a frame publishes once it is laid out, its raised boxes too (`view::LaidOut`): every
+//! element's layout to the page's layout store, then the events that wait for that layout
+//! (`toggle`, `scroll`).
 //!
 //! The first frame for a store publishes every element ([`LayoutStore::publish`]). After that the
 //! view keeps a copy of what the store holds ([`Published`]) and sends only the differences

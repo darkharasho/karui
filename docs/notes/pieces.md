@@ -44,13 +44,17 @@ later in the draw than the root's prunes. `keep_pieces` walks the subtrees of th
 their focus handles, fields, scroll offsets and images outlive the prunes. The list of them is
 cached with the kept set, so a frame that reuses every piece does no work for it.
 
-`Fixup` runs in two passes. The first runs once the tree is prepainted, before the layout is
-published. GPUI prepaints a raised box (fixed, or positioned with a z-index: a dialog) after the
-tree, so a reused piece inside one is not drawn yet and the pass skips it. The second pass runs at
-paint, after every prepaint, over the skipped pieces: it puts their nodes into the drawn set (Tab
-order reads it) and into `last_bounds`. Then it checks the scrollbars of every box (see "A scrollbar
-that may go" below). It is too late for that frame's publish, so the published
-bounds of a moved piece inside a raised box lag one frame.
+`Fixup` runs in two passes. The first runs once the tree is prepainted. GPUI prepaints a raised box
+(fixed, or positioned with a z-index: a dialog) after the tree, so a reused piece inside one is not
+drawn yet and the pass skips it. The second pass runs at the start of the paint, after every
+prepaint, over the skipped pieces: it puts their nodes into the drawn set (Tab order reads it) and
+into `last_bounds`. Then it checks the scrollbars of every box (see "A scrollbar that may go" below).
+
+The page gets the frame's layout, the events that wait for it (`toggle`, `scroll`) and the check of
+what is hovered once a frame, together (`view::LaidOut`): after the first pass, or, in a frame with a
+raised box, after the second. Nothing in a raised box is laid out before that, cached or not: until M5
+Task 3b the page read zeros for all of it and heard no `scroll` from it. A positioned icon is prepainted
+late too, but holds no nodes, so it doesn't count (`Window::karui_has_deferred_draws`).
 
 A piece is a page subtree drawn as a GPUI cached view (`crates/karui-host/src/piece.rs`). A cached
 piece keeps the width it was last measured at. This note covers when a size change that comes from

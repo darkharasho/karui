@@ -1145,8 +1145,8 @@ pub(crate) struct Fixup {
 }
 
 impl Fixup {
-    /// Run once the tree is prepainted (before the layout is published). A piece inside a raised
-    /// box, which GPUI prepaints after the tree, is not drawn yet: see [`Fixup::run_raised`].
+    /// Run once the tree is prepainted. A piece inside a raised box, which GPUI prepaints after
+    /// the tree, is not drawn yet: see [`Fixup::run_raised`].
     pub(crate) fn run(&self, window: &mut Window) {
         self.timed(window, self.placed.iter().copied().collect());
     }
@@ -1191,7 +1191,7 @@ impl Fixup {
         }
     }
 
-    /// Run again at paint, after every deferred box's prepaint: the pieces [`Fixup::run`] found
+    /// Run again at paint, after every raised box's prepaint: the pieces [`Fixup::run`] found
     /// not drawn, then the scrollbars of every box.
     pub(crate) fn run_raised(&self, window: &mut Window) {
         let skipped = std::mem::take(&mut *self.skipped.borrow_mut());

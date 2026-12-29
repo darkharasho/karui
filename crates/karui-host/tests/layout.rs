@@ -15,6 +15,8 @@ use karui_tree::{StyleTable, Tree, decode_batch};
 use serde_json::Value;
 use tokio::sync::mpsc::unbounded_channel;
 
+mod places;
+
 const READ: Duration = Duration::from_millis(100);
 
 fn styles() -> StyleTable {
@@ -33,14 +35,15 @@ fn styles() -> StyleTable {
             "wide":{"variant":"base","order":10,"decl":{"width":{"px":150},"height":{"px":20}}},
             "w-100.6%":{"variant":"base","order":11,"decl":{"width":{"pct":100.6},"height":{"px":20}}},
             "w-101%":{"variant":"base","order":12,"decl":{"width":{"pct":101},"height":{"px":20}}},
-            "w-full":{"variant":"base","order":13,"decl":{"width":{"pct":100},"height":{"px":20}}}
+            "w-full":{"variant":"base","order":13,"decl":{"width":{"pct":100},"height":{"px":20}}},
+            "none":{"variant":"base","order":14,"decl":{"display":"none"}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
 }
 
 #[derive(Default)]
-struct Backend(Vec<NodeFocus>);
+struct Backend(Vec<NodeFocus>, Vec<u64>);
 
 impl WindowBackend for Backend {
     fn node_focus(&mut self, _: karui_host::commands::PageKey, op: NodeFocus) {
@@ -48,7 +51,9 @@ impl WindowBackend for Backend {
     }
     fn create(&mut self, _: u32, _: u32, _: &Value) {}
     fn op(&mut self, _: u32, _: WindowOp) {}
-    fn batch_applied(&mut self, _: u32, _: &[u64], _: karui_tree::Cascade) {}
+    fn batch_applied(&mut self, _: u32, touched: &[u64], _: karui_tree::Cascade) {
+        self.1.extend(touched);
+    }
     fn quit(&mut self, _: i32) {}
 }
 
@@ -59,13 +64,21 @@ struct Rig {
 
 impl Rig {
     /// The page commits a batch; its node requests (focus, scroll) go to the view, as the real
-    /// backend does.
-    fn batch(&self, cx: &mut VisualTestContext, json: &str) {
+    /// backend does. Returns the nodes it touched.
+    fn batch(&self, cx: &mut VisualTestContext, json: &str) -> Vec<u64> {
         let mut backend = Backend::default();
         self.core.borrow_mut().on_renderer_output(karui_host::commands::PageKey::static_page(1), RendererOutput::Batch(json.into()), &mut backend);
         for op in backend.0 {
             cx.update(|window, app| self.view.update(app, |view, cx| view.node_focus(op, window, cx)));
         }
+        backend.1
+    }
+
+    /// `batch`, and the frame that shows it: cached pieces hear what it touched.
+    fn commit(&self, cx: &mut VisualTestContext, json: &str) {
+        let touched = self.batch(cx, json);
+        self.view.update(cx, |view, cx| view.batch_applied(&touched, Default::default(), cx));
+        cx.run_until_parked();
     }
 
     fn store(&self) -> LayoutStore {
@@ -415,4 +428,83 @@ fn node_hidden_by_summary_click_reads_not_visible(cx: &mut TestAppContext) {
     let body = rig.store().read(5, 0, READ).expect("still an element of the page");
     assert!(!body.visible, "{body:?}");
     assert!(rig.store().read(4, 0, READ).is_some_and(|l| l.visible));
+}
+
+/// Scroll box 3 with borders holds a box, a tall one with a button in it (8), and scroll box 6.
+const CONTENT: &str = r#"["c",3,"div",{"className":"auto border-2"}],["c",4,"div",{"className":"wide border-2"}],["c",5,"div",{"className":"tall"}],
+    ["c",6,"div",{"className":"scroller"}],["c",7,"div",{"className":"tall"}],["c",8,"button",{}],["t",9,"Save"],["a",8,9],
+    ["a",6,7],["a",5,8],["a",3,4],["a",3,5],["a",3,6]"#;
+
+/// One frame, as a notify draws it: what can be reused is.
+fn frame(cx: &mut VisualTestContext, rig: &Rig) {
+    rig.view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+/// What the page reads of `ids`, from where node 3 is.
+fn read(rig: &Rig, ids: impl IntoIterator<Item = u64>) -> Vec<(u64, NodeLayout)> {
+    let generation = rig.core.borrow().layout_generation(1).unwrap();
+    let store = rig.store();
+    let at = store.read(3, generation, READ).expect("node 3 published");
+    ids.into_iter()
+        .map(|id| {
+            let l = store.read(id, generation, READ).expect("published");
+            (id, NodeLayout { x: l.x - at.x, y: l.y - at.y, ..l })
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn a_raised_box_reads_as_the_page_does(cx: &mut TestAppContext) {
+    let mut in_page = None;
+    for (place, put) in places::places(3) {
+        let (cx, rig) = open(cx, &format!("[{CONTENT},{put}]"));
+        let first = read(&rig, 3..=8);
+        assert!(first.iter().all(|(_, l)| l.visible && l.w > 0.0 && l.client_width > 0.0), "{place}: {first:?}");
+        rig.commit(cx, r#"[["p",3,{"__scrollTop":60},[]],["p",6,{"__scrollTop":5000},[]],["p",4,{"className":"row"},[]]]"#);
+        let changed = read(&rig, 3..=8);
+        assert_eq!((changed[0].1.scroll_top, changed[3].1.scroll_top), (60.0, 800.0), "{place}");
+        for _ in 0..4 {
+            frame(cx, &rig);
+        }
+        let settled = read(&rig, 3..=8);
+        assert_eq!(changed, settled, "{place}: nothing comes a frame late");
+        let seen = (first, settled);
+        assert_eq!(&seen, in_page.get_or_insert_with(|| seen.clone()), "{place}");
+    }
+}
+
+/// Where a box and what is in it are is right in the frame that moves it, for cached pieces too.
+#[gpui::test]
+fn a_moved_raised_box_reads_where_it_is_now(cx: &mut TestAppContext) {
+    for (place, put) in places::places(3).filter(|(place, _)| place.contains("fixed")) {
+        let (cx, rig) = open(cx, &format!("[{CONTENT},{put}]"));
+        for _ in 0..4 {
+            frame(cx, &rig);
+        }
+        let before = [3, 4, 8].map(|id| rig.store().read(id, 0, READ).unwrap());
+        rig.commit(cx, &format!(r#"[["p",{},{{"style":{{"position":"fixed","top":90,"left":130,"width":400,"height":400}}}},[]]]"#, places::OUTER));
+        let moved = [3, 4, 8].map(|id| rig.store().read(id, 1, READ).unwrap());
+        assert_eq!(moved, before.map(|l| NodeLayout { x: l.x + 100.0, y: l.y + 50.0, ..l }), "{place}");
+    }
+}
+
+#[gpui::test]
+fn a_hidden_or_removed_raised_box_leaves_no_layout(cx: &mut TestAppContext) {
+    for (place, put) in places::places(3).skip(1) {
+        let (cx, rig) = open(cx, &format!("[{CONTENT},{put}]"));
+        let outer = places::OUTER;
+        let shown = read(&rig, 3..=8);
+        rig.commit(cx, &format!(r#"[["p",{outer},{{"className":"none"}},[]]]"#));
+        for id in 3..=8 {
+            assert_eq!(rig.store().read(id, 1, READ), Some(NodeLayout::default()), "{place}: {id}");
+        }
+        rig.commit(cx, &format!(r#"[["p",{outer},{{}},["className"]]]"#));
+        frame(cx, &rig);
+        assert_eq!(read(&rig, 3..=8), shown, "{place}");
+        rig.commit(cx, &format!(r#"[["r",0,{outer}]]"#));
+        for id in 3..=8 {
+            assert_eq!(rig.store().read(id, 3, READ), None, "{place}: {id}");
+        }
+    }
 }

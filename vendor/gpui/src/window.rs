@@ -7182,6 +7182,13 @@ impl Window {
         }
     }
 
+    /// KarUI (M5 Task 3b): whether the frame being drawn has deferred draws, other than anchored
+    /// ones ([`Self::karui_anchor_deferred`]). They are prepainted after the root element, so what
+    /// is in them isn't laid out when the root's own prepaint ends.
+    pub fn karui_has_deferred_draws(&self) -> bool {
+        self.next_frame.deferred_draws.iter().any(|draw| draw.karui_anchor.is_none())
+    }
+
     /// Set a hitbox which will act as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

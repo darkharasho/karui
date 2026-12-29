@@ -21,7 +21,7 @@
 //! Gaps (not drawn): `backdrop-blur`, `letter-spacing`; an SVG's colour does not follow
 //! `hover:`/`group-hover:` text colours.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -889,8 +889,9 @@ impl Render for WindowView {
         drop(core);
         self.memo = memo;
         self.hits = hits;
-        let fixup = pieces.then(|| Rc::new(self.pieces.fixup(placed, self.last_bounds.clone(), self.scroll.clone(), self.drawn.clone(), self.images.watch.clone(), view_id)));
-        let raised_fixup = fixup.clone();
+        let fixup = pieces.then(|| self.pieces.fixup(placed, self.last_bounds.clone(), self.scroll.clone(), self.drawn.clone(), self.images.watch.clone(), view_id));
+        let laid_out = Rc::new(LaidOut { fixup, publish, entered, waits: Cell::new(false) });
+        let painted = laid_out.clone();
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id) || kept.contains(id));
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id) || kept.contains(id));
@@ -938,10 +939,7 @@ impl Render for WindowView {
         let router = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                // Every prepaint is done, the raised boxes' too.
-                if let Some(fixup) = &raised_fixup {
-                    fixup.run_raised(window);
-                }
+                painted.all_prepainted(window);
                 paint_listeners(&shared, window);
                 crate::drag::paint_listeners(&shared, drag_sink.clone(), view.clone(), window);
                 crate::controls::paint_listeners(&shared, view.clone(), window);
@@ -993,21 +991,12 @@ impl Render for WindowView {
         .absolute()
         .size_0();
 
-        // Once every node has been laid out (this runs after all of the root's descendants'
-        // prepaint), the frame's layout goes to the page's store.
         let wants_drag = self.shared.mask.get().intersects(EventMask::DRAG);
         self.drag_listeners = usize::from(wants_drag);
         let mut root = div()
             .on_key_up(cx.listener(Self::key_up))
             .on_key_down(cx.listener(|this, ev, window, cx| this.control_key(ev, window, cx)))
-            .on_children_prepainted(move |_, window, _| {
-                // A reused piece's nodes are drawn where its record says, then the frame goes out.
-                if let Some(fixup) = &fixup {
-                    fixup.run(window);
-                }
-                publish.run();
-                entered.run(window.mouse_position());
-            })
+            .on_children_prepainted(move |_, window, _| laid_out.tree_prepainted(window))
             .id(ElementId::Name("karui-window".into()))
             .relative()
             .size_full()
@@ -1025,6 +1014,46 @@ impl Render for WindowView {
         let root = root.child(router).child(page).child(body).child(overlay).children(select_popup).into_any_element();
         self.profiles.push(render_start.elapsed(), walk.time, walk.passes, element_count, counters, window.karui_draws().0);
         root
+    }
+}
+
+/// What a frame does once it is laid out. With no raised box on the page that is when the tree is
+/// prepainted. GPUI prepaints raised boxes after the tree (see `stacking`), so a frame that has any
+/// waits for them: the page gets one layout and one round of events a frame, with everything in it.
+struct LaidOut {
+    fixup: Option<crate::piece::Fixup>,
+    publish: Publish,
+    entered: EnteredCheck,
+    /// The frame has raised boxes: its layout goes out once they are prepainted.
+    waits: Cell<bool>,
+}
+
+impl LaidOut {
+    /// After the prepaint of all of the root's descendants but the raised boxes.
+    fn tree_prepainted(&self, window: &mut Window) {
+        // A reused piece's nodes are drawn where its record says, then the frame goes out.
+        if let Some(fixup) = &self.fixup {
+            fixup.run(window);
+        }
+        self.waits.set(window.karui_has_deferred_draws());
+        if !self.waits.get() {
+            self.send(window);
+        }
+    }
+
+    /// At the start of the paint: every prepaint is done, the raised boxes' too.
+    fn all_prepainted(&self, window: &mut Window) {
+        if let Some(fixup) = &self.fixup {
+            fixup.run_raised(window);
+        }
+        if self.waits.get() {
+            self.send(window);
+        }
+    }
+
+    fn send(&self, window: &Window) {
+        self.publish.run();
+        self.entered.run(window.mouse_position());
     }
 }
 
