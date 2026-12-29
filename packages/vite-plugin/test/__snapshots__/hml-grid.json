@@ -383,7 +383,7 @@
       "variant": "base",
       "order": 77,
       "decl": {
-        "overflowY": "scroll"
+        "overflowY": "auto"
       }
     },
     "py-5": {
@@ -1725,5 +1725,19 @@
         "rotate": 360
       }
     ]
+  },
+  "scrollbar": {
+    "width": 10,
+    "height": 10,
+    "thumbInset": 3,
+    "thumb": {
+      "background": {
+        "color": {
+          "var": "--color-line",
+          "fallback": "#29404aff"
+        }
+      },
+      "borderRadius": 999
+    }
   }
 }

@@ -12,7 +12,7 @@ pub use color::{Color, MixColor, MixSpace, VarColor, Vars, mix, parse_css_color}
 pub use decl::*;
 pub use ops::{Op, decode_batch};
 pub use props::{EventMask, Props};
-pub use table::{ComputedStyle, NodeState, PageState, ResolvedStyle, StyleTable, VariantKey};
+pub use table::{ComputedStyle, NodeState, PageState, ResolvedStyle, ScrollbarStyle, StyleTable, VariantKey};
 pub use tree::{Applied, BODY, Cascade, Node, NodeKind, ROOT, Tag, Tree};
 
 #[derive(Debug, thiserror::Error)]

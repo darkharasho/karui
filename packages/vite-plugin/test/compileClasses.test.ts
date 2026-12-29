@@ -184,8 +184,8 @@ describe('compileClasses (HML main.css)', () => {
   })
   hmlIt('rules outside the subset are reported in dropped', () => {
     const d = out.dropped
-    expect(d.filter((x) => x.candidate === '::-webkit-scrollbar').map((x) => x.declaration)).toContain('width: 10px')
-    expect(d.some((x) => x.candidate === '::-webkit-scrollbar-thumb')).toBe(true)
+    expect(d.filter((x) => x.candidate.startsWith('::-webkit-scrollbar'))).toEqual([])
+    expect(out.table.scrollbar).toMatchObject({ width: 10, height: 10, thumbInset: 3 })
     expect(d.some((x) => x.candidate === 'input, textarea')).toBe(true)
     expect(d.some((x) => x.candidate.startsWith('@media') || x.candidate.startsWith('@keyframes'))).toBe(true)
     expect(d.some((x) => x.candidate === 'flex-1')).toBe(false)

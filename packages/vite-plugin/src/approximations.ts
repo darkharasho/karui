@@ -6,6 +6,8 @@
 // candidate (a Tailwind class, or the selector / at-rule prelude of a main.css rule). `item`, when
 // given instead, is tested against the pair: a ruling scoped to one selector and declaration.
 
+import { SCROLLBAR_SELECTORS } from './scrollbar.ts'
+
 type Item = { candidate: string; declaration: string }
 
 export const APPROXIMATED: ({ match: (decl: string) => boolean; note: string } | { item: (i: Item) => boolean; note: string })[] = [
@@ -19,7 +21,12 @@ export const APPROXIMATED: ({ match: (decl: string) => boolean; note: string } |
   },
   { match: (d) => /^text-shadow\s*:/.test(d) || /^(?:[\w-]+:)*(?:text-shadow(?:-|$)|\[text-shadow:)/.test(d), note: 'none' },
   { match: (d) => /^letter-spacing\s*:/.test(d) || /^(?:[\w-]+:)*tracking-[\w.[\]%-]+$/.test(d), note: 'none (GPUI has no letter spacing)' },
-  { match: (d) => /::-webkit-scrollbar/.test(d), note: 'ignored' },
+  // The unqualified scrollbar and thumb rules are read (scrollbar.ts): what is dropped from them
+  // is unsupported like any other declaration.
+  {
+    item: (i) => !SCROLLBAR_SELECTORS.includes(i.candidate) && /::-webkit-scrollbar/.test(`${i.candidate} ${i.declaration}`),
+    note: 'ignored'
+  },
   { match: (d) => /^(?:-webkit-|-moz-(?:osx-)?)font-smoothing\s*:/.test(d) || /^(?:[\w-]+:)*antialiased$/.test(d), note: 'ignored' },
   // `reduce` never matches; `no-preference` (motion-safe:) always does, so it is compiled instead.
   { match: (d) => /^@media\b.*\bprefers-reduced-motion\s*:\s*reduce\b/.test(d), note: 'never matches' },

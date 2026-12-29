@@ -116,6 +116,15 @@ pub enum Overflow {
     Visible,
     Hidden,
     Scroll,
+    /// Scrolls as `Scroll` does; its scrollbar takes space only while the content overflows.
+    Auto,
+}
+
+impl Overflow {
+    /// Whether the box is a scroll container.
+    pub fn scrolls(self) -> bool {
+        matches!(self, Overflow::Scroll | Overflow::Auto)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

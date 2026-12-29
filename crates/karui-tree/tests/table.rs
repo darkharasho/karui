@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use karui_tree::{Background, Decl, Len, Rgba, StyleTable};
+use karui_tree::{Background, Decl, Len, Overflow, Rgba, ScrollbarStyle, StyleTable};
 
 const RAISED: [f32; 4] = [0.1, 0.1, 0.12, 1.0];
 const LINE: [f32; 4] = [0.2, 0.2, 0.25, 1.0];
@@ -351,4 +351,39 @@ fn width_band_changes_only_where_a_width_variant_flips() {
     assert_eq!(t.width_band(768.0), t.width_band(999.9));
     assert_ne!(t.width_band(999.9), t.width_band(1000.0), "max-w:1000 stops matching at 1000");
     assert_eq!(t.width_band(1000.0), t.width_band(1920.0));
+}
+
+#[test]
+fn auto_and_scroll_both_scroll() {
+    let decl: Decl = serde_json::from_str(r#"{"overflowX":"auto","overflowY":"scroll"}"#).unwrap();
+    assert_eq!((decl.overflow_x, decl.overflow_y), (Some(Overflow::Auto), Some(Overflow::Scroll)));
+    assert!(Overflow::Auto.scrolls() && Overflow::Scroll.scrolls());
+    assert!(!Overflow::Hidden.scrolls() && !Overflow::Visible.scrolls());
+}
+
+fn default_scrollbar() -> ScrollbarStyle {
+    let grey = Rgba([128.0 / 255.0; 4]);
+    let thumb = Decl { background: Some(Background::Color(grey.into())), radius: Some(999.0), ..Decl::default() };
+    ScrollbarStyle { width: 10.0, height: 10.0, thumb, thumb_inset: 3.0 }
+}
+
+fn scrollbar_of(json: &str) -> ScrollbarStyle {
+    StyleTable::from_json(&format!(r#"{{"classes":{{}},"scrollbar":{json}}}"#)).unwrap().scrollbar().clone()
+}
+
+#[test]
+fn scrollbar_default_without_rules() {
+    assert_eq!(table().scrollbar(), &default_scrollbar());
+}
+
+#[test]
+fn scrollbar_from_the_table() {
+    let got = scrollbar_of(r#"{"width":12,"height":8,"thumbInset":2,"thumb":{"background":{"color":[0.2,0.2,0.25,1.0]},"borderRadius":4}}"#);
+    let thumb = Decl { background: Some(Background::Color(Rgba(LINE).into())), radius: Some(4.0), ..Decl::default() };
+    assert_eq!(got, ScrollbarStyle { width: 12.0, height: 8.0, thumb, thumb_inset: 2.0 });
+}
+
+#[test]
+fn scrollbar_fields_left_out_are_the_defaults() {
+    assert_eq!(scrollbar_of(r#"{"width":6}"#), ScrollbarStyle { width: 6.0, ..default_scrollbar() });
 }

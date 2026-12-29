@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::{Decl, Keyframe, TreeError};
+use crate::{Background, Decl, Keyframe, Rgba, TreeError};
 
 /// A variant the GPUI element state drives (`hover:`, `focus:` ...) or a [`VariantKey`] the host
 /// works out from the tree, the window and the page.
@@ -176,6 +176,53 @@ struct Entry {
     peer: bool,
 }
 
+/// The look of the scrollbars the host draws: the stylesheet's `::-webkit-scrollbar` rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollbarStyle {
+    pub width: f32,
+    pub height: f32,
+    pub thumb: Decl,
+    /// The clear space around the thumb (its transparent border in CSS).
+    pub thumb_inset: f32,
+}
+
+impl Default for ScrollbarStyle {
+    fn default() -> ScrollbarStyle {
+        let grey = Rgba([128.0 / 255.0; 4]);
+        let thumb = Decl { background: Some(Background::Color(grey.into())), radius: Some(999.0), ..Decl::default() };
+        ScrollbarStyle { width: 10.0, height: 10.0, thumb, thumb_inset: 3.0 }
+    }
+}
+
+/// The table's `scrollbar`: what a rule leaves out is the default's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScrollbarJson {
+    width: Option<f32>,
+    height: Option<f32>,
+    thumb: Option<ThumbJson>,
+    thumb_inset: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThumbJson {
+    background: Option<Background>,
+    border_radius: Option<f32>,
+}
+
+impl From<ScrollbarJson> for ScrollbarStyle {
+    fn from(json: ScrollbarJson) -> ScrollbarStyle {
+        let default = ScrollbarStyle::default();
+        ScrollbarStyle {
+            width: json.width.unwrap_or(default.width),
+            height: json.height.unwrap_or(default.height),
+            thumb: json.thumb.map_or(default.thumb, |t| Decl { background: t.background, radius: t.border_radius, ..Decl::default() }),
+            thumb_inset: json.thumb_inset.unwrap_or(default.thumb_inset),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TableJson {
@@ -187,6 +234,8 @@ struct TableJson {
     focus_visible: Decl,
     #[serde(default)]
     keyframes: HashMap<String, Vec<Keyframe>>,
+    #[serde(default)]
+    scrollbar: ScrollbarJson,
 }
 
 /// The variants GPUI's element state drives, in [`ResolvedStyle::state_entries`].
@@ -372,6 +421,7 @@ pub struct StyleTable {
     root: Decl,
     focus_visible: Decl,
     keyframes: HashMap<String, Vec<Keyframe>>,
+    scrollbar: ScrollbarStyle,
     cache: HashMap<String, Cached>,
     seen_unknown: HashSet<String>,
     new_unknown: Vec<String>,
@@ -398,6 +448,7 @@ impl StyleTable {
             root: t.root,
             focus_visible: t.focus_visible,
             keyframes: t.keyframes,
+            scrollbar: t.scrollbar.into(),
             cache: HashMap::new(),
             seen_unknown: HashSet::new(),
             new_unknown: Vec::new(),
@@ -503,5 +554,10 @@ impl StyleTable {
 
     pub fn root(&self) -> &Decl {
         &self.root
+    }
+
+    /// The scrollbars' style (the default without `::-webkit-scrollbar` rules).
+    pub fn scrollbar(&self) -> &ScrollbarStyle {
+        &self.scrollbar
     }
 }

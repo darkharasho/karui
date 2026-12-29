@@ -101,7 +101,7 @@ pub(crate) fn is_piece_root(tree: &Tree, id: u64, decl: &Decl) -> bool {
     if props.hidden || crate::controls::text_mode(tag, props).is_some() {
         return false;
     }
-    if decl.position == Some(Position::Fixed) || decl.overflow_x == Some(Overflow::Scroll) || decl.overflow_y == Some(Overflow::Scroll) {
+    if decl.position == Some(Position::Fixed) || scrolls(decl) {
         return false;
     }
     let Some(parent) = tree.parent(id) else { return false };
@@ -116,8 +116,12 @@ pub(crate) fn can_root(tree: &Tree, id: u64, decl: &Decl) -> bool {
     !props.hidden
         && crate::controls::text_mode(tag, props).is_none()
         && decl.position != Some(Position::Fixed)
-        && decl.overflow_x != Some(Overflow::Scroll)
-        && decl.overflow_y != Some(Overflow::Scroll)
+        && !scrolls(decl)
+}
+
+/// Whether `decl` makes a scroll container.
+fn scrolls(decl: &Decl) -> bool {
+    [decl.overflow_x, decl.overflow_y].into_iter().flatten().any(Overflow::scrolls)
 }
 
 /// What a piece's render reads from outside its subtree: when it differs from the last render's,

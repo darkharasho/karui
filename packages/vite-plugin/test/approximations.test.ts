@@ -15,8 +15,10 @@ describe('approximationOf (D1 allow-list)', () => {
     ['tracking-wide', ''],
     ['placeholder:tracking-normal', ''],
     ['x', 'letter-spacing: 0.1em'],
-    ['::-webkit-scrollbar', 'width: 8px'],
-    ['::-webkit-scrollbar-thumb', 'background: #fff'],
+    ['::-webkit-scrollbar-track', 'background: #fff'],
+    ['::-webkit-scrollbar-thumb:hover', 'background: #fff'],
+    ['.x::-webkit-scrollbar', 'width: 8px'],
+    ['[&::-webkit-scrollbar]:hidden', ''],
     ['body @apply antialiased', '-webkit-font-smoothing: antialiased'],
     ['x', '-moz-osx-font-smoothing: grayscale'],
     ['antialiased', ''],
@@ -44,6 +46,9 @@ describe('approximationOf (D1 allow-list)', () => {
 
   const rejected: [string, string][] = [
     ['translate-z-4', ''],
+    // The unqualified rules are read: what cannot be read in them is unsupported.
+    ['::-webkit-scrollbar', 'width: 1em'],
+    ['::-webkit-scrollbar-thumb', 'border: 1px solid #000'],
     ['skew-x-3', '--tw-skew-x: skewX(3deg)'],
     ['x', 'transform: skew(3deg) scale(1.1)'],
     ['x', 'transform: rotate(3deg)'],

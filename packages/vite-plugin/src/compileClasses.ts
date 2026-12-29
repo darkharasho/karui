@@ -22,6 +22,7 @@ import {
   type Block,
   type ThemeLookup
 } from './cssValue.ts'
+import { compileScrollbar, SCROLLBAR_SELECTORS, type ScrollbarJson } from './scrollbar.ts'
 
 export type DeclJson = Record<string, unknown>
 export interface ClassEntry {
@@ -38,6 +39,8 @@ export interface StyleTableJson {
   focusVisible?: DeclJson
   /** `@keyframes` rules by name (main.css's, and Tailwind's that an `animate-*` class uses). */
   keyframes?: Record<string, KeyframeJson[]>
+  /** main.css's `::-webkit-scrollbar` rules. */
+  scrollbar?: ScrollbarJson
 }
 export interface CompileOptions {
   /** Selector roots of main.css rules that only the web build uses (HML: `.md`); skipped. */
@@ -419,13 +422,13 @@ function mapDeclaration(prop: string, raw: string, ctx: Ctx): Fields {
       return side([`${base}Top`, `${base}Bottom`], toLen)
     }
     case 'overflow': {
-      const o = pick(v(), { visible: 'visible', hidden: 'hidden', clip: 'hidden', scroll: 'scroll', auto: 'scroll' })
+      const o = pick(v(), { visible: 'visible', hidden: 'hidden', clip: 'hidden', scroll: 'scroll', auto: 'auto' })
       return { overflowX: o, overflowY: o }
     }
     case 'overflow-x':
     case 'overflow-y':
       return {
-        [camel(prop)]: pick(v(), { visible: 'visible', hidden: 'hidden', clip: 'hidden', scroll: 'scroll', auto: 'scroll' })
+        [camel(prop)]: pick(v(), { visible: 'visible', hidden: 'hidden', clip: 'hidden', scroll: 'scroll', auto: 'auto' })
       }
     case 'border-width':
       return side(['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth'], toPx)
@@ -775,8 +778,8 @@ function declarationsOf(css: string): [string, string][] {
 /** At-rules that configure Tailwind rather than style anything. */
 const CONFIG_AT_RULES = /^@(?:theme|import|source|plugin|config|utility|custom-variant|variant)\b/
 
-/** Lowers `@apply` and plain declarations of the entry's `body` / `#root` rules to a Decl, and its
- * `:focus-visible` rule to the page-wide focus-visible Decl. */
+/** Lowers `@apply` and plain declarations of the entry's `body` / `#root` rules to a Decl, its
+ * `:focus-visible` rule to the page-wide focus-visible Decl, and its scrollbar rules. */
 function compileRoot(
   cssText: string,
   ds: Awaited<ReturnType<typeof __unstable__loadDesignSystem>>,
@@ -784,9 +787,10 @@ function compileRoot(
   live: (name: string) => boolean,
   dropped: Dropped[],
   webOnly: string[]
-): { root: DeclJson; focusVisible: DeclJson; skipped: string[] } {
+): { root: DeclJson; focusVisible: DeclJson; scrollbar?: ScrollbarJson; skipped: string[] } {
   const rules: Block[] = []
   const focusRules: Block[] = []
+  const scrollbarRules: Block[] = []
   const skipped: string[] = []
   // A selector under a web-only root: the root itself, or it followed by a combinator, pseudo-class,
   // attribute or compound part (`.md h1`, `.md > p`, `.md:hover`), not `.md-x`.
@@ -806,6 +810,8 @@ function compileRoot(
       } else if (b.prelude.trim() === ':focus-visible') {
         // The page-wide keyboard-focus style: the host lays it under every focusable node's own.
         focusRules.push(b)
+      } else if (SCROLLBAR_SELECTORS.includes(b.prelude.trim())) {
+        scrollbarRules.push(b)
       } else if (splitTop(b.prelude, ',').some((s) => s === 'body' || s === '#root')) {
         rules.push(b)
         // The other selectors of the list (`html` in `html, body, #root`) are not compiled.
@@ -876,7 +882,8 @@ function compileRoot(
       for (const declaration of r.dropped) dropped.push({ candidate: ':focus-visible', declaration })
     }
   }
-  return { root, focusVisible, skipped }
+  const scrollbar = compileScrollbar(scrollbarRules, { theme, live }, (candidate, declaration) => dropped.push({ candidate, declaration }))
+  return { root, focusVisible, scrollbar, skipped }
 }
 
 export async function compileClasses(
@@ -993,9 +1000,10 @@ export async function compileClasses(
   // The tail of `dropped` comes from the entry stylesheet's own rules, not from scanned classes.
   const cssStart = dropped.length
   dropped.push(...keyframeDrops)
-  const { root, focusVisible, skipped } = compileRoot(cssText, ds, theme, live, dropped, options.webOnly ?? [])
+  const { root, focusVisible, scrollbar, skipped } = compileRoot(cssText, ds, theme, live, dropped, options.webOnly ?? [])
   const table: StyleTableJson = { classes, root }
   if (Object.keys(focusVisible).length > 0) table.focusVisible = focusVisible
   if (Object.keys(keyframes).length > 0) table.keyframes = keyframes
+  if (scrollbar) table.scrollbar = scrollbar
   return { table, dropped, cssDropped: dropped.slice(cssStart), webOnly: skipped }
 }

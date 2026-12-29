@@ -168,7 +168,7 @@ fn overflow(o: kt::Overflow) -> Overflow {
     match o {
         kt::Overflow::Visible => Overflow::Visible,
         kt::Overflow::Hidden => Overflow::Hidden,
-        kt::Overflow::Scroll => Overflow::Scroll,
+        kt::Overflow::Scroll | kt::Overflow::Auto => Overflow::Scroll,
     }
 }
 
