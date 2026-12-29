@@ -17,7 +17,7 @@ report.md; the exit code only says whether the bench ran.
 param(
   [int]$Runs = 6,
   # A commit on darkharasho/hml's karui branch (O3); re-pin after a rebase.
-  [string]$HmlSha = '8e29fc0b484a02a5ae112467e87495a027cdeab5',
+  [string]$HmlSha = 'cd3076f0e31ebcdd87b5d6bae138b096360b3df7',
   [string]$OutName = 'titan-gpu',
   [ValidateSet('speed', 'spike')]
   [string]$Gate = 'speed',

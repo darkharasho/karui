@@ -34,7 +34,7 @@ env:
   CARGO_TERM_COLOR: always
   # The commit of darkharasho/hml's karui branch that every job uses; re-pin after a rebase. A commit
   # there that only pins a KarUI build in karui.json needs none.
-  HML_SHA: 8e29fc0b484a02a5ae112467e87495a027cdeab5
+  HML_SHA: cd3076f0e31ebcdd87b5d6bae138b096360b3df7
 
 jobs:
   build:
