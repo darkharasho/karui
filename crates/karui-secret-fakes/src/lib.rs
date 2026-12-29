@@ -190,7 +190,10 @@ impl Inner {
     fn save(&self) {
         if let Some(path) = &self.options.state {
             let json = serde_json::to_string_pretty(&self.state).expect("a plain structure");
-            std::fs::write(path, json).expect("writing the state file");
+            // In one step: a test may be reading it.
+            let part = path.with_added_extension("part");
+            std::fs::write(&part, json).expect("writing the state file");
+            std::fs::rename(part, path).expect("replacing the state file");
         }
     }
 }
