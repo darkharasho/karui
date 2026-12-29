@@ -1,6 +1,6 @@
 # M5, part 1: the beta — design
 
-Status: read by a builder, waits for the owner's approval.
+Status: approved by the owner, 2026-12-29.
 Parent: [KarUI design](2026-12-20-karui-design.md), §6a (rollout) and §7, milestone 5. Before it: [M4 results](../../results/m4.md).
 
 ## 1. Intent
