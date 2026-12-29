@@ -24,7 +24,7 @@ const LINE_PX: f32 = 16.0;
 
 /// `(scrollTop, scrollHeight, clientHeight)` of a scroll container, in CSS px.
 pub(crate) fn metrics(handle: &ScrollHandle) -> (f32, f32, f32) {
-    let client = f32::from(handle.bounds().size.height);
+    let client = f32::from(handle.bounds().size.height - handle.gutters().height);
     (-f32::from(handle.offset().y), client + f32::from(handle.max_offset().y), client)
 }
 

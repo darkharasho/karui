@@ -147,7 +147,7 @@ fn neighbour(tree: &Tree, order: &[u64], current: Option<u64>, direction: i8) ->
 
 impl WindowView {
     /// Scrolls the containers around `id`, innermost first, as a browser does for a node that
-    /// takes focus (see [`reveal`]). Each one's port is its box inside the borders.
+    /// takes focus (see [`reveal`]). Each one's port is its box inside the borders and the scrollbars.
     fn scroll_to_focused(&mut self, id: u64) {
         let Some(mut target) = self.bounds_of(id) else { return };
         let core = self.core.clone();
@@ -159,6 +159,7 @@ impl WindowView {
         while let Some(parent) = at {
             if let Some(handle) = scroll.get(&parent) {
                 let mut port = handle.bounds();
+                port.size = port.size - handle.gutters();
                 if let Some(border) = self.interact.scroll_borders.get(&parent) {
                     port.origin += point(border.left, border.top);
                     port.size.width -= border.left + border.right;

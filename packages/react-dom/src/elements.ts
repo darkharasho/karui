@@ -128,6 +128,9 @@ export class KarElement {
   get scrollHeight(): number {
     return this.layout()?.scrollHeight ?? 0;
   }
+  get clientWidth(): number {
+    return this.layout()?.clientWidth ?? 0;
+  }
   get clientHeight(): number {
     return this.layout()?.clientHeight ?? 0;
   }

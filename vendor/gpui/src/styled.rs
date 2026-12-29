@@ -1,8 +1,8 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Scrollbars,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
     UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
@@ -67,6 +67,12 @@ pub trait Styled: Sized {
     /// `Overflow::Scroll`.
     fn scrollbar_width(mut self, width: impl Into<AbsoluteLength>) -> Self {
         self.style().scrollbar_width = Some(width.into());
+        self
+    }
+
+    /// KarUI: the scrollbars the box makes room for (see `Style::scrollbars`).
+    fn scrollbars(mut self, scrollbars: Scrollbars) -> Self {
+        self.style().scrollbars = Some(scrollbars);
         self
     }
 

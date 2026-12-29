@@ -89,6 +89,7 @@ impl Publish {
                 h,
                 scroll_top,
                 scroll_height,
+                client_width: w - scroll.get(&id).map_or(0.0, |handle| f32::from(handle.gutters().width)),
                 client_height,
                 visible: true,
             }

@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 use gpui::{
     AbsoluteLength, AlignContent, AlignItems, BorderStyle, BoxShadow, CursorStyle, DefiniteLength,
     FlexDirection, FlexWrap, Fill, FontFeatures, GridLocation, GridPlacement, GridTemplate,
-    GridTemplateMinSize, Hsla, Length, Overflow, Position, Rgba, StyleRefinement, TextAlign,
+    GridTemplateMinSize, Hsla, Length, Overflow, Position, Rgba, ScrollbarMode, Scrollbars, StyleRefinement, TextAlign,
     TextOverflow, TextStyleRefinement, UnderlineStyle, Visibility, WhiteSpace, FontWeight, point, px, relative,
 };
 use karui_tree as kt;
@@ -170,6 +170,30 @@ fn overflow(o: kt::Overflow) -> Overflow {
         kt::Overflow::Hidden => Overflow::Hidden,
         kt::Overflow::Scroll | kt::Overflow::Auto => Overflow::Scroll,
     }
+}
+
+/// What a box that scrolls along an axis needs for its scrollbars: an axis it leaves `visible` is
+/// `auto` then, as in CSS, and each axis that scrolls gets a bar of the stylesheet's size.
+pub(crate) fn scrollbars(s: &mut StyleRefinement, decl: &Decl, look: &kt::ScrollbarStyle) {
+    if ![s.overflow.x, s.overflow.y].contains(&Some(Overflow::Scroll)) {
+        return;
+    }
+    let mode = |axis: &mut Option<Overflow>, own: Option<kt::Overflow>| {
+        if matches!(axis, None | Some(Overflow::Visible)) {
+            *axis = Some(Overflow::Scroll);
+        }
+        match (axis, own) {
+            (Some(Overflow::Scroll), Some(kt::Overflow::Scroll)) => ScrollbarMode::Always,
+            (Some(Overflow::Scroll), _) => ScrollbarMode::Auto,
+            _ => ScrollbarMode::Never,
+        }
+    };
+    s.scrollbars = Some(Scrollbars {
+        x: mode(&mut s.overflow.x, decl.overflow_x),
+        y: mode(&mut s.overflow.y, decl.overflow_y),
+        width: px(look.width),
+        height: px(look.height),
+    });
 }
 
 /// The px value of a definite length (what `translateY(%)` and the grid math need).

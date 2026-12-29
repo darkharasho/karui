@@ -69,6 +69,7 @@ fn styles() -> StyleTable {
             "autofill-148":{"variant":"base","order":54,"decl":{"gridCols":{"autoFill":{"minPx":148}}}},
             "gap-4":{"variant":"base","order":55,"decl":{"rowGap":{"px":16},"columnGap":{"px":16}}},
             "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}},
+            "auto-100":{"variant":"base","order":56,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"auto"}},
             "scroller":{"variant":"base","order":56,"decl":{"height":{"px":100},"overflowY":"scroll"}},
             "aspect-[3/4]":{"variant":"base","order":57,"decl":{"aspectRatio":0.75}},
             "w-300":{"variant":"base","order":58,"decl":{"width":{"px":300}}},
@@ -554,6 +555,30 @@ fn ancestor_width_change_not_from_the_window_relays_cached_piece_next_frame(cx: 
     // corrects it with no other input.
     assert!(next_frame(&mut rig) >= 1, "the stale piece asked for the frame that corrects it");
     assert_eq!(width(rig.bounds(10)), 100.0, "the piece fills its narrower parent");
+}
+
+/// A scrollbar that comes takes its space from a cached piece too: the next frame measures it. The
+/// frame in between, with the piece still at its old width, makes no scrollbar for that.
+#[gpui::test]
+fn scrollbar_that_comes_relays_cached_piece_next_frame(cx: &mut TestAppContext) {
+    // 5 scrolls and holds the piece 10 and the plain box 6, which holds 20.
+    let batch = r#"[["c",5,"div",{"className":"auto-100"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],["c",6,"div",{}],
+        ["c",20,"div",{"className":"h-40"}],["a",6,20],["a",5,10],["a",5,6],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    let client = |rig: &Rig| {
+        let core = rig.core.borrow();
+        let l = core.layout_store(1).unwrap().read(5, core.layout_generation(1).unwrap(), Duration::ZERO).unwrap();
+        (l.client_width, l.client_height)
+    };
+    assert_eq!((client(&rig), width(rig.bounds(10))), ((100.0, 100.0), 100.0));
+    rig.batch(r#"[["p",20,{"className":"h-200"},[]]]"#);
+    assert_eq!(client(&rig), (90.0, 100.0), "one scrollbar in the batch's own frame");
+    assert!(next_frame(&mut rig) >= 1, "the stale piece asked for the frame that corrects it");
+    assert_eq!((client(&rig), width(rig.bounds(10))), ((90.0, 100.0), 90.0));
+    rig.batch(r#"[["p",20,{"className":"h-40"},[]]]"#);
+    assert_eq!(client(&rig), (100.0, 100.0));
+    next_frame(&mut rig);
+    assert_eq!(width(rig.bounds(10)), 100.0);
 }
 
 #[gpui::test]

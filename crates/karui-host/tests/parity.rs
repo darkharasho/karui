@@ -9,9 +9,7 @@
 //! Wider tolerances in screens.json (R10: up to 8 px for an edge that depends on text shaping):
 //! `heading`, `search` (library) and `game_name` (game_mods) are 7 px, because GPUI has no letter
 //! spacing, so HML's `tracking-tight` headings are about 6 px wider in KarUI than in Chromium, and
-//! the search box starts after the library's heading. The edges that differ by more than R10
-//! allows are asserted by their own `#[ignore]`d tests ([`SCROLLBAR_GUTTER`], see
-//! docs/notes/known-gaps.md).
+//! the search box starts after the library's heading.
 //!
 //! Needs both stages (`node scripts/stage-hml.mjs`); without them it prints `SKIPPED` (and fails
 //! under `KARUI_REQUIRE_STAGE=1`). `KARUI_ELECTRON` overrides the Electron binary, which is
@@ -39,17 +37,6 @@ use hml_rig::*;
 const TOLERANCE: f32 = 4.0;
 /// R10: the widest `tol` an element may set.
 const MAX_TOLERANCE: f32 = 8.0;
-/// HML's scrollbar (`::-webkit-scrollbar`) is 10 px wide, and Chromium takes that out of a
-/// scrolling box that overflows. KarUI reserves no gutter, so what fills such a box is 10 px wider,
-/// and what sits at its right edge 10 px further right.
-/// The elements that gap moves, and whether each sits at the right edge (its left edge moves too)
-/// or fills the box (only its right edge moves). The running tests assert the edges it does not
-/// move, and for an element at the right edge its width in place of its left edge; the moved edges
-/// are asserted, against Chromium, by the `#[ignore]`d tests.
-const SCROLLBAR_GUTTER: &[(&str, &[(&str, bool)])] = &[
-    ("settings_modal", &[("game_colors", false), ("game_colors_switch", true), ("update_notifications", false)]),
-    ("log_viewer", &[("last_line", false)]),
-];
 /// What a scenario child prints before its screen's bounds.
 const BOUNDS: &str = "parity-bounds ";
 /// And before its elements' text metrics.
@@ -400,16 +387,7 @@ fn edges(rect: Option<Rect>) -> String {
     }
 }
 
-/// Which of a screen's elements a test asserts.
-#[derive(Clone, Copy, PartialEq)]
-enum Assert {
-    /// All but those with a known gap.
-    Matching,
-    /// The edges the scrollbar gutter moves, of the elements it moves ([`SCROLLBAR_GUTTER`]).
-    Gutter,
-}
-
-fn parity(screen_name: &str, scenario: &'static str, assert: Assert) {
+fn parity(screen_name: &str, scenario: &'static str) {
     if std::env::var_os(CHILD_ENV).is_some() || !stages() {
         return;
     }
@@ -426,39 +404,26 @@ fn parity(screen_name: &str, scenario: &'static str, assert: Assert) {
     let line = KARUI.output(scenario).lines().find_map(|l| l.strip_prefix(TEXT)).expect("the child's text metrics");
     let karui_text: Texts = serde_json::from_str(line).unwrap();
     let chromium_text = &electron().text[screen_name];
-    let gutter = SCROLLBAR_GUTTER.iter().find(|(s, _)| *s == screen_name).map_or(&[][..], |(_, e)| e);
-    for (name, _) in gutter {
-        assert!(screen.elements.iter().any(|e| e.name == *name), "screens.json has no {screen_name}.{name}");
-    }
     for element in &screen.elements {
         let (c, k) = (chromium[&element.name], karui[&element.name]);
         let tol = element.tol.unwrap_or(TOLERANCE);
-        let moved = gutter.iter().find(|(name, _)| *name == element.name).map(|(_, at_right)| *at_right);
-        // Which of (left, top, right, bottom) are over, for this test.
         let (difference, over) = match (c, k) {
             (Some(c), Some(k)) => {
                 let d: Vec<f32> = c.edges().iter().zip(k.edges()).map(|(c, k)| k - c).collect();
                 let text = d.iter().map(|d| format!("{d:+6.1}")).collect::<Vec<_>>().join(" ");
-                // The left, top, right and bottom edges the gutter gap moves.
-                let gutters = |edge: usize| moved.is_some_and(|at_right| edge == 2 || (at_right && edge == 0));
-                let over = (0..4).any(|edge| gutters(edge) == (assert == Assert::Gutter) && d[edge].abs() > tol)
-                    // Its width stands in for the left edge of an element the gap shifts whole.
-                    || (assert == Assert::Matching && moved == Some(true) && (k.w - c.w).abs() > tol);
-                (text, over)
+                (text, d.iter().any(|d| d.abs() > tol))
             }
-            // Not shown is a failure of the running test, whichever elements it is.
-            _ => ("-".into(), assert == Assert::Matching || moved.is_some()),
+            _ => ("-".into(), true),
         };
         let (ct, kt) = (chromium_text[&element.name], karui_text[&element.name]);
-        let text_over = assert == Assert::Matching
-            && match (ct, kt) {
-                (Some(c), Some(k)) => {
-                    let near = |a: f32, b: f32| (a - b).abs() <= TEXT_TOLERANCE;
-                    !near(c.font_size, k.font_size)
-                        || c.line_height.is_some_and(|c| !k.line_height.is_some_and(|k| near(c, k)))
-                }
-                _ => true,
-            };
+        let text_over = match (ct, kt) {
+            (Some(c), Some(k)) => {
+                let near = |a: f32, b: f32| (a - b).abs() <= TEXT_TOLERANCE;
+                !near(c.font_size, k.font_size)
+                    || c.line_height.is_some_and(|c| !k.line_height.is_some_and(|k| near(c, k)))
+            }
+            _ => true,
+        };
         if over {
             failed.push(element.name.clone());
         }
@@ -482,44 +447,32 @@ fn parity(screen_name: &str, scenario: &'static str, assert: Assert) {
 
 #[test]
 fn parity_library() {
-    parity("library", "parity_library", Assert::Matching);
+    parity("library", "parity_library");
 }
 
 #[test]
 fn parity_game_mods() {
-    parity("game_mods", "parity_game_mods", Assert::Matching);
+    parity("game_mods", "parity_game_mods");
 }
 
 #[test]
 fn parity_browse_thunderstore() {
-    parity("browse_thunderstore", "parity_browse_thunderstore", Assert::Matching);
+    parity("browse_thunderstore", "parity_browse_thunderstore");
 }
 
 #[test]
 fn parity_settings_modal() {
-    parity("settings_modal", "parity_settings_modal", Assert::Matching);
+    parity("settings_modal", "parity_settings_modal");
 }
 
 #[test]
 fn parity_config_editor() {
-    parity("config_editor", "parity_config_editor", Assert::Matching);
+    parity("config_editor", "parity_config_editor");
 }
 
 #[test]
 fn parity_log_viewer() {
-    parity("log_viewer", "parity_log_viewer", Assert::Matching);
-}
-
-#[test]
-#[ignore = "KarUI reserves no 10 px scrollbar gutter, see docs/notes/known-gaps.md"]
-fn parity_settings_modal_scrollbar_gutter() {
-    parity("settings_modal", "parity_settings_modal", Assert::Gutter);
-}
-
-#[test]
-#[ignore = "KarUI reserves no 10 px scrollbar gutter, see docs/notes/known-gaps.md"]
-fn parity_log_viewer_scrollbar_gutter() {
-    parity("log_viewer", "parity_log_viewer", Assert::Gutter);
+    parity("log_viewer", "parity_log_viewer");
 }
 
 #[test]

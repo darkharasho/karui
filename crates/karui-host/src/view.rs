@@ -108,7 +108,7 @@ pub(crate) struct FrameCache {
     /// Each element's state, for the state variants.
     pub(crate) states: Rc<HashMap<u64, NodeState>>,
 }
-type ScrollHandles = Rc<RefCell<HashMap<u64, ScrollHandle>>>;
+pub(crate) type ScrollHandles = Rc<RefCell<HashMap<u64, ScrollHandle>>>;
 
 /// Sends a host event (JSON) to the page.
 pub type EventSink = Rc<dyn Fn(String)>;
@@ -764,7 +764,7 @@ impl Render for WindowView {
                     }
                 }
             }
-            self.pieces.begin_frame(page_key, tree, inputs.viewport, band, &restyled, &self.last_bounds, &self.drawn);
+            self.pieces.begin_frame(page_key, tree, inputs.viewport, band, &restyled, &self.last_bounds, &self.scroll, &self.drawn);
             begin_time = start.elapsed();
         }
         if tree_changed {
@@ -880,7 +880,7 @@ impl Render for WindowView {
         drop(core);
         self.memo = memo;
         self.hits = hits;
-        let fixup = pieces.then(|| Rc::new(self.pieces.fixup(placed, self.last_bounds.clone(), self.drawn.clone(), self.images.watch.clone(), view_id)));
+        let fixup = pieces.then(|| Rc::new(self.pieces.fixup(placed, self.last_bounds.clone(), self.scroll.clone(), self.drawn.clone(), self.images.watch.clone(), view_id)));
         let raised_fixup = fixup.clone();
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id) || kept.contains(id));
         self.interact.markdown.end_frame();
@@ -1337,7 +1337,7 @@ impl Builder<'_, '_> {
         self.placed.push(id);
         let parent = self.piece.map(|p| p.root);
         let parent_node = self.tree.parent(id);
-        let parent_size = parent_node.and_then(|p| self.last_bounds.borrow().get(&p).map(|b| b.size));
+        let parent_size = parent_node.and_then(|p| crate::piece::inner_size(p, &self.last_bounds.borrow(), &self.scroll.borrow()));
         // A flex row or a grid stretches its children on the cross axis.
         let row = matches!(self.parent_flex, Some(gpui::FlexDirection::Row | gpui::FlexDirection::RowReverse));
         let grid = parent_node.is_some_and(|p| match self.tree.node(p).map(|n| &n.kind) {
@@ -1840,7 +1840,8 @@ impl Builder<'_, '_> {
 
         self.ctx.parent_size = tree
             .parent(id)
-            .and_then(|p| self.last_bounds.borrow().get(&p).map(|b| (f32::from(b.size.width), f32::from(b.size.height))));
+            .and_then(|p| crate::piece::inner_size(p, &self.last_bounds.borrow(), &self.scroll.borrow()))
+            .map(|size| (f32::from(size.width), f32::from(size.height)));
         let mut style = base_refinement(decl, &self.ctx);
         fit_content(&mut style, decl, parent_flex);
         if let Some(kind) = control {
@@ -1898,6 +1899,7 @@ impl Builder<'_, '_> {
                 style.size.height = Some(px(h).into());
             }
         }
+        crate::style_map::scrollbars(&mut style, decl, self.styles.scrollbar());
         let (scroll_x, scroll_y) = (
             style.overflow.x == Some(gpui::Overflow::Scroll),
             style.overflow.y == Some(gpui::Overflow::Scroll),

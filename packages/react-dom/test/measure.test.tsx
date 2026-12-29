@@ -12,6 +12,7 @@ type Layout = {
   height: number;
   scrollTop: number;
   scrollHeight: number;
+  clientWidth: number;
   clientHeight: number;
   visible: boolean;
 };
@@ -46,6 +47,7 @@ const box = (over: Partial<Layout> = {}): Layout => ({
   height: 40.6,
   scrollTop: 0,
   scrollHeight: 40.6,
+  clientWidth: 100.4,
   clientHeight: 40.6,
   visible: true,
   ...over,
@@ -145,9 +147,10 @@ describe('element measurement', () => {
     await mount(<div ref={ref} />);
     const el: KarElement = ref.current;
     batches.length = 0;
-    layouts.set(el.id, box({ scrollTop: 120, scrollHeight: 1000, clientHeight: 200 }));
+    layouts.set(el.id, box({ scrollTop: 120, scrollHeight: 1000, clientWidth: 90, clientHeight: 200 }));
     expect(el.scrollTop).toBe(120);
     expect(el.scrollHeight).toBe(1000);
+    expect(el.clientWidth).toBe(90);
     expect(el.clientHeight).toBe(200);
     el.scrollTop = 300;
     el.scrollIntoView();

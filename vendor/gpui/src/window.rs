@@ -7061,6 +7061,18 @@ impl Window {
         self.layout_engine.as_ref().unwrap().unsnapped_size(layout_id, scale_factor)
     }
 
+    /// KarUI: the space `layout_id`'s scrollbars take in this frame's layout (see
+    /// `Style::scrollbars` and `ScrollHandle::gutters`).
+    pub(crate) fn layout_gutters(&self, layout_id: LayoutId) -> Size<Pixels> {
+        self.layout_engine.as_ref().unwrap().gutters(layout_id)
+    }
+
+    /// KarUI: how many passes over a layout tree this window has made (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn layout_pass_count(&self) -> usize {
+        self.layout_engine.as_ref().unwrap().pass_count()
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///

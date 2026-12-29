@@ -1,6 +1,6 @@
 use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
-    Point, Size, Style, Window, size,
+    Point, ScrollbarMode, Scrollbars, Size, Style, Window, point, size,
     util::{
         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
         round_to_device_pixel,
@@ -149,6 +149,9 @@ pub struct TaffyLayoutEngine {
     /// parent has such a child (then all its children are).
     snap_to_parent: FxHashSet<LayoutId>,
     snaps_children: FxHashMap<LayoutId, bool>,
+    /// KarUI: how many passes over a tree were made (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    passes: usize,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -183,6 +186,18 @@ struct LayoutCache {
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+    /// KarUI: the nodes with an `Auto` scrollbar.
+    auto_gutters: FxHashMap<LayoutId, AutoGutters>,
+}
+
+/// KarUI: which of a node's `Auto` scrollbars take space now.
+#[derive(Default)]
+struct AutoGutters {
+    on: Point<bool>,
+    /// The node's border box when they settled.
+    size: TaffySize<f32>,
+    /// `on` in the last frame, if the node was in it.
+    last: Option<Point<bool>>,
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -205,7 +220,25 @@ impl TaffyLayoutEngine {
             layout_bounds_scratch_space: Vec::new(),
             snap_to_parent: FxHashSet::default(),
             snaps_children: FxHashMap::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            passes: 0,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pass_count(&self) -> usize {
+        self.passes
+    }
+
+    /// KarUI: the space `id`'s scrollbars take (see `Style::scrollbars`).
+    pub(crate) fn gutters(&self, id: LayoutId) -> Size<Pixels> {
+        let Some(node) = self.cache.nodes.get(node_key(id.0)) else {
+            return Size::default();
+        };
+        let on = self.cache.auto_gutters.get(&id).map(|auto| auto.on);
+        node.style
+            .gutters(on.unwrap_or_default())
+            .map(|gutter| Pixels(gutter / node.style.scale_factor))
     }
 
     /// Drops every layout node kept from earlier frames, so the next frame builds its
@@ -347,6 +380,7 @@ impl TaffyLayoutEngine {
                 node.style = LayoutStyle::new(style, rem_size, scale_factor);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
+                track_gutters(&mut cache.auto_gutters, id, &node.style);
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 }
@@ -374,6 +408,11 @@ impl TaffyLayoutEngine {
                 cache.nodes.insert(node_key(id), node);
                 id
             };
+            track_gutters(
+                &mut cache.auto_gutters,
+                id,
+                &cache.nodes[node_key(id)].style,
+            );
             if !children.is_empty() {
                 // Unlike `new_with_children`, this detaches children from their previous parents.
                 taffy.set_children(id, children).expect(EXPECT_MESSAGE);
@@ -564,8 +603,20 @@ impl TaffyLayoutEngine {
             }
             _ => None,
         };
+        // The gutters stay this frame's too.
+        let gutters: Vec<_> = self
+            .cache
+            .auto_gutters
+            .iter()
+            .map(|(id, auto)| (*id, auto.on))
+            .collect();
         self.run_taffy(id, available_space, true, window, cx);
         let size = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
+        for (id, on) in gutters {
+            if self.cache.auto_gutters[&id].on != on {
+                self.set_auto_gutters(id, on);
+            }
+        }
         if let Some(style) = restore {
             self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
         }
@@ -576,9 +627,164 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// KarUI: lays out `id`'s subtree, again until its `Auto` scrollbars are settled. As in
+    /// Chromium, a box whose content or size changed starts without them, and each axis that
+    /// overflows after a pass gets its own. While a box settles its gutters are only added, so
+    /// this ends. A box that didn't change keeps them, and costs no pass.
+    ///
+    /// `probe`: see `taffy_pass`.
+    fn run_taffy(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        probe: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let root = id;
+        let mut settling: SmallVec<[LayoutId; 4]> = SmallVec::new();
+        loop {
+            let changed: SmallVec<[LayoutId; 4]> = self
+                .cache
+                .auto_gutters
+                .iter()
+                .filter(|(id, auto)| {
+                    (auto.on.x || auto.on.y)
+                        && !settling.contains(id)
+                        && self.is_dirty(**id)
+                        && self.is_within(**id, root)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in changed {
+                self.set_auto_gutters(id, Point::default());
+                settling.push(id);
+            }
+
+            self.taffy_pass(root, available_space, probe, window, cx);
+
+            let changes: SmallVec<[(LayoutId, Point<bool>); 4]> = self
+                .cache
+                .auto_gutters
+                .iter()
+                // A node that is still dirty isn't displayed, or is in another tree.
+                .filter(|(id, _)| !self.is_dirty(**id))
+                .filter_map(|(&id, auto)| {
+                    let size = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).size;
+                    let on =
+                        if (auto.on.x || auto.on.y) && !settling.contains(&id) && size != auto.size
+                        {
+                            // Its content didn't change, but the space for it did.
+                            Point::default()
+                        } else {
+                            let overflows = self.overflows(id);
+                            Point {
+                                x: auto.on.x || overflows.x,
+                                y: auto.on.y || overflows.y,
+                            }
+                        };
+                    (on != auto.on && self.is_within(id, root)).then_some((id, on))
+                })
+                .collect();
+            if changes.is_empty() {
+                break;
+            }
+            for (id, on) in changes {
+                self.set_auto_gutters(id, on);
+                if !settling.contains(&id) {
+                    settling.push(id);
+                }
+            }
+        }
+        if !probe {
+            for id in settling {
+                let size = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).size;
+                if let Some(auto) = self.cache.auto_gutters.get_mut(&id) {
+                    auto.size = size;
+                }
+            }
+        }
+    }
+
+    fn is_dirty(&self, id: LayoutId) -> bool {
+        self.taffy.dirty(id.0).expect(EXPECT_MESSAGE)
+    }
+
+    fn is_within(&self, id: LayoutId, root: LayoutId) -> bool {
+        let mut at = Some(id.0);
+        while let Some(node) = at {
+            if node == root.0 {
+                return true;
+            }
+            at = self.taffy.parent(node);
+        }
+        false
+    }
+
+    /// KarUI: the `Auto` axes along which `id`'s children, as last laid out, reach 1 px or more
+    /// out of its content box. Like a `Div`'s scroll range, this looks at the children only, and
+    /// from the first one on: a box that gets a gutter has something to scroll.
+    ///
+    /// A cached box (`exact_width`) has the width its content was laid out at in an earlier frame.
+    /// If that is too wide only now, the box follows in a frame to come: it is no overflow.
+    fn overflows(&self, id: LayoutId) -> Point<bool> {
+        let style = &self.cache.nodes[node_key(id.0)].style;
+        let layout = self.taffy.layout(id.0).expect(EXPECT_MESSAGE);
+        let (border, padding, bars) = (layout.border, layout.padding, layout.scrollbar_size);
+        let start = point(border.left + padding.left, border.top + padding.top);
+        let end = point(
+            layout.size.width - border.right - bars.width - padding.right,
+            layout.size.height - border.bottom - bars.height - padding.bottom,
+        );
+        let mut near = point(f32::MAX, f32::MAX);
+        let mut far = start;
+        let had_no_x = self.cache.auto_gutters[&id]
+            .last
+            .is_some_and(|last| !last.x);
+        for child in self.taffy.child_ids(id.0) {
+            let stale = had_no_x
+                && self.cache.nodes[node_key(child)]
+                    .style
+                    .exact_width
+                    .is_some();
+            let absolute = self.taffy.style(child).expect(EXPECT_MESSAGE).position
+                == taffy::style::Position::Absolute;
+            let child = self.taffy.layout(child).expect(EXPECT_MESSAGE);
+            let mut child_far = point(
+                child.location.x + child.size.width,
+                child.location.y + child.size.height,
+            );
+            if absolute {
+                // The padding after the content is not for it.
+                child_far = child_far - point(padding.right, padding.bottom);
+            }
+            if stale {
+                child_far.x = start.x;
+            }
+            near = near.min(&child.location.into());
+            far = far.max(&child_far);
+        }
+        let over = (far - near.max(&start)) - (end - start);
+        // A CSS pixel, less what the arithmetic may lose.
+        let limit = style.scale_factor - 0.01;
+        let auto = style.auto_scrollbars();
+        point(auto.x && over.x >= limit, auto.y && over.y >= limit)
+    }
+
+    fn set_auto_gutters(&mut self, id: LayoutId, on: Point<bool>) {
+        let mut style = self.taffy.style(id.0).expect(EXPECT_MESSAGE).clone();
+        self.cache.nodes[node_key(id.0)]
+            .style
+            .make_room(&mut style, on);
+        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        if let Some(auto) = self.cache.auto_gutters.get_mut(&id) {
+            auto.on = on;
+        }
+    }
+
     /// `probe`: a measuring pass, whose measurements are not the final ones (a text keeps the
     /// lines it will paint).
-    fn run_taffy(
+    fn taffy_pass(
         &mut self,
         id: LayoutId,
         available_space: Size<AvailableSpace>,
@@ -600,6 +806,10 @@ impl TaffyLayoutEngine {
             transform(available_space.height),
         );
 
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.passes += 1;
+        }
         let contexts = &mut self.contexts;
         self.taffy
             .compute_layout_with_measure(
@@ -816,6 +1026,21 @@ impl TaffyLayoutEngine {
     }
 }
 
+/// KarUI: `id` has a new style, which starts without `Auto` gutters.
+fn track_gutters(
+    auto_gutters: &mut FxHashMap<LayoutId, AutoGutters>,
+    id: NodeId,
+    style: &LayoutStyle,
+) {
+    let auto = style.auto_scrollbars();
+    if auto.x || auto.y {
+        let gutters = auto_gutters.entry(LayoutId(id)).or_default();
+        gutters.on = Point::default();
+    } else {
+        auto_gutters.remove(&LayoutId(id));
+    }
+}
+
 impl LayoutCache {
     fn evict_unrequested(
         &mut self,
@@ -841,11 +1066,15 @@ impl LayoutCache {
         // dropped now rather than when the node is reused or removed.
         for &id in &self.free_nodes {
             contexts.remove(node_key(id));
+            self.auto_gutters.remove(&LayoutId(id));
             if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
             }
         }
         debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
+        for auto in self.auto_gutters.values_mut() {
+            auto.last = Some(auto.on);
+        }
         self.frame += 1;
     }
 }
@@ -942,6 +1171,7 @@ layout_style! {
     display: crate::Display,
     overflow: Point<crate::Overflow>,
     scrollbar_width: AbsoluteLength,
+    scrollbars: Option<Scrollbars>,
     position: crate::Position,
     inset: Edges<Length>,
     size: Size<Length>,
@@ -971,6 +1201,62 @@ layout_style! {
 }
 
 impl LayoutStyle {
+    /// KarUI: the axes with an `Auto` scrollbar that has a size.
+    fn auto_scrollbars(&self) -> Point<bool> {
+        self.scrollbars.map_or(Point::default(), |bars| Point {
+            x: bars.x == ScrollbarMode::Auto && bars.height > Pixels::ZERO,
+            y: bars.y == ScrollbarMode::Auto && bars.width > Pixels::ZERO,
+        })
+    }
+
+    /// KarUI: the space the scrollbars take, in device pixels, with the `Auto` ones that are `on`.
+    fn gutters(&self, on: Point<bool>) -> Size<f32> {
+        let Some(bars) = self.scrollbars else {
+            return Size::default();
+        };
+        let gutter = |mode, on, size: Pixels| match mode {
+            ScrollbarMode::Always => round_to_device_pixel(size.0, self.scale_factor),
+            ScrollbarMode::Auto if on => round_to_device_pixel(size.0, self.scale_factor),
+            _ => 0.,
+        };
+        size(
+            gutter(bars.y, on.y, bars.width),
+            gutter(bars.x, on.x, bars.height),
+        )
+    }
+
+    /// KarUI: gives `style` the space of the scrollbars. Taffy keeps `scrollbar_width` beside
+    /// each `Scroll` axis, one width for both. What a bar needs more than that is padding (none
+    /// is added to a percentage).
+    fn make_room(&self, style: &mut taffy::style::Style, on: Point<bool>) {
+        if self.scrollbars.is_none() {
+            return;
+        }
+        let gutters = self.gutters(on);
+        let axis = |overflow, gutter| match overflow {
+            _ if gutter > 0. => taffy::style::Overflow::Scroll,
+            crate::Overflow::Scroll => taffy::style::Overflow::Hidden,
+            overflow => overflow.into(),
+        };
+        style.overflow.x = axis(self.overflow.x, gutters.height);
+        style.overflow.y = axis(self.overflow.y, gutters.width);
+        let shared = if gutters.width > 0. && gutters.height > 0. {
+            gutters.width.min(gutters.height)
+        } else {
+            gutters.width.max(gutters.height)
+        };
+        style.scrollbar_width = shared;
+        let pad = |padding: DefiniteLength, gutter: f32| match padding {
+            DefiniteLength::Absolute(length) => {
+                let length: f32 = length.to_taffy(self.rem_size, self.scale_factor);
+                taffy::style::LengthPercentage::length(length + (gutter - shared).max(0.))
+            }
+            padding => padding.to_taffy(self.rem_size, self.scale_factor),
+        };
+        style.padding.right = pad(self.padding.right, gutters.width);
+        style.padding.bottom = pad(self.padding.bottom, gutters.height);
+    }
+
     fn to_taffy(&self) -> taffy::style::Style {
         use taffy::style_helpers::{fr, length, minmax, repeat};
 
@@ -1030,7 +1316,7 @@ impl LayoutStyle {
             min_size.height = taffy::style::LengthPercentageAuto::length(height.0 * scale_factor);
         }
 
-        taffy::style::Style {
+        let mut style = taffy::style::Style {
             display: self.display.into(),
             overflow: self.overflow.into(),
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
@@ -1073,7 +1359,9 @@ impl LayoutStyle {
                 .map(|location| to_grid_line(&location.column))
                 .unwrap_or_default(),
             ..Default::default()
-        }
+        };
+        self.make_room(&mut style, Point::default());
+        style
     }
 }
 
@@ -1303,11 +1591,12 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 mod tests {
     use super::*;
     use crate::{
-        AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        AnyElement, AnyWindowHandle, AppContext as _, Context, Div, Element, ElementId,
+        GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement,
+        ParentElement as _, Render, ScrollHandle, Stateful, StatefulInteractiveElement as _,
         Styled as _, TestAppContext, div, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        rems,
+        relative, rems,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1780,6 +2069,468 @@ mod tests {
             node_counts.windows(2).all(|pair| pair[0] == pair[1]),
             "{node_counts:?}"
         );
+    }
+
+    const BARS: Scrollbars = Scrollbars {
+        x: ScrollbarMode::Auto,
+        y: ScrollbarMode::Auto,
+        width: px(10.),
+        height: px(10.),
+    };
+
+    /// A box that scrolls both ways, with `bars`.
+    fn scroller(id: &'static str, handle: &ScrollHandle, bars: Scrollbars) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .overflow_scroll()
+            .track_scroll(handle)
+            .scrollbars(bars)
+    }
+
+    fn child(width: impl Into<Length> + Clone, height: f32) -> Div {
+        div()
+            .flex_none()
+            .w(width)
+            .h(px(height))
+            .debug_selector(|| "child".into())
+    }
+
+    /// One frame: what `build` makes of a 100x100 box, beside a sibling, so the box is no root.
+    fn boxed(
+        handle: &ScrollHandle,
+        bars: Scrollbars,
+        build: impl Fn(Stateful<Div>) -> Stateful<Div> + 'static,
+    ) -> Frame {
+        let handle = handle.clone();
+        frame(move |_| {
+            div()
+                .flex()
+                .child(build(
+                    scroller("box", &handle, bars).w(px(100.)).h(px(100.)),
+                ))
+                .child(div().w(px(20.)).h(px(20.)))
+                .into_any_element()
+        })
+    }
+
+    struct Seen {
+        gutters: Size<Pixels>,
+        /// The bounds of the element with the selector `child`.
+        child: Bounds<Pixels>,
+        max_offset: Point<Pixels>,
+        passes: usize,
+    }
+
+    /// Draws `frames` in one window that keeps its nodes, at `scale`.
+    fn draw_at(
+        cx: &mut TestAppContext,
+        scale: f32,
+        handle: &ScrollHandle,
+        frames: Vec<Frame>,
+    ) -> Vec<Seen> {
+        let count = frames.len();
+        let index = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let index = index.clone();
+            move |_, _| FrameView {
+                frame: index,
+                frames: Rc::new(frames),
+            }
+        });
+        (0..count)
+            .map(|frame| {
+                index.set(frame);
+                cx.update_window(window.into(), |_, window, cx| {
+                    if frame == 0 {
+                        // The frame drawn when the window opened doesn't count.
+                        window.set_scale_factor(scale);
+                        window.clear_layout_cache();
+                    }
+                    let before = window.layout_pass_count();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    Seen {
+                        gutters: handle.gutters(),
+                        child: window.rendered_frame.debug_bounds["child"],
+                        max_offset: handle.max_offset(),
+                        passes: window.layout_pass_count() - before,
+                    }
+                })
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn draw(cx: &mut TestAppContext, handle: &ScrollHandle, frames: Vec<Frame>) -> Vec<Seen> {
+        draw_at(cx, 1., handle, frames)
+    }
+
+    fn draw_one(
+        cx: &mut TestAppContext,
+        bars: Scrollbars,
+        build: impl Fn(Stateful<Div>) -> Stateful<Div> + 'static,
+    ) -> Seen {
+        let handle = ScrollHandle::new();
+        let frames = vec![boxed(&handle, bars, build)];
+        draw(cx, &handle, frames).remove(0)
+    }
+
+    fn gutters(width: f32, height: f32) -> Size<Pixels> {
+        size(px(width), px(height))
+    }
+
+    #[crate::test]
+    fn a_gutter_comes_with_one_pixel_of_overflow(cx: &mut TestAppContext) {
+        let fits = draw_one(cx, BARS, |b| b.child(child(relative(1.), 100.)));
+        assert_eq!(fits.gutters, gutters(0., 0.));
+        assert_eq!(fits.child.size.width, px(100.));
+        let over = draw_one(cx, BARS, |b| b.child(child(relative(1.), 101.)));
+        assert_eq!(over.gutters, gutters(10., 0.));
+        assert_eq!(over.child.size.width, px(90.));
+        assert_eq!(over.max_offset, point(px(0.), px(1.)));
+    }
+
+    #[crate::test]
+    fn the_overflow_that_counts_is_in_css_pixels(cx: &mut TestAppContext) {
+        let at = |cx: &mut TestAppContext, scale, height| {
+            let handle = ScrollHandle::new();
+            let frames = vec![boxed(&handle, BARS, move |b| {
+                b.child(child(relative(1.), height))
+            })];
+            let seen = draw_at(cx, scale, &handle, frames).remove(0);
+            (seen.gutters, seen.child.size.width)
+        };
+        // Half a pixel is one device pixel here.
+        assert_eq!(at(cx, 2., 100.5), (gutters(0., 0.), px(100.)));
+        assert_eq!(at(cx, 2., 101.), (gutters(10., 0.), px(90.)));
+        assert_eq!(at(cx, 1.5, 102.), (gutters(10., 0.), px(90.)));
+    }
+
+    /// Content that wraps: 60 px high in 96 px or more, else 120.
+    #[crate::test]
+    fn content_that_fits_without_a_gutter_gets_none(cx: &mut TestAppContext) {
+        let wraps = |b: Stateful<Div>| {
+            // Two 48 px pieces fit in one line of 100 px, not of 90.
+            let piece = || div().flex_none().w(px(48.)).h(px(60.));
+            b.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .w_full()
+                    .debug_selector(|| "child".into())
+                    .child(piece())
+                    .child(piece()),
+            )
+        };
+        let seen = draw_one(cx, BARS, wraps);
+        assert_eq!(seen.gutters, gutters(0., 0.));
+        assert_eq!(seen.child.size, size(px(100.), px(60.)));
+        // The same content in 90 px would overflow.
+        let seen = draw_one(
+            cx,
+            Scrollbars {
+                y: ScrollbarMode::Always,
+                ..BARS
+            },
+            wraps,
+        );
+        assert_eq!(seen.child.size, size(px(90.), px(120.)));
+    }
+
+    #[crate::test]
+    fn both_axes_get_a_gutter(cx: &mut TestAppContext) {
+        let seen = draw_one(cx, BARS, |b| {
+            b.child(div().w(px(200.)).h(px(20.)))
+                .child(child(relative(1.), 200.))
+        });
+        assert_eq!(seen.gutters, gutters(10., 10.));
+        assert_eq!(seen.max_offset, point(px(110.), px(130.)));
+        // The first gutter causes the second overflow.
+        let seen = draw_one(cx, BARS, |b| b.child(child(px(95.), 200.)));
+        assert_eq!(seen.gutters, gutters(10., 10.));
+        assert_eq!(seen.max_offset, point(px(5.), px(110.)));
+        assert_eq!(seen.passes, 3);
+        // Not on an axis that has no scrollbar.
+        let bars = Scrollbars {
+            x: ScrollbarMode::Never,
+            ..BARS
+        };
+        let seen = draw_one(cx, bars, |b| b.child(child(px(95.), 200.)));
+        assert_eq!(seen.gutters, gutters(10., 0.));
+    }
+
+    #[crate::test]
+    fn always_keeps_a_gutter(cx: &mut TestAppContext) {
+        let bars = Scrollbars {
+            x: ScrollbarMode::Never,
+            y: ScrollbarMode::Always,
+            ..BARS
+        };
+        let seen = draw_one(cx, bars, |b| b.child(child(relative(1.), 20.)));
+        assert_eq!(seen.gutters, gutters(10., 0.));
+        assert_eq!(seen.child.size.width, px(90.));
+        assert_eq!(seen.max_offset, point(px(0.), px(0.)));
+        assert_eq!(seen.passes, 1);
+    }
+
+    #[crate::test]
+    fn bars_of_two_sizes_each_take_their_own(cx: &mut TestAppContext) {
+        let bars = Scrollbars {
+            width: px(12.),
+            height: px(8.),
+            ..BARS
+        };
+        let seen = draw_one(cx, bars, |b| b.child(child(relative(1.), 200.)));
+        assert_eq!(
+            (seen.gutters, seen.child.size.width),
+            (gutters(12., 0.), px(88.))
+        );
+        for (width, height) in [(12., 8.), (8., 12.)] {
+            let bars = Scrollbars {
+                x: ScrollbarMode::Always,
+                y: ScrollbarMode::Always,
+                width: px(width),
+                height: px(height),
+            };
+            let seen = draw_one(cx, bars, |b| {
+                b.p(px(5.))
+                    .child(div().size_full().debug_selector(|| "child".into()))
+            });
+            assert_eq!(seen.gutters, gutters(width, height));
+            assert_eq!(seen.child.size, size(px(90. - width), px(90. - height)));
+        }
+        // A bar of no size takes no space and no pass.
+        let bars = Scrollbars {
+            width: px(0.),
+            ..BARS
+        };
+        let seen = draw_one(cx, bars, |b| b.child(child(relative(1.), 200.)));
+        assert_eq!((seen.gutters, seen.passes), (gutters(0., 0.), 1));
+    }
+
+    #[crate::test]
+    fn a_gutter_goes_in_the_frame_its_content_shrinks(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let with = |height| boxed(&handle, BARS, move |b| b.child(child(relative(1.), height)));
+        let mut frames = vec![with(200.), with(50.), with(200.)];
+        frames.extend((0..10).map(|_| with(200.)));
+        let seen = draw(cx, &handle, frames);
+        let widths: Vec<f32> = seen.iter().map(|s| s.child.size.width.into()).collect();
+        assert_eq!(widths[..3], [90., 100., 90.]);
+        assert_eq!(seen[1].gutters, gutters(0., 0.));
+        // Equal inputs: equal bounds, in one pass each.
+        for frame in &seen[3..] {
+            assert_eq!(frame.child, seen[2].child);
+            assert_eq!(frame.gutters, seen[2].gutters);
+            assert_eq!(frame.passes, 1);
+        }
+    }
+
+    /// The box's own content doesn't change here, only the space it gets.
+    #[crate::test]
+    fn a_gutter_follows_the_size_of_the_box(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let within = |height: f32| {
+            let handle = handle.clone();
+            frame(move |_| {
+                div()
+                    .child(
+                        div().w(px(100.)).h(px(height)).child(
+                            scroller("box", &handle, BARS)
+                                .size_full()
+                                .child(child(relative(1.), 150.)),
+                        ),
+                    )
+                    .into_any_element()
+            })
+        };
+        let seen = draw(
+            cx,
+            &handle,
+            vec![within(100.), within(150.), within(120.), within(120.)],
+        );
+        let got: Vec<_> = seen
+            .iter()
+            .map(|s| (f32::from(s.gutters.width), f32::from(s.child.size.width)))
+            .collect();
+        assert_eq!(got, [(10., 90.), (0., 100.), (10., 90.), (10., 90.)]);
+    }
+
+    #[crate::test]
+    fn a_scrolling_box_in_another_settles_with_it(cx: &mut TestAppContext) {
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let nested = |rows: f32| {
+            let inner = inner.clone();
+            boxed(&outer, BARS, move |b| {
+                b.child(
+                    scroller("inner", &inner, BARS)
+                        .w_full()
+                        .h(px(80.))
+                        .child(child(relative(1.), rows)),
+                )
+                .child(div().h(px(40.)))
+            })
+        };
+        let mut widths = Vec::new();
+        // The inner box's gutter, read a frame at a time.
+        for last in 1..=4 {
+            let frames = [200., 50., 200., 200.][..last]
+                .iter()
+                .map(|r| nested(*r))
+                .collect();
+            let seen = draw(cx, &outer, frames);
+            let seen = seen.last().unwrap();
+            assert_eq!(seen.gutters, gutters(10., 0.));
+            assert!(seen.passes <= 5, "{} passes", seen.passes);
+            widths.push((
+                f32::from(inner.gutters().width),
+                f32::from(seen.child.size.width),
+            ));
+        }
+        assert_eq!(widths, [(10., 80.), (0., 90.), (10., 80.), (10., 80.)]);
+    }
+
+    #[crate::test]
+    fn scrolling_takes_one_pass(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let at = |offset: f32| {
+            let set = handle.clone();
+            let build = boxed(&handle, BARS, |b| b.child(child(relative(1.), 500.)));
+            frame(move |window| {
+                set.set_offset(point(px(0.), px(-offset)));
+                build(window)
+            })
+        };
+        let seen = draw(cx, &handle, vec![at(0.), at(30.), at(60.)]);
+        assert_eq!(seen[0].passes, 2);
+        assert_eq!([seen[1].passes, seen[2].passes], [1, 1]);
+        assert_eq!(handle.offset().y, px(-60.));
+        assert!(seen.iter().all(|s| s.gutters == gutters(10., 0.)));
+    }
+
+    /// A cached box as wide as the space was in an earlier frame makes no sideways gutter when a
+    /// vertical one takes some of that; one that was too wide already keeps its gutter.
+    #[crate::test]
+    fn a_cached_box_makes_no_new_sideways_gutter(cx: &mut TestAppContext) {
+        let gutters_of = |cx: &mut TestAppContext, width: f32| {
+            let handle = ScrollHandle::new();
+            let with = |height| {
+                boxed(&handle, BARS, move |b| {
+                    let mut cached = child(px(width), 20.);
+                    cached.style().exact_width = Some(px(width));
+                    b.child(cached).child(div().h(px(height)))
+                })
+            };
+            let frames = vec![with(20.), with(200.)];
+            draw(cx, &handle, frames)
+                .iter()
+                .map(|s| s.gutters)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(gutters_of(cx, 100.), [gutters(0., 0.), gutters(10., 0.)]);
+        assert_eq!(gutters_of(cx, 120.), [gutters(0., 10.), gutters(10., 10.)]);
+    }
+
+    /// Kept nodes give what a new tree does, whatever came before.
+    #[crate::test]
+    fn gutters_match_uncached_frames(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let with = |width: f32, height: f32| {
+            boxed(&handle, BARS, move |b| b.child(child(px(width), height)))
+        };
+        let sizes = [
+            (95., 200.),
+            (95., 50.),
+            (120., 50.),
+            (120., 95.),
+            (90., 101.),
+            (50., 50.),
+        ];
+        let frames = sizes.map(|(w, h)| with(w, h)).into();
+        assert_frames_match_uncached(cx, frames);
+    }
+
+    /// `measure_subtree` settles for the size it tries and leaves the frame's gutters.
+    #[crate::test]
+    fn measuring_a_subtree_settles_its_gutters(cx: &mut TestAppContext) {
+        struct Measured {
+            child: AnyElement,
+            /// The size measured, and the gutters after it.
+            seen: Rc<Cell<(Size<Pixels>, Size<Pixels>)>>,
+        }
+        impl Element for Measured {
+            type RequestLayoutState = LayoutId;
+            type PrepaintState = ();
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, LayoutId) {
+                let id = self.child.request_layout(window, cx);
+                (id, id)
+            }
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                id: &mut LayoutId,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                self.child.prepaint(window, cx);
+                let space = size(
+                    AvailableSpace::Definite(px(100.)),
+                    AvailableSpace::MinContent,
+                );
+                let measured = window.measure_subtree(*id, space, cx);
+                self.seen.set((measured, window.layout_gutters(*id)));
+            }
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut LayoutId,
+                _: &mut (),
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                self.child.paint(window, cx);
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let seen = Rc::new(Cell::new(Default::default()));
+        let build = || {
+            let (handle, seen) = (handle.clone(), seen.clone());
+            frame(move |_| {
+                // 100 px high here: a gutter. On its own it is as high as its content.
+                let child = scroller("box", &handle, BARS)
+                    .w(px(100.))
+                    .h_full()
+                    .child(child(relative(1.), 150.))
+                    .into_any_element();
+                let seen = seen.clone();
+                div()
+                    .child(div().h(px(100.)).child(Measured { child, seen }))
+                    .into_any_element()
+            })
+        };
+        for frame in draw(cx, &handle, vec![build(), build(), build()]) {
+            assert_eq!(frame.gutters, gutters(10., 0.));
+            assert_eq!(frame.child.size.width, px(90.));
+        }
+        assert_eq!(seen.get(), (size(px(100.), px(150.)), gutters(10., 0.)));
     }
 
     #[test]

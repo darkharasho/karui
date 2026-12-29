@@ -23,7 +23,15 @@ fn styles() -> StyleTable {
             "box":{"variant":"base","order":1,"decl":{"position":"absolute","left":{"px":10},"top":{"px":20},"width":{"px":100},"height":{"px":40}}},
             "scroller":{"variant":"base","order":2,"decl":{"width":{"px":100},"height":{"px":200},"overflowY":"scroll"}},
             "tall":{"variant":"base","order":3,"decl":{"height":{"px":1000}}},
-            "row":{"variant":"base","order":4,"decl":{"height":{"px":100}}}
+            "row":{"variant":"base","order":4,"decl":{"height":{"px":100}}},
+            "auto-y":{"variant":"base","order":5,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"auto"}},
+            "auto-x":{"variant":"base","order":6,"decl":{"width":{"px":100},"height":{"px":100},"overflowX":"auto"}},
+            "auto":{"variant":"base","order":7,"decl":{"width":{"px":100},"height":{"px":100},"overflowX":"auto","overflowY":"auto"}},
+            "clip-x":{"variant":"base","order":8,"decl":{"overflowX":"hidden"}},
+            "wide":{"variant":"base","order":10,"decl":{"width":{"px":150},"height":{"px":20}}},
+            "w-100.6%":{"variant":"base","order":11,"decl":{"width":{"pct":100.6},"height":{"px":20}}},
+            "w-101%":{"variant":"base","order":12,"decl":{"width":{"pct":101},"height":{"px":20}}},
+            "w-full":{"variant":"base","order":13,"decl":{"width":{"pct":100},"height":{"px":20}}}
         },"root":{"fontSize":14}}"#,
     )
     .unwrap()
@@ -318,6 +326,57 @@ fn scrolled_frames_publish_current_layout(cx: &mut TestAppContext) {
     assert_eq!(rig.store().read(19, 2, READ), None);
     assert!(rig.store().read(20, 2, READ).is_some_and(|l| near(l.h, 100.0)));
     assert!(rig.store().read(10, 2, READ).is_some());
+}
+
+/// The size left for the content of a box of class `outer` that holds a box of each of `inner`.
+fn client(cx: &mut TestAppContext, outer: &str, inner: &[&str]) -> (f32, f32) {
+    let mut batch = format!(r#"[["c",3,"div",{{"className":"{outer}"}}]"#);
+    for (i, class) in inner.iter().enumerate() {
+        let id = 10 + i;
+        batch.push_str(&format!(r#",["c",{id},"div",{{"className":"{class}"}}],["a",3,{id}]"#));
+    }
+    batch.push_str(r#",["a",0,3]]"#);
+    let (_cx, rig) = open(cx, &batch);
+    let l = rig.store().read(3, 0, READ).unwrap();
+    assert!(near(l.w, 100.0) && near(l.h, 100.0), "{l:?}");
+    (l.client_width, l.client_height)
+}
+
+#[gpui::test]
+fn an_overflowing_box_gives_its_scrollbars_their_space(cx: &mut TestAppContext) {
+    assert_eq!(client(cx, "auto", &["row"]), (100.0, 100.0));
+    assert_eq!(client(cx, "auto", &["row", "w-full"]), (90.0, 100.0));
+    assert_eq!(client(cx, "auto", &["wide"]), (100.0, 90.0));
+    assert_eq!(client(cx, "auto", &["wide", "tall"]), (90.0, 90.0));
+    // The box still scrolls to the end of what it holds.
+    let (cx, rig) = open(cx, r#"[["c",3,"div",{"className":"auto"}],["c",4,"div",{"className":"wide"}],["c",5,"div",{"className":"tall"}],["a",3,4],["a",3,5],["a",0,3]]"#);
+    rig.batch(cx, r#"[["p",3,{"__scrollTop":5000},[]]]"#);
+    redraw(cx);
+    let l = rig.store().read(3, 1, READ).unwrap();
+    assert_eq!((l.scroll_top, l.scroll_height, l.client_height), (930.0, 1020.0, 90.0));
+}
+
+/// `overflow: auto` on one axis makes a `visible` other one `auto` too, as in CSS.
+#[gpui::test]
+fn overflow_auto_on_one_axis_is_auto_on_both(cx: &mut TestAppContext) {
+    assert_eq!(client(cx, "auto-y", &["wide"]), (100.0, 90.0));
+    assert_eq!(client(cx, "auto-x", &["tall"]), (90.0, 100.0));
+    // `scroll` is always there; the other axis is `auto`.
+    let (_cx, rig) = open(cx, r#"[["c",3,"div",{"className":"scroller"}],["c",4,"div",{"className":"wide"}],["a",3,4],["a",0,3]]"#);
+    let l = rig.store().read(3, 0, READ).unwrap();
+    assert_eq!((l.client_width, l.client_height), (90.0, 190.0));
+}
+
+#[gpui::test]
+fn less_than_a_pixel_of_overflow_makes_no_gutter(cx: &mut TestAppContext) {
+    assert_eq!(client(cx, "auto-y", &["w-100.6%"]), (100.0, 100.0));
+    assert_eq!(client(cx, "auto-y", &["w-101%"]), (100.0, 90.0));
+}
+
+#[gpui::test]
+fn an_axis_that_hides_its_overflow_has_no_gutter(cx: &mut TestAppContext) {
+    assert_eq!(client(cx, "auto-y clip-x", &["wide"]), (100.0, 100.0));
+    assert_eq!(client(cx, "auto-y clip-x", &["wide", "tall"]), (90.0, 100.0));
 }
 
 /// A node that stops being drawn with no tree change (a summary click closes its details) must

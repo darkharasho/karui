@@ -53,7 +53,7 @@ use karui_tree::{Cascade, Decl, EventMask, Node, NodeKind, Overflow, Position, T
 
 use crate::commands::PageKey;
 use crate::stacking::HitSlot;
-use crate::view::{Inherited, WindowView};
+use crate::view::{Inherited, ScrollHandles, WindowView};
 
 /// The nodes of the frame's reused pieces, shared with the per-frame prunes (which count them as
 /// built) instead of copied into each one's set.
@@ -207,7 +207,7 @@ pub(crate) struct Record {
     pub(crate) size: Option<Size<Pixels>>,
     /// The root's part in its parent's layout (margins, position, flex), for the cached box.
     pub(crate) outer: Option<StyleRefinement>,
-    /// The root's tree parent, and its size when the piece was last measured.
+    /// The root's tree parent, and its [`inner_size`] when the piece was last measured.
     pub(crate) parent_node: Option<u64>,
     pub(crate) parent_size: Option<Size<Pixels>>,
     /// The parent can stretch the root on its cross axis (a flex row or a grid): the cached box
@@ -396,6 +396,7 @@ impl Pieces {
         band: usize,
         restyled: &[u64],
         bounds: &RefCell<HashMap<u64, Bounds<Pixels>>>,
+        scroll: &ScrollHandles,
         drawn: &RefCell<HashSet<u64>>,
     ) {
         self.frame += 1;
@@ -459,7 +460,7 @@ impl Pieces {
             self.dirty.borrow_mut().extend(self.by_root.keys().copied());
         }
         // What the pieces that rendered last frame drew, relative to their origins.
-        let (bounds, drawn) = (bounds.borrow(), drawn.borrow());
+        let (bounds, scroll, drawn) = (bounds.borrow(), scroll.borrow(), drawn.borrow());
         let mut intrinsic = self.intrinsic.borrow_mut();
         let mut resized_parents = Vec::new();
         for (root, rec) in self.records.borrow_mut().iter_mut() {
@@ -480,7 +481,7 @@ impl Pieces {
                 .collect();
             if rec.mode == Mode::Measure {
                 let old = rec.size.replace(origin.size);
-                rec.parent_size = tree.parent(*root).and_then(|p| bounds.get(&p)).map(|b| b.size);
+                rec.parent_size = tree.parent(*root).and_then(|p| inner_size(p, &bounds, &scroll));
                 rec.exact = exact;
                 // Its own height, unless its box is shorter (a `max-height`).
                 let height = exact.map_or(f32::from(origin.size.height), |e| f32::from(e.height));
@@ -645,9 +646,10 @@ impl Pieces {
         match (measure, rec.size, rec.outer.clone()) {
             (false, Some(size), Some(mut style)) => {
                 rec.mode = Mode::Cached;
-                // The unsnapped sizes, where known (see `Record::exact`).
+                // The unsnapped sizes, where known (see `Record::exact`). An exact width says that
+                // it followed the parent's (GPUI makes no new scrollbar for it).
                 style.size.width = Some(size.width.into());
-                style.exact_width = rec.exact.map(|e| e.width);
+                style.exact_width = rec.exact.filter(|_| !rec.sized).map(|e| e.width);
                 // Where the row stretches it, the box sizes from the content and the row's stretch.
                 match rec.content.filter(|_| watch_height) {
                     Some(content) => {
@@ -801,11 +803,12 @@ impl Pieces {
         &self,
         placed: Vec<u64>,
         bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+        scroll: ScrollHandles,
         drawn: Rc<RefCell<HashSet<u64>>>,
         images: crate::images::SharedWatch,
         view: EntityId,
     ) -> Fixup {
-        Fixup { records: self.records.clone(), marker: self.marker(), placed, skipped: Default::default(), parent_moved: Default::default(), frame: self.frame, bounds, drawn, images, view, time: self.fixup_time.clone() }
+        Fixup { records: self.records.clone(), marker: self.marker(), placed, skipped: Default::default(), parent_moved: Default::default(), frame: self.frame, bounds, scroll, drawn, images, view, time: self.fixup_time.clone() }
     }
 }
 
@@ -1000,6 +1003,12 @@ impl Element for Probe {
     }
 }
 
+/// The space node `id` had for its children when last drawn: its box, less its scrollbars.
+pub(crate) fn inner_size(id: u64, bounds: &HashMap<u64, Bounds<Pixels>>, scroll: &HashMap<u64, gpui::ScrollHandle>) -> Option<Size<Pixels>> {
+    let size = bounds.get(&id)?.size;
+    Some(scroll.get(&id).map_or(size, |handle| size - handle.gutters()))
+}
+
 /// Whether the parent a cached piece was measured in is a different width now.
 fn parent_changed(now: Size<Pixels>, then: Size<Pixels>) -> bool {
     (f32::from(now.width) - f32::from(then.width)).abs() > 0.01
@@ -1020,6 +1029,7 @@ pub(crate) struct Fixup {
     parent_moved: std::cell::RefCell<HashSet<u64>>,
     frame: u64,
     bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    scroll: ScrollHandles,
     drawn: Rc<RefCell<HashSet<u64>>>,
     /// The images' watches (see `WindowView::recorder`), checked for a piece GPUI replayed at a
     /// new origin (Task 12), whose recorders did not run.
@@ -1053,7 +1063,7 @@ impl Fixup {
         let mut records = self.records.borrow_mut();
         let mut stale = Vec::new();
         let (mut bounds, mut drawn) = (self.bounds.borrow_mut(), self.drawn.borrow_mut());
-        let images = self.images.borrow();
+        let (scroll, images) = (self.scroll.borrow(), self.images.borrow());
         let (viewport, scale) = (window.viewport_size(), window.scale_factor());
         // Parents first: a reused piece puts its children pieces' roots in place.
         let mut seen = HashSet::new();
@@ -1070,8 +1080,8 @@ impl Fixup {
                 let parent_moved = rec
                     .parent_node
                     .filter(|p| drawn.contains(p))
-                    .and_then(|p| bounds.get(&p))
-                    .is_some_and(|b| rec.parent_size.is_some_and(|then| parent_changed(b.size, then)));
+                    .and_then(|p| inner_size(p, &bounds, &scroll))
+                    .is_some_and(|now| rec.parent_size.is_some_and(|then| parent_changed(now, then)));
                 if parent_moved && self.parent_moved.borrow_mut().insert(root) {
                     stale.push(root);
                 }

@@ -1718,18 +1718,19 @@ fn assert_tab_scrolls(cx: &mut TestAppContext, batch: &str, left: bool, steps: &
     }
 }
 
-/// Buttons at 0..40, 80..120 and 320..360 of a 100 px port.
+/// Buttons at 0..40, 80..120 and 320..360 of a 90 px port: the 100 px box less the scrollbar that
+/// the 200 px wide and high gaps cause.
 const STOPS: [(bool, u64, f32); 6] = [
     // All of it shows: no scroll.
     (false, 4, 0.0),
     // Part of it shows: to the closest edge, here the bottom (or right) one.
-    (false, 5, 20.0),
+    (false, 5, 30.0),
     // None of it shows: centred.
-    (false, 6, 290.0),
-    (true, 5, 50.0),
+    (false, 6, 295.0),
+    (true, 5, 55.0),
     // Part of it shows, past the start edge.
     (true, 4, 0.0),
-    (false, 5, 20.0),
+    (false, 5, 30.0),
 ];
 
 #[gpui::test]
@@ -1750,10 +1751,11 @@ fn tab_scrolls_sideways_too(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn tab_measures_the_scroll_port_inside_the_borders(cx: &mut TestAppContext) {
-    // The port is 80 px (10..90); button 5 is at 70..110 of the box, so 20 px of it are outside.
+    // The port is 70 px (10..80), as the wide gap causes a scrollbar; button 5 is at 70..110 of
+    // the box, so 30 px of it are outside.
     let batch = r#"[["c",3,"div",{"className":"scroller bordered"}],["c",4,"div",{"className":"gap-60"}],["c",5,"button",{"className":"item"}],
         ["c",11,"div",{"className":"gap-200"}],["a",3,4],["a",3,5],["a",3,11],["a",0,3]]"#;
-    assert_tab_scrolls(cx, batch, false, &[(false, 5, 20.0)]);
+    assert_tab_scrolls(cx, batch, false, &[(false, 5, 30.0)]);
 }
 
 #[gpui::test]

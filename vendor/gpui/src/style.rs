@@ -190,6 +190,8 @@ pub struct Style {
     pub overflow: Point<Overflow>,
     /// How much space (in points) should be reserved for the scrollbars of `Overflow::Scroll` and `Overflow::Auto` nodes.
     pub scrollbar_width: AbsoluteLength,
+    /// KarUI: the scrollbars the box makes room for, in place of `scrollbar_width`.
+    pub scrollbars: Option<Scrollbars>,
     /// Whether both x and y axis should be scrollable at the same time.
     pub allow_concurrent_scroll: bool,
     /// Whether scrolling should be restricted to the input gesture's axis.
@@ -324,7 +326,8 @@ pub struct Style {
     /// KarUI: a width, height and minimum height taken as given, not snapped to device pixels as
     /// `size` and `min_size` are. When set they replace those. A cached box that must take the
     /// exact size its content laid out at (a fraction of a pixel included) uses them, so the
-    /// layout around it is the one its content gave.
+    /// layout around it is the one its content gave. A width that is too wide for the parent since
+    /// this frame makes no sideways scrollbar there (`scrollbars`).
     pub exact_width: Option<Pixels>,
     /// KarUI: see `exact_width`.
     pub exact_height: Option<Pixels>,
@@ -383,6 +386,31 @@ pub struct KaruiOutline {
     pub color: Hsla,
     /// Outer corner radius; `None` follows the element's corners.
     pub radius: Option<Pixels>,
+}
+
+/// KarUI: the space a box keeps for its scrollbars (`Style::scrollbars`). An axis with room for a
+/// bar is one that scrolls (`Overflow::Scroll`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Scrollbars {
+    /// Whether scrolling sideways has a bar, at the bottom.
+    pub x: ScrollbarMode,
+    /// Whether scrolling up and down has a bar, on the right.
+    pub y: ScrollbarMode,
+    /// The width of the vertical bar.
+    pub width: Pixels,
+    /// The height of the horizontal bar.
+    pub height: Pixels,
+}
+
+/// KarUI: when a scrollbar takes space.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ScrollbarMode {
+    /// Not at all.
+    Never,
+    /// While the content overflows by 1 px or more.
+    Auto,
+    /// Always.
+    Always,
 }
 
 /// The possible values of the box-shadow property
@@ -849,6 +877,7 @@ impl Default for Style {
             allow_concurrent_scroll: false,
             restrict_scroll_to_axis: false,
             scrollbar_width: AbsoluteLength::default(),
+            scrollbars: None,
             position: Position::Relative,
             inset: Edges::auto(),
             margin: Edges::<Length>::zero(),

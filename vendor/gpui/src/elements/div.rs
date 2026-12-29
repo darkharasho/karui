@@ -1960,6 +1960,8 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    /// KarUI: the `Div`'s own node, for the space its scrollbars take.
+    layout_id: LayoutId,
 }
 
 /// Interactivity state displayed an manipulated in the inspector.
@@ -2065,7 +2067,13 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                layout_id,
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -2095,8 +2103,10 @@ impl Element for Div {
         if let Some(handle) = self.interactivity.scroll_anchor.as_ref() {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
+        let gutters = window.layout_gutters(request_layout.layout_id);
+        self.interactivity.gutters = gutters;
         let content_size = if request_layout.child_layout_ids.is_empty() {
-            bounds.size
+            bounds.size - gutters
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut state = scroll_handle.0.borrow_mut();
             state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
@@ -2236,6 +2246,8 @@ pub struct Interactivity {
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
     pub(crate) content_size: Size<Pixels>,
+    /// KarUI: the space the scrollbars take (see `ScrollHandle::gutters`).
+    pub(crate) gutters: Size<Pixels>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
@@ -2573,6 +2585,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.gutters = self.gutters;
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2599,7 +2612,8 @@ impl Interactivity {
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
             let padded_content_size = self.content_size + padding_size;
-            let scroll_max = Point::from(padded_content_size - bounds.size)
+            // KarUI: the content shows in what the scrollbars leave.
+            let scroll_max = Point::from(padded_content_size + self.gutters - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
@@ -4389,6 +4403,8 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
+    /// KarUI: see [`ScrollHandle::gutters`].
+    gutters: Size<Pixels>,
     max_offset: Point<Pixels>,
     child_bounds: Vec<Bounds<Pixels>>,
     scroll_to_bottom: bool,
@@ -4480,6 +4496,12 @@ impl ScrollHandle {
         self.0.borrow().bounds
     }
 
+    /// KarUI: the space the scrollbars take from the box, as last drawn. `width` is the vertical
+    /// bar's, `height` the horizontal one's; zero when there is none.
+    pub fn gutters(&self) -> Size<Pixels> {
+        self.0.borrow().gutters
+    }
+
     /// Get the bounds for a specific child.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
         self.0.borrow().child_bounds.get(ix).cloned()
@@ -4514,6 +4536,8 @@ impl ScrollHandle {
             return;
         };
 
+        // KarUI: an item is in view where no scrollbar takes the space.
+        let viewport = Bounds::new(state.bounds.origin, state.bounds.size - state.gutters);
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
@@ -4522,13 +4546,13 @@ impl ScrollHandle {
                     ScrollStrategy::FirstVisible => {
                         if state.overflow.y == Overflow::Scroll {
                             let child_height = bounds.size.height;
-                            let viewport_height = state.bounds.size.height;
+                            let viewport_height = viewport.size.height;
                             if child_height > viewport_height {
                                 scroll_offset.y = state.bounds.top() - bounds.top();
                             } else if bounds.top() + scroll_offset.y < state.bounds.top() {
                                 scroll_offset.y = state.bounds.top() - bounds.top();
-                            } else if bounds.bottom() + scroll_offset.y > state.bounds.bottom() {
-                                scroll_offset.y = state.bounds.bottom() - bounds.bottom();
+                            } else if bounds.bottom() + scroll_offset.y > viewport.bottom() {
+                                scroll_offset.y = viewport.bottom() - bounds.bottom();
                             }
                         }
                     }
@@ -4539,13 +4563,13 @@ impl ScrollHandle {
 
                 if state.overflow.x == Overflow::Scroll {
                     let child_width = bounds.size.width;
-                    let viewport_width = state.bounds.size.width;
+                    let viewport_width = viewport.size.width;
                     if child_width > viewport_width {
                         scroll_offset.x = state.bounds.left() - bounds.left();
                     } else if bounds.left() + scroll_offset.x < state.bounds.left() {
                         scroll_offset.x = state.bounds.left() - bounds.left();
-                    } else if bounds.right() + scroll_offset.x > state.bounds.right() {
-                        scroll_offset.x = state.bounds.right() - bounds.right();
+                    } else if bounds.right() + scroll_offset.x > viewport.right() {
+                        scroll_offset.x = viewport.right() - bounds.right();
                     }
                 }
                 None
@@ -5073,6 +5097,22 @@ mod tests {
         handle.scroll_to_active_item();
 
         assert_eq!(handle.offset().x, px(-25.));
+    }
+
+    /// KarUI: an item under a scrollbar isn't in view.
+    #[test]
+    fn scroll_handle_leaves_scrollbars_out_of_the_view() {
+        let handle = ScrollHandle::new();
+        {
+            let mut state = handle.0.borrow_mut();
+            state.bounds = Bounds::new(point(px(0.), px(0.)), size(px(80.), px(80.)));
+            state.gutters = size(px(10.), px(8.));
+            state.child_bounds = vec![Bounds::new(point(px(60.), px(60.)), size(px(20.), px(20.)))];
+            state.overflow = point(Overflow::Scroll, Overflow::Scroll);
+        }
+        handle.scroll_to_item(0);
+        handle.scroll_to_active_item();
+        assert_eq!(handle.offset(), point(px(-10.), px(-8.)));
     }
 
     #[test]

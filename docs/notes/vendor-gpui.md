@@ -139,3 +139,16 @@ A change marked `KarUI` in `src/text_system.rs`. When a font's family isn't inst
 - **Upstream test changed.** `caches_resolved_font_fallbacks` asked for a bold italic font and expected the regular fallback; that was the bug, so it now expects the bold italic one.
 - **The requested font's `fallbacks` list is dropped in the lookup (M3 final review I1).** The fallback is looked up as `Font { family, fallbacks: None, ..font }`. cosmic-text keys a loaded font by family, features and fallbacks, so carrying the requested list loaded the same fallback face once per distinct list; now it is loaded once per family, weight and style.
 - **Tests:** `text_system::font_resolution_tests::fallback_keeps_the_requested_weight`, `caches_resolved_font_fallbacks`, `fallback_face_is_loaded_once_whatever_the_fallbacks_list`; the host's `tests/parity.rs` with only DejaVu and Liberation installed.
+
+## Scrollbars take their space in layout (M5 Task 2)
+
+A change marked `KarUI` in `src/style.rs`, `src/styled.rs`, `src/taffy.rs`, `src/window.rs` and `src/elements/div.rs`. Stock GPUI reserves `scrollbar_width` beside every `Overflow::Scroll` axis, needed or not. CSS's `overflow: auto` takes the space only while the content overflows.
+
+- **`Style::scrollbars: Option<Scrollbars>`** gives each axis a `ScrollbarMode` (`Never`, `Auto`, `Always`), and the vertical bar's width and the horizontal one's height. Without it nothing changes.
+- **How it settles** (`TaffyLayoutEngine::run_taffy`). As in Chromium, a node whose subtree changed (it is dirty in Taffy) starts with the space of its `Always` bars only. After each pass, an `Auto` axis whose children reach 1 CSS px or more out of the content box gets its gutter, and the tree is laid out again. Gutters are only added while a node settles, so that takes at most two extra passes per nesting level. A clean node keeps its gutters and costs no pass. If its box got another size (a window resize), it starts again too, which takes one pass more. `measure_subtree` settles the same way, then puts the frame's gutters back.
+- **What overflows** is read from the node's children, as a `Div`'s scroll range is, not from what overflows them in turn. Content before the start doesn't count, nor does the first child's margin.
+- **In Taffy,** an axis with a gutter is `Scroll` and one without is `Hidden`. Taffy has one width for both axes: when both have a gutter and their sizes differ, the rest of the larger one is padding. Then a box with a percentage padding on that side, or a child placed absolutely, gets the smaller size.
+- **A cached box** (`exact_width`) that was as wide as the space of an earlier frame makes no sideways gutter when a vertical one appears. The host measures it again in the next frame.
+- **`ScrollHandle::gutters()`** gives the space as last drawn. The scroll range and `scroll_to_item` leave it out of the viewport.
+- **Cost.** A frame that changes something in a box with a gutter (a card that comes into view) lays the tree out twice. In the scroll bench that is 0.4 ms of 16.
+- **Tests:** `taffy::tests` (`a_gutter_*`, `both_axes_get_a_gutter`, `scrolling_takes_one_pass`, ...), counted with `Window::layout_pass_count`; the host's `tests/layout.rs`, `tests/pieces.rs` (`scrollbar_that_comes_relays_cached_piece_next_frame`) and `tests/parity.rs`.

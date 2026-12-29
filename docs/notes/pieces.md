@@ -107,6 +107,10 @@ outside the piece reaches the screen.
   grid with no window resize, touches no node near the piece. The frame is laid out with the old
   width. `Fixup` then compares each cached piece's parent with its last measured size, marks the
   stale pieces and asks for the next frame, which measures them. No other input is needed.
+- **A scrollbar that comes or goes** changes the space of the pieces its box holds: "size" above is
+  the parent's box less its scrollbars (`piece::inner_size`). In the frame in between, a piece that is
+  too wide only because of the new scrollbar makes no sideways one (`exact_width` in
+  `vendor-gpui.md`).
 
 No other case takes a correction frame. A piece whose root has its own size is never re-laid for
 its parent's width, in either case. A piece whose root has an explicit height (or a percentage

@@ -7,6 +7,7 @@ export interface KarLayout {
   height: number;
   scrollTop: number;
   scrollHeight: number;
+  clientWidth: number;
   clientHeight: number;
   /** False when the node is not drawn (hidden, or under a hidden ancestor). */
   visible: boolean;

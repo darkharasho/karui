@@ -100,6 +100,7 @@ pub struct NodeLayout {
     pub h: f32,
     pub scroll_top: f32,
     pub scroll_height: f32,
+    pub client_width: f32,
     pub client_height: f32,
     /// False when the node is not drawn (hidden, or under a hidden ancestor).
     pub visible: bool,
@@ -455,6 +456,7 @@ fn layout(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
         ("height".into(), number(l.h)),
         ("scrollTop".into(), number(l.scroll_top)),
         ("scrollHeight".into(), number(l.scroll_height)),
+        ("clientWidth".into(), number(l.client_width)),
         ("clientHeight".into(), number(l.client_height)),
         ("visible".into(), OpValue::Bool(l.visible)),
     ]))
