@@ -20,8 +20,8 @@ const XKB = ['libxkbcommon.so.0', 'libxkbcommon-x11.so.0', 'libxcb-xkb.so.1']
 
 function checkLibraries(lib) {
   const missing = XKB.filter((name) => !existsSync(join(lib, name)))
-  if (missing.length && missing.length < XKB.length) {
-    throw new Error(`${lib} has part of the XKB libraries, without ${missing.join(' and ')}`)
+  if (missing.length) {
+    throw new Error(`${lib} has no ${missing.join(', ')}, which the host needs: make the host with scripts/build-host-linux.sh`)
   }
 }
 
@@ -41,10 +41,8 @@ function placeHost(hostDir, out, name, platform) {
       chmodSync(join(out, to), 0o755)
     }
     const lib = join(hostDir, 'lib')
-    if (existsSync(lib)) {
-      checkLibraries(lib)
-      cpSync(lib, join(out, 'lib'), { recursive: true })
-    }
+    checkLibraries(lib)
+    cpSync(lib, join(out, 'lib'), { recursive: true })
   }
 }
 

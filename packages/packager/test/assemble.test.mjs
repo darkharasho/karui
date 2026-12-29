@@ -1,9 +1,9 @@
-import { copyFileSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { productName, readAppConfig } from '../src/app-config.mjs'
 import { assemble } from '../src/assemble.mjs'
-import { fixtureApp, fixtureHost, fixtureHostWin, tempDir } from './fixture-app.mjs'
+import { fixtureApp, fixtureHost, fixtureHostWin, tempDir, XKB } from './fixture-app.mjs'
 
 /** The fixture app assembled, for Linux unless `platform` says otherwise. */
 function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version, platform = 'linux' } = {}) {
@@ -26,7 +26,7 @@ describe('assemble', () => {
   it('lays the app out as the spec says', () => {
     const dir = assembled()
     expect(readdirSync(dir).sort()).toEqual(['hml', 'hml-host', 'lib', 'resources'])
-    expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1'])
+    expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1', ...XKB])
     expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json', 'karui-app.json'])
     // The app's own resources folder is in it too: HML's main process loads its icon from there.
     expect(readdirSync(join(dir, 'resources/app')).sort()).toEqual(['LICENSE', 'node_modules', 'out', 'package.json', 'resources'])
@@ -69,14 +69,15 @@ describe('assemble', () => {
     expect(executable(join(assembled(), 'resources/app/node_modules/7zip-bin/linux/x64/7za'))).toBe(true)
   })
 
-  it('takes the XKB libraries together or not at all', () => {
-    const xkb = ['libxcb-xkb.so.1', 'libxkbcommon-x11.so.0', 'libxkbcommon.so.0']
-    const dir = assembled({ hostDir: fixtureHost(xkb) })
-    expect(readdirSync(join(dir, 'lib')).sort()).toEqual(['libextra.so.1', ...xkb])
-    for (const missing of xkb) {
-      const hostDir = fixtureHost(xkb.filter((name) => name !== missing))
-      expect(() => assembled({ hostDir })).toThrow(`without ${missing}`)
+  it('refuses a Linux host without its XKB libraries', () => {
+    for (const missing of XKB) {
+      const hostDir = fixtureHost(XKB.filter((name) => name !== missing))
+      expect(() => assembled({ hostDir })).toThrow(`has no ${missing}, which`)
     }
+    expect(() => assembled({ hostDir: fixtureHost([]) })).toThrow(/has no libxkbcommon\.so\.0, .*build-host-linux\.sh/)
+    const hostDir = fixtureHost()
+    rmSync(join(hostDir, 'lib'), { recursive: true })
+    expect(() => assembled({ hostDir })).toThrow(/has no libxkbcommon\.so\.0, /)
   })
 
   it('refuses a package.json with a productName', () => {

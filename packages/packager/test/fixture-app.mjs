@@ -93,8 +93,11 @@ export function fixtureApp({ packageJson = {} } = {}) {
   return dir
 }
 
+/** The libraries a Linux host comes with. */
+export const XKB = ['libxcb-xkb.so.1', 'libxkbcommon-x11.so.0', 'libxkbcommon.so.0']
+
 /** A host dir, with `libraries` in lib/ besides libextra. */
-export function fixtureHost(libraries = []) {
+export function fixtureHost(libraries = XKB) {
   const dir = tempDir('host')
   copyFileSync(stubElf, join(dir, 'karui'))
   // npm's and CI's archives can lose the executable bit.
