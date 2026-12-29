@@ -43,6 +43,8 @@ describe.skipIf(!runs)('the installer\'s check for a running app', { timeout: 60
       encoding: 'utf8'
     })
     expect(run.status, run.stdout + run.stderr).toBe(0)
+    // Windows can take seconds over a new program's first start, which is not what the tests time.
+    expect(await check(join(work, 'none'))).toMatchObject({ status: 0 })
   }, 300_000)
   afterEach(() => started.splice(0).forEach((app) => app.kill()))
 
