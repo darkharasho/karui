@@ -438,22 +438,27 @@ const CASES = {
   },
 
   async data(open) {
-    const chain = await open()
-    const { builds, places, session } = chain
-    await chain.install(builds.published)
-    let pid = await chain.start('electron', PUBLISHED)
-    await chain.writeSecrets(pid)
-    const [before, key] = [snapshot(places.home), await chain.keyHash()]
-    assert.equal(Object.keys(before).length, 1 + 3 + 3 * 4, 'the files of the seeded profile')
-    for (const [feed, engine, version] of [[builds.first, 'karui', '1.90.0'], [builds.back, 'electron', '1.90.1']]) {
-      pid = await chain.updateByRestart(pid, feed, engine, version)
-      await chain.checkSecrets(pid)
-      // Offline: HML must not give the shared profile up.
-      await session.ask(pid, 'invoke', { channel: 'hml:syncNow', args: [OWNER.game, OWNER.profileId] })
-      assert.deepEqual(snapshot(places.home), before, `the files after the update to ${version}`)
-      assert.equal(await chain.keyHash(), key, `the key after the update to ${version}`)
+    // From KarUI on to a later KarUI, and back to Electron: both are 1.90.1, so each way starts afresh.
+    for (const [last, engine] of [['second', 'karui'], ['back', 'electron']]) {
+      const chain = await open()
+      const { builds, places, session } = chain
+      await chain.install(builds.published)
+      let pid = await chain.start('electron', PUBLISHED)
+      await chain.writeSecrets(pid)
+      const [before, key] = [snapshot(places.home), await chain.keyHash()]
+      assert.equal(Object.keys(before).length, 1 + 3 + 3 * 4, 'the files of the seeded profile')
+      for (const [feed, next, version] of [[builds.first, 'karui', '1.90.0'], [builds[last], engine, '1.90.1']]) {
+        const where = `after the update to ${next} ${version}`
+        pid = await chain.updateByRestart(pid, feed, next, version)
+        await chain.checkSecrets(pid)
+        // Offline: HML must not give the shared profile up.
+        await session.ask(pid, 'invoke', { channel: 'hml:syncNow', args: [OWNER.game, OWNER.profileId] })
+        assert.deepEqual(snapshot(places.home), before, `the files ${where}`)
+        assert.equal(await chain.keyHash(), key, `the key ${where}`)
+      }
+      await chain.checkAlways()
+      console.log(`  data and secrets kept: ${PUBLISHED}, karui 1.90.0, ${engine} 1.90.1`)
     }
-    await chain.checkAlways()
   },
 
   // The packages as users get them, taken by updaters that check who signed them.
