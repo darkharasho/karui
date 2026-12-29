@@ -111,6 +111,10 @@ fn main() {
                 leave(2);
             }
         };
+        #[cfg(target_os = "linux")]
+        if !karui_rescue::is_windowless(&command_line) {
+            karui_electron::tell_when_refused(packaged::display_name(&app_dir));
+        }
         launch::run(AppOptions { app_dir, argv: app_args, packaged_exec, no_renderer: flag("--no-renderer"), bench, ..Default::default() })
     } else {
         eprintln!("{USAGE}");

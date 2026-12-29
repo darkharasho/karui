@@ -98,8 +98,8 @@
   a `safeStorage` key on Windows. The one saved last stays, and what the other encrypted can't be read.
 - **After a reload,** an `<img>` with the same node and `src` may get no `load` event, and a file drag in
   progress keeps its old target.
-- **KarUI doesn't start, and only says so on stderr,** when another KarUI still has the data folder and can't be
-  ended safely.
+- **KarUI doesn't start** when another KarUI still has the data folder and can't be ended safely. A launch with a
+  window says so in a dialog, a command only on stderr.
 - **`safeStorage` is unavailable on Linux while any keyring is locked, until the app has a key.** If the Secret
   Service shows no item for the app and a keyring other than the default one is locked, the item may be in there, so
   KarUI neither asks for that keyring nor makes a key. Once the app's item is found, other keyrings don't matter.

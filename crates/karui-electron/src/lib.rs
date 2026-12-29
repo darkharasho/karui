@@ -25,6 +25,8 @@ pub use ops::shell::{is_openable, open_external};
 #[cfg(unix)]
 pub use ops::single_instance::electron_holder;
 pub use ops::single_instance::leave_data_folder;
+#[cfg(target_os = "linux")]
+pub use ops::single_instance::tell_when_refused;
 #[cfg(any(test, feature = "test-support"))]
 pub use ops::shell::blocked_openers;
 pub use port::{channel, UiHandle, UiPort};

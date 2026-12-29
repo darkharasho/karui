@@ -13,6 +13,7 @@ use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use karui_host::handoff::{Handoff, electron_holder, wait_for_old_app};
+use karui_rescue::old_app::KARUI_FOLDER_PREFIX;
 
 /// No wait is meant to last this long.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -195,7 +196,7 @@ impl Rig {
     fn stub_dialog(&self) -> PathBuf {
         let told = self.root.join("told");
         let stub = self.root.join("bin/kdialog");
-        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\n", told.display());
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.part'\n/bin/mv '{0}.part' '{0}'\n", told.display());
         program::write_script(&stub, &script);
         told
     }
@@ -341,7 +342,7 @@ fn stand_in_for_electron() {
     symlink(scoped.join("SingletonSocket"), user_data.join("SingletonSocket")).unwrap();
     let _listener = UnixListener::bind(scoped.join("SingletonSocket")).unwrap();
     // No other process, not even this user's, may look at its open files then.
-    if scoped.ends_with("unreadable") {
+    if scoped.to_string_lossy().ends_with("unreadable") {
         // SAFETY: no pointers.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     }
@@ -730,4 +731,55 @@ fn a_process_that_was_not_seen_with_the_socket_is_never_killed() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let expected = format!("process {} may still use {}", unrelated.child.id(), rig.user_data().display());
     assert!(stderr.contains(&expected), "{stderr}");
+}
+
+/// Starts the app, called HML, with `args` and `path` as its `PATH`, beside a KarUI that never
+/// finishes quitting and may not be ended, as it can't be looked at. The app hears that it hasn't
+/// got the lock and ends as it wants to, with 0; stderr says why.
+fn launch_refused(rig: &Rig, args: &[&str], path: &Path) {
+    let app = rig.install("new", MAIN);
+    std::fs::write(rig.root.join("new/resources/karui-app.json"), r#"{"name":"HML"}"#).unwrap();
+    let scoped = format!("{KARUI_FOLDER_PREFIX}unreadable");
+    let mut old = OldApp::with_folder(rig, &scoped);
+    let out = finish(rig.command(&app, args).env("PATH", path).env("KARUI_TEST_QUIT_MS", "300").spawn().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!old.has_ended(), "it was ended");
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(rig.runs(), "", "{args:?}");
+    let (pid, folder) = (old.child.id(), rig.user_data());
+    let line = format!("single-instance lock: process {pid} may still use {}, so this one doesn't\n", folder.display());
+    assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+    // The next one makes them again.
+    for link in ["SingletonLock", "SingletonSocket"] {
+        std::fs::remove_file(folder.join(link)).unwrap();
+    }
+    std::fs::remove_dir_all(rig.root.join(scoped)).unwrap();
+}
+
+#[test]
+fn a_refused_launch_says_so() {
+    let rig = Rig::new("refused");
+    let told = rig.stub_dialog();
+    // Only the stand-in: never a dialog program of this computer's.
+    launch_refused(&rig, &[], &rig.root.join("bin"));
+    wait_until("the dialog", || told.exists());
+    let told = std::fs::read_to_string(&told).unwrap();
+    assert_eq!(told, "--title\nHML\n--error\nHML is still closing. Close it and start HML again.\n");
+}
+
+#[test]
+fn a_refused_command_only_writes_to_stderr() {
+    let rig = Rig::new("refused-command");
+    let told = rig.stub_dialog();
+    for args in [&["--cli", "games"][..], &["--headless"]] {
+        launch_refused(&rig, args, &rig.root.join("bin"));
+        // The launch would have waited for the stand-in to end.
+        assert!(!told.exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_refused_launch_without_a_dialog_program_still_ends() {
+    let rig = Rig::new("refused-silent");
+    launch_refused(&rig, &[], Path::new(""));
 }

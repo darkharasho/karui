@@ -7,6 +7,8 @@
 
 #[cfg(target_os = "linux")]
 mod chromium;
+#[cfg(target_os = "linux")]
+pub use chromium::tell_when_refused;
 
 use std::cell::RefCell;
 use std::rc::Rc;

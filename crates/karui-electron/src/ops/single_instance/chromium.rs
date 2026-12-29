@@ -22,7 +22,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use karui_rescue::old_app::{Holder, KARUI_FOLDER_PREFIX as FOLDER_PREFIX, LOCK, SOCKET, holder, is_karuis, lock_pid};
@@ -48,6 +48,9 @@ const POLL: Duration = Duration::from_millis(10);
 /// The lock this process has. Process-wide, as it is given up by whichever thread ends the
 /// process.
 static HELD: Mutex<Holding> = Mutex::new(Holding { lock: None, over: false });
+
+/// Set for a launch with a window, by [`tell_when_refused`].
+static APP_NAME: OnceLock<String> = OnceLock::new();
 
 struct Holding {
     lock: Option<Arc<Lock>>,
@@ -91,19 +94,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// this one. If it never ends it is killed, as Chromium does with an app that hangs. `false` when
 /// it is there even so, or can't be told from another program: the folder is not free then.
 pub(super) fn wait_for_quitting_karui(user_data: &Path, endpoint: &Path) -> bool {
-    let mut deadline = Instant::now() + quit_limit();
+    wait_or_end(user_data, endpoint, quit_limit(), end)
+}
+
+/// `end` is [`end`], except in a test.
+fn wait_or_end(user_data: &Path, endpoint: &Path, limit: Duration, mut end: impl FnMut(&Path, Holder) -> bool) -> bool {
+    let mut deadline = Instant::now() + limit;
     let mut is_ended = false;
     while let Some(old) = holder(user_data).filter(|old| old.is_karui) {
         if old.pid == std::process::id() || UnixStream::connect(endpoint).is_ok() {
             return true;
         }
         if Instant::now() >= deadline {
-            if is_ended || !end(user_data, old) {
+            if !is_ended && end(user_data, old) {
+                is_ended = true;
+                deadline = Instant::now() + DYING;
+            } else if holder(user_data).is_some_and(|now| now.pid == old.pid) {
                 refuse(user_data, old);
                 return false;
+            } else {
+                // It has ended meanwhile. If another one took its place, that one gets its own time.
+                is_ended = false;
+                deadline = Instant::now() + limit;
             }
-            is_ended = true;
-            deadline = Instant::now() + DYING;
         }
         std::thread::sleep(POLL);
     }
@@ -112,7 +125,16 @@ pub(super) fn wait_for_quitting_karui(user_data: &Path, endpoint: &Path) -> bool
 
 fn refuse(user_data: &Path, holder: Holder) {
     let (pid, folder) = (holder.pid, user_data.display());
-    eprintln!("single-instance lock: process {pid} may still use {folder}, so this one doesn't");
+    karui_rescue::log(format_args!("single-instance lock: process {pid} may still use {folder}, so this one doesn't"));
+    if let Some(name) = APP_NAME.get() {
+        karui_rescue::dialog::tell(name, &format!("{name} is still closing. Close it and start {name} again."));
+    }
+}
+
+/// From now on, a launch that ends because the data folder isn't free says so in a dialog too.
+/// `app_name` is what users know the app as.
+pub fn tell_when_refused(app_name: String) {
+    let _ = APP_NAME.set(app_name);
 }
 
 /// Only a test build reads the variable.
@@ -590,6 +612,31 @@ mod tests {
         }
     }
 
+    /// A process that has Chromium's lock as a KarUI has it. It is killed when dropped.
+    struct OtherKarui(std::process::Child);
+
+    impl OtherKarui {
+        fn start(user_data: &Path, name: &str) -> OtherKarui {
+            let folder = user_data.join(format!("{FOLDER_PREFIX}{name}"));
+            std::fs::create_dir(&folder).unwrap();
+            let socket = folder.join(SOCKET);
+            let listener = OwnedFd::from(UnixListener::bind(&socket).unwrap());
+            let process = std::process::Command::new("sleep").arg("600").stdin(listener).spawn().unwrap();
+            for (link, target) in [(LOCK, PathBuf::from(format!("host-{}", process.id()))), (SOCKET, socket)] {
+                let _ = std::fs::remove_file(user_data.join(link));
+                symlink(target, user_data.join(link)).unwrap();
+            }
+            OtherKarui(process)
+        }
+    }
+
+    impl Drop for OtherKarui {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn send(mut client: &UnixStream, message: &[u8]) {
         client.write_all(message).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
@@ -693,6 +740,32 @@ mod tests {
             assert_eq!(client.join().unwrap(), ("SHUTDOWN".to_owned(), false));
         }
         assert!(!held.folder.exists());
+    }
+
+    #[test]
+    fn a_process_that_ends_while_the_launch_decides_is_no_reason_to_refuse() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let folder = Folder::new("deciding");
+        let endpoint = folder.0.join("KaruiSingleton");
+        let mut other = Some(OtherKarui::start(&folder.0, "first"));
+        let first = other.as_ref().unwrap().0.id();
+        let mut asked = Vec::new();
+        // The first one's place is taken by another as it ends, the second one's by nobody.
+        let is_free = wait_or_end(&folder.0, &endpoint, LIMIT, |user_data, old| {
+            asked.push((old.pid, Instant::now()));
+            other = None;
+            if old.pid == first {
+                other = Some(OtherKarui::start(user_data, "second"));
+            }
+            false
+        });
+        assert!(is_free);
+        let [(_, before), (second, after)] = asked[..] else { panic!("{asked:?}") };
+        assert_ne!(second, first);
+        assert!(after - before >= LIMIT, "the second one had only {:?}", after - before);
+
+        let _other = OtherKarui::start(&folder.0, "third");
+        assert!(!wait_or_end(&folder.0, &endpoint, LIMIT, |_, _| false), "it is still there");
     }
 
     #[test]
