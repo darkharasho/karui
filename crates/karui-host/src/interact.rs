@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, FocusHandle, Hsla, MouseButton, SharedString, StyleRefinement, Subscription, Window};
+use gpui::{App, Context, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, SharedString, StyleRefinement, Subscription, Window};
 use gpui::Focusable as _;
 use karui_tree::{AppRegion, EventMask, NodeKind};
 
@@ -342,6 +342,23 @@ impl WindowView {
 }
 
 impl Builder<'_, '_> {
+    /// Sends the page a press as node `id`'s: `mousedown`, and `contextmenu` for the right button.
+    pub(crate) fn press_sender(&self, id: u64, region: Option<AppRegion>, disabled: bool) -> impl Fn(&MouseDownEvent, &App) + 'static {
+        let (sink, down, press) = (self.sink.clone(), self.shared.down.clone(), self.shared.press.clone());
+        // A text field's `contextmenu` says what is selected in it: a menu reads it.
+        let field = self.interact.inputs.get(&id).map(|state| state.entity.clone());
+        move |ev, cx| {
+            if !down.claim(region, id) || disabled {
+                return;
+            }
+            sink(events::mouse_down_json(id, ev.position, ev.button, &ev.modifiers, press.send()));
+            if ev.button == MouseButton::Right {
+                let json = events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers);
+                sink(with_selection(json, selection_of(field.as_ref(), cx)));
+            }
+        }
+    }
+
     /// Mouse listeners for node `id`: `mousedown` (and `contextmenu` on a right button) and
     /// `mouseup` go to the topmost node under the pointer, whatever its handlers, since
     /// `document` listeners may want them. A click is reported once, for the node that took the
@@ -357,21 +374,11 @@ impl Builder<'_, '_> {
         click: bool,
         disabled: bool,
     ) -> gpui::Stateful<gpui::Div> {
-        let (sink, down, press) = (self.sink.clone(), self.shared.down.clone(), self.shared.press.clone());
-        // A text field's `contextmenu` and `mouseup` say what is selected in it: a menu reads it,
-        // and selecting with the mouse sends no `input` or `keyup`.
+        let pressed = self.press_sender(id, region, disabled);
+        el = el.on_any_mouse_down(move |ev, _, cx| pressed(ev, cx));
+        // A text field's `mouseup` says what is selected in it, as its `contextmenu` does:
+        // selecting with the mouse sends no `input` or `keyup`.
         let field = self.interact.inputs.get(&id).map(|state| state.entity.clone());
-        let pressed = field.clone();
-        el = el.on_any_mouse_down(move |ev, _, cx| {
-            if !down.claim(region, id) || disabled {
-                return;
-            }
-            sink(events::mouse_down_json(id, ev.position, ev.button, &ev.modifiers, press.send()));
-            if ev.button == MouseButton::Right {
-                let json = events::mouse_json("contextmenu", id, ev.position, ev.button, &ev.modifiers);
-                sink(with_selection(json, selection_of(pressed.as_ref(), cx)));
-            }
-        });
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             let (sink, up, field) = (self.sink.clone(), self.shared.up.clone(), field.clone());
             el = el.on_mouse_up(button, move |ev, _, cx| {

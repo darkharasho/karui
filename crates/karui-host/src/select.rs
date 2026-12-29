@@ -314,8 +314,9 @@ impl Builder<'_, '_> {
 
         let look = self.styles.scrollbar();
         let space = Scrollbars { x: ScrollbarMode::Never, y: ScrollbarMode::Auto, width: px(look.width), height: px(look.height) };
-        let state = self.interact.scrollbars.entry(open_id).or_default().clone();
-        let bars = crate::scrollbar::scrollbars(Rc::new(scroll.clone()), look, &self.ctx, Some(state));
+        // The page hears nothing of the list, as in a browser.
+        let mouse = crate::scrollbar::Mouse { state: self.interact.scrollbars.entry(open_id).or_default().clone(), pressed: None };
+        let bars = crate::scrollbar::scrollbars(Rc::new(scroll.clone()), look, &self.ctx, Some(mouse));
 
         let mut rows = Vec::new();
         for (i, choice) in list.iter().enumerate() {

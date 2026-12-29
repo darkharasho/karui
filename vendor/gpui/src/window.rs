@@ -1320,6 +1320,13 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+        self.karui_hit_test(position, None)
+    }
+
+    /// KarUI: `hit_test` at `position`; or, while hitbox `held` holds the pointer and is in this
+    /// frame, that one and what it doesn't cover, wherever the pointer is.
+    fn karui_hit_test(&self, position: Point<Pixels>, held: Option<HitboxId>) -> HitTest {
+        let held = held.filter(|id| self.hitboxes.iter().any(|h| h.id == *id));
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         // KarUI (M3 Task 25): topmost first as painted, not as prepainted; and under a cover only
@@ -1327,6 +1334,9 @@ impl Frame {
         let mut covered_from: Option<(usize, Option<usize>)> = None;
         for (index, deferred) in self.karui_hit_order() {
             let hitbox = &self.hitboxes[index];
+            if covered_from.is_none() && held.is_some_and(|id| id != hitbox.id) {
+                continue;
+            }
             if let Some((cover, anchor)) = covered_from {
                 let around = |at: usize| index < at && at <= index + hitbox.karui_below;
                 if !around(cover) && !anchor.is_some_and(around) {
@@ -1334,7 +1344,7 @@ impl Frame {
                 }
             }
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-            if bounds.contains(&position) {
+            if held.is_some() || bounds.contains(&position) {
                 if hitbox.karui_covers && covered_from.is_none() {
                     let anchor = deferred
                         .and_then(|draw| self.deferred_draws[draw].karui_anchor)
@@ -1819,6 +1829,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// KarUI: the cover that holds the pointer (see [`Window::karui_hold_pointer`]).
+    karui_held: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -3025,6 +3037,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            karui_held: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -4830,7 +4843,7 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.next_frame.karui_hit_test(self.mouse_position, self.karui_held);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -7136,6 +7149,15 @@ impl Window {
         hitbox
     }
 
+    /// KarUI: until this is called with `None`, only `cover` (of `karui_insert_cover`) and the boxes
+    /// around it are hit, wherever the pointer is. `capture_pointer` leaves what is under the pointer
+    /// hovered. A cover has a new id each time it is prepainted: call this again then.
+    pub fn karui_hold_pointer(&mut self, cover: Option<HitboxId>) {
+        self.karui_held = cover;
+        // For the event being dispatched. A draw makes its own once it is prepainted.
+        self.mouse_hit_test = self.rendered_frame.karui_hit_test(self.mouse_position, cover);
+    }
+
     /// KarUI: where hitbox `id` is in the frame on screen. A listener's own copy stays where it
     /// was painted when its cached view is replayed somewhere else.
     pub fn karui_hitbox_bounds(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
@@ -7837,7 +7859,7 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self.rendered_frame.karui_hit_test(self.mouse_position(), self.karui_held);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {

@@ -3,8 +3,10 @@
 //! A bar is drawn over what it scrolls (`scroll_overlay` in the vendored GPUI), in the space the
 //! layout keeps for it. It has the stylesheet's `::-webkit-scrollbar` look ([`ScrollbarStyle`]).
 //! The thumb is dragged; a press beside it moves a page towards the pointer, and again while it is
-//! held. The page hears none of the pointer's events, only the `scroll` events that follow from the
-//! new offset, as for the wheel (`scroll_events`).
+//! held. The page hears a press as one on the box itself, but there is no click and the focus and the
+//! selection stay. The left button holds the bar: until its release the pointer hits only the bar and
+//! the boxes around it, so nothing else is hovered and the `mouseup` is the box's. The rest the page
+//! hears are the `scroll` events that follow from the new offset, as for the wheel (`scroll_events`).
 //!
 //! What is held is in an [`Interaction`], one for each thing that scrolls. The listeners are the
 //! window's, put up by each frame that draws the bars: a box that goes takes them, its
@@ -102,6 +104,8 @@ pub(crate) struct Interaction {
     track: Cell<Bounds<Pixels>>,
     /// Repeats a press in the track. Only while it is held.
     repeat: RefCell<Option<Task<()>>>,
+    /// Whether `repeat` is still going: it ends when the thumb gets to the pointer.
+    repeating: Cell<bool>,
     /// The thumbs as last painted, vertical and horizontal (tests).
     painted: Cell<[Option<PaintedThumb>; 2]>,
 }
@@ -118,6 +122,17 @@ enum Grab {
     Thumb(f32),
     /// The track after the thumb (`forward`) or before it, with the pointer at `at` in the window.
     Track { forward: bool, at: Pixels },
+    /// A track without a thumb.
+    Empty,
+}
+
+type OnPress = Rc<dyn Fn(&MouseDownEvent, &App)>;
+
+/// What the mouse does with a box's scrollbars.
+pub(crate) struct Mouse {
+    pub state: Rc<Interaction>,
+    /// Tells the page of a press on them.
+    pub pressed: Option<OnPress>,
 }
 
 impl Interaction {
@@ -125,9 +140,13 @@ impl Interaction {
         self.painted.get()[axis as usize]
     }
 
-    fn release(&self) {
-        self.held.set(None);
+    /// The bar is let go. What is under the pointer is hit again.
+    fn release(&self, window: &mut Window) {
         self.repeat.take();
+        self.repeating.set(false);
+        if self.held.take().is_some() {
+            window.karui_hold_pointer(None);
+        }
     }
 
     /// The left button went down on the bar of `axis`, whose track is at `track`.
@@ -135,22 +154,31 @@ impl Interaction {
     fn press(self: &Rc<Self>, target: &Rc<dyn Scrolls>, axis: Axis, track: Bounds<Pixels>, at: Pixels, view: EntityId, window: &mut Window, cx: &mut App) {
         let extent = target.extent(axis);
         let in_track = f32::from(at - track.origin.along(axis));
-        let Some(thumb) = thumb(track.size.along(axis).into(), extent.client, extent.content, extent.offset) else { return };
         self.track.set(track);
+        let Some(thumb) = thumb(track.size.along(axis).into(), extent.client, extent.content, extent.offset) else {
+            self.held.set(Some(Held { axis, grab: Grab::Empty }));
+            return;
+        };
         if (thumb.start..thumb.start + thumb.len).contains(&in_track) {
             self.held.set(Some(Held { axis, grab: Grab::Thumb(in_track - thumb.start) }));
             return;
         }
         self.held.set(Some(Held { axis, grab: Grab::Track { forward: in_track > thumb.start, at } }));
         self.page(&**target, view, window, cx);
+        self.repeat_after(REPEAT_AFTER, target, view, window, cx);
+    }
+
+    /// Pages after `wait`, and then on until the thumb is at the pointer.
+    fn repeat_after(self: &Rc<Self>, mut wait: Duration, target: &Rc<dyn Scrolls>, view: EntityId, window: &mut Window, cx: &mut App) {
         let (state, target) = (Rc::downgrade(self), target.clone());
+        self.repeating.set(true);
         let repeat = window.spawn(cx, async move |cx| {
-            let mut wait = REPEAT_AFTER;
             loop {
                 cx.background_executor().timer(wait).await;
                 wait = REPEAT_EVERY;
                 let Some(state) = state.upgrade() else { return };
                 if !cx.update(|window, cx| state.page(&*target, view, window, cx)).unwrap_or(false) {
+                    state.repeating.set(false);
                     return;
                 }
             }
@@ -159,41 +187,60 @@ impl Interaction {
     }
 
     /// Moves by what shows towards the pointer that holds the track. False once the thumb is there.
-    fn page(&self, target: &dyn Scrolls, view: EntityId, window: &Window, cx: &mut App) -> bool {
-        let Some(Held { axis, grab: Grab::Track { forward, at } }) = self.held.get() else { return false };
+    fn page(&self, target: &dyn Scrolls, view: EntityId, window: &mut Window, cx: &mut App) -> bool {
         if !window.karui_pointer_pressed() {
             // Released where the box could not see it.
-            self.release();
+            self.release(window);
             return false;
         }
+        let Some((axis, offset)) = self.next_page(target) else { return false };
+        move_to(target, axis, offset, view, cx)
+    }
+
+    /// The offset a page nearer to the pointer that holds the track. None once the thumb is there.
+    fn next_page(&self, target: &dyn Scrolls) -> Option<(Axis, f32)> {
+        let Some(Held { axis, grab: Grab::Track { forward, at } }) = self.held.get() else { return None };
         let (track, extent) = (self.track.get(), target.extent(axis));
-        let Some(thumb) = thumb(track.size.along(axis).into(), extent.client, extent.content, extent.offset) else { return false };
+        let thumb = thumb(track.size.along(axis).into(), extent.client, extent.content, extent.offset)?;
         let at = f32::from(at - track.origin.along(axis));
         let (there, by) = match forward {
             true => (at < thumb.start + thumb.len, extent.client),
             false => (at >= thumb.start, -extent.client),
         };
-        !there && move_to(target, axis, extent.offset + by, view, cx)
+        let offset = clamped(extent, extent.offset + by);
+        (!there && offset != extent.offset).then_some((axis, offset))
     }
 
     /// The pointer moved to `at` with the button down.
-    fn follow(&self, held: Held, target: &dyn Scrolls, at: Pixels, view: EntityId, cx: &mut App) {
+    fn follow(self: &Rc<Self>, held: Held, target: &Rc<dyn Scrolls>, at: Pixels, view: EntityId, window: &mut Window, cx: &mut App) {
         match held.grab {
             Grab::Thumb(grabbed) => {
                 let (track, extent) = (self.track.get(), target.extent(held.axis));
                 let start = f32::from(at - track.origin.along(held.axis)) - grabbed;
                 let offset = offset_at(track.size.along(held.axis).into(), extent.client, extent.content, start);
-                move_to(target, held.axis, offset, view, cx);
+                move_to(&**target, held.axis, offset, view, cx);
             }
-            Grab::Track { forward, .. } => self.held.set(Some(Held { grab: Grab::Track { forward, at }, ..held })),
+            Grab::Track { forward, .. } => {
+                self.held.set(Some(Held { grab: Grab::Track { forward, at }, ..held }));
+                // Past the thumb again, on the side it was moving to.
+                if !self.repeating.get() && self.next_page(&**target).is_some() {
+                    self.repeat_after(REPEAT_EVERY, target, view, window, cx);
+                }
+            }
+            Grab::Empty => {}
         }
     }
+}
+
+/// `offset`, or as near as `extent` goes.
+fn clamped(extent: Extent, offset: f32) -> f32 {
+    offset.min(extent.content - extent.client).max(0.0)
 }
 
 /// Scrolls `target` to `offset`, or as far as it goes. False when it is there already.
 fn move_to(target: &dyn Scrolls, axis: Axis, offset: f32, view: EntityId, cx: &mut App) -> bool {
     let extent = target.extent(axis);
-    let offset = offset.min(extent.content - extent.client).max(0.0);
+    let offset = clamped(extent, offset);
     if offset == extent.offset {
         return false;
     }
@@ -212,20 +259,23 @@ fn track(bounds: Bounds<Pixels>, axis: Axis, gutter: Pixels, corner: Pixels) -> 
     Bounds::new(origin, size)
 }
 
-/// The scrollbars of `target`, to be laid out over the box inside its borders. Without a `state`
+/// The scrollbars of `target`, to be laid out over the box inside its borders. Without a `mouse`
 /// they are only drawn (`pointer-events: none`).
-pub(crate) fn scrollbars(target: Rc<dyn Scrolls>, style: &ScrollbarStyle, ctx: &StyleCtx, state: Option<Rc<Interaction>>) -> AnyElement {
+pub(crate) fn scrollbars(target: Rc<dyn Scrolls>, style: &ScrollbarStyle, ctx: &StyleCtx, mouse: Option<Mouse>) -> AnyElement {
     let color = style.thumb.background.as_ref().map(|Background::Color(c)| paint(c, ctx));
     let (radius, inset) = (style.thumb.radius.unwrap_or(0.0), style.thumb_inset);
-    let (measured, pressable) = (target.clone(), state.clone());
+    let (measured, pressable) = (target.clone(), mouse.as_ref().map(|mouse| mouse.state.clone()));
     canvas(
         move |bounds, window, _| {
             let (y, x) = (measured.extent(Axis::Vertical), measured.extent(Axis::Horizontal));
             [(Axis::Vertical, y, x.gutter), (Axis::Horizontal, x, y.gutter)].map(|(axis, extent, corner)| {
                 let track = track(bounds, axis, px(extent.gutter), px(corner));
-                let hitbox = pressable.as_ref().filter(|_| extent.gutter > 0.0).map(|_| window.karui_insert_cover(track));
-                if let Some(state) = pressable.as_ref().filter(|s| s.held.get().is_some_and(|held| held.axis == axis)) {
+                let held = pressable.as_ref().filter(|state| state.held.get().is_some_and(|held| held.axis == axis));
+                // A held bar holds the pointer even once the content fits and it has no space.
+                let hitbox = pressable.as_ref().filter(|_| held.is_some() || extent.gutter > 0.0).map(|_| window.karui_insert_cover(track));
+                if let (Some(state), Some(hitbox)) = (held, &hitbox) {
                     state.track.set(track);
+                    window.karui_hold_pointer(Some(hitbox.id));
                 }
                 (axis, extent, track, hitbox)
             })
@@ -247,9 +297,9 @@ pub(crate) fn scrollbars(target: Rc<dyn Scrolls>, style: &ScrollbarStyle, ctx: &
                     window.paint_quad(fill(bounds, color).corner_radii(px(radius.max(0.0))));
                     painted[axis as usize] = Some((bounds, color));
                 }
-                let (Some(state), Some(hitbox)) = (&state, hitbox) else { continue };
+                let (Some(mouse), Some(hitbox)) = (&mouse, hitbox) else { continue };
                 window.set_cursor_style(CursorStyle::Arrow, &hitbox);
-                let (state, target) = (state.clone(), target.clone());
+                let (state, pressed, target) = (mouse.state.clone(), mouse.pressed.clone(), target.clone());
                 // On the way up, before the listeners of what is under the bar and around it.
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                     if !phase.bubble() || !hitbox.is_hovered(window) {
@@ -258,13 +308,17 @@ pub(crate) fn scrollbars(target: Rc<dyn Scrolls>, style: &ScrollbarStyle, ctx: &
                     cx.stop_propagation();
                     // Focus stays where it is.
                     window.prevent_default();
+                    if let Some(pressed) = &pressed {
+                        pressed(ev, cx);
+                    }
                     if ev.button == MouseButton::Left {
                         let track = window.karui_hitbox_bounds(hitbox.id).unwrap_or(hitbox.bounds);
                         state.press(&target, axis, track, ev.position.along(axis), view, window, cx);
+                        window.karui_hold_pointer(Some(hitbox.id));
                     }
                 });
             }
-            let Some(state) = state else { return };
+            let Some(Mouse { state, .. }) = mouse else { return };
             if RECORD_DIAGNOSTICS {
                 state.painted.set(painted);
             }
@@ -275,30 +329,35 @@ pub(crate) fn scrollbars(target: Rc<dyn Scrolls>, style: &ScrollbarStyle, ctx: &
     .into_any_element()
 }
 
-/// While a bar is held, the pointer is its own wherever it goes: nothing else hears it.
+/// While a bar is held, the pointer is its own wherever it goes: nothing hears it move.
 fn held_listeners(state: Rc<Interaction>, target: Rc<dyn Scrolls>, view: EntityId, window: &mut Window) {
     let pressed = state.clone();
-    window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, _| {
+    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, _| {
         if phase.capture() && ev.button == MouseButton::Left {
             // The release before this press was never seen.
-            pressed.release();
+            pressed.release(window);
         }
     });
     let moved = state.clone();
-    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
         let Some(held) = moved.held.get().filter(|_| phase.capture()) else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
             // Released where the window could not see it.
-            moved.release();
+            moved.release(window);
             return;
         }
         cx.stop_propagation();
-        moved.follow(held, &*target, ev.position.along(held.axis), view, cx);
+        moved.follow(held, &target, ev.position.along(held.axis), view, window, cx);
     });
-    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
         if phase.capture() && ev.button == MouseButton::Left && state.held.get().is_some() {
-            state.release();
-            cx.stop_propagation();
+            let state = state.clone();
+            // Once the box has heard it. A cached view that has the pointer over it is drawn again
+            // too, for its hover styles.
+            window.defer(cx, move |window, _| {
+                state.release(window);
+                window.refresh();
+            });
         }
     });
 }

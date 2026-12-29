@@ -37,6 +37,8 @@ fn styles() -> StyleTable {
             "w-400":{"variant":"base","order":20,"decl":{"width":{"px":400}}},
             "w-90":{"variant":"base","order":24,"decl":{"width":{"px":90}}},
             "w-80":{"variant":"base","order":21,"decl":{"width":{"px":80}}},
+            "beside":{"variant":"base","order":26,"decl":{"position":"absolute","top":{"px":0},"left":{"px":200},"width":{"px":100},"height":{"px":100}}},
+            "aside":{"variant":"base","order":27,"decl":{"position":"absolute","top":{"px":0},"left":{"px":350},"width":{"px":100},"height":{"px":100}}},
             "select-text":{"variant":"base","order":14,"decl":{"selectText":true}},
             "dialog":{"variant":"base","order":15,"decl":{"position":"fixed","zIndex":50,"top":{"px":0},"left":{"px":0},"width":{"px":300},"height":{"px":300}}},
             "low":{"variant":"base","order":16,"decl":{"width":{"px":100},"height":{"px":30},"marginTop":{"px":200}}},
@@ -184,6 +186,19 @@ impl Rig<'_> {
 
     fn kinds(&self) -> Vec<String> {
         self.sent.borrow().iter().map(|e| e["type"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// The mouse events the page heard since the last call, as "type button target".
+    fn heard(&mut self) -> Vec<String> {
+        let events = self.sent.borrow_mut().split_off(0);
+        let mouse = events.iter().filter(|e| e.get("button").is_some());
+        mouse.map(|e| format!("{} {} {}", e["type"].as_str().unwrap(), e["button"], e["target"])).collect()
+    }
+
+    fn hovered(&mut self) -> Vec<u64> {
+        let mut nodes = self.view.read_with(self.cx, |v, _| v.hovered_nodes());
+        nodes.sort();
+        nodes
     }
 
     fn scroll_tops(&self, id: u64) -> Vec<f64> {
@@ -380,11 +395,116 @@ fn the_scrollbar_takes_no_focus_selects_no_text_and_passes_no_click(cx: &mut Tes
     rig.up(50.0, 60.0);
     rig.click(95.0, 99.0);
     rig.click(95.0, 99.0);
-    assert_eq!(rig.kinds(), Vec::<String>::new());
+    assert_eq!(rig.heard(), ["mousedown 0 3", "mouseup 0 3"].repeat(3));
     assert_eq!(focused(&mut rig), Some(7));
     // The content itself still takes all of it.
     rig.click(50.0, 80.0);
     assert!(rig.kinds().contains(&"click".to_owned()), "{:?}", rig.kinds());
+}
+
+/// Box 3 (a thumb) and box 5 (an empty track, from y = 100), their content (4 and 6) wider than
+/// they are, and 7 beside them.
+const HOVER: &str = r#"[
+    ["c",3,"div",{"className":"auto-y clip-x hover:bg-on","onMouseEnter":true,"onMouseLeave":true}],
+    ["c",4,"button",{"className":"w-150 h-1000 hover:bg-on","onClick":true,"onMouseEnter":true,"onMouseLeave":true}],["a",3,4],["a",0,3],
+    ["c",5,"div",{"className":"scroll-y clip-x hover:bg-on","onClick":true,"onMouseEnter":true,"onMouseLeave":true}],
+    ["c",6,"button",{"className":"w-150 h-20 hover:bg-on","onMouseEnter":true,"onMouseLeave":true}],["a",5,6],["a",0,5],
+    ["c",7,"div",{"className":"beside hover:bg-on","onMouseEnter":true,"onMouseLeave":true}],["a",0,7]]"#;
+
+#[gpui::test]
+fn only_the_scrolling_box_is_hovered_while_its_scrollbar_is_held(cx: &mut TestAppContext) {
+    let mut rig = open(cx, HOVER);
+    // The thumb, the track and an empty track: (where to press, the box, its content).
+    for (y, node, content) in [(10.0, 3, 4), (95.0, 3, 4), (150.0, 5, 6)] {
+        rig.batch(r#"[["p",3,{"__scrollTop":0},[]]]"#);
+        rig.down(95.0, y);
+        rig.sent.borrow_mut().clear();
+        // Over the content, which stays under the pointer however far it scrolls, and beside the box.
+        let inside = if node == 3 { 40.0 } else { 110.0 };
+        for (x, y) in [(50.0, inside), (50.0, inside + 5.0), (250.0, 50.0), (50.0, inside)] {
+            rig.drag(x, y);
+            rig.frame();
+            assert_eq!(rig.hovered(), [node], "at {x}, {y}");
+            assert_eq!(rig.heard(), Vec::<String>::new(), "at {x}, {y}");
+        }
+        rig.up(50.0, inside);
+        assert_eq!(rig.hovered(), [node, content], "hovered again without a move");
+        assert_eq!(rig.heard(), [format!("mouseup 0 {node}"), format!("mouseenter 0 {content}")]);
+        rig.cx.simulate_mouse_move(at(250.0, 250.0), None, Modifiers::none());
+        rig.cx.run_until_parked();
+        assert_eq!(rig.hovered(), Vec::<u64>::new());
+    }
+    // A release the window never heard of.
+    rig.down(95.0, 150.0);
+    rig.cx.simulate_mouse_move(at(250.0, 50.0), None, Modifiers::none());
+    rig.cx.run_until_parked();
+    assert_eq!(rig.hovered(), [7]);
+}
+
+/// What Electron 44 sends for the same presses.
+#[gpui::test]
+fn the_page_hears_a_press_on_the_scrollbar_as_the_boxs_own(cx: &mut TestAppContext) {
+    let mut rig = open(cx, HOVER);
+    for (y, node, content) in [(10.0, 3, 4), (95.0, 3, 4), (150.0, 5, 6)] {
+        let inside = if node == 3 { 40.0 } else { 110.0 };
+        // Released on the bar, over the content and beside the box. The left button holds the bar,
+        // so its release is the box's; the right one's is for what is under the pointer.
+        for (to, under) in [(at(95.0, y), node), (at(50.0, inside), content), (at(250.0, 50.0), 7)] {
+            for (button, press) in [
+                (MouseButton::Left, vec![format!("mousedown 0 {node}"), format!("mouseup 0 {node}")]),
+                (MouseButton::Right, vec![
+                    format!("mousedown 2 {node}"),
+                    format!("contextmenu 2 {node}"),
+                    format!("mouseup 2 {under}"),
+                ]),
+            ] {
+                rig.batch(r#"[["p",3,{"__scrollTop":0},[]]]"#);
+                rig.cx.simulate_mouse_move(at(95.0, y), None, Modifiers::none());
+                rig.cx.simulate_mouse_down(at(95.0, y), button, Modifiers::none());
+                rig.cx.simulate_mouse_move(to, Some(button), Modifiers::none());
+                rig.cx.simulate_mouse_up(to, button, Modifiers::none());
+                rig.cx.run_until_parked();
+                let heard: Vec<_> = rig.heard().into_iter().filter(|e| !e.starts_with("mouseenter") && !e.starts_with("mouseleave")).collect();
+                assert_eq!(heard, press, "{button:?} at {y}, released at {to:?}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn a_held_track_goes_on_when_the_pointer_moves_further(cx: &mut TestAppContext) {
+    let batch = BOX.replace("h-400", "h-1000");
+    let mut rig = open(cx, &batch);
+    rig.down(95.0, 40.0);
+    rig.wait(1000);
+    // The thumb is at 26.7 to 46.7, under the pointer.
+    near(rig.top(4), 300.0);
+    // On the thumb, and before it: nothing.
+    for y in [45.0, 5.0] {
+        rig.drag(95.0, y);
+        let draws = rig.draws();
+        rig.wait(1000);
+        near(rig.top(4), 300.0);
+        assert_eq!(rig.draws(), draws);
+    }
+    // Past it again: at the pace of the repeat, however often the pointer moves.
+    rig.drag(95.0, 80.0);
+    near(rig.top(4), 300.0);
+    rig.wait(49);
+    rig.drag(95.0, 81.0);
+    near(rig.top(4), 300.0);
+    rig.wait(1);
+    near(rig.top(4), 400.0);
+    rig.wait(1000);
+    near(rig.top(4), 700.0);
+    // At the end there is nowhere to go.
+    rig.drag(95.0, 500.0);
+    rig.wait(1000);
+    near(rig.top(4), 900.0);
+    rig.up(95.0, 500.0);
+    rig.drag(95.0, 5.0);
+    rig.wait(1000);
+    near(rig.top(4), 900.0);
 }
 
 #[gpui::test]
@@ -439,6 +559,11 @@ fn content_that_grows_or_shrinks_during_a_drag_keeps_the_thumb_in_the_track(cx: 
     rig.batch(r#"[["p",4,{"className":"h-400"},[]]]"#);
     rig.drag(95.0, 99.0);
     near(rig.top(4), 300.0);
+    // Let go while there is no scrollbar: it is still the box's.
+    rig.batch(r#"[["p",4,{"className":"h-20"},[]]]"#);
+    rig.sent.borrow_mut().clear();
+    rig.up(500.0, 500.0);
+    assert_eq!(rig.heard(), ["mouseup 0 3"]);
 }
 
 #[gpui::test]
@@ -470,14 +595,23 @@ fn a_box_removed_during_a_drag_ends_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_box_in_a_dialog_has_one(cx: &mut TestAppContext) {
-    let dialog = BOX.replace(r#"["a",0,3]]"#, r#"["c",2,"div",{"className":"dialog"}],["a",2,3],["a",0,2]]"#);
+    // 9 is on the page beside the dialog.
+    let dialog = BOX.replace("h-400", "h-400 hover:bg-on").replace("auto-y", "auto-y hover:bg-on").replace(
+        r#"["a",0,3]]"#,
+        r#"["c",9,"div",{"className":"aside hover:bg-on"}],["a",0,9],["c",2,"div",{"className":"dialog hover:bg-on"}],["a",2,3],["a",0,2]]"#,
+    );
     let mut rig = open(cx, &dialog);
     assert_eq!(rig.thumb(3), Some([93.0, 3.0, 97.0, 22.0]));
     rig.down(95.0, 10.0);
-    rig.drag(400.0, 40.0);
+    for x in [50.0, 400.0] {
+        rig.drag(x, 40.0);
+        rig.frame();
+        assert_eq!(rig.hovered(), [2, 3], "at {x}");
+    }
     near(rig.top(4), 120.0);
     assert_eq!(rig.thumb(3), Some([93.0, 33.0, 97.0, 52.0]));
     rig.up(400.0, 40.0);
+    assert_eq!(rig.hovered(), [9]);
     rig.click(95.0, 99.0);
     near(rig.top(4), 220.0);
 }
@@ -490,7 +624,7 @@ fn a_box_in_a_cached_piece_that_moved_is_used_where_it_is(cx: &mut TestAppContex
     for i in 0..30 {
         let (item, inner, content) = (100 + i, 200 + i, 300 + i);
         ops += &format!(
-            r#",["c",{item},"div",{{"className":"h-200"}}],["c",{inner},"div",{{"className":"auto-y"}}],["c",{content},"div",{{"className":"h-400"}}],
+            r#",["c",{item},"div",{{"className":"h-200"}}],["c",{inner},"div",{{"className":"auto-y"}}],["c",{content},"div",{{"className":"h-400 hover:bg-on"}}],
                 ["a",{inner},{content}],["a",{item},{inner}],["a",3,{item}]"#
         );
     }
@@ -510,7 +644,12 @@ fn a_box_in_a_cached_piece_that_moved_is_used_where_it_is(cx: &mut TestAppContex
     rig.down(95.0, top + 10.0);
     rig.drag(95.0, top + 40.0);
     near(rig.top(303), 120.0 - top);
-    rig.up(95.0, top + 40.0);
+    // Over the next item, another cached piece.
+    rig.drag(50.0, top + 220.0);
+    rig.frame();
+    assert_eq!(rig.hovered(), Vec::<u64>::new());
+    rig.up(50.0, top + 220.0);
+    assert_eq!(rig.hovered(), [304]);
 }
 
 #[gpui::test]
@@ -527,8 +666,10 @@ fn a_textarea_and_a_select_list_have_one(cx: &mut TestAppContext) {
     assert_eq!([left, top, right], [93.0, 3.0, 97.0]);
     assert!(bottom < 50.0, "{bottom}");
     let caret = rig.view.read_with(rig.cx, |v, cx| v.input_caret(3, cx));
+    rig.sent.borrow_mut().clear();
     rig.click(95.0, 99.0);
     near(scroll_top(&mut rig), 100.0);
+    assert_eq!(rig.heard(), ["mousedown 0 3", "mouseup 0 3"]);
     let grab = middle(rig.thumb(3));
     rig.down(95.0, grab);
     rig.drag(95.0, 500.0);
@@ -551,9 +692,11 @@ fn a_textarea_and_a_select_list_have_one(cx: &mut TestAppContext) {
     let inside = f32::from(popup.right()) - 1.0;
     assert_eq!([left, right], [inside - 7.0, inside - 3.0]);
     let first = rig.view.read_with(rig.cx, |v, _| v.select_option_center(0)).unwrap().y;
+    rig.sent.borrow_mut().clear();
     rig.down(left + 2.0, top + 5.0);
     rig.drag(left + 2.0, top + 35.0);
     rig.up(left + 2.0, top + 35.0);
+    assert_eq!(rig.heard(), Vec::<String>::new(), "the list is not the page's");
     assert!(rig.view.read_with(rig.cx, |v, _| v.select_is_open(5)), "the list stays open");
     let now = rig.view.read_with(rig.cx, |v, _| v.select_option_center(0)).unwrap().y;
     assert!(now < first - px(50.), "{first} to {now}");

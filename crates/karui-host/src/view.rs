@@ -2003,8 +2003,11 @@ impl Builder<'_, '_> {
         if let Some(scrolls) = scrolls
             && !decl.visibility_hidden.unwrap_or(self.invisible)
         {
-            let state = (!pointer_none).then(|| self.interact.scrollbars.entry(id).or_default().clone());
-            el = el.scroll_overlay(crate::scrollbar::scrollbars(scrolls, self.styles.scrollbar(), &self.ctx, state));
+            let mouse = (!pointer_none).then(|| crate::scrollbar::Mouse {
+                state: self.interact.scrollbars.entry(id).or_default().clone(),
+                pressed: Some(Rc::new(self.press_sender(id, region, disabled))),
+            });
+            el = el.scroll_overlay(crate::scrollbar::scrollbars(scrolls, self.styles.scrollbar(), &self.ctx, mouse));
         }
 
         // Interaction states. The refinements hold only what the variant sets; GPUI lays them
