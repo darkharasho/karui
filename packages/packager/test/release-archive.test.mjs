@@ -1,10 +1,13 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, readlinkSync, symlinkSync, utimesSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { writeArchive } from '../../../scripts/build-release-archive.mjs'
 import { linkPackages } from '../src/build-app.mjs'
-import { tempDir, write } from './fixture-app.mjs'
+import { fixtureHost, fixtureHostWin, LICENCES, tempDir, write } from './fixture-app.mjs'
+
+const script = fileURLToPath(new URL('../../../scripts/build-release-archive.mjs', import.meta.url))
 
 function tree(mode) {
   const dir = tempDir('tree')
@@ -35,6 +38,17 @@ describe.skipIf(process.platform !== 'linux')('writeArchive', () => {
     const file = join(tempDir('out'), 'a.tar.gz')
     expect(() => writeArchive({ dir, file, time: 0 })).toThrow(/link is a link or/)
     expect(existsSync(file)).toBe(false)
+  })
+})
+
+describe('build-release-archive', () => {
+  it.each([['linux', fixtureHost], ['win', fixtureHostWin]])('refuses a %s host without the licences', (platform, host) => {
+    const dir = host()
+    rmSync(join(dir, LICENCES))
+    for (const name of ['msvcp140.dll', 'vcruntime140_1.dll']) write(join(dir, name), name)
+    const run = spawnSync(process.execPath, [script, '--host', dir, '--platform', platform, '--version', '1.2.3', '--out', tempDir('out')], { encoding: 'utf8' })
+    expect(run.stderr).toMatch(/has no THIRD-PARTY-LICENSES\.txt/)
+    expect(run.status).toBe(1)
   })
 })
 

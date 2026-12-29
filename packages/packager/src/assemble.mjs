@@ -4,6 +4,7 @@
 //   hml.exe                   the host (Windows)
 //   hml-rescue.exe            karui-rescue, which the host starts (Windows)
 //   *.dll                     the C++ runtime the host needs (Windows)
+//   THIRD-PARTY-LICENSES.txt  the licences of what is in the host and in the page's runtime
 //   lib/                      libraries of the host's and their licences (Linux)
 //   resources/app/            package.json, LICENSE, out/, resources/, production node_modules
 //   resources/karui-app.json  the name the host's own messages call the app by
@@ -18,6 +19,8 @@ import { isElf } from './glibc.mjs'
 // these from its lib/ and another from the system.
 const XKB = ['libxkbcommon.so.0', 'libxkbcommon-x11.so.0', 'libxcb-xkb.so.1']
 
+const LICENCES = 'THIRD-PARTY-LICENSES.txt'
+
 function checkLibraries(lib) {
   const missing = XKB.filter((name) => !existsSync(join(lib, name)))
   if (missing.length) {
@@ -30,6 +33,11 @@ function checkLibraries(lib) {
  * karui-rescue, as the system may be too old to load the host. They find each other by these names.
  */
 function placeHost(hostDir, out, name, platform) {
+  if (!existsSync(join(hostDir, LICENCES))) {
+    const script = platform === 'win' ? 'build-host-windows.ps1' : 'build-host-linux.sh'
+    throw new Error(`${hostDir} has no ${LICENCES}, which has to come with the host: make the host with scripts/${script}`)
+  }
+  cpSync(join(hostDir, LICENCES), join(out, LICENCES))
   if (platform === 'win') {
     cpSync(join(hostDir, 'karui.exe'), join(out, `${name}.exe`))
     cpSync(join(hostDir, 'karui-rescue.exe'), join(out, `${name}-rescue.exe`))

@@ -3,6 +3,8 @@
 #   target/host-linux/karui         the host, needing glibc 2.35 or older
 #   target/host-linux/karui-rescue  what starts it, linked to nothing: it must run where the host
 #                                   can't
+#   target/host-linux/THIRD-PARTY-LICENSES.txt
+#                                   the licences of what is in the two (scripts/licences.mjs)
 #   target/host-linux/lib/          the libraries the host needs that a desktop may not have, and
 #                                   their licences
 # Usage: scripts/build-host-linux.sh [--direct]
@@ -10,7 +12,7 @@
 # It builds in a podman ubuntu:22.04 container, which has glibc 2.35. The cargo, rustup and target
 # folders are kept in the karui-m4-cache volume. With --direct it builds on this machine instead,
 # which only makes sense on ubuntu 22.04 with PACKAGES and rustup installed (CI's build-host-linux
-# job).
+# job). The licences are made on this machine either way: that needs cargo, Node and `npm ci`.
 #
 # The host finds lib/ through its own rpath ($ORIGIN/lib), so nothing has to set LD_LIBRARY_PATH,
 # which the programs the app starts would inherit.
@@ -64,7 +66,13 @@ CONTAINERFILE
       command -v rustup >/dev/null ||
         curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
       rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
-      nice -n 19 scripts/build-host-linux.sh --direct'
+      nice -n 19 scripts/build-host-linux.sh --programs'
+}
+
+# First, as it takes seconds, and fails if something has no accepted licence.
+licences() {
+  mkdir -p "$out"
+  node "$repo/scripts/licences.mjs" --platform linux --out "$out/THIRD-PARTY-LICENSES.txt"
 }
 
 # The names of the libraries $1 asks for.
@@ -127,7 +135,8 @@ bundle_xkb() {
   cp /usr/share/doc/libxcb-xkb1/copyright "$out/lib/LICENSE.libxcb-xkb.txt"
 }
 
-direct() {
+# Everything but the licences, on this machine.
+programs() {
   local name path
   cd "$repo"
   # DT_RPATH, not the default DT_RUNPATH: it also covers what the libraries in lib/ need.
@@ -160,8 +169,10 @@ direct() {
 
 case "${1:-}" in
   --packages) echo "${PACKAGES[@]}" ;;
-  --direct) direct ;;
-  '') in_container ;;
+  --direct) licences; programs ;;
+  # For the container, which has no Node.
+  --programs) programs ;;
+  '') licences; in_container ;;
   *)
     echo 'usage: scripts/build-host-linux.sh [--direct | --packages]' >&2
     exit 2

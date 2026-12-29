@@ -61,6 +61,14 @@ describe('packRelease', () => {
     expect(artifacts).toEqual(['latest', 'karui', 'electron'].map((c) => join(out, c, `hml-${c}.AppImage`)))
   })
 
+  // THIRD-PARTY-LICENSES.txt comes from the host dir: Electron's builds have Electron's own files.
+  it('gives no Electron build a host, or the licences in it', () => {
+    const { calls } = release({ config: { defaultEngine: 'karui', karuiChannelEngine: 'electron' } })
+    expect(calls.map((args) => [valueOf(args, '--engine'), args.includes('--host')])).toEqual([
+      ['karui', true], ['electron', false], ['electron', false]
+    ])
+  })
+
   it('signs every build when asked', () => {
     const { calls } = release({ platform: 'win', sign: true })
     expect(calls.map((args) => args.includes('--sign'))).toEqual([true, true, true])

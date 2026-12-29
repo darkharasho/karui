@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { productName, readAppConfig } from '../src/app-config.mjs'
 import { assemble } from '../src/assemble.mjs'
-import { fixtureApp, fixtureHost, fixtureHostWin, tempDir, XKB } from './fixture-app.mjs'
+import { fixtureApp, fixtureHost, fixtureHostWin, LICENCES, tempDir, XKB } from './fixture-app.mjs'
 
 /** The fixture app assembled, for Linux unless `platform` says otherwise. */
 function assembled({ app = fixtureApp(), hostDir = fixtureHost(), version, platform = 'linux' } = {}) {
@@ -25,7 +25,7 @@ const executable = (file) => process.platform === 'win32' || (statSync(file).mod
 describe('assemble', () => {
   it('lays the app out as the spec says', () => {
     const dir = assembled()
-    expect(readdirSync(dir).sort()).toEqual(['hml', 'hml-host', 'lib', 'resources'])
+    expect(readdirSync(dir).sort()).toEqual([LICENCES, 'hml', 'hml-host', 'lib', 'resources'])
     expect(readdirSync(join(dir, 'lib'))).toEqual(['libextra.so.1', ...XKB])
     expect(readdirSync(join(dir, 'resources')).sort()).toEqual(['app', 'ecosystem-snapshot.json', 'karui-app.json'])
     // The app's own resources folder is in it too: HML's main process loads its icon from there.
@@ -46,9 +46,16 @@ describe('assemble', () => {
     const winHost = fixtureHostWin()
     const win = assembled({ hostDir: winHost, platform: 'win' })
     // With the C++ runtime the host needs.
-    expect(readdirSync(win).sort()).toEqual(['hml-rescue.exe', 'hml.exe', 'resources', 'vcruntime140.dll'])
+    expect(readdirSync(win).sort()).toEqual([LICENCES, 'hml-rescue.exe', 'hml.exe', 'resources', 'vcruntime140.dll'])
     expect(same(join(winHost, 'karui.exe'), join(win, 'hml.exe'))).toBe(true)
     expect(same(join(winHost, 'karui-rescue.exe'), join(win, 'hml-rescue.exe'))).toBe(true)
+  })
+
+  it.each(['linux', 'win'])('has the licences of what is in the host on %s, and refuses a host without them', (platform) => {
+    const hostDir = platform === 'win' ? fixtureHostWin() : fixtureHost()
+    expect(readFileSync(join(assembled({ hostDir, platform }), LICENCES), 'utf8')).toBe('the licences')
+    rmSync(join(hostDir, LICENCES))
+    expect(() => assembled({ hostDir, platform })).toThrow(/has no THIRD-PARTY-LICENSES\.txt, .*build-host-/)
   })
 
   it('ships production dependencies only', () => {

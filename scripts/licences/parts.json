@@ -1,0 +1,59 @@
+{
+  "rust": {
+    "version": "1.100",
+    "parts": [
+      { "name": "Rust standard library", "version": "1.100", "licence": "MIT OR Apache-2.0", "texts": ["rust.txt"], "address": "https://github.com/rust-lang/rust/tree/1.100.1/library" },
+      { "name": "Unicode tables of Rust's standard library", "licence": "Unicode-3.0", "authors": ["Unicode, Inc."], "address": "https://github.com/rust-lang/rust/tree/1.100.1/library/core/src/unicode" },
+      { "name": "LLVM compiler-rt", "licence": "Apache-2.0 WITH LLVM-exception", "texts": ["llvm-compiler-rt.txt"], "address": "https://github.com/rust-lang/llvm-project/tree/0a5579eb649d3634a9c30ac873300cc2944fa070/compiler-rt", "note": "Rust's compiler_builtins is ported from it" },
+      { "name": "LLVM libunwind", "platform": "linux", "licence": "Apache-2.0 WITH LLVM-exception", "texts": ["llvm-libunwind.txt"], "address": "https://github.com/rust-lang/llvm-project/tree/0a5579eb649d3634a9c30ac873300cc2944fa070/libunwind", "note": "In karui-rescue" },
+      { "name": "musl", "version": "1.2.5", "platform": "linux", "licence": "MIT", "texts": ["musl.txt"], "address": "https://musl.libc.org/releases/musl-1.2.5.tar.gz", "note": "In karui-rescue, as Rust brings it, with Rust's security fixes" },
+      { "name": "cfg-if", "version": "1.0.4", "licence": "MIT OR Apache-2.0", "texts": ["rust-cfg-if.txt"], "address": "https://crates.io/crates/cfg-if/1.0.4", "note": "In Rust's standard library" },
+      { "name": "hashbrown", "version": "0.17.1", "licence": "MIT OR Apache-2.0", "texts": ["rust-hashbrown.txt"], "address": "https://crates.io/crates/hashbrown/0.17.1", "note": "In Rust's standard library" },
+      { "name": "rustc-demangle", "version": "0.1.28", "licence": "MIT OR Apache-2.0", "texts": ["rust-cfg-if.txt"], "address": "https://crates.io/crates/rustc-demangle/0.1.28", "note": "In Rust's standard library" },
+      { "name": "addr2line", "version": "0.27.1", "platform": "linux", "licence": "Apache-2.0 OR MIT", "texts": ["rust-addr2line.txt"], "address": "https://crates.io/crates/addr2line/0.27.1", "note": "In Rust's standard library" },
+      { "name": "adler2", "version": "2.0.1", "platform": "linux", "licence": "0BSD OR MIT OR Apache-2.0", "texts": ["rust-adler2.txt"], "address": "https://crates.io/crates/adler2/2.0.1", "note": "In Rust's standard library" },
+      { "name": "gimli", "version": "0.34.0", "platform": "linux", "licence": "MIT OR Apache-2.0", "texts": ["rust-gimli.txt"], "address": "https://crates.io/crates/gimli/0.34.0", "note": "In Rust's standard library" },
+      { "name": "libc", "version": "0.2.189", "platform": "linux", "licence": "MIT OR Apache-2.0", "texts": ["rust-libc.txt"], "address": "https://crates.io/crates/libc/0.2.189", "note": "In Rust's standard library" },
+      { "name": "memchr", "version": "2.8.3", "platform": "linux", "licence": "Unlicense OR MIT", "texts": ["rust-memchr.txt"], "address": "https://crates.io/crates/memchr/2.8.3", "note": "In Rust's standard library" },
+      { "name": "miniz_oxide", "version": "0.9.1", "platform": "linux", "licence": "MIT OR Zlib OR Apache-2.0", "texts": ["rust-miniz_oxide.txt"], "address": "https://crates.io/crates/miniz_oxide/0.9.1", "note": "In Rust's standard library" },
+      { "name": "object", "version": "0.39.1", "platform": "linux", "licence": "Apache-2.0 OR MIT", "texts": ["rust-object.txt"], "address": "https://crates.io/crates/object/0.39.1", "note": "In Rust's standard library" }
+    ]
+  },
+  "mozjs_sys": {
+    "version": "153.6.0-2",
+    "parts": [
+      { "name": "SpiderMonkey", "version": "153.6.0", "licence": "MPL-2.0", "authors": ["Mozilla"], "address": "https://spidermonkey.dev", "note": "Mozilla's JavaScript engine, as the crate mozjs_sys has it" },
+      { "name": "SpiderMonkey's asm.js and WebAssembly code", "version": "153.6.0", "licence": "Apache-2.0", "authors": ["Mozilla Foundation"], "note": "js/src/wasm" },
+      { "name": "ICU", "version": "78.3", "licence": "Unicode-3.0", "texts": ["icu.txt"], "address": "https://github.com/unicode-org/icu/tree/21d1eb0f306e1141c10931e914dfc038c06121da", "note": "In SpiderMonkey, with its data" },
+      { "name": "double-conversion", "licence": "BSD-3-Clause", "files": ["mozjs/mfbt/double-conversion/LICENSE"], "address": "https://github.com/google/double-conversion", "note": "In SpiderMonkey" },
+      { "name": "dtoa.c", "authors": ["David M. Gay"], "licence": "dtoa", "accepted": "It asks for its notice to be kept, and nothing else.", "files": ["mozjs/js/src/dtoa.c#David M. Gay"], "address": "https://www.netlib.org/fp/", "note": "In SpiderMonkey" },
+      { "name": "fdlibm", "licence": "BSD-2-Clause AND SunPro", "accepted": "Sun asks for its notice to be kept, and nothing else.", "files": ["mozjs/modules/fdlibm/src/LICENSE", "mozjs/modules/fdlibm/src/e_acos.cpp#Sun Microsystems"], "address": "https://github.com/freebsd/freebsd-src/tree/main/lib/msun", "note": "In SpiderMonkey, FreeBSD's version" },
+      { "name": "fmt", "version": "11.0.2", "licence": "MIT", "files": ["mozjs/third_party/fmt/LICENSE"], "address": "https://github.com/fmtlib/fmt", "note": "In SpiderMonkey" },
+      { "name": "gemmology", "licence": "MIT", "files": ["mozjs/third_party/gemmology/LICENSE"], "address": "https://github.com/mozilla/gemmology", "note": "In SpiderMonkey" },
+      { "name": "half", "version": "2.2.0", "licence": "MIT", "files": ["mozjs/js/src/vm/Float16.h#Christian Rau <"], "address": "https://sourceforge.net/projects/half/", "note": "In SpiderMonkey, parts of the C++ library" },
+      { "name": "Irregexp", "licence": "BSD-3-Clause", "files": ["mozjs/js/src/irregexp/LICENSE.v8"], "address": "https://github.com/v8/v8/tree/main/src/regexp", "note": "In SpiderMonkey, V8's regular expressions" },
+      { "name": "Microsoft GSL", "authors": ["Microsoft Corporation"], "licence": "MIT", "files": ["mozjs/mfbt/Span.h#Microsoft Corporation"], "address": "https://github.com/microsoft/GSL", "note": "In SpiderMonkey, its span" },
+      { "name": "WebKit's and V8's BigInt code", "licence": "BSD-2-Clause AND BSD-3-Clause", "files": ["mozjs/js/src/vm/BigIntType.cpp#taken from WebKit"], "address": "https://webkit.org", "note": "In SpiderMonkey" },
+      { "name": "WebKit's assembler code", "licence": "BSD-2-Clause", "files": ["mozjs/js/src/jit/x86-shared/AssemblerBuffer-x86-shared.h#Apple Inc."], "address": "https://webkit.org", "note": "In SpiderMonkey" },
+      { "name": "xsimd", "version": "14.2.0", "licence": "BSD-3-Clause", "files": ["mozjs/third_party/xsimd/LICENSE"], "address": "https://github.com/xtensor-stack/xsimd", "note": "In SpiderMonkey" },
+      { "name": "xsum", "licence": "MIT", "files": ["mozjs/js/src/xsum/LICENSE"], "address": "https://gitlab.com/radfordneal/xsum", "note": "In SpiderMonkey" }
+    ]
+  },
+  "libz-sys": {
+    "version": "1.1.31",
+    "parts": [
+      { "name": "zlib", "version": "1.3.2", "platform": "win", "licence": "Zlib", "files": ["src/zlib/LICENSE"], "address": "https://zlib.net", "note": "Linux has its own" }
+    ]
+  },
+  "freetype-sys": {
+    "version": "0.20.1",
+    "why": "Nothing calls the FreeType it brings, so the linker leaves it out: the host has no FT_ symbol.",
+    "parts": []
+  },
+  "wayland-protocols-plasma": {
+    "version": "0.3.12",
+    "parts": [
+      { "name": "KDE's blur protocol", "licence": "LGPL-2.1-or-later", "accepted": "The crate, which is MIT, makes its Rust code from this description of a protocol. What the host has of it are the names and the forms of its messages.", "files": ["plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt"], "authors": ["Martin Gräßlin", "Marco Martin"], "address": "https://invent.kde.org/libraries/plasma-wayland-protocols", "note": "blur.xml, from which the crate wayland-protocols-plasma makes its code; the file is in that crate" }
+    ]
+  }
+}

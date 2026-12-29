@@ -10,7 +10,7 @@ import { buildApp } from '../src/build-app.mjs'
 import { publisherNames, withoutPublisher } from '../src/sign-win.mjs'
 import { builderConfig, installerInclude, updateConfig, wrap } from '../src/wrap.mjs'
 import { loadResedit } from '../src/brand-win.mjs'
-import { fixtureApp, fixtureHost, fixtureHostWin, tempDir, write } from './fixture-app.mjs'
+import { fixtureApp, fixtureHost, fixtureHostWin, LICENCES, tempDir, write } from './fixture-app.mjs'
 import { HML_DIR, hmlIt } from './hml.mjs'
 
 /** Tests that wrap with HML's electron-builder, which makes each platform's files on that platform. */
@@ -97,10 +97,13 @@ describe('wrap', () => {
     const appConfig = readAppConfig(source, { version: '9.8.7' })
     const appImage = wrapped({ engine: 'electron', channel: 'electron' }, { appConfig }).find((file) => file.endsWith('.AppImage'))
     const asar = createRequire(join(HML_DIR, 'package.json'))('@electron/asar')
-    const archive = join(extract(appImage), 'resources/app.asar')
+    const app = extract(appImage)
+    const archive = join(app, 'resources/app.asar')
     const files = asar.listPackage(archive)
     for (const name of Object.keys(appConfig.pkg.dependencies)) expect(files).toContain(`/node_modules/${name}/package.json`)
     expect(files).toContain('/LICENSE')
+    // KarUI's, not Electron's.
+    expect(existsSync(join(app, LICENCES))).toBe(false)
     // Only js-yaml needs it.
     expect(files).toContain('/node_modules/argparse/package.json')
     expect(JSON.parse(asar.extractFile(archive, 'package.json').toString()).version).toBe('9.8.7')

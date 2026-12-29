@@ -93,6 +93,9 @@ export function fixtureApp({ packageJson = {} } = {}) {
   return dir
 }
 
+/** The licences of what is in the host. */
+export const LICENCES = 'THIRD-PARTY-LICENSES.txt'
+
 /** The libraries a Linux host comes with. */
 export const XKB = ['libxcb-xkb.so.1', 'libxkbcommon-x11.so.0', 'libxkbcommon.so.0']
 
@@ -102,6 +105,7 @@ export function fixtureHost(libraries = XKB) {
   copyFileSync(stubElf, join(dir, 'karui'))
   // npm's and CI's archives can lose the executable bit.
   write(join(dir, 'karui-rescue'), Buffer.concat([readFileSync(stubElf), Buffer.from('rescue')]))
+  write(join(dir, LICENCES), 'the licences')
   mkdirSync(join(dir, 'lib'))
   for (const name of ['libextra.so.1', ...libraries]) copyFileSync(stubElf, join(dir, 'lib', name))
   return dir
@@ -146,5 +150,6 @@ export function fixtureHostWin({ libraries = ['VCRUNTIME140.dll', 'KERNEL32.dll'
   write(join(dir, 'karui.exe'), stubExe(libraries))
   write(join(dir, 'karui-rescue.exe'), Buffer.concat([stubExe(rescue), Buffer.from('rescue')]))
   write(join(dir, 'vcruntime140.dll'), stubExe(runtime))
+  write(join(dir, LICENCES), 'the licences')
   return dir
 }

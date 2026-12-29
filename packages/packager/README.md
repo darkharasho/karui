@@ -12,6 +12,7 @@ karui-pack --app <checkout> [--ref <commit>] --host <dir> --out <dir> --platform
 For example, HML on KarUI:
 
 ```
+npm ci
 scripts/build-host-linux.sh
 node packages/packager/src/cli.mjs --app ~/src/hml --ref karui --host target/host-linux --out target/pack \
   --platform linux --channel karui --engine karui
@@ -22,6 +23,9 @@ node packages/packager/src/cli.mjs --app ~/src/hml --ref karui --host target/hos
 - `--host` is what `scripts/build-host-linux.sh` makes: `karui`, `karui-rescue`, and `lib/`, with the
   libraries some desktops lack and their licences. On Windows `scripts/build-host-windows.ps1` makes it:
   `karui.exe`, `karui-rescue.exe` and the C++ runtime. `--engine electron` needs none.
+- Either host has a `THIRD-PARTY-LICENSES.txt`, from `scripts/licences.mjs`: the licences of the libraries in
+  KarUI's programs and in the page's runtime. It goes to the top of the packed app, and a host without it is
+  refused. An Electron build has Electron's own files instead.
 - `karui-rescue` offers the Electron version, from the `electron` channel, when KarUI can't start the
   app. On Linux it is the program the user starts (`hml`), and it starts the host (`hml-host`). On
   Windows the user starts the host (`hml.exe`), which starts `hml-rescue.exe` when it has to.
@@ -91,7 +95,7 @@ It makes `karui-<version>-linux.tar.gz` (or `-win`) and prints its sha256. It is
 
 | In the archive | |
 |---|---|
-| `host/` | what `--host` had: `karui`, `karui-rescue` and `lib/`, or `karui.exe`, `karui-rescue.exe` and the C++ runtime's three DLLs |
+| `host/` | what `--host` had: `karui`, `karui-rescue` and `lib/`, or `karui.exe`, `karui-rescue.exe` and the C++ runtime's three DLLs; and `THIRD-PARTY-LICENSES.txt` |
 | `packages/packager/` | `src/cli.mjs` is `karui-pack`, `src/release-cli.mjs` is `karui-release`; HML's signature check imports `planRelease` from `src/release.mjs` |
 | `packages/`, `apps/` | what a KarUI renderer build needs of this repo |
 | `node_modules/`, `apps/hml/node_modules/` | their packages for that platform, from `package-lock.json` |

@@ -20,9 +20,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const LICENCES = 'THIRD-PARTY-LICENSES.txt'
+/** What a host dir has to have, and npm's options. */
 const PLATFORMS = {
-  linux: { host: ['karui', 'karui-rescue'], npm: ['--os=linux', '--cpu=x64', '--libc=glibc'] },
-  win: { host: ['karui.exe', 'karui-rescue.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'], npm: ['--os=win32', '--cpu=x64'] }
+  linux: { host: ['karui', 'karui-rescue', LICENCES], npm: ['--os=linux', '--cpu=x64', '--libc=glibc'] },
+  win: { host: ['karui.exe', 'karui-rescue.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', LICENCES], npm: ['--os=win32', '--cpu=x64'] }
 }
 const SOURCES = [
   'LICENSE', 'package.json', 'package-lock.json', 'apps',
@@ -45,7 +47,7 @@ export function writeArchive({ dir, file, time }) {
     const path = join(entry.parentPath, entry.name)
     const name = relative(dir, path)
     if (!entry.isFile() && !entry.isDirectory()) throw new Error(`${name} is a link or a special file`)
-    chmodSync(path, entry.isDirectory() || PLATFORMS.linux.host.some((program) => name === `host/${program}`) ? 0o755 : 0o644)
+    chmodSync(path, entry.isDirectory() || name === 'host/karui' || name === 'host/karui-rescue' ? 0o755 : 0o644)
   }
   run('tar', [
     '--create', '--file', file, '--directory', dir, '--sort=name', '--format=gnu', `--mtime=@${time}`,
@@ -54,8 +56,8 @@ export function writeArchive({ dir, file, time }) {
 }
 
 function build({ host, platform, version, out }) {
-  const { host: programs, npm } = PLATFORMS[platform]
-  for (const name of programs) if (!existsSync(join(host, name))) throw new Error(`${host} has no ${name}`)
+  const { host: files, npm } = PLATFORMS[platform]
+  for (const name of files) if (!existsSync(join(host, name))) throw new Error(`${host} has no ${name}`)
   const changed = run('git', ['-C', repo, 'status', '--porcelain', '--', ...SOURCES]).toString()
   if (changed) throw new Error(`the archive is made from a commit, and these have changes:\n${changed}`)
 

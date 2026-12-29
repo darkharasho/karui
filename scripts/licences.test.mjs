@@ -1,0 +1,185 @@
+// node --test scripts/licences.test.mjs
+// The last tests are about the real tree: they need cargo and node_modules (npm ci).
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { after, describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { collect, combine, comments, licenceFiles, standardText } from './licences.mjs'
+
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const root = mkdtempSync(join(tmpdir(), 'licences-'))
+after(() => rmSync(root, { recursive: true, force: true }))
+
+const accepted = JSON.parse(readFileSync(join(repo, 'scripts/licences/accepted.json'), 'utf8'))
+const mit = (holder) => standardText('MIT').replace(/^Copyright.*$/m, `Copyright (c) ${holder}`)
+
+/** A package called `name`, with `files` as its licence files. */
+function pkg(name, licence, files = {}, more = {}) {
+  const dir = mkdtempSync(join(root, 'pkg-'))
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true })
+    writeFileSync(join(dir, file), text)
+  }
+  const address = `https://example.com/${name}`
+  return { name, version: '1.0.0', licence, address, source: `${address}-1.0.0.crate`, authors: ['A. Uthor'], texts: licenceFiles(dir), ...more }
+}
+const problemsOf = (...args) => combine([pkg(...args)]).problems
+/** The lines about `name` in the list of components. */
+const entry = (text, name) => text.split('\n\n').find((part) => part.startsWith(`${name}\n`))
+const count = (text, part) => text.split(part).length - 1
+
+describe('which licences are accepted', () => {
+  for (const licence of [
+    ...Object.keys(accepted), 'MIT/Apache-2.0', 'Apache-2.0 / MIT', '(MIT OR Apache-2.0) AND Unicode-3.0',
+    'Apache-2.0 OR GPL-2.0-only', 'GPL-2.0-only OR Apache-2.0'
+  ]) {
+    test(licence, () => assert.deepEqual(problemsOf('fine', licence), []))
+  }
+
+  for (const licence of [
+    'GPL-3.0', 'MIT AND GPL-3.0', '(MIT OR Apache-2.0) AND GPL-3.0', 'Apache-2.0 WITH Something', 'Beerware', '', undefined,
+    'MIT Apache-2.0', 'MIT OR', '(MIT'
+  ]) {
+    test(`not ${JSON.stringify(licence)}`, () => {
+      const problems = problemsOf('culprit', licence, { LICENSE: mit('B') })
+      assert.equal(problems.length, 1)
+      assert.match(problems[0], /culprit 1\.0\.0/)
+    })
+  }
+
+  test("a GPL text that the package doesn't speak of", () => {
+    const gpl = '   GNU LESSER GENERAL PUBLIC LICENSE\n   Version 2.1'
+    assert.match(problemsOf('culprit', 'MIT', { LICENSE: mit('B'), 'src/COPYING.LIB': gpl })[0], /culprit 1\.0\.0.*src\/COPYING\.LIB/)
+  })
+})
+
+describe('which texts a package gets', () => {
+  test('its own', () => {
+    const { text } = combine([pkg('own', 'MIT', { 'LICENSE-MIT': mit('Somebody'), 'README.md': 'read me' })])
+    assert.equal(count(text, 'Copyright (c) Somebody'), 1)
+    assert.doesNotMatch(text, /read me|A\. Uthor/)
+  })
+
+  test('the standard one if it has none, with its authors and address', () => {
+    const { text } = combine([pkg('bare', 'MIT'), pkg('nobody', 'MIT', {}, { authors: [] })])
+    assert.match(entry(text, 'bare 1.0.0'), /A\. Uthor[^]*https:\/\/example\.com\/bare/)
+    assert.match(entry(text, 'nobody 1.0.0'), /the authors of nobody/)
+    assert.equal(count(text, 'Permission is hereby granted'), 1)
+    assert.doesNotMatch(text, /<year>|<copyright holders>/)
+  })
+
+  test('those in a folder for them', () => {
+    const { text } = combine([pkg('folder', 'MIT', { 'license/mit': mit('Folder') })])
+    assert.match(text, /\(c\) Folder/)
+    assert.equal(count(text, 'Permission is hereby granted'), 1)
+  })
+
+  test('its own if that is written as a comment', () => {
+    const { text } = combine([pkg('commented', 'MIT', { LICENSE: mit('Somebody').replace(/^/gm, '// ') })])
+    assert.doesNotMatch(text, /authors named in the list/)
+  })
+
+  test('of the licence it is used under only', () => {
+    const files = { 'LICENSE-MIT': mit('Somebody'), 'LICENSE-APACHE': standardText('Apache-2.0'), 'LICENSE-GPLv2': 'GNU GENERAL PUBLIC LICENSE' }
+    const { text, problems } = combine([pkg('choice', 'GPL-2.0-only OR MIT OR Apache-2.0', files)])
+    assert.deepEqual(problems, [])
+    assert.match(text, /Copyright \(c\) Somebody/)
+    assert.doesNotMatch(text, /TERMS AND CONDITIONS|GENERAL PUBLIC/)
+  })
+
+  test('of the licence whose text it has', () => {
+    const { text } = combine([pkg('second', 'MIT OR Apache-2.0', { LICENSE: standardText('Apache-2.0') })])
+    assert.match(text, /TERMS AND CONDITIONS/)
+    assert.doesNotMatch(text, /Permission is hereby granted/)
+  })
+
+  test('all of an AND, and the notices beside them', () => {
+    const { text } = combine([pkg('both', 'MIT AND BSD-3-Clause', { 'LICENSE.MIT': mit('Somebody'), NOTICE: 'Made with care' })])
+    for (const part of ['Copyright (c) Somebody', 'Neither the name', 'Made with care']) assert.ok(text.includes(part), part)
+  })
+
+  test("those of what it bundles, but not of its tests'", () => {
+    const { text } = combine([pkg('deep', 'MIT', {
+      LICENSE: mit('Outer'), 'src/inner/LICENSE': mit('Inner'), 'tests/fonts/LICENSE': mit('Font'), 'examples/LICENSE': mit('Example')
+    })])
+    assert.match(text, /\(c\) Outer[^]*\(c\) Inner/)
+    assert.doesNotMatch(text, /Font|Example/)
+  })
+
+  test('the address of the exact source, for MPL-2.0', () => {
+    const { text } = combine([pkg('mpl', 'MPL-2.0')])
+    assert.match(entry(text, 'mpl 1.0.0'), /Source: https:\/\/example\.com\/mpl-1\.0\.0\.crate/)
+    assert.match(problemsOf('mpl', 'MPL-2.0', {}, { source: undefined })[0], /mpl 1\.0\.0.*source/)
+  })
+})
+
+describe('the file', () => {
+  const same = mit('Somebody')
+  const packages = () => [
+    pkg('zebra', 'MIT', { LICENSE: same }),
+    pkg('Apple', 'MIT', { LICENSE: `\n${same.replaceAll('\n', '\r\n')}\n\n` }),
+    pkg('mango', 'MIT', { LICENSE: mit('Else') })
+  ]
+
+  test('has equal texts once, with all their packages', () => {
+    const { text } = combine(packages())
+    assert.equal(count(text, 'Copyright (c) Somebody'), 1)
+    assert.match(text, /Apple 1\.0\.0, zebra 1\.0\.0/)
+    const number = (name) => entry(text, `${name} 1.0.0`).match(/text (\d+)/)[1]
+    assert.equal(number('Apple'), number('zebra'))
+    assert.notEqual(number('Apple'), number('mango'))
+  })
+
+  test('is in the order of the alphabet, whatever order the packages came in', () => {
+    const { text } = combine(packages())
+    assert.equal(combine(packages().reverse()).text, text)
+    const at = ['Apple', 'mango', 'zebra'].map((name) => text.indexOf(`\n${name} 1.0.0\n`))
+    assert.ok(at[0] > 0 && at[0] < at[1] && at[1] < at[2], at.join())
+  })
+})
+
+test('comments', () => {
+  const source = '/* One\n * two\n *   * three\n */\ncode() // no\n\n// Four\n//\n// five\ncode()\n'
+  const found = comments(source)
+  assert.equal(found[0].trim(), 'One\ntwo\n  * three')
+  assert.ok(found.includes('Four\n\nfive'))
+})
+
+test('every accepted licence has its text, and is known by it', () => {
+  for (const [licence, phrase] of Object.entries(accepted)) {
+    assert.ok(standardText(licence).toLowerCase().replace(/\s+/g, ' ').includes(phrase), licence)
+  }
+})
+
+describe('the real tree', () => {
+  for (const platform of ['linux', 'win']) {
+    test(platform, () => {
+      const { text, problems } = collect({ platform })
+      assert.deepEqual(problems, [])
+      for (const name of ['gpui', 'SpiderMonkey', 'ICU', 'double-conversion', 'Node.js', 'readable-stream', 'react-reconciler', 'ring']) {
+        assert.match(text, new RegExp(`^${name}( \\d.*)?$`, 'm'))
+      }
+      // Of the musl that karui-rescue has in it, a library for Linux and one for Windows.
+      assert.equal(/^musl \d/m.test(text), platform === 'linux')
+      assert.equal(/^gpui_platform_windows \d/m.test(text), platform === 'win')
+      // What only tests and benches need, and KarUI itself.
+      assert.doesNotMatch(text, /^(criterion|proptest|karui-host) \d/m)
+      for (const path of [repo, homedir()]) assert.ok(!text.includes(path) && !text.includes(path.replaceAll('\\', '/')), 'has a path of this machine')
+      assert.doesNotMatch(text, /\r|\uFFFD|registry\/src|<copyright holders>/)
+      assert.equal(collect({ platform }).text, text)
+    })
+  }
+
+  test('as a program', () => {
+    const run = (...args) => spawnSync(process.execPath, [join(repo, 'scripts/licences.mjs'), ...args], { encoding: 'utf8' })
+    const file = join(root, 'new/THIRD-PARTY-LICENSES.txt')
+    assert.equal(run('--platform', 'win', '--out', file).status, 0)
+    assert.equal(readFileSync(file, 'utf8'), collect({ platform: 'win' }).text)
+    const wrong = run('--platform', 'mac', '--out', file)
+    assert.equal(wrong.status, 1)
+    assert.match(wrong.stderr, /usage/)
+  })
+})

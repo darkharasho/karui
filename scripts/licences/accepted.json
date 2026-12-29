@@ -1,0 +1,16 @@
+{
+  "MIT": "permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files",
+  "Apache-2.0": "terms and conditions for use, reproduction, and distribution",
+  "Apache-2.0 WITH LLVM-exception": "llvm exceptions to the apache 2.0 license",
+  "BSD-2-Clause": "redistributions in binary form must reproduce the above copyright",
+  "BSD-3-Clause": "neither the name",
+  "ISC": "provided that the above copyright notice and this permission notice appear in all copies",
+  "Zlib": "altered source versions must be plainly marked as such",
+  "0BSD": "distribute this software for any purpose with or without fee is hereby granted.",
+  "CC0-1.0": "cc0 1.0 universal",
+  "Unlicense": "this is free and unencumbered software released into the public domain",
+  "BSL-1.0": "boost software license - version 1.0",
+  "Unicode-3.0": "unicode license v3",
+  "CDLA-Permissive-2.0": "community data license agreement - permissive - version 2.0",
+  "MPL-2.0": "mozilla public license version 2.0"
+}
