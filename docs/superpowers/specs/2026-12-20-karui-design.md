@@ -226,8 +226,11 @@ Manual-download capture from file pages without `nxm://` is not supported in v1.
   Windows installer (signed) and Linux AppImage. Updates: electron-updater-compatible feed, as HML
   uses today. (Rustron M6 scope, carried over.)
 - Users' data carries over on switch (Rustron M5 scope): HML's own settings files are already
-  app-managed; `localStorage` (theme accent) and the `safeStorage` token are migrated from Chromium's
-  stores on first run.
+  app-managed. Changed in M4 ([spec](2026-12-27-karui-m4-packaging-design.md), §4 and §5.4):
+  - `localStorage` is not imported. HML keeps only an accent colour per game there and works it out again. The old
+    files stay where they are.
+  - `safeStorage` values are not migrated but read in place: KarUI uses Electron's format and key, both ways, so
+    secrets also survive going back to Electron.
 
 ## 6. Measurement and gates
 

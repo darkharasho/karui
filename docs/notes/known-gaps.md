@@ -84,3 +84,36 @@
   HML, a launched HML hands itself over to it, and the command starts HML when it is done. A command from
   SSH or cron has no display, so HML's window can't open. If the command runs on Electron and the launched
   HML on KarUI, it isn't told of the launch at all (see "A second launch" above).
+- **A tooltip stays after a click.** Click a button that has a `title` and opens a menu: KarUI draws the
+  tooltip over the menu until the pointer moves away. Chromium hides it on the click.
+- **A box's border is drawn over its children.** GPUI paints it last, Chromium first. HML's active tab
+  overlaps the line under the tabs by 1 px, so its 2 px underline looks 1 px high.
+- **`process.defaultApp` is `false` in an unpackaged app;** Electron says `true`.
+- **A window's title follows `<title>`** with only the commonest named entities (`&amp;`, `&nbsp;`, `&mdash;` and a few more)
+  decoded.
+- **An app with capitals in its `desktopName`** has them in both parts of its X11 `WM_CLASS`; Electron
+  lower-cases the first.
+- **KWallet 5 with "Prompt on Open"** asks again each time the app uses `safeStorage` after the user refused.
+- **Two copies of an app that start together for the first time,** without a single-instance lock, could each make
+  a `safeStorage` key on Windows. The one saved last stays, and what the other encrypted can't be read.
+- **After a reload,** an `<img>` with the same node and `src` may get no `load` event, and a file drag in
+  progress keeps its old target.
+- **KarUI doesn't start, and only says so on stderr,** when another KarUI still has the data folder and can't be
+  ended safely.
+- **`safeStorage` is unavailable on Linux while any keyring is locked, until the app has a key.** If the Secret
+  Service shows no item for the app and a keyring other than the default one is locked, the item may be in there, so
+  KarUI neither asks for that keyring nor makes a key. Once the app's item is found, other keyrings don't matter.
+- **A damaged `Local State` keeps `safeStorage` unavailable on Windows.** If the file has text that isn't JSON in the
+  expected form, or is filled with zero bytes, KarUI leaves it alone and stores no secrets until it is repaired or
+  removed; Electron moves it to `Local State.bad` and starts with a new key. An empty file, or one with only white
+  space, counts as missing and gets a key.
+- **`KARUI_RESCUE_ANSWER` works in release builds.** It is for tests: `install`, `try-again` or anything else (quit)
+  answers the rescue's question without showing it. Whoever can set it can already run programs as the user.
+- **`--cli` is a switch of the runtime's.** The host and karui-rescue take a launch with `--cli` or `--headless`
+  anywhere in its arguments for one without a window: it isn't counted as a failed start, and no dialog is shown.
+  `--cli` is HML's switch for its commands, so another app with commands has to use the same one, and one that uses
+  `--cli` for something else gets no offer of the Electron version.
+- **A second launch beside a KarUI app that hangs just quits.** After 5 s without an answer
+  `requestSingleInstanceLock()` is `false`; the app gets the message if it goes on. Chromium waits 20 s, then ends
+  the app that hangs and starts (read for Linux, `process_singleton_posix.cc`). KarUI does that only with a KarUI that
+  is quitting.
