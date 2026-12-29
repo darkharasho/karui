@@ -555,9 +555,10 @@ const CASES = {
 
   async 'bad-download'(open) {
     const ways = {
-      corrupted: { spoil: (chain) => (chain.feed.damage = true), says: /sha512 checksum mismatch/ },
+      corrupted: { spoil: (chain) => (chain.feed.damage = true), says: () => /sha512 checksum mismatch/ },
       // Which is what the packages for users ask for.
-      'signed by nobody': { spoil: (chain) => followFeed(chain.hml, chain.places.install, { publisherName: ['Somebody'] }), says: /not signed by the application owner/ }
+      // The published HML names the publisher in its error; the later ones must not.
+      'signed by nobody': { spoil: (chain) => followFeed(chain.hml, chain.places.install, { publisherName: ['Somebody'] }), says: (from) => (from === 'published' ? /not signed by the application owner/ : /^The update isn't signed by HML's publisher, so it wasn't installed\.$/) }
     }
     for (const [from, engine, version, next] of [['published', 'electron', PUBLISHED, 'first'], ['first', 'karui', '1.90.0', 'second']]) {
       for (const [way, { spoil, says }] of Object.entries(ways)) {
@@ -568,7 +569,7 @@ const CASES = {
         const files = chain.files()
         spoil(chain)
         const pid = await chain.start(engine, version)
-        await chain.failedUpdate(pid, builds[next], says)
+        await chain.failedUpdate(pid, builds[next], says(from))
         assert.equal(await chain.one(engine, version), pid, where)
         await chain.quit(pid)
         await chain.checkInstalled(engine, version)
