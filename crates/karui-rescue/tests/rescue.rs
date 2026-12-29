@@ -230,6 +230,8 @@ fn an_unwritable_stderr_stops_nothing() {
     assert_eq!(app.rig.read("host"), "started\n");
 
     // Accepted, and it fails.
+    // The download's window, which stays open: `kdialog` would end at once, and that is its Cancel.
+    app.rig.stand_in("zenity", "exec /bin/sleep 600\n");
     app.publish(ELECTRON.as_bytes(), &sha512(b"something else"));
     app.rig.stand_in("kdialog", "case \"$*\" in *--error*) /bin/mv \"$ROOT/kdialog.told\" \"$ROOT/error\" ;; esac\n");
     app.assert_untouched(&run(app.command(&NO_GPU).stderr(full())));
@@ -282,6 +284,8 @@ fn a_new_version_that_does_not_start_is_said_to_be_installed() {
     let broken = "#!/nonexistent/loader\n";
     app.server.on(FILE, Reply::ok(broken));
     app.publish(broken.as_bytes(), &sha512(broken.as_bytes()));
+    // The download's window, which stays open: `kdialog` would end at once, and that is its Cancel.
+    app.rig.stand_in("zenity", "exec /bin/sleep 600\n");
     app.rig.stand_in("kdialog", "case \"$*\" in *--error*) /bin/mv \"$ROOT/kdialog.told\" \"$ROOT/error\" ;; esac\n");
     let out = run(&mut app.command(&NO_GPU));
     assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
