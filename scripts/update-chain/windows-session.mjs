@@ -123,6 +123,39 @@ $shortcuts = @(foreach ($place in 'Desktop', 'Programs', 'CommonDesktopDirectory
   return ask(script, { folder: win32.normalize(folder) })
 }
 
+/**
+ * What this user has registered for links that begin with `scheme`: the `command`, and whether it is
+ * marked as one for links. Null if there is nothing.
+ */
+export function handlerOf(scheme) {
+  return ask(`
+$key = "HKCU:\\Software\\Classes\\$($job.scheme)"
+$result = if (Test-Path -LiteralPath $key) {
+  $command = Get-Item -LiteralPath "$key\\shell\\open\\command" -ErrorAction Ignore
+  @{ command = $(if ($command) { $command.GetValue('') }); isUrl = $null -ne (Get-Item -LiteralPath $key).GetValue('URL Protocol') }
+}
+$(if ($result) { $result } else { 'none' })`, { scheme }).then((found) => (found === 'none' ? null : found))
+}
+
+export const forgetHandler = (scheme) =>
+  powershell('Remove-Item -LiteralPath "HKCU:\\Software\\Classes\\$($job.scheme)" -Recurse -ErrorAction Ignore', { scheme })
+
+/** Has Windows open `link`, as a browser does: it finds the program by itself. */
+export const openLink = (link) => powershell('Start-Process -FilePath $job.link', { link })
+
+/**
+ * The SHA-256 of the key in the `Local State` at `file`, which secrets are encrypted with. Of the key
+ * itself, as Windows protects the same one in other bytes each time.
+ */
+export async function keyHash(file) {
+  const encrypted = JSON.parse(readFileSync(file, 'utf8')).os_crypt?.encrypted_key
+  if (!encrypted) throw new Error(`${file} has no key`)
+  return (await powershell(`Add-Type -AssemblyName System.Security
+$bytes = [Convert]::FromBase64String($job.encrypted)
+$key = [Security.Cryptography.ProtectedData]::Unprotect($bytes[5..($bytes.Length - 1)], $null, 'CurrentUser')
+-join ([Security.Cryptography.SHA256]::Create().ComputeHash($key) | ForEach-Object { $_.ToString('x2') })`, { encrypted })).trim()
+}
+
 const RULE = 'HML update chain'
 
 /** Keeps an HML in any of `folders` off the network. Windows never filters 127.0.0.1, where the feed is. */
@@ -216,8 +249,11 @@ export function openChain(folder) {
   rmSync(folder, { recursive: true, force: true })
   mkdirSync(folder, { recursive: true })
   const text = (name) => (existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8') : '')
+  const asked = []
   return {
     folder,
+    /** What `ask` asked, without what may be secret in it. */
+    asked,
     /** Every event so far, or those called `event`. */
     journal(event) {
       const all = text('journal').split('\n').filter(Boolean).map((line) => JSON.parse(line))
@@ -235,6 +271,7 @@ export function openChain(folder) {
     },
     /** Asks the hook in the HML with process id `pid`. */
     ask(pid, request, params = {}) {
+      asked.push({ at: Date.now(), pid, request, channel: params.channel })
       return new Promise((done, fail) => {
         const connection = createConnection(process.platform === 'win32' ? `\\\\.\\pipe\\hml-chain-${pid}` : join(folder, `${pid}.sock`))
         let answer = ''

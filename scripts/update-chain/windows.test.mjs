@@ -1,9 +1,11 @@
 // node --test scripts/update-chain/windows.test.mjs
 // The parts of windows.mjs that can be tried on a machine that is kept. Nothing here installs
-// anything, or writes to the registry, the firewall or the certificates.
+// anything, or writes to the firewall or the certificates, and to the registry only a link scheme of its
+// own, which is removed.
 import assert from 'node:assert/strict'
-import { execFile, spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -11,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { waitFor } from './lib.mjs'
 import { followFeed, hookKarui } from './windows-builds.mjs'
 import {
-  checkMachine, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, processes, protect, signForTest, summary, withoutDebug
+  checkMachine, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink, ownProcesses, placesOf, powershell, processes, protect, signForTest, summary, withoutDebug
 } from './windows-session.mjs'
 
 const onWindows = { skip: process.platform !== 'win32' && 'needs Windows' }
@@ -116,10 +118,13 @@ test('the hook answers, and notices another one that uses the data folder', { ti
     } finally {
       process.kill(second, 'SIGKILL')
     }
-    await chain.ask(first.pid, 'delayExit', { seconds: 1 })
+    await chain.ask(first.pid, 'delayExit', { seconds: 3 })
+    const asked = Date.now()
     await chain.ask(first.pid, 'quit')
+    // Before the app ends, during which it answers nothing.
+    assert.ok(Date.now() - asked < 2000, `it answered after ${Date.now() - asked} ms`)
     assert.equal(await ended, 0)
-    assert.ok(Date.now() - chain.journal('exit-delayed')[0].at >= 1000)
+    assert.ok(Date.now() - chain.journal('exit-delayed')[0].at >= 3000)
     // Neither of them runs now: the first one said so, the second one couldn't.
     const third = chain.start(process.execPath, [hook])
     try {
@@ -160,6 +165,45 @@ test('Windows says what runs and what is installed', { ...onWindows, timeout: 60
   assert.equal(own.exe.toLowerCase(), process.execPath.toLowerCase())
   assert.match(own.command, /windows\.test\.mjs/)
   assert.deepEqual(await installRecord(join(folder, 'nowhere [1]')), { entries: [], shortcuts: [] })
+})
+
+// Whether Windows asks first which app to use is seen here too: then nothing would get the link.
+test('Windows opens a link with the program its scheme names, and waits for nothing', { ...onWindows, timeout: 60_000 }, async () => {
+  const scheme = `hml-chain-${process.pid}`
+  const key = `HKCU\\Software\\Classes\\${scheme}`
+  const [script, got] = [join(folder, 'caf\u00e9 link.cjs'), join(folder, 'link')]
+  // It stays for a while, as HML does.
+  writeFileSync(script, `require('node:fs').writeFileSync(${JSON.stringify(got)}, process.argv[2]); setTimeout(() => {}, 5000)`)
+  const command = `"${process.execPath}" "${script}" "%1"`
+  assert.equal(await handlerOf(scheme), null)
+  try {
+    for (const args of [['/ve', '/d', `URL:${scheme}`], ['/v', 'URL Protocol', '/d', '']]) execFileSync('reg.exe', ['add', key, ...args, '/f'], { stdio: 'ignore' })
+    execFileSync('reg.exe', ['add', `${key}\\shell\\open\\command`, '/ve', '/d', command, '/f'], { stdio: 'ignore' })
+    assert.deepEqual(await handlerOf(scheme), { command, isUrl: true })
+    const link = `${scheme}://game/mods/1/files/1?key=chain&expires=1&user_id=1`
+    const start = Date.now()
+    await openLink(link)
+    assert.ok(Date.now() - start < 5000)
+    await waitFor(() => existsSync(got) && readFileSync(got, 'utf8') === link, 20_000, 'the program to get the link')
+  } finally {
+    await forgetHandler(scheme)
+  }
+  assert.equal(await handlerOf(scheme), null)
+})
+
+test("the key of an app's secrets is told by itself, however it is protected", { ...onWindows, timeout: 60_000 }, async () => {
+  const file = join(folder, 'Local State')
+  const protect = 'Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("DPAPI") + [Security.Cryptography.ProtectedData]::Protect([byte[]](1..32), $null, "CurrentUser"))'
+  const hashes = []
+  for (let i = 0; i < 2; i++) {
+    const encrypted_key = (await powershell(protect)).trim()
+    writeFileSync(file, JSON.stringify({ os_crypt: { encrypted_key } }))
+    hashes.push(await keyHash(file))
+  }
+  const key = createHash('sha256').update(Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1))).digest('hex')
+  assert.deepEqual(hashes, [key, key])
+  writeFileSync(file, '{}')
+  await assert.rejects(keyHash(file), /has no key/)
 })
 
 test('an app can be made one that an installer sees but cannot end', { ...onWindows, timeout: 60_000 }, async () => {

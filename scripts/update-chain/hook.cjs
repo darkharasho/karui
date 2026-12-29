@@ -121,12 +121,13 @@ function observe() {
       const frame = {}
       return handler({ sender: { mainFrame: frame }, senderFrame: frame }, ...args)
     },
-    quit() {
-      setImmediate(() => app.quit())
+    // Once the answer is gone: a `quit` handler can block this process, and on Windows its pipes with it.
+    quit(_params, connection) {
+      connection.once('close', () => app.quit())
     },
-    relaunch() {
+    relaunch(_params, connection) {
       app.relaunch()
-      setImmediate(() => app.quit())
+      connection.once('close', () => app.quit())
     },
     /** From now on the process stays for `seconds` after its last `quit` handler. */
     delayExit({ seconds }) {
@@ -177,7 +178,7 @@ function observe() {
       let answer
       try {
         const { request, ...params } = JSON.parse(text)
-        answer = { value: (await requests[request](params)) ?? null }
+        answer = { value: (await requests[request](params, connection)) ?? null }
       } catch (error) {
         answer = { error: String(error?.message ?? error) }
       }

@@ -28,8 +28,8 @@ import { redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
-  blockNetwork, checkMachine, endOwn, forget, installRecord, installers, isRunning, mainProcesses, openChain, ownProcesses, placesOf, powershell,
-  processes, protect, signForTest, summary, takePicture, unblockNetwork, withoutDebug
+  blockNetwork, checkMachine, endOwn, forget, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink,
+  ownProcesses, placesOf, powershell, processes, protect, signForTest, summary, takePicture, unblockNetwork, withoutDebug
 } from './windows-session.mjs'
 
 const CHECK = 'hml:update:check'
@@ -54,7 +54,7 @@ const ODD = placesOf(HOME, { install: join(OTHER_PLACES, "It's a caf\u00e9", 'hm
 /** One case's HML, the user's data for it, and what is done with it. */
 class Chain {
   static async open(context, places) {
-    const chain = Object.assign(new Chain(), context, { places, secrets: [], record: undefined })
+    const chain = Object.assign(new Chain(), context, { places, secrets: [], record: undefined, links: 0, taken: {} })
     // Whatever was there is the last case's, which removed it; the folder of a link has to be made.
     if (places === LINKED) {
       mkdirSync(dirname(places.real), { recursive: true })
@@ -120,15 +120,26 @@ class Chain {
     assert.ok(files.includes(engine === 'karui' ? 'hml-rescue.exe' : 'resources\\app.asar'), `${engine} is not what is installed`)
   }
 
-  /** What there is to say about a case that waits in vain. */
+  /** What there is to say about a case that failed. */
   async state(events = 12) {
-    const running = ownProcesses(await processes().catch(() => []), this.places).map(({ pid, command }) => `${pid} ${command}`)
+    const all = await processes().catch(() => [])
+    // The second is Windows' question which app to use.
+    const running = [...ownProcesses(all, this.places), ...all.filter(({ exe }) => /\\OpenWith\.exe$/i.test(exe))].map(({ pid, command }) => `${pid} ${command}`)
+    const now = Date.now()
+    const ago = (at) => `${((now - at) / 1000).toFixed(1)} s ago`
+    const asked = this.session.asked.slice(-5).map(({ at, pid, request, channel }) => `${request}${channel ? ` ${channel}` : ''} of ${pid}, ${ago(at)}`)
     // An updater that refuses a signature says all that is in it.
-    const journal = this.session.journal().slice(-events).map((event) => JSON.stringify({ ...event, message: event.message?.replace(/publisherNames:.*/s, '...') }))
-    if (this.name === 'signed') return [`running: ${running.join(', ') || 'none'}`, 'last events:', ...journal].join('\n    ')
+    const journal = this.session.journal().slice(-events).map((event) => `${ago(event.at)}: ${JSON.stringify({ ...event, message: event.message?.replace(/publisherNames:.*/s, '...') })}`)
+    const lines = [
+      `running: ${running.join(', ') || 'none'}`,
+      `asked of the feed: ${this.feed.requests.slice(-10).join(', ') || 'nothing'}`,
+      `asked of HML: ${asked.join('; ') || 'nothing'}`,
+      'last events:', ...journal
+    ]
+    if (this.name === 'signed') return lines.join('\n    ')
     // Before it is shortened: part of a secret would not be found.
     const output = redact(this.session.output(), this.confidential()).split('\n').filter((line) => !line.startsWith('karui: image ')).slice(-15).map((line) => line.slice(0, 300))
-    return [`running: ${running.join(', ') || 'none'}`, 'last events:', ...journal, 'last output:', ...output].join('\n    ')
+    return [...lines, 'last output:', ...output].join('\n    ')
   }
 
   confidential() {
@@ -242,9 +253,45 @@ class Chain {
     }
   }
 
-  /** The hash of the key that the secrets need, as Windows encrypted it. */
+  /** The hash of the key that the secrets need. Electron writes a new one up to 10 s after it made it. */
   keyHash() {
-    return sha256(JSON.parse(readFileSync(join(this.places.data, 'Local State'), 'utf8')).os_crypt.encrypted_key)
+    return this.waitFor(() => keyHash(join(this.places.data, 'Local State')), 'the key of the secrets')
+  }
+
+  /** What HML says of whether nxm links come to it. */
+  async linkStatus(pid) {
+    return (await this.session.ask(pid, 'invoke', { channel: 'hml:nxStatus' })).handler
+  }
+
+  /** "Register" for nxm links, as HML's button does it. */
+  async registerLinks(pid) {
+    assert.deepEqual([await handlerOf('nxm'), await this.linkStatus(pid)], [null, 'not-registered'], 'before HML is registered')
+    await this.session.ask(pid, 'invoke', { channel: 'hml:nxRegisterHandler' })
+    await this.checkLinks(pid)
+  }
+
+  /** nxm links open the installed HML, and the running one says so. */
+  async checkLinks(pid) {
+    assert.deepEqual(await handlerOf('nxm'), { command: `"${win32.normalize(this.program)}" "%1"`, isUrl: true })
+    assert.equal(await this.linkStatus(pid), 'registered')
+  }
+
+  /**
+   * Windows opens an nxm link, and exactly one HML, `engine`'s `version`, runs then and has it: the one
+   * with process id `running`, or else a new one. Returns its process id.
+   */
+  async followLink(engine, version, running) {
+    const link = `nxm://lethalcompany/mods/${++this.links}/files/1?key=chain&expires=1&user_id=1`
+    const has = (pid) => this.session.journal().some((event) => event.pid === pid && event.argv?.includes(link))
+    await openLink(link)
+    if (running) await this.waitFor(() => has(running), 'the link to reach the running HML')
+    const pid = await this.one(engine, version)
+    if (running) assert.equal(pid, running)
+    assert.ok(has(pid), 'the HML that the link started was not given it')
+    // It is no real link, and HML says so.
+    await this.waitFor(() => this.session.journal('nexus-failed').filter((event) => event.pid === pid).length > (this.taken[pid] ?? 0), 'HML to take the link up')
+    this.taken[pid] = (this.taken[pid] ?? 0) + 1
+    return pid
   }
 
   /** What must be true of any case, whatever was done in it. */
@@ -396,7 +443,7 @@ const CASES = {
     await chain.install(builds.published)
     let pid = await chain.start('electron', PUBLISHED)
     await chain.writeSecrets(pid)
-    const [before, key] = [snapshot(places.home), chain.keyHash()]
+    const [before, key] = [snapshot(places.home), await chain.keyHash()]
     assert.equal(Object.keys(before).length, 1 + 3 + 3 * 4, 'the files of the seeded profile')
     for (const [feed, engine, version] of [[builds.first, 'karui', '1.90.0'], [builds.back, 'electron', '1.90.1']]) {
       pid = await chain.updateByRestart(pid, feed, engine, version)
@@ -404,7 +451,7 @@ const CASES = {
       // Offline: HML must not give the shared profile up.
       await session.ask(pid, 'invoke', { channel: 'hml:syncNow', args: [OWNER.game, OWNER.profileId] })
       assert.deepEqual(snapshot(places.home), before, `the files after the update to ${version}`)
-      assert.equal(chain.keyHash(), key, `the key after the update to ${version}`)
+      assert.equal(await chain.keyHash(), key, `the key after the update to ${version}`)
     }
     await chain.checkAlways()
   },
@@ -433,8 +480,9 @@ const CASES = {
     const publisher = followFeed(hml, places.install)
     assert.ok(publisher?.length && String(publisher) === String(chain.publisher), 'KarUI expects another publisher than the published HML')
     followFeed(hml, places.install, { publisherName: publisher })
-    // An installer that is there already would not be checked again.
-    rmSync(join(places.updater, 'pending'), { recursive: true, force: true })
+    // It is the installer that installed this HML, which left itself there: with that nothing would be
+    // downloaded but the lists of its parts.
+    rmSync(places.updater, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 })
     feed.requests.length = 0
     pid = await chain.start('karui', older)
     await chain.download(pid, signed, version)
@@ -529,6 +577,55 @@ const CASES = {
         await chain.checkAlways()
       }
     }
+  },
+
+  // Windows starts the one program that is registered for a kind of link without asking. If it did ask
+  // which app to use, no HML would get the link and this would fail, which is then right.
+  async nxm(open) {
+    /** The uninstaller of either engine may leave the entry or not; it is only said. */
+    const uninstall = async (chain, pid, name) => {
+      await chain.quit(pid)
+      await chain.uninstall()
+      console.log(`  the uninstaller of ${name} ${(await handlerOf('nxm')) ? 'leaves' : 'removes'} the entry for nxm links`)
+      await forgetHandler('nxm')
+    }
+    try {
+      let chain = await open(ODD)
+      const { builds } = chain
+      await chain.install(setupOf(builds.first, 'hml-1.90.0'))
+      let pid = await chain.start('karui', '1.90.0')
+      await chain.registerLinks(pid)
+      await chain.followLink('karui', '1.90.0', pid)
+      await chain.quit(pid)
+      pid = await chain.followLink('karui', '1.90.0')
+      await chain.checkLinks(pid)
+      await chain.checkAlways()
+      await uninstall(chain, pid, 'KarUI 1.90.0')
+
+      // Registered by Electron, and never again.
+      chain = await open()
+      await chain.install(builds.published)
+      pid = await chain.start('electron', PUBLISHED)
+      await chain.registerLinks(pid)
+      for (const [feed, engine, version] of [[builds.first, 'karui', '1.90.0'], [builds.back, 'electron', '1.90.1']]) {
+        pid = await chain.updateByRestart(pid, feed, engine, version)
+        await chain.checkLinks(pid)
+        await chain.followLink(engine, version, pid)
+        await chain.quit(pid)
+        pid = await chain.followLink(engine, version)
+      }
+      await chain.checkAlways()
+      await uninstall(chain, pid, 'Electron 1.90.1')
+
+      chain = await open()
+      await chain.install(builds.published)
+      pid = await chain.start('electron', PUBLISHED)
+      await chain.registerLinks(pid)
+      await chain.checkAlways()
+      await uninstall(chain, pid, `the published ${PUBLISHED}`)
+    } finally {
+      await forgetHandler('nxm')
+    }
   }
 }
 
@@ -545,7 +642,7 @@ async function runCases({ only, hml, builds, signed }) {
   try {
     for (const name of only) {
       const start = Date.now()
-      let failure
+      let failure, state
       try {
         await CASES[name](async (places = PLACES) => {
           await chain?.clean()
@@ -555,12 +652,14 @@ async function runCases({ only, hml, builds, signed }) {
         })
       } catch (error) {
         failure = error
+        if (chain && !error.message.includes('last events:')) state = await chain.state().catch(() => undefined)
         await chain?.picture(`${name}-failed`)
       }
       console.log(`${failure ? 'FAIL' : 'ok'} ${name} (${((Date.now() - start) / 1000).toFixed(1)} s)`)
       if (failure) {
         failed.push(name)
         console.log(`  ${redact(failure.message, chain?.confidential() ?? [])}`)
+        if (state) console.log(`    ${redact(state, chain.confidential())}`)
         console.log(failure.stack.split('\n').filter((line) => /^\s+at .*windows\.mjs/.test(line)).slice(0, 4).join('\n'))
       }
     }
