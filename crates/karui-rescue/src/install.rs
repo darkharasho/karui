@@ -302,13 +302,15 @@ fn run_installer(part: Part, path: &Path, sha512: &[u8; 64]) -> Result<()> {
 
     let progress = part.progress;
     let failure = "the installer can't be started";
+    let app = crate::App::current().context("this program belongs to no app")?;
+    let publishers = feed::publisher_names(&app.update_config().context("reading app-update.yml")?)?;
     std::fs::rename(&part.path, path).context(failure)?;
     drop(part);
     let start = || {
         // From here to the start nobody can write to it, and this is what is checked.
         let mut file = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).context(failure)?;
         ensure!(has_checksum(&mut file, sha512, progress)?, "the download was changed");
-        signature::check(path, &file)?;
+        signature::check(path, &file, publishers.as_deref())?;
         std::process::Command::new(path).args(["--updated", "--force-run"]).spawn().context(failure)?;
         Ok(())
     };
@@ -327,15 +329,20 @@ mod signature {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
-    use anyhow::{Result, bail};
+    use anyhow::{Result, bail, ensure};
+    use windows_sys::Win32::Foundation::{FALSE, HANDLE};
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_STR_REVERSE_FLAG, CERT_X500_NAME_STR, CertNameToStrW};
     use windows_sys::Win32::Security::WinTrust::{
         WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
-        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
+        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain,
+        WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
     };
 
-    /// Fails unless Windows finds the signature of the program at `path`, open as `file`, valid. Who
-    /// signed it is never asked, so it can't end up in a message.
-    pub fn check(path: &Path, file: &File) -> Result<()> {
+    use crate::signer;
+
+    /// Fails unless Windows finds the signature of the program at `path`, open as `file`, valid, and
+    /// it is by one of `expected`, if given. No error says who signed it or who should have.
+    pub fn check(path: &Path, file: &File, expected: Option<&[String]>) -> Result<()> {
         let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut info = WINTRUST_FILE_INFO {
             cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -355,17 +362,54 @@ mod signature {
         };
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
         // SAFETY: every pointer is to a local that outlives both calls, and the second one frees what
-        // the first one kept.
-        let status = unsafe {
+        // the first one kept, which only `subject` reads before.
+        let (status, subject) = unsafe {
             let status = WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
+            let subject = if status == 0 && expected.is_some() { subject(data.hWVTStateData) } else { None };
             data.dwStateAction = WTD_STATEACTION_CLOSE;
             WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast());
-            status
+            (status, subject)
         };
         if status != 0 {
             bail!("the installer has no valid signature ({:#010x})", status as u32);
         }
+        if let Some(expected) = expected {
+            // One that can't be read is somebody else's.
+            let is_expected = subject.is_some_and(|subject| signer::is_expected(&subject, expected));
+            ensure!(is_expected, "the installer is signed by somebody else");
+        }
         Ok(())
+    }
+
+    /// The subject of the certificate that the program was signed with, written as .NET does, and so
+    /// `Get-AuthenticodeSignature`, which electron-updater asks.
+    ///
+    /// # Safety
+    /// `state` is what `WinVerifyTrust` left in `hWVTStateData`, and isn't closed yet.
+    unsafe fn subject(state: HANDLE) -> Option<String> {
+        // SAFETY: each pointer is into what `state` keeps, and is only followed if it isn't null. The
+        // buffer has the size that is given for it.
+        unsafe {
+            let provider = WTHelperProvDataFromStateData(state);
+            if provider.is_null() {
+                return None;
+            }
+            let signer = WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0);
+            if signer.is_null() {
+                return None;
+            }
+            // The first of the chain is the signer's own.
+            let certificate = WTHelperGetProvCertFromChain(signer, 0).as_ref()?.pCert.as_ref()?;
+            let name = &raw const certificate.pCertInfo.as_ref()?.Subject;
+            let write = |buffer: *mut u16, size| {
+                CertNameToStrW(certificate.dwCertEncodingType, name, CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, buffer, size)
+            };
+            let size = write(std::ptr::null_mut(), 0);
+            let mut text = vec![0; size as usize];
+            let written = write(text.as_mut_ptr(), size) as usize;
+            // Both count the NUL at the end.
+            String::from_utf16(text.get(..written.checked_sub(1)?)?).ok()
+        }
     }
 }
 
@@ -407,15 +451,23 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn only_a_valid_signature_is_accepted() {
-        let check = |path: &Path| signature::check(path, &File::open(path).unwrap());
-        let error = check(&std::env::current_exe().unwrap()).unwrap_err().to_string();
-        assert!(error.contains("no valid signature"), "{error}");
+        let check_for = |path: &Path, expected: Option<&[String]>| signature::check(path, &File::open(path).unwrap(), expected);
+        let check = |path: &Path| check_for(path, None);
+        let unsigned = std::env::current_exe().unwrap();
+        for expected in [None, Some(["Somebody else".to_owned()].as_slice())] {
+            let error = check_for(&unsigned, expected).unwrap_err().to_string();
+            assert!(error.contains("no valid signature"), "{error}");
+        }
         let path = std::env::var_os("PATH").unwrap();
         let Some(signed) = std::env::split_paths(&path).map(|dir| dir.join("node.exe")).find(|file| file.is_file()) else {
             println!("SKIPPED: Node is not on PATH");
             return;
         };
         check(&signed).unwrap();
+        for expected in [["Somebody else".to_owned()].as_slice(), &["CN=Somebody else".to_owned()], &[]] {
+            let error = check_for(&signed, Some(expected)).unwrap_err().to_string();
+            assert_eq!(error, "the installer is signed by somebody else");
+        }
         let mut bytes = std::fs::read(&signed).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 1;

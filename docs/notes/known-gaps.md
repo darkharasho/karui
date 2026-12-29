@@ -59,6 +59,9 @@
 - **Offering the Electron version (karui-rescue) uses no proxy** and trusts only Mozilla's root
   certificates, which are built in. Behind a proxy that is required, or one that replaces
   certificates, the download fails and the user gets the release page's address instead.
+- **Without a `publisherName` in the app's `app-update.yml`, karui-rescue installs what anybody has
+  validly signed** on Windows, as electron-updater does. With one it compares the signer by
+  electron-updater's rules: a plain name is only the certificate's `CN`, which someone else's may have too.
 - **It counts how launches end, not why.** A launch that a signal, a logout or a power cut ends
   before its first frame counts as failed. After two in a row the next one asks; "Try again" starts
   the app and the count over.

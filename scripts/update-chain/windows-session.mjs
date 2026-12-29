@@ -168,6 +168,9 @@ foreach ($program in $job.programs) {
 
 export const unblockNetwork = () => powershell('Get-NetFirewallRule | Where-Object DisplayName -eq $job.rule | Remove-NetFirewallRule', { rule: RULE })
 
+/** The name on `signForTest`'s certificate. */
+export const SIGNER = 'HML update chain'
+
 /**
  * Signs `file` with a new certificate, which nobody else has the key of and which this machine
  * trusts if `trust`. Returns the certificate's thumbprint, for `forget`.
@@ -175,7 +178,7 @@ export const unblockNetwork = () => powershell('Get-NetFirewallRule | Where-Obje
 export async function signForTest(file, { trust }) {
   const script = `
 $rsa = [Security.Cryptography.RSA]::Create(2048)
-$request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=HML update chain', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=${SIGNER}', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
 $usage = [Security.Cryptography.OidCollection]::new()
 $usage.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3')) | Out-Null
 $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($usage, $false))

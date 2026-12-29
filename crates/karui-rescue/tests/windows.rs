@@ -6,7 +6,7 @@
 
 mod server;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,12 @@ impl Installed {
         server.on("/feed/electron.yml", Reply::ok(channel));
         server.on("/feed/setup.exe", Reply::ok(installer));
         Installed { root, server }
+    }
+
+    /// Has the installed app name `publishers`, in YAML, as who signs its updates.
+    fn expect(&self, publishers: &str) {
+        let yml = format!("provider: generic\nurl: {}\npublisherName: {publishers}\n", self.server.url("/feed"));
+        std::fs::write(self.root.join("resources/app-update.yml"), yml).unwrap();
     }
 
     fn rescue(&self, answer: &str, args: &[&str]) -> Output {
@@ -148,13 +154,70 @@ fn nothing_is_installed_beside_a_running_electron() {
     assert!(app.downloads().is_empty(), "{:?}", app.downloads());
 }
 
+fn node() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap();
+    let node = std::env::split_paths(&path).map(|dir| dir.join("node.exe")).find(|file| file.is_file());
+    if node.is_none() {
+        println!("SKIPPED: Node is not on PATH");
+    }
+    node
+}
+
+/// The subject of the certificate `program` is signed with, and its `CN`, by .NET. Never print them.
+fn signer(program: &Path) -> [String; 2] {
+    let script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); \
+        $signer = (Get-AuthenticodeSignature -LiteralPath $env:PROGRAM).SignerCertificate; \
+        ConvertTo-Json -Compress @($signer.Subject, $signer.GetNameInfo('SimpleName', $false))";
+    let mut powershell = Command::new("powershell.exe");
+    // PowerShell 7's modules, which it can name, don't load in this one.
+    powershell.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("PROGRAM", program).env_remove("PSModulePath");
+    let names: Option<[String; 2]> = serde_json::from_slice(&powershell.output().unwrap().stdout).ok();
+    names.filter(|names| names.iter().all(|name| !name.is_empty())).expect("PowerShell names no signer")
+}
+
+#[test]
+fn an_installer_by_who_the_app_names_is_started() {
+    let Some(node) = node() else { return };
+    let names = signer(&node);
+    for (test, name) in ["whole name", "plain name"].into_iter().zip(&names) {
+        // Each its own: the last installer's file can still be in use.
+        let app = Installed::new(test, &std::fs::read(&node).unwrap());
+        // JSON's texts and lists are YAML's too.
+        app.expect(&serde_json::json!(["Somebody else", name]).to_string());
+        let out = app.rescue("install", &[]);
+        let said = stderr(&out);
+        assert!(!names.iter().any(|name| said.contains(name)) && !said.contains("Somebody else"), "a name is in the output");
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert!(said.contains("--updated"), "{said}");
+        assert_eq!(app.downloads(), ["hml-electron-setup.exe"]);
+    }
+}
+
+#[test]
+fn an_installer_by_somebody_else_is_refused() {
+    let Some(node) = node() else { return };
+    let app = Installed::new("other", &std::fs::read(&node).unwrap());
+    let names = signer(&node);
+    for (publishers, problem) in [
+        ("Example", "the installer is signed by somebody else"),
+        ("[Example, 'CN=Example, O=Example']", "the installer is signed by somebody else"),
+        ("[]", "the installer is signed by somebody else"),
+        ("[Example, 1]", "app-update.yml has a strange publisherName"),
+    ] {
+        app.expect(publishers);
+        let out = app.rescue("install", &[]);
+        let said = stderr(&out);
+        assert!(!names.iter().any(|name| said.contains(name)) && !said.contains("Example"), "a name is in the output");
+        assert_eq!(out.status.code(), Some(3), "{said}");
+        assert!(said.contains(problem) && said.contains(&app.server.url("/feed/")), "{said}");
+        assert!(!said.contains("--updated"), "it was started: {said}");
+        assert!(app.downloads().is_empty(), "{:?}", app.downloads());
+    }
+}
+
 #[test]
 fn a_signed_installer_is_started_as_an_update() {
-    let path = std::env::var_os("PATH").unwrap();
-    let Some(node) = std::env::split_paths(&path).map(|dir| dir.join("node.exe")).find(|file| file.is_file()) else {
-        println!("SKIPPED: Node is not on PATH");
-        return;
-    };
+    let Some(node) = node() else { return };
     let app = Installed::new("signed", &std::fs::read(node).unwrap());
     let started = Instant::now();
     let out = app.rescue("install", &["--after", "4294967292"]);

@@ -8,6 +8,7 @@ pub mod feed;
 pub mod install;
 pub mod marker;
 pub mod old_app;
+mod signer;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

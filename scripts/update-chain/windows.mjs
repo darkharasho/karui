@@ -28,7 +28,7 @@ import { redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
-  blockNetwork, checkMachine, endOwn, forget, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink,
+  SIGNER, blockNetwork, checkMachine, endOwn, forget, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink,
   ownProcesses, placesOf, powershell, processes, protect, signForTest, summary, takePicture, unblockNetwork, withoutDebug
 } from './windows-session.mjs'
 
@@ -503,7 +503,7 @@ const CASES = {
   async 'back-by-offer'(open) {
     const chain = await open()
     const { builds, feed, places, session } = chain
-    // karui-rescue installs only what Windows finds signed.
+    // karui-rescue installs only what Windows finds signed, by who the installed HML names.
     const signed = join(target, 'signed')
     rmSync(signed, { recursive: true, force: true })
     cpSync(builds.first, signed, { recursive: true })
@@ -529,7 +529,21 @@ const CASES = {
       await chain.picture('back-by-offer-question')
       await endOwn(places)
 
-      session.start(chain.program, [], { KARUI_RESCUE_ANSWER: 'install' })
+      const install = () => session.start(chain.program, [], { KARUI_RESCUE_ANSWER: 'install' })
+      const other = 'Somebody else'
+      followFeed(chain.hml, places.install, { publisherName: other })
+      const files = chain.files()
+      install()
+      const refused = /couldn't be installed: the installer is signed by somebody else\. .* You can download it from (\S+)/
+      const [, page] = await chain.waitFor(() => session.output().match(refused), 'the installer to be refused')
+      assert.equal(page, `${feed.url}/`)
+      await chain.waitFor(async () => !ownProcesses(await processes(), places).length, 'the rescue to end')
+      await chain.checkInstalled('karui', '1.90.0')
+      assert.deepEqual(chain.files(), files, 'the installed files')
+      assert.deepEqual(readdirSync(places.karui).filter((name) => name.endsWith('.exe')), [], 'the refused installer')
+
+      followFeed(chain.hml, places.install, { publisherName: SIGNER })
+      install()
       pid = await chain.one('electron', '1.90.0')
       await chain.checkInstalled('electron', '1.90.0')
       await chain.checkSecrets(pid)
@@ -538,6 +552,8 @@ const CASES = {
       assert.ok(feed.requests.includes('electron.yml') && !feed.requests.includes('latest.yml'), 'it follows the electron channel')
       await chain.checkSecrets(pid)
       assert.deepEqual(snapshot(places.home), before)
+      const said = session.output() + JSON.stringify(session.journal()) + JSON.stringify(chain.launches())
+      for (const name of [SIGNER, other]) assert.ok(!said.includes(name), 'the output or a log has the name of a signer')
       await chain.checkAlways()
     } finally {
       await forget(thumbprint)

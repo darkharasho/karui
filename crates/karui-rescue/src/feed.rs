@@ -40,8 +40,13 @@ fn yaml(text: &str) -> Result<Yaml> {
     documents.into_iter().next().context("it is empty")
 }
 
+fn update_config(app_update_yml: &str) -> Result<Yaml> {
+    // Without the parser's own error, which can quote the text, and so the publisher.
+    yaml(app_update_yml).ok().context("app-update.yml is not YAML")
+}
+
 fn provider(app_update_yml: &str) -> Result<Provider> {
-    let config = yaml(app_update_yml).context("reading app-update.yml")?;
+    let config = update_config(app_update_yml)?;
     let field = |key: &str| config[key].as_str().with_context(|| format!("app-update.yml has no {key}"));
     match field("provider")? {
         "github" => {
@@ -75,6 +80,20 @@ pub fn release_page(app_update_yml: &str) -> Option<String> {
         Provider::GitHub { owner, repo } => format!("{GITHUB}/{owner}/{repo}/releases/latest"),
         Provider::Generic { url } => url.into(),
     })
+}
+
+/// Who may sign an update of the app that has this `app-update.yml`. `None` if it doesn't say.
+/// Never print them, nor put them in an error: they can be a person's name.
+pub fn publisher_names(app_update_yml: &str) -> Result<Option<Vec<String>>> {
+    let config = update_config(app_update_yml)?;
+    let config = config.as_hash().context("app-update.yml has no fields")?;
+    let text = |name: &Yaml| name.as_str().map(str::to_owned);
+    let names = match config.get(&Yaml::String("publisherName".into())) {
+        None | Some(Yaml::Null) => return Ok(None),
+        Some(Yaml::Array(names)) => names.iter().map(text).collect(),
+        Some(name) => text(name).map(|name| vec![name]),
+    };
+    names.context("app-update.yml has a strange publisherName").map(Some)
 }
 
 /// The newest release on the `electron` channel. `app_update_yml` is the text of the installed
@@ -322,5 +341,35 @@ mod tests {
             assert_eq!(release_page(yml), None, "{yml}");
             assert!(electron_release(yml).is_err(), "{yml}");
         }
+    }
+
+    #[test]
+    fn publisher_names_are_a_text_or_a_list() {
+        let names = |value: &str| publisher_names(&format!("provider: generic\npublisherName: {value}\nchannel: karui\n"));
+        let some = |names: &[&str]| Some(names.iter().map(|&name| name.to_owned()).collect::<Vec<_>>());
+        assert_eq!(names("Example").unwrap(), some(&["Example"]));
+        assert_eq!(names("'Example, Inc.'").unwrap(), some(&["Example, Inc."]));
+        assert_eq!(names("\n  - Example\n  - CN=Other").unwrap(), some(&["Example", "CN=Other"]));
+        assert_eq!(names("''").unwrap(), some(&[""]));
+        // Nobody will do.
+        assert_eq!(names("[]").unwrap(), some(&[]));
+        for none in ["", "~", "null"] {
+            assert_eq!(names(none).unwrap(), None, "{none}");
+        }
+        assert_eq!(publisher_names("provider: generic\n").unwrap(), None);
+    }
+
+    #[test]
+    fn strange_publisher_names_are_an_error_that_does_not_show_them() {
+        for value in ["12345", "1.2345", "true", "[Example, 12345]", "[Example, null]", "{Example: 12345}", "!!float Example", "*Example", "[Example", "{Example: 1, Example: 2}"] {
+            let yml = format!("provider: generic\nurl: https://example.com/\npublisherName: {value}\n");
+            // The address is asked for first, from the same text.
+            for error in [publisher_names(&yml).err(), provider(&yml).err()].into_iter().flatten() {
+                let text = format!("{error:?} {error:#}");
+                assert!(text.contains("app-update.yml") && !text.contains("Example") && !text.contains("2345"), "{value}");
+            }
+            assert!(publisher_names(&yml).is_err(), "{value}");
+        }
+        assert!(publisher_names("").is_err() && publisher_names("Example").is_err());
     }
 }
