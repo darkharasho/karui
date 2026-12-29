@@ -555,6 +555,8 @@ fn parse(message: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+// Each test has a runtime of its own, so holding ONE_AT_A_TIME across an await blocks no other task.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
