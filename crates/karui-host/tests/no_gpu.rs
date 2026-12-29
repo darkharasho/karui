@@ -240,6 +240,31 @@ fn the_third_launch_after_two_crashes_asks_first() {
     assert_eq!(app.read("runs"), "ran\nran\n");
 }
 
+/// It never got as far as showing whether it can start. As HML, the app quits without the lock.
+#[test]
+fn launches_beside_an_app_that_hangs_are_not_counted() {
+    let Some(app) = Installed::new("hangs") else { return };
+    app.main("if (app.requestSingleInstanceLock()) app.whenReady().then(() => app.quit()); else app.quit();");
+    let data = app.root.join("config/rescued");
+    std::fs::create_dir_all(&data).unwrap();
+    let hanging = std::os::unix::net::UnixListener::bind(data.join("KaruiSingleton")).unwrap();
+    for _ in 0..2 {
+        let out = app.run(&["nxm://x"]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(app.record(), (0, false));
+    }
+    // Both left their message, for when the app goes on.
+    for _ in 0..2 {
+        let mut message = String::new();
+        std::io::Read::read_to_string(&mut hanging.accept().unwrap().0, &mut message).unwrap();
+        assert!(message.contains("nxm://x"), "{message}");
+    }
+    drop(hanging);
+    app.run(&[]);
+    assert_eq!(app.read("offered"), "");
+    assert_eq!(app.read("runs"), "ran\nran\nran\n");
+}
+
 #[test]
 fn a_drawn_window_clears_the_record_while_the_app_runs() {
     let Some(app) = Installed::new("drawn") else { return };

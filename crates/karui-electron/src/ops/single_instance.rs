@@ -50,7 +50,7 @@ fn failure(err: impl std::fmt::Display) -> OpError {
 }
 
 /// `instanceLock(endpoint, payload)`: `true` when this process now holds the lock, `false` when
-/// another instance has it (and has been told about this one, unless it runs on Electron).
+/// another instance has it (and has been told about this one, unless it runs on Electron or hangs).
 fn instance_lock(state: &mut OpState, args: Vec<OpValue>) -> Result<OpValue, OpError> {
     let (endpoint, payload) = (text(&args, 0), text(&args, 1));
     if state.extra::<Lock>().is_some() {
@@ -215,7 +215,8 @@ where
 }
 
 /// Sends `payload` to the instance that holds the lock and waits for its `ok`. `false` when that
-/// one ended or gave the lock up without an answer: nobody has the message then.
+/// one ended or gave the lock up without an answer: nobody has the message then. One that hangs
+/// still has the lock, and gets the message if it goes on.
 fn notify_blocking<S: std::io::Read + std::io::Write>(
     mut stream: S,
     payload: &str,
@@ -230,6 +231,11 @@ fn notify_blocking<S: std::io::Read + std::io::Write>(
     match answered {
         Ok(read) => Ok(read > 0),
         Err(err) if matches!(err.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe) => Ok(false),
+        // Unix says the first, Windows the second.
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            eprintln!("single-instance lock: the running app has not answered in {IO_TIMEOUT:?}");
+            Ok(true)
+        }
         Err(err) => Err(err),
     }
 }
@@ -603,6 +609,18 @@ mod tests {
         // After a power cut the file is still there.
         std::fs::write(dir.join("lockfile"), "").unwrap();
         assert!(!imp::electron_has(dir), "left behind");
+    }
+
+    /// It has the lock all the same, as in Electron.
+    #[tokio::test]
+    async fn a_holder_that_hangs_keeps_the_lock() {
+        let endpoint = endpoint("hangs");
+        let mut listener = imp::acquire(&endpoint, "first").unwrap().expect("the lock");
+        // Blocks the only thread, so nothing answers.
+        assert_eq!(imp::acquire(&endpoint, "second").map(|lock| lock.is_none()), Ok(true));
+        let message = imp::next_message(&mut listener).await.unwrap();
+        assert_eq!(message.as_deref(), Some("second"), "for when it goes on");
+        imp::cleanup(&endpoint);
     }
 
     #[tokio::test]
