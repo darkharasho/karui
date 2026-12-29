@@ -310,6 +310,8 @@ pub(crate) struct Pieces {
     records_gen: u64,
     /// The last [`Pieces::kept`]: its `records_gen`, live roots and ids.
     kept_cache: RefCell<Option<(u64, Vec<u64>, Kept, Rc<Vec<u64>>)>>,
+    /// The boxes with an `auto` scrollbar as last drawn (shared with the fix-up).
+    gutters: Rc<RefCell<HashMap<u64, Gutters>>>,
     /// How long the last layout fix-up took (the frame profile's `pieces`).
     pub(crate) fixup_time: Rc<std::cell::Cell<std::time::Duration>>,
 }
@@ -414,6 +416,7 @@ impl Pieces {
         // Touched nodes: the piece that built each, else (a new node) its nearest piece ancestor.
         let pending = std::mem::take(&mut self.pending);
         self.mark_predicted(&pending, tree);
+        self.check_scrollbars(&pending, tree, &scroll.borrow());
         for id in pending {
             let piece = self.owner.get(&id).copied().or_else(|| {
                 let mut at = Some(id);
@@ -581,6 +584,62 @@ impl Pieces {
         }
     }
 
+    /// Measures the pieces in a box whose scrollbar may not be needed any more, in this frame:
+    /// those the last fix-up asked for, and those in a box the page update changed something in.
+    /// See [`Gutters`].
+    fn check_scrollbars(&self, touched: &[u64], tree: &Tree, scroll: &HashMap<u64, gpui::ScrollHandle>) {
+        let mut gutters = self.gutters.borrow_mut();
+        gutters.retain(|id, _| tree.node(*id).is_some() && scroll.get(id).is_some_and(|h| h.has_auto_gutters()));
+        let mut changed = HashSet::new();
+        let mut looked_up = HashMap::new();
+        for (&id, handle) in scroll.iter().filter(|(id, h)| h.has_auto_gutters() && tree.node(**id).is_some()) {
+            let new = !gutters.contains_key(&id);
+            let gutter = gutters.entry(id).or_default();
+            gutter.pieces = None;
+            if gutter.check || !Room::of(handle).surely_overflows() {
+                looked_up.insert(id, (Vec::new(), new));
+            }
+        }
+        if looked_up.is_empty() {
+            return;
+        }
+        for &id in touched {
+            let mut at = Some(id);
+            while let Some(node) = at {
+                if looked_up.contains_key(&node) {
+                    changed.insert(node);
+                }
+                at = tree.parent(node);
+            }
+        }
+        let records = self.records.borrow();
+        for (&root, _) in records.iter().filter(|(_, rec)| !rec.sized) {
+            let mut at = tree.parent(root);
+            while let Some(node) = at {
+                if let Some((pieces, _)) = looked_up.get_mut(&node) {
+                    pieces.push(root);
+                }
+                at = tree.parent(node);
+            }
+        }
+        let mut marks = Vec::new();
+        for (id, (pieces, new)) in looked_up {
+            let gutter = gutters.get_mut(&id).expect("entered above");
+            if new && pieces.iter().all(|p| records[p].mode == Mode::Measure) {
+                // It came with every piece measured.
+                gutter.needed[0] = Some(Room::of(&scroll[&id]));
+            }
+            if std::mem::take(&mut gutter.check) || changed.contains(&id) {
+                marks.extend(&pieces);
+            }
+            gutter.pieces = Some(pieces);
+        }
+        drop(records);
+        for root in marks {
+            self.mark(root);
+        }
+    }
+
     /// Drops the pieces whose root is gone from `tree`, and those the last frame did not place
     /// (a list that fell under [`LIST_MIN`] items builds them in place; placed again, a piece is
     /// measured anyway).
@@ -647,7 +706,7 @@ impl Pieces {
             (false, Some(size), Some(mut style)) => {
                 rec.mode = Mode::Cached;
                 // The unsnapped sizes, where known (see `Record::exact`). An exact width says that
-                // it followed the parent's (GPUI makes no new scrollbar for it).
+                // it followed the parent's (GPUI makes no new scrollbar for it, and keeps one there is).
                 style.size.width = Some(size.width.into());
                 style.exact_width = rec.exact.filter(|_| !rec.sized).map(|e| e.width);
                 // Where the row stretches it, the box sizes from the content and the row's stretch.
@@ -808,7 +867,7 @@ impl Pieces {
         images: crate::images::SharedWatch,
         view: EntityId,
     ) -> Fixup {
-        Fixup { records: self.records.clone(), marker: self.marker(), placed, skipped: Default::default(), parent_moved: Default::default(), frame: self.frame, bounds, scroll, drawn, images, view, time: self.fixup_time.clone() }
+        Fixup { records: self.records.clone(), gutters: self.gutters.clone(), marker: self.marker(), placed, skipped: Default::default(), parent_moved: Default::default(), frame: self.frame, bounds, scroll, drawn, images, view, time: self.fixup_time.clone() }
     }
 }
 
@@ -1009,6 +1068,51 @@ pub(crate) fn inner_size(id: u64, bounds: &HashMap<u64, Bounds<Pixels>>, scroll:
     Some(scroll.get(&id).map_or(size, |handle| size - handle.gutters()))
 }
 
+/// A box with an `auto` scrollbar. A cached piece in it has the size it was measured at beside the
+/// scrollbar, and GPUI keeps the scrollbar while there is one (`holds_cached` in its `taffy.rs`):
+/// only a frame that measures the pieces shows whether the content fits without it. The fix-up asks
+/// for such a frame when something in the box changed.
+#[derive(Default)]
+struct Gutters {
+    /// The pieces in it, at any depth, whose size follows their parent's. `None`: not looked up,
+    /// as the content was far too long to fit (see [`Room::surely_overflows`]).
+    pieces: Option<Vec<u64>>,
+    /// The sizes the scrollbar is known to be needed at: when every piece was measured, and when
+    /// that frame was asked for (cached pieces can come out a little different).
+    needed: [Option<Room>; 2],
+    asked: Option<Room>,
+    /// The next frame measures the pieces.
+    check: bool,
+}
+
+/// The size of a scroll container and of its content.
+#[derive(Clone, Copy)]
+struct Room {
+    port: Size<Pixels>,
+    content: Size<Pixels>,
+    gutters: Size<Pixels>,
+}
+
+impl Room {
+    fn of(handle: &gpui::ScrollHandle) -> Room {
+        Room { port: handle.viewport().size, content: handle.content_size(), gutters: handle.gutters() }
+    }
+
+    fn same(&self, other: &Room) -> bool {
+        let near = |a: Size<Pixels>, b: Size<Pixels>| (a.width - b.width).abs() < px(0.5) && (a.height - b.height).abs() < px(0.5);
+        near(self.port, other.port) && near(self.content, other.content) && near(self.gutters, other.gutters)
+    }
+
+    /// Whether the content would overflow without the scrollbars too, so the pieces need no
+    /// measuring. What wraps takes at most three lines beside a scrollbar for one without (the
+    /// box being wider than a scrollbar), so four times the box is too long either way. Only
+    /// boxes that wrap inside boxes that wrap could shrink more.
+    fn surely_overflows(&self) -> bool {
+        (self.gutters.width <= px(0.) || self.content.height >= self.port.height * 4.)
+            && (self.gutters.height <= px(0.) || self.content.width >= self.port.width * 4.)
+    }
+}
+
 /// Whether the parent a cached piece was measured in is a different width now.
 fn parent_changed(now: Size<Pixels>, then: Size<Pixels>) -> bool {
     (f32::from(now.width) - f32::from(then.width)).abs() > 0.01
@@ -1019,6 +1123,7 @@ fn parent_changed(now: Size<Pixels>, then: Size<Pixels>) -> bool {
 /// store, `topmost_at` and the next frame).
 pub(crate) struct Fixup {
     records: Rc<RefCell<HashMap<u64, Record>>>,
+    gutters: Rc<RefCell<HashMap<u64, Gutters>>>,
     marker: Marker,
     /// The root view, drawn again when a cached piece is found stale.
     view: EntityId,
@@ -1042,6 +1147,47 @@ impl Fixup {
     /// box, which GPUI prepaints after the tree, is not drawn yet: see [`Fixup::run_raised`].
     pub(crate) fn run(&self, window: &mut Window) {
         self.timed(window, self.placed.iter().copied().collect());
+        self.check_scrollbars(window);
+    }
+
+    /// Asks for a frame that measures the pieces of each box whose scrollbar may not be needed any
+    /// more (see [`Gutters`]).
+    fn check_scrollbars(&self, window: &mut Window) {
+        let (records, scroll, drawn) = (self.records.borrow(), self.scroll.borrow(), self.drawn.borrow());
+        let mut ask = false;
+        for (id, gutter) in self.gutters.borrow_mut().iter_mut() {
+            let Some(handle) = scroll.get(id).filter(|h| drawn.contains(id) && h.has_auto_gutters()) else { continue };
+            let now = Room::of(handle);
+            let far = now.surely_overflows();
+            let Some(pieces) = &gutter.pieces else {
+                gutter.needed = [None; 2];
+                gutter.check = !far;
+                ask |= !far;
+                continue;
+            };
+            if !pieces.iter().any(|p| records.get(p).is_some_and(|rec| rec.mode == Mode::Cached)) {
+                gutter.needed = [Some(now), gutter.asked.take()];
+                continue;
+            }
+            if far {
+                gutter.needed = [None; 2];
+                continue;
+            }
+            // A piece that changed can need less room without the scrollbar and as much with it. (One
+            // that is measured in every frame of an animation is left out: its size shows it.)
+            let changed = pieces.iter().filter(|p| drawn.contains(p)).filter_map(|p| records.get(p)).any(|rec| {
+                rec.mode == Mode::Measure && rec.rendered == Some(self.frame) && !rec.animating.layout
+            });
+            if changed || !gutter.needed.iter().flatten().any(|room| room.same(&now)) {
+                gutter.asked = Some(now);
+                gutter.check = true;
+                ask = true;
+            }
+        }
+        if ask {
+            let view = self.view;
+            window.on_next_frame(move |_, cx| cx.notify(view));
+        }
     }
 
     /// Run again at paint, after every deferred box's prepaint: the pieces [`Fixup::run`] found

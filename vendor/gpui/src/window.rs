@@ -7067,6 +7067,12 @@ impl Window {
         self.layout_engine.as_ref().unwrap().gutters(layout_id)
     }
 
+    /// KarUI: the width of `layout_id`'s borders in this frame's layout.
+    pub(crate) fn layout_borders(&self, layout_id: LayoutId) -> Edges<Pixels> {
+        let scale_factor = self.scale_factor();
+        self.layout_engine.as_ref().unwrap().borders(layout_id, scale_factor)
+    }
+
     /// KarUI: how many passes over a layout tree this window has made (tests).
     #[cfg(any(test, feature = "test-support"))]
     pub fn layout_pass_count(&self) -> usize {

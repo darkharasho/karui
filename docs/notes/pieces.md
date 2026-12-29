@@ -111,6 +111,18 @@ outside the piece reaches the screen.
   the parent's box less its scrollbars (`piece::inner_size`). In the frame in between, a piece that is
   too wide only because of the new scrollbar makes no sideways one (`exact_width` in
   `vendor-gpui.md`).
+- **A scrollbar that may go.** A cached piece has the height it was measured at beside the scrollbar,
+  and that can be too much (its content wraps there) or too little (a cover as high as it is wide)
+  for the box without one. So GPUI keeps an `auto` scrollbar while its box holds a cached piece, and
+  only a frame that measures the box's pieces settles it (`piece::Gutters`):
+  - A page update inside the box measures them in its own frame.
+  - After any other change (the box or its content has another size, one piece was measured alone),
+    `Fixup` asks for the frame. It remembers the sizes at which the scrollbar turned out to be
+    needed, so it asks once.
+  - Neither happens while the content is four times the box or more. What wraps can take three times
+    the lines beside a scrollbar, not more, so it can't fit; a long list scrolls and takes updates
+    with its pieces cached. Boxes that wrap inside boxes that wrap could in theory shrink more: such
+    a scrollbar would stay until the content gets shorter.
 
 No other case takes a correction frame. A piece whose root has its own size is never re-laid for
 its parent's width, in either case. A piece whose root has an explicit height (or a percentage

@@ -158,13 +158,7 @@ impl WindowView {
         let mut at = tree.parent(id);
         while let Some(parent) = at {
             if let Some(handle) = scroll.get(&parent) {
-                let mut port = handle.bounds();
-                port.size = port.size - handle.gutters();
-                if let Some(border) = self.interact.scroll_borders.get(&parent) {
-                    port.origin += point(border.left, border.top);
-                    port.size.width -= border.left + border.right;
-                    port.size.height -= border.top + border.bottom;
-                }
+                let port = handle.viewport();
                 let (offset, max) = (handle.offset(), handle.max_offset());
                 let along = |offset: Pixels, max: Pixels, delta: f32| px((-f32::from(offset) + delta).clamp(0.0, f32::from(max)));
                 let x = reveal(target.origin.x.into(), target.size.width.into(), port.origin.x.into(), port.size.width.into());

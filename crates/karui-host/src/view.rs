@@ -770,6 +770,7 @@ impl Render for WindowView {
         if tree_changed {
             // Forget what is kept about nodes that are gone.
             self.last_bounds.borrow_mut().retain(|id, _| crate::markdown::is_image_id(*id) || tree.node(*id).is_some());
+            self.interact.borders.borrow_mut().retain(|id, _| tree.node(*id).is_some());
             self.shared.hovered.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.entered.borrow_mut().retain(|id| tree.node(*id).is_some());
             self.shared.left_unsent.borrow_mut().retain(|id| tree.node(*id).is_some());
@@ -838,6 +839,7 @@ impl Render for WindowView {
             bounds: self.last_bounds.clone(),
             drawn: self.drawn.clone(),
             scroll: self.scroll.clone(),
+            borders: self.interact.borders.clone(),
             watch: self.shared.scroll_watch.clone(),
             wants: cache.wants.clone(),
             sink: self.sink.clone(),
@@ -885,7 +887,6 @@ impl Render for WindowView {
         self.last_bounds.borrow_mut().retain(|id, _| !crate::markdown::is_image_id(*id) || frame_images.seen_images.contains(id) || kept.contains(id));
         self.interact.markdown.end_frame();
         self.scroll.borrow_mut().retain(|id, _| seen_scroll.contains(id) || kept.contains(id));
-        self.interact.scroll_borders.retain(|id, _| self.scroll.borrow().contains_key(id));
         self.finish_images(frame_images, &kept, window, cx);
         self.interact.inputs.retain(|id, _| seen_inputs.contains(id) || kept.contains(id));
         self.interact.controls.prune();
@@ -1909,12 +1910,18 @@ impl Builder<'_, '_> {
             node.clips = [style.overflow.x, style.overflow.y].iter().any(|o| o.is_some_and(|o| o != gpui::Overflow::Visible));
         }
 
+        let (rem, widths) = (self.window.rem_size(), &style.border_widths);
+        let both = |a: Option<gpui::AbsoluteLength>, b: Option<gpui::AbsoluteLength>| {
+            [a, b].into_iter().flatten().fold(px(0.), |sum, w| sum + w.to_pixels(rem))
+        };
+        let border = gpui::size(both(widths.left, widths.right), both(widths.top, widths.bottom));
+        if border == gpui::Size::default() {
+            self.interact.borders.borrow_mut().remove(&id);
+        } else {
+            self.interact.borders.borrow_mut().insert(id, border);
+        }
         let handle = (scroll_x || scroll_y).then(|| {
             self.seen_scroll.insert(id);
-            let (rem, widths) = (self.window.rem_size(), &style.border_widths);
-            let px_of = |w: Option<gpui::AbsoluteLength>| w.map_or(px(0.), |w| w.to_pixels(rem));
-            let borders = gpui::Edges { top: px_of(widths.top), right: px_of(widths.right), bottom: px_of(widths.bottom), left: px_of(widths.left) };
-            self.interact.scroll_borders.insert(id, borders);
             self.scroll.borrow_mut().entry(id).or_default().clone()
         });
         // Gradients GPUI cannot draw as the node's background: painted over it, behind the children.

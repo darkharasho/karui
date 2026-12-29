@@ -70,6 +70,12 @@ fn styles() -> StyleTable {
             "gap-4":{"variant":"base","order":55,"decl":{"rowGap":{"px":16},"columnGap":{"px":16}}},
             "text-40":{"variant":"base","order":52,"decl":{"fontSize":40}},
             "auto-100":{"variant":"base","order":56,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"auto"}},
+            "auto-130":{"variant":"base","order":56,"decl":{"width":{"px":100},"height":{"px":130},"overflowY":"auto"}},
+            "auto-full":{"variant":"base","order":56,"decl":{"height":{"pct":100},"overflowY":"auto"}},
+            "wrap":{"variant":"base","order":56,"decl":{"display":"flex","flexWrap":true}},
+            "item":{"variant":"base","order":56,"decl":{"width":{"px":48},"height":{"px":60},"flexShrink":0}},
+            "h-100":{"variant":"base","order":56,"decl":{"height":{"px":100}}},
+            "h-30":{"variant":"base","order":56,"decl":{"height":{"px":30}}},
             "scroller":{"variant":"base","order":56,"decl":{"height":{"px":100},"overflowY":"scroll"}},
             "aspect-[3/4]":{"variant":"base","order":57,"decl":{"aspectRatio":0.75}},
             "w-300":{"variant":"base","order":58,"decl":{"width":{"px":300}}},
@@ -565,11 +571,6 @@ fn scrollbar_that_comes_relays_cached_piece_next_frame(cx: &mut TestAppContext) 
     let batch = r#"[["c",5,"div",{"className":"auto-100"}],["c",10,"div",{}],["t",11,"x"],["a",10,11],["c",6,"div",{}],
         ["c",20,"div",{"className":"h-40"}],["a",6,20],["a",5,10],["a",5,6],["a",0,5]]"#;
     let mut rig = open(cx, batch, &[10]);
-    let client = |rig: &Rig| {
-        let core = rig.core.borrow();
-        let l = core.layout_store(1).unwrap().read(5, core.layout_generation(1).unwrap(), Duration::ZERO).unwrap();
-        (l.client_width, l.client_height)
-    };
     assert_eq!((client(&rig), width(rig.bounds(10))), ((100.0, 100.0), 100.0));
     rig.batch(r#"[["p",20,{"className":"h-200"},[]]]"#);
     assert_eq!(client(&rig), (90.0, 100.0), "one scrollbar in the batch's own frame");
@@ -579,6 +580,122 @@ fn scrollbar_that_comes_relays_cached_piece_next_frame(cx: &mut TestAppContext) 
     assert_eq!(client(&rig), (100.0, 100.0));
     next_frame(&mut rig);
     assert_eq!(width(rig.bounds(10)), 100.0);
+}
+
+/// The space left for the content of box 5.
+fn client(rig: &Rig) -> (f32, f32) {
+    let core = rig.core.borrow();
+    let l = core.layout_store(1).unwrap().read(5, core.layout_generation(1).unwrap(), Duration::ZERO).unwrap();
+    (l.client_width, l.client_height)
+}
+
+/// Box 5 holds the piece 10, whose two items share a line in 96 px or more, and the sibling 20.
+fn wrapping(scroller: &str, sibling: &str) -> String {
+    format!(
+        r#"[["c",5,"div",{{"className":"{scroller}"}}],["c",10,"div",{{"className":"wrap"}}],["c",11,"div",{{"className":"item"}}],["c",12,"div",{{"className":"item"}}],
+        ["a",10,11],["a",10,12],["c",20,"div",{{"className":"{sibling}"}}],["a",5,10],["a",5,20]"#
+    )
+}
+
+/// A cached piece has the height it was measured at beside the scrollbar. That doesn't keep the
+/// scrollbar once the content fits without one.
+#[gpui::test]
+fn scrollbar_goes_when_a_cached_piece_fits_without_it(cx: &mut TestAppContext) {
+    let mut rig = open(cx, &(wrapping("auto-100", "h-30") + r#",["a",0,5]]"#), &[10]);
+    let seen = |rig: &mut Rig| (client(rig), width(rig.bounds(10)), height(rig.bounds(10)));
+    assert_eq!(seen(&mut rig), ((100.0, 100.0), 100.0, 60.0));
+    rig.batch(r#"[["p",20,{"className":"h-200"},[]]]"#);
+    rig.settle();
+    assert_eq!(seen(&mut rig), ((90.0, 100.0), 90.0, 120.0));
+    rig.batch(r#"[["p",20,{"className":"h-30"},[]]]"#);
+    assert_eq!(seen(&mut rig), ((100.0, 100.0), 100.0, 60.0), "in the batch's own frame");
+    rig.settle();
+    assert_eq!(seen(&mut rig), ((100.0, 100.0), 100.0, 60.0));
+}
+
+/// The same when no batch touches what is in the box: the piece asks for the frame that measures
+/// it. Then it is left alone.
+#[gpui::test]
+fn scrollbar_goes_when_its_box_grows_around_a_cached_piece(cx: &mut TestAppContext) {
+    let batch = wrapping("auto-full", "h-30") + r#",["c",4,"div",{"className":"w-100 h-80"}],["a",4,5],["a",0,4]]"#;
+    let mut rig = open(cx, &batch, &[10]);
+    rig.settle();
+    assert_eq!(client(&rig), (90.0, 80.0));
+    rig.batch(r#"[["p",4,{"className":"w-100 h-100"},[]]]"#);
+    while next_frame(&mut rig) > 0 {}
+    assert_eq!((client(&rig), height(rig.bounds(10))), ((100.0, 100.0), 60.0));
+    rig.settle();
+    let renders = rig.renders(10);
+    rig.frame();
+    assert_eq!((next_frame(&mut rig), rig.renders(10)), (0, renders));
+}
+
+/// A piece whose height follows its width overflows only without the scrollbar. The scrollbar
+/// stays, in every frame, whatever changes beside it.
+#[gpui::test]
+fn scrollbar_that_a_cached_piece_needs_does_not_flicker(cx: &mut TestAppContext) {
+    let batch = r#"[["c",5,"div",{"className":"auto-130"}],["c",10,"div",{"className":"aspect-[3/4]"}],["c",20,"div",{}],
+        ["a",5,10],["a",5,20],["a",0,5]]"#;
+    let mut rig = open(cx, batch, &[10]);
+    for class in ["", "bg-on", "", "bg-on"] {
+        rig.batch(&format!(r#"[["p",20,{{"className":"{class}"}},[]]]"#));
+        for _ in 0..4 {
+            assert_eq!((client(&rig), height(rig.bounds(10))), ((90.0, 130.0), 120.0));
+            rig.frame();
+        }
+        assert_eq!(next_frame(&mut rig), 0, "no frame asked for");
+    }
+}
+
+/// Whatever came before, a page ends up laid out as if it were new.
+#[gpui::test]
+fn scrollbars_around_pieces_match_a_new_page(cx: &mut TestAppContext) {
+    // Box 5, in box 4, holds the pieces 10 and 16 (in the plain box 15), which wrap, and the
+    // sibling 20.
+    let boxes = ["w-100 h-80", "w-100 h-100", "w-100 h-200", "w-200 h-80"];
+    let siblings = ["", "h-30", "h-40", "h-80", "h-200", "h-1200", "wrap"];
+    let items = ["item", "h-30", "h-40", "w-100 h-30"];
+    let page = |state: &[usize; 4]| {
+        format!(
+            r#"[["c",4,"div",{{"className":"{}"}}],["c",5,"div",{{"className":"auto-full"}}],["a",4,5],
+            ["c",10,"div",{{"className":"wrap"}}],["c",11,"div",{{"className":"item"}}],["c",12,"div",{{"className":"{}"}}],["a",10,11],["a",10,12],["a",5,10],
+            ["c",15,"div",{{}}],["c",16,"div",{{"className":"wrap"}}],["c",17,"div",{{"className":"item"}}],["c",18,"div",{{"className":"{}"}}],["a",16,17],["a",16,18],["a",15,16],["a",5,15],
+            ["c",20,"div",{{"className":"{}"}}],["a",5,20],["a",0,4]]"#,
+            boxes[state[0]], items[state[1]], items[state[2]], siblings[state[3]]
+        )
+    };
+    let ids = [4, 5, 10, 11, 12, 15, 16, 17, 18, 20];
+    let all = |rig: &mut Rig| (client(rig), ids.map(|id| rig.bounds(id)));
+    let mut state = [1, 0, 0, 1];
+    // xorshift: the same changes in every run.
+    let mut random = 0x2545_f491_4f6c_dd1du64;
+    let mut pick = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random >> 20) as usize % n
+    };
+    let mut kept = Vec::new();
+    {
+        let mut rig = open(cx, &page(&state), &[10, 16]);
+        for _ in 0..150 {
+            let what = pick(4);
+            state[what] = pick([boxes.len(), items.len(), items.len(), siblings.len()][what]);
+            let class = [boxes[state[0]], items[state[1]], items[state[2]], siblings[state[3]]][what];
+            rig.batch(&format!(r#"[["p",{},{{"className":"{class}"}},[]]]"#, [4, 12, 18, 20][what]));
+            for n in 0.. {
+                assert!(n < 10, "it asks for frames without end: {state:?}");
+                if next_frame(&mut rig) == 0 {
+                    break;
+                }
+            }
+            kept.push((state, all(&mut rig)));
+        }
+    }
+    for (step, (state, kept)) in kept.into_iter().enumerate() {
+        let mut rig = open(cx, &page(&state), &[]);
+        assert_eq!(kept, all(&mut rig), "step {step}: {state:?}");
+    }
 }
 
 #[gpui::test]

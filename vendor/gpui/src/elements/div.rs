@@ -17,13 +17,13 @@
 
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
-    DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    DispatchPhase, Display, Edges, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
     HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
+    Point, Render, ScrollEvent, ScrollbarMode, Scrollbars, SharedString, Size, Style, StyleRefinement, Styled, Task,
     TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -2105,8 +2105,10 @@ impl Element for Div {
         }
         let gutters = window.layout_gutters(request_layout.layout_id);
         self.interactivity.gutters = gutters;
+        let borders = window.layout_borders(request_layout.layout_id);
+        self.interactivity.borders = borders;
         let content_size = if request_layout.child_layout_ids.is_empty() {
-            bounds.size - gutters
+            bounds.size - gutters - edges_size(&borders)
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut state = scroll_handle.0.borrow_mut();
             state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
@@ -2248,6 +2250,8 @@ pub struct Interactivity {
     pub(crate) content_size: Size<Pixels>,
     /// KarUI: the space the scrollbars take (see `ScrollHandle::gutters`).
     pub(crate) gutters: Size<Pixels>,
+    /// KarUI: the borders' widths as laid out.
+    pub(crate) borders: Edges<Pixels>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
@@ -2586,6 +2590,8 @@ impl Interactivity {
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
                     scroll_handle_state.gutters = self.gutters;
+                    scroll_handle_state.borders = self.borders;
+                    scroll_handle_state.scrollbars = style.scrollbars;
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2612,8 +2618,9 @@ impl Interactivity {
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
             let padded_content_size = self.content_size + padding_size;
-            // KarUI: the content shows in what the scrollbars leave.
-            let scroll_max = Point::from(padded_content_size + self.gutters - bounds.size)
+            // KarUI: the content shows in what the borders and the scrollbars leave.
+            let around = self.gutters + edges_size(&self.borders);
+            let scroll_max = Point::from(padded_content_size + around - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
@@ -2629,6 +2636,7 @@ impl Interactivity {
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
+                scroll_handle_state.content_size = padded_content_size;
                 scroll_handle_state.bounds = bounds;
             }
 
@@ -4398,6 +4406,11 @@ impl ScrollAnchor {
     }
 }
 
+/// KarUI: what `edges` take from a box.
+fn edges_size(edges: &Edges<Pixels>) -> Size<Pixels> {
+    size(edges.left + edges.right, edges.top + edges.bottom)
+}
+
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
@@ -4405,6 +4418,12 @@ struct ScrollHandleState {
     bounds: Bounds<Pixels>,
     /// KarUI: see [`ScrollHandle::gutters`].
     gutters: Size<Pixels>,
+    /// KarUI: the borders' widths (see [`ScrollHandle::viewport`]).
+    borders: Edges<Pixels>,
+    /// KarUI: see [`ScrollHandle::has_auto_gutters`].
+    scrollbars: Option<Scrollbars>,
+    /// KarUI: see [`ScrollHandle::content_size`].
+    content_size: Size<Pixels>,
     max_offset: Point<Pixels>,
     child_bounds: Vec<Bounds<Pixels>>,
     scroll_to_bottom: bool,
@@ -4500,6 +4519,32 @@ impl ScrollHandle {
     /// bar's, `height` the horizontal one's; zero when there is none.
     pub fn gutters(&self) -> Size<Pixels> {
         self.0.borrow().gutters
+    }
+
+    /// KarUI: the box inside its borders and scrollbars, as last drawn: what the content shows
+    /// in.
+    pub fn viewport(&self) -> Bounds<Pixels> {
+        let state = self.0.borrow();
+        let borders = &state.borders;
+        Bounds {
+            origin: state.bounds.origin + point(borders.left, borders.top),
+            size: state.bounds.size - state.gutters - edges_size(borders),
+        }
+    }
+
+    /// KarUI: the size of the content with the padding around it, as last drawn. Unlike the
+    /// scroll range it also tells sizes apart that fit in the box.
+    pub fn content_size(&self) -> Size<Pixels> {
+        self.0.borrow().content_size
+    }
+
+    /// KarUI: whether an `Auto` scrollbar took space when last drawn.
+    pub fn has_auto_gutters(&self) -> bool {
+        let state = self.0.borrow();
+        state.scrollbars.is_some_and(|bars| {
+            (bars.y == ScrollbarMode::Auto && state.gutters.width > px(0.))
+                || (bars.x == ScrollbarMode::Auto && state.gutters.height > px(0.))
+        })
     }
 
     /// Get the bounds for a specific child.

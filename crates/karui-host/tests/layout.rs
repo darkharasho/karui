@@ -27,6 +27,8 @@ fn styles() -> StyleTable {
             "auto-y":{"variant":"base","order":5,"decl":{"width":{"px":100},"height":{"px":100},"overflowY":"auto"}},
             "auto-x":{"variant":"base","order":6,"decl":{"width":{"px":100},"height":{"px":100},"overflowX":"auto"}},
             "auto":{"variant":"base","order":7,"decl":{"width":{"px":100},"height":{"px":100},"overflowX":"auto","overflowY":"auto"}},
+            "square":{"variant":"base","order":8,"decl":{"width":{"px":100},"height":{"px":100}}},
+            "border-2":{"variant":"base","order":9,"decl":{"borderTopWidth":2,"borderRightWidth":3,"borderBottomWidth":4,"borderLeftWidth":5}},
             "clip-x":{"variant":"base","order":8,"decl":{"overflowX":"hidden"}},
             "wide":{"variant":"base","order":10,"decl":{"width":{"px":150},"height":{"px":20}}},
             "w-100.6%":{"variant":"base","order":11,"decl":{"width":{"pct":100.6},"height":{"px":20}}},
@@ -354,6 +356,24 @@ fn an_overflowing_box_gives_its_scrollbars_their_space(cx: &mut TestAppContext) 
     redraw(cx);
     let l = rig.store().read(3, 1, READ).unwrap();
     assert_eq!((l.scroll_top, l.scroll_height, l.client_height), (930.0, 1020.0, 90.0));
+}
+
+/// `clientWidth` and `clientHeight` are the box inside its borders and scrollbars, and a box
+/// scrolls until the end of its content is in there.
+#[gpui::test]
+fn the_client_size_leaves_out_the_borders(cx: &mut TestAppContext) {
+    assert_eq!(client(cx, "square border-2", &[]), (92.0, 94.0));
+    assert_eq!(client(cx, "auto border-2", &[]), (92.0, 94.0));
+    assert_eq!(client(cx, "auto border-2", &["w-full"]), (92.0, 94.0));
+    assert_eq!(client(cx, "auto border-2", &["row"]), (82.0, 94.0));
+    let (cx, rig) = open(cx, r#"[["c",3,"div",{"className":"auto border-2"}],["c",4,"div",{"className":"wide"}],["c",5,"div",{"className":"tall"}],["a",3,4],["a",3,5],["a",0,3]]"#);
+    rig.batch(cx, r#"[["p",3,{"__scrollTop":5000},[]]]"#);
+    redraw(cx);
+    let l = rig.store().read(3, 1, READ).unwrap();
+    assert_eq!((l.client_width, l.client_height), (82.0, 84.0));
+    assert_eq!((l.scroll_top, l.scroll_height), (936.0, 1020.0));
+    let last = rig.store().read(5, 1, READ).unwrap();
+    assert_eq!(last.y + last.h, l.y + 2.0 + l.client_height, "the end of the content is at the end of the port");
 }
 
 /// `overflow: auto` on one axis makes a `visible` other one `auto` too, as in CSS.

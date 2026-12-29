@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use gpui::{Bounds, Pixels, ScrollHandle};
+use gpui::{Bounds, Pixels, ScrollHandle, Size};
 
 use crate::layout_store::{LayoutStore, NodeLayout};
 use crate::scroll_events::{ScrollWants, ScrollWatch};
@@ -50,6 +50,8 @@ pub(crate) struct Publish {
     pub(crate) bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     pub(crate) drawn: Rc<RefCell<HashSet<u64>>>,
     pub(crate) scroll: Rc<RefCell<HashMap<u64, ScrollHandle>>>,
+    /// See [`crate::interact::Interact::borders`].
+    pub(crate) borders: Rc<RefCell<HashMap<u64, Size<Pixels>>>>,
     pub(crate) watch: Rc<ScrollWatch>,
     pub(crate) wants: Rc<ScrollWants>,
     pub(crate) sink: EventSink,
@@ -72,15 +74,20 @@ impl Publish {
 
     fn publish(&self) {
         let Some(store) = &self.store else { return };
-        let (bounds, drawn, scroll) = (self.bounds.borrow(), self.drawn.borrow(), self.scroll.borrow());
+        let (bounds, drawn, scroll, borders) = (self.bounds.borrow(), self.drawn.borrow(), self.scroll.borrow(), self.borders.borrow());
         let layout = |id: u64| {
             let Some(b) = bounds.get(&id).filter(|_| drawn.contains(&id)) else {
                 return NodeLayout::default();
             };
             let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-            let (scroll_top, scroll_height, client_height) = match scroll.get(&id) {
-                Some(handle) => crate::scroll_events::metrics(handle),
-                None => (0.0, h, h),
+            // As in the DOM, the client size leaves out the borders and the scrollbars.
+            let (client_width, (scroll_top, scroll_height, client_height)) = match scroll.get(&id) {
+                Some(handle) => (f32::from(handle.viewport().size.width), crate::scroll_events::metrics(handle)),
+                None => {
+                    let border = borders.get(&id).copied().unwrap_or_default();
+                    let client = (b.size - border).max(&Size::default());
+                    (f32::from(client.width), (0.0, f32::from(client.height), f32::from(client.height)))
+                }
             };
             NodeLayout {
                 x: f32::from(b.origin.x),
@@ -89,7 +96,7 @@ impl Publish {
                 h,
                 scroll_top,
                 scroll_height,
-                client_width: w - scroll.get(&id).map_or(0.0, |handle| f32::from(handle.gutters().width)),
+                client_width,
                 client_height,
                 visible: true,
             }

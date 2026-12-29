@@ -194,8 +194,10 @@ struct LayoutCache {
 #[derive(Default)]
 struct AutoGutters {
     on: Point<bool>,
-    /// The node's border box when they settled.
-    size: TaffySize<f32>,
+    /// The node's `space` when they settled.
+    space: (TaffySize<f32>, TaffyRect<f32>),
+    /// `on` when the node got a new style, which starts without gutters.
+    before: Point<bool>,
     /// `on` in the last frame, if the node was in it.
     last: Option<Point<bool>>,
 }
@@ -239,6 +241,17 @@ impl TaffyLayoutEngine {
         node.style
             .gutters(on.unwrap_or_default())
             .map(|gutter| Pixels(gutter / node.style.scale_factor))
+    }
+
+    /// KarUI: the width of `id`'s borders in this frame's layout.
+    pub(crate) fn borders(&self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        let border = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).border;
+        Edges {
+            top: Pixels(border.top / scale_factor),
+            right: Pixels(border.right / scale_factor),
+            bottom: Pixels(border.bottom / scale_factor),
+            left: Pixels(border.left / scale_factor),
+        }
     }
 
     /// Drops every layout node kept from earlier frames, so the next frame builds its
@@ -627,83 +640,132 @@ impl TaffyLayoutEngine {
         }
     }
 
-    /// KarUI: lays out `id`'s subtree, again until its `Auto` scrollbars are settled. As in
-    /// Chromium, a box whose content or size changed starts without them, and each axis that
-    /// overflows after a pass gets its own. While a box settles its gutters are only added, so
-    /// this ends. A box that didn't change keeps them, and costs no pass.
+    /// KarUI: lays out `root`'s subtree, again until its `Auto` scrollbars are settled. As in
+    /// Chromium, a box whose content or space changed starts without them, and each axis that
+    /// overflows after a pass gets its own. The others keep theirs, and cost no pass. The result
+    /// is the one of a new tree:
+    /// - A box that kept its gutters has to have the same size and overflow as before in every
+    ///   pass. If one hasn't, it starts without them too, and so does all that got a gutter
+    ///   beside the old ones. A box starts again at most once, and gutters are only added
+    ///   between two starts, so this ends.
+    /// - A box that holds a cached box keeps its gutters: see `holds_cached`.
     ///
     /// `probe`: see `taffy_pass`.
     fn run_taffy(
         &mut self,
-        id: LayoutId,
+        root: LayoutId,
         available_space: Size<AvailableSpace>,
         probe: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let root = id;
-        let mut settling: SmallVec<[LayoutId; 4]> = SmallVec::new();
-        loop {
-            let changed: SmallVec<[LayoutId; 4]> = self
-                .cache
-                .auto_gutters
-                .iter()
-                .filter(|(id, auto)| {
-                    (auto.on.x || auto.on.y)
-                        && !settling.contains(id)
-                        && self.is_dirty(**id)
-                        && self.is_within(**id, root)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in changed {
-                self.set_auto_gutters(id, Point::default());
-                settling.push(id);
+        type Boxes = SmallVec<[(LayoutId, Point<bool>); 4]>;
+        // The boxes that settle in this run, with the gutters they start with.
+        let mut settling: Boxes = SmallVec::new();
+        let dirty: SmallVec<[LayoutId; 4]> = self
+            .cache
+            .auto_gutters
+            .iter()
+            .filter(|(id, auto)| {
+                (auto.on.x || auto.on.y || auto.before.x || auto.before.y)
+                    && self.is_dirty(**id)
+                    && self.is_within(**id, root)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dirty {
+            let start = self.start_gutters(id);
+            if self.cache.auto_gutters[&id].on != start {
+                self.set_auto_gutters(id, start);
             }
-
+            if let Some(auto) = self.cache.auto_gutters.get_mut(&id) {
+                auto.before = Point::default();
+            }
+            settling.push((id, start));
+        }
+        loop {
             self.taffy_pass(root, available_space, probe, window, cx);
 
-            let changes: SmallVec<[(LayoutId, Point<bool>); 4]> = self
-                .cache
-                .auto_gutters
-                .iter()
+            let mut moved: SmallVec<[LayoutId; 4]> = SmallVec::new();
+            let mut added: Boxes = SmallVec::new();
+            for (&id, auto) in &self.cache.auto_gutters {
                 // A node that is still dirty isn't displayed, or is in another tree.
-                .filter(|(id, _)| !self.is_dirty(**id))
-                .filter_map(|(&id, auto)| {
-                    let size = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).size;
-                    let on =
-                        if (auto.on.x || auto.on.y) && !settling.contains(&id) && size != auto.size
-                        {
-                            // Its content didn't change, but the space for it did.
-                            Point::default()
-                        } else {
-                            let overflows = self.overflows(id);
-                            Point {
-                                x: auto.on.x || overflows.x,
-                                y: auto.on.y || overflows.y,
-                            }
-                        };
-                    (on != auto.on && self.is_within(id, root)).then_some((id, on))
-                })
-                .collect();
-            if changes.is_empty() {
+                if self.is_dirty(id) {
+                    continue;
+                }
+                let overflows = self.overflows(id);
+                let on = Point {
+                    x: auto.on.x || overflows.x,
+                    y: auto.on.y || overflows.y,
+                };
+                let kept = (auto.on.x || auto.on.y) && !settling.iter().any(|(s, _)| *s == id);
+                if kept && (on != auto.on || self.space(id) != auto.space) {
+                    if self.is_within(id, root) {
+                        moved.push(id);
+                    }
+                } else if on != auto.on && self.is_within(id, root) {
+                    added.push((id, on));
+                }
+            }
+            if !moved.is_empty() {
+                for id in moved {
+                    settling.push((id, self.start_gutters(id)));
+                }
+                for &(id, start) in &settling {
+                    if self.cache.auto_gutters[&id].on != start {
+                        self.set_auto_gutters(id, start);
+                    }
+                }
+                continue;
+            }
+            if added.is_empty() {
                 break;
             }
-            for (id, on) in changes {
-                self.set_auto_gutters(id, on);
-                if !settling.contains(&id) {
-                    settling.push(id);
+            for (id, on) in added {
+                if !settling.iter().any(|(s, _)| *s == id) {
+                    settling.push((id, self.cache.auto_gutters[&id].on));
                 }
+                self.set_auto_gutters(id, on);
             }
         }
         if !probe {
-            for id in settling {
-                let size = self.taffy.layout(id.0).expect(EXPECT_MESSAGE).size;
+            for (id, _) in settling {
+                let space = self.space(id);
                 if let Some(auto) = self.cache.auto_gutters.get_mut(&id) {
-                    auto.size = size;
+                    auto.space = space;
                 }
             }
         }
+    }
+
+    /// The gutters `id` starts to settle with.
+    fn start_gutters(&self, id: LayoutId) -> Point<bool> {
+        if !self.holds_cached(id) {
+            return Point::default();
+        }
+        let auto = &self.cache.auto_gutters[&id];
+        let can = self.cache.nodes[node_key(id.0)].style.auto_scrollbars();
+        Point {
+            x: can.x && (auto.on.x || auto.before.x),
+            y: can.y && (auto.on.y || auto.before.y),
+        }
+    }
+
+    /// KarUI: whether `id` holds a cached box (`exact_width`), at any depth. That box has the size
+    /// it was measured at beside `id`'s gutters, so a pass without them doesn't show whether the
+    /// content fits then. The host measures it again where that matters (the host's
+    /// `piece::Gutters`), and the gutters settle anew in that frame.
+    fn holds_cached(&self, id: LayoutId) -> bool {
+        self.taffy.child_ids(id.0).any(|child| {
+            let style = &self.cache.nodes[node_key(child)].style;
+            style.exact_width.is_some() || self.holds_cached(LayoutId(child))
+        })
+    }
+
+    /// `id`'s border box and padding as last laid out: the space its content gets.
+    fn space(&self, id: LayoutId) -> (TaffySize<f32>, TaffyRect<f32>) {
+        let layout = self.taffy.layout(id.0).expect(EXPECT_MESSAGE);
+        (layout.size, layout.padding)
     }
 
     fn is_dirty(&self, id: LayoutId) -> bool {
@@ -1035,7 +1097,7 @@ fn track_gutters(
     let auto = style.auto_scrollbars();
     if auto.x || auto.y {
         let gutters = auto_gutters.entry(LayoutId(id)).or_default();
-        gutters.on = Point::default();
+        gutters.before = std::mem::take(&mut gutters.on);
     } else {
         auto_gutters.remove(&LayoutId(id));
     }
@@ -2449,6 +2511,136 @@ mod tests {
         ];
         let frames = sizes.map(|(w, h)| with(w, h)).into();
         assert_frames_match_uncached(cx, frames);
+    }
+
+    /// An inner box whose gutter came from the space of an outer one that goes.
+    #[crate::test]
+    fn a_nested_gutter_goes_with_the_one_that_caused_it(cx: &mut TestAppContext) {
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let within = |width: f32, height: f32| {
+            let (outer, inner) = (outer.clone(), inner.clone());
+            frame(move |_| {
+                let inner = scroller("inner", &inner, BARS)
+                    .w_full()
+                    .child(child(px(88.), 110.));
+                let outer = scroller("outer", &outer, BARS).size_full().child(inner);
+                let space = div().w(px(width)).h(px(height)).child(outer);
+                div().child(space).into_any_element()
+            })
+        };
+        let frames = || vec![within(100., 100.), within(95., 150.)];
+        draw(cx, &outer, frames());
+        assert_eq!(
+            [outer.gutters(), inner.gutters()],
+            [gutters(0., 0.), gutters(0., 0.)]
+        );
+        assert_frames_match_uncached(cx, frames());
+    }
+
+    /// Any boxes in boxes, with content that wraps, stretches or has its own size, one change at
+    /// a time.
+    #[crate::test]
+    fn nested_gutters_match_uncached_frames(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy)]
+        struct Shape {
+            space: (f32, f32),
+            /// Each inner box's height (0: its content's) and what it holds.
+            inner: [(f32, usize, f32); 2],
+            sibling: f32,
+        }
+        fn content(kind: usize, size: f32, name: String) -> Div {
+            let item = || div().flex_none().w(px(size / 2.)).h(px(30.));
+            match kind {
+                0 => div().w(px(size)).h(px(40.)),
+                1 => div().w_full().h(px(size)),
+                2 => div().flex().flex_wrap().w_full().children([item(), item(), item()]),
+                _ => div().w(relative(1.)).h(px(20.)).pl(px(size / 2.)),
+            }
+            .debug_selector(move || name)
+        }
+        fn build(shape: Shape, handles: &[ScrollHandle; 3]) -> Frame {
+            let handles = handles.clone();
+            frame(move |_| {
+                let inner = (0..2).map(|i| {
+                    let (height, kind, size) = shape.inner[i];
+                    let inner = scroller(["a", "b"][i], &handles[i + 1], BARS)
+                        .w_full()
+                        .debug_selector(move || format!("inner {i}"))
+                        .child(content(kind, size, format!("content {i}")));
+                    if height > 0. { inner.h(px(height)) } else { inner }
+                });
+                let outer = scroller("outer", &handles[0], BARS)
+                    .size_full()
+                    .debug_selector(|| "outer".into())
+                    .children(inner)
+                    .child(content(1, shape.sibling, "sibling".into()));
+                let (width, height) = shape.space;
+                let space = div().w(px(width)).h(px(height)).child(outer);
+                div().child(space).into_any_element()
+            })
+        }
+
+        // xorshift: the same shapes in every run.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut pick = |from: &[f32]| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            from[(state >> 20) as usize % from.len()]
+        };
+        for _ in 0..40 {
+            let mut shape = Shape {
+                space: (100., 100.),
+                inner: [(0., 0, 88.), (40., 2, 96.)],
+                sibling: 20.,
+            };
+            let handles: [ScrollHandle; 3] = Default::default();
+            let mut frames = Vec::new();
+            for _ in 0..25 {
+                let ix = pick(&[0., 1.]) as usize;
+                match pick(&[0., 1., 2., 3., 4., 5.]) as usize {
+                    0 => shape.space.0 = pick(&[80., 90., 95., 100., 110.]),
+                    1 => shape.space.1 = pick(&[60., 100., 120., 150., 200.]),
+                    2 => shape.inner[ix].0 = pick(&[0., 0., 35., 50., 80.]),
+                    3 => shape.inner[ix].1 = pick(&[0., 1., 2., 3.]) as usize,
+                    4 => shape.inner[ix].2 = pick(&[30., 60., 85., 88., 92., 96., 120.]),
+                    _ => shape.sibling = pick(&[0., 20., 40., 60., 120.]),
+                }
+                frames.push(build(shape, &handles));
+            }
+            assert_frames_match_uncached(cx, frames);
+        }
+    }
+
+    /// A cached box has the height it was measured at, in the narrower space beside a gutter. That
+    /// can't show the gutter isn't needed, so the gutter stays until the box is measured again.
+    #[crate::test]
+    fn a_cached_box_holds_its_gutter(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let with = |cached: bool, height: f32| {
+            boxed(&handle, BARS, move |b| {
+                // Its own style changes too.
+                let b = b.pb(px(height / 100.));
+                let mut piece = child(relative(1.), 60.);
+                if cached {
+                    piece = child(px(90.), 60.);
+                    piece.style().exact_width = Some(px(90.));
+                }
+                b.child(piece).child(div().h(px(height)))
+            })
+        };
+        let frames = vec![
+            with(false, 200.),
+            with(true, 200.),
+            with(true, 201.),
+            with(true, 20.),
+            with(false, 20.),
+        ];
+        let seen = draw(cx, &handle, frames);
+        let got: Vec<f32> = seen.iter().map(|s| s.gutters.width.into()).collect();
+        assert_eq!(got, [10., 10., 10., 10., 0.]);
+        // And it costs no pass.
+        assert_eq!([seen[1].passes, seen[2].passes], [1, 1]);
     }
 
     /// `measure_subtree` settles for the size it tries and leaves the frame's gutters.
