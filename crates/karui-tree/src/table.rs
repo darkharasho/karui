@@ -194,7 +194,8 @@ impl Default for ScrollbarStyle {
     }
 }
 
-/// The table's `scrollbar`: what a rule leaves out is the default's.
+/// The table's `scrollbar`: what a rule leaves out is the default's (a narrow bar's default inset
+/// is smaller, to keep a thumb).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScrollbarJson {
@@ -214,12 +215,16 @@ struct ThumbJson {
 impl From<ScrollbarJson> for ScrollbarStyle {
     fn from(json: ScrollbarJson) -> ScrollbarStyle {
         let default = ScrollbarStyle::default();
-        ScrollbarStyle {
-            width: json.width.unwrap_or(default.width),
-            height: json.height.unwrap_or(default.height),
-            thumb: json.thumb.map_or(default.thumb, |t| Decl { background: t.background, radius: t.border_radius, ..Decl::default() }),
-            thumb_inset: json.thumb_inset.unwrap_or(default.thumb_inset),
+        let width = json.width.unwrap_or(default.width);
+        let height = json.height.unwrap_or(default.height);
+        let mut thumb = default.thumb;
+        if let Some(t) = json.thumb {
+            thumb.background = t.background.or(thumb.background);
+            thumb.radius = t.border_radius.or(thumb.radius);
         }
+        // At least 4 px of thumb, where the bar has them.
+        let fitting = ((width.min(height) - 4.0) / 2.0).clamp(0.0, default.thumb_inset);
+        ScrollbarStyle { width, height, thumb, thumb_inset: json.thumb_inset.unwrap_or(fitting) }
     }
 }
 

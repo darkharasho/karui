@@ -385,5 +385,23 @@ fn scrollbar_from_the_table() {
 
 #[test]
 fn scrollbar_fields_left_out_are_the_defaults() {
-    assert_eq!(scrollbar_of(r#"{"width":6}"#), ScrollbarStyle { width: 6.0, ..default_scrollbar() });
+    assert_eq!(scrollbar_of(r#"{"width":10}"#), default_scrollbar());
+}
+
+/// The default inset leaves at least 4 px of thumb, where the bar has them.
+#[test]
+fn scrollbar_default_inset_fits_a_narrow_bar() {
+    assert_eq!(scrollbar_of(r#"{"width":6}"#), ScrollbarStyle { width: 6.0, thumb_inset: 1.0, ..default_scrollbar() });
+    assert_eq!(scrollbar_of(r#"{"height":6}"#), ScrollbarStyle { height: 6.0, thumb_inset: 1.0, ..default_scrollbar() });
+    assert_eq!(scrollbar_of(r#"{"width":3}"#), ScrollbarStyle { width: 3.0, thumb_inset: 0.0, ..default_scrollbar() });
+    assert_eq!(scrollbar_of(r#"{"width":6,"thumbInset":3}"#).thumb_inset, 3.0);
+}
+
+#[test]
+fn scrollbar_thumb_keeps_the_default_of_what_it_lacks() {
+    let default = default_scrollbar().thumb;
+    let got = scrollbar_of(r#"{"thumb":{"borderRadius":4}}"#).thumb;
+    assert_eq!(got, Decl { radius: Some(4.0), ..default.clone() });
+    let got = scrollbar_of(r#"{"thumb":{"background":{"color":[0.2,0.2,0.25,1.0]}}}"#).thumb;
+    assert_eq!(got, Decl { background: Some(Background::Color(Rgba(LINE).into())), ..default });
 }
