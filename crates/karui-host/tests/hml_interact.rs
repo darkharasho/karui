@@ -32,6 +32,7 @@ const SCENARIOS: &[&str] = &[
     "accent_colour_change_restyles_live",
     "title_bar_menus_open_over_the_page",
     "thunderstore_toolbar_fits_one_row",
+    "settings_say_karui_beta_and_offer_no_nexus_window",
 ];
 
 static SUITE: LazyLock<Outcomes> = LazyLock::new(|| Outcomes::new(SCENARIOS));
@@ -96,6 +97,11 @@ fn thunderstore_toolbar_fits_one_row() {
 }
 
 #[test]
+fn settings_say_karui_beta_and_offer_no_nexus_window() {
+    scenario("settings_say_karui_beta_and_offer_no_nexus_window");
+}
+
+#[test]
 fn zero_js_errors_across_all_scenarios() {
     SUITE.zero_js_errors();
 }
@@ -117,6 +123,7 @@ fn scenario_child() {
             "accent_colour_change_restyles_live" => accent_body(rig),
             "title_bar_menus_open_over_the_page" => title_menus_body(rig),
             "thunderstore_toolbar_fits_one_row" => toolbar_body(rig),
+            "settings_say_karui_beta_and_offer_no_nexus_window" => beta_settings_body(rig),
             other => panic!("no scenario {other}"),
         },
     );
@@ -496,4 +503,32 @@ fn toolbar_body(rig: &mut Rig) {
     rig.shot("1-toolbar");
     let first = rows[0];
     assert!(rows.iter().all(|y| (*y - first).abs() < px(8.)), "the toolbar wrapped: rows at {rows:?}");
+}
+
+/// What HML's Settings show differently on KarUI (HML's `engineView.ts`): the version line names the
+/// beta, and the Nexus section has no switch for where download pages open.
+fn beta_settings_body(rig: &mut Rig) {
+    let gear = rig.find("Settings button", |t| find_title(t, "Settings"));
+    rig.click(gear);
+    let version_of = |t: &Tree| elements(t).into_iter().map(|id| (id, own_text(t, id))).find(|(_, text)| text.starts_with("HML v"));
+    // The status of the download links comes last in the Nexus section.
+    rig.wait_for("the Settings dialog, filled in", |t| {
+        version_of(t).is_some() && find_exact(t, "Nexus download links").is_some() && find_text(t, "Checking…").is_none()
+    });
+    rig.settle(600);
+
+    let (version, text) = rig.tree(version_of).unwrap();
+    assert!(text.ends_with("KarUI beta"), "the version line: {text:?}");
+    for part in ["Nexus Mods", "Nexus download links", "Use HML for Nexus downloads"] {
+        assert!(rig.tree(|t| find_exact(t, part).is_some()), "no {part:?} in the Nexus section");
+    }
+    let key = rig.find("the Nexus API key field", |t| find_placeholder(t, "Nexus Mods API key"));
+    assert!(rig.tree(|t| find_text(t, "Download pages in my browser").is_none()), "the switch for HML's Nexus window is there");
+
+    let links = rig.find("the download links", |t| find_exact(t, "Use HML for Nexus downloads"));
+    rig.scroll_into_view(key);
+    rig.scroll_into_view(links);
+    rig.shot("1-nexus");
+    rig.scroll_into_view(version);
+    rig.shot("2-version");
 }
