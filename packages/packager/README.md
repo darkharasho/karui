@@ -81,6 +81,16 @@ have a file of the same name. The app's `karui.json` says which engine two of th
 
 Every file in `<out>` is meant for the release, `.blockmap` files included.
 
+Which engine an install has follows from the file it was installed from, and it stays on that file's channel:
+
+- **Everybody** is on `latest`. During the beta that is Electron: such an update has none of KarUI's files, and
+  the app asks for none of the other channels'.
+- **By hand**, an app is changed by installing its `karui` or `electron` file over the other. On Linux the user
+  replaces the AppImage, as HML's README says under "Try the KarUI beta".
+
+`scripts/update-chain` tests both with real builds: `stays-on-electron`, and on Linux `by-hand`, which fails if
+that README has other steps than it takes.
+
 ## The release archive
 
 An app's release workflow gets the host and the packager as one file per platform, which its `karui.json`

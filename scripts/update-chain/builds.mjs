@@ -243,8 +243,9 @@ async function feedOf({ hml, from }) {
 /**
  * Makes what is missing, and returns:
  * - `published`, `broken`: the published AppImage, and KarUI 1.90.0 with a host that can't load;
- * - `first`, `second`, `back`: the folders the feed serves. 1.90.0 and 1.90.1 with KarUI on the
- *   default channel, and 1.90.1 with Electron there;
+ * - `first`, `second`, `plain`, `back`: the folders the feed serves. 1.90.0 and 1.90.1 with KarUI on
+ *   the default channel, and both with Electron there;
+ * - `readme`: HML's README, whose steps the case `by-hand` takes;
  * - `versions`: what to say about them in a report.
  */
 export async function prepare({ hml, host, checkSources }) {
@@ -254,12 +255,13 @@ export async function prepare({ hml, host, checkSources }) {
   removeStale('.part-')
   const release_ = (version, defaultEngine) => release({ hml, host, version, defaultEngine })
   const old = join(await feedOf({ hml, from: published(hml) }), `hml-${PUBLISHED}.AppImage`)
-  const [first, second, back] = [release_('1.90.0', 'karui'), release_('1.90.1', 'karui'), release_('1.90.1', 'electron')]
-  const feeds = { first: await feedOf({ hml, from: first }), second: await feedOf({ hml, from: second }), back: await feedOf({ hml, from: back }) }
+  const [first, second, plain, back] = [release_('1.90.0', 'karui'), release_('1.90.1', 'karui'), release_('1.90.0', 'electron'), release_('1.90.1', 'electron')]
+  const feeds = {}
+  for (const [name, from] of Object.entries({ first, second, plain, back })) feeds[name] = await feedOf({ hml, from })
   const broken = join(feeds.first, 'cannot-load.AppImage')
   if (!existsSync(broken)) await instrument({ hml, from: join(first, 'out/latest/hml-1.90.0.AppImage'), to: broken, breakHost: true })
   // What was made of older sources.
-  const used = [old, first, second, back, ...Object.values(feeds)]
+  const used = [old, first, second, plain, back, ...Object.values(feeds)]
   for (const name of readdirSync(target)) {
     if (/^(feed|release)-/.test(name) && !used.some((path) => path.startsWith(join(target, name)))) rmSync(join(target, name), { recursive: true })
   }
@@ -267,6 +269,7 @@ export async function prepare({ hml, host, checkSources }) {
     published: old,
     broken,
     ...feeds,
+    readme: read('git', ['-C', hml, 'show', 'HEAD:README.md']),
     versions: {
       hml: read('git', ['-C', hml, 'rev-parse', '--short', 'HEAD']),
       karui: read('git', ['-C', repo, 'rev-parse', '--short', 'HEAD']),

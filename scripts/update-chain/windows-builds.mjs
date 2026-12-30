@@ -119,8 +119,8 @@ export async function describeAgain(hml, feed, yml) {
 /**
  * Makes what is missing, and returns:
  * - `published`: the published installer;
- * - `first`, `second`, `back`: the folders the feed serves. 1.90.0 and 1.90.1 with KarUI on the
- *   default channel, and 1.90.1 with Electron there;
+ * - `first`, `second`, `plain`, `back`: the folders the feed serves. 1.90.0 and 1.90.1 with KarUI on
+ *   the default channel, and both with Electron there;
  * - `versions`: what to say about them in a report.
  */
 export function prepare({ hml, host }) {
@@ -128,7 +128,13 @@ export function prepare({ hml, host }) {
   if (!existsSync(join(host, 'karui.exe'))) throw new Error(`${host} has no karui.exe: run scripts/build-host-windows.ps1`)
   mkdirSync(target, { recursive: true })
   const make = (version, defaultEngine) => release({ hml, host, version, defaultEngine })
-  const builds = { published: published(hml), first: make('1.90.0', 'karui'), second: make('1.90.1', 'karui'), back: make('1.90.1', 'electron') }
+  const builds = {
+    published: published(hml),
+    first: make('1.90.0', 'karui'),
+    second: make('1.90.1', 'karui'),
+    plain: make('1.90.0', 'electron'),
+    back: make('1.90.1', 'electron')
+  }
   // What was made of older sources.
   const used = Object.values(builds).map((path) => basename(path))
   for (const name of readdirSync(target)) if (/^windows-/.test(name) && !used.includes(name)) rmSync(join(target, name), { recursive: true })

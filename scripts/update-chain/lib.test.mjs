@@ -46,3 +46,22 @@ test('only the sandbox counts', () => {
 test('what is printed has no secrets', () => {
   assert.equal(lib.redact('a s3cret, a+/key= and s3cret', ['s3cret', 'a+/key=', '']), 'a [secret], [secret] and [secret]')
 })
+
+test('the files that only KarUI has are told by their names', () => {
+  const electron = ['hml', 'resources/app.asar', 'resources/app-update.yml', 'chrome_crashpad_handler', 'LICENSES.chromium.html', 'LICENSE.electron.txt', 'locales/en-US.pak', 'hml.exe', 'resources\\elevate.exe', 'Uninstall HML.exe']
+  const karui = ['hml-host', 'hml-host.exe', 'hml-rescue.exe', 'karui-rescue', 'THIRD-PARTY-LICENSES.txt', 'resources/app/node_modules/@karui/dom/index.js', 'resources\\karui\\page.js', 'hml-KarUI.txt']
+  assert.deepEqual(lib.karuiFiles([...electron, ...karui]), karui)
+})
+
+test("what the default channel's HML may ask of the feed", () => {
+  const own = ['latest-linux.yml', 'latest.yml', 'hml-1.90.0.AppImage', 'hml-1.90.0-setup.exe', 'hml-1.12.3-setup.exe.blockmap']
+  const stray = ['karui-linux.yml', 'electron.yml', 'hml-karui-1.90.0.AppImage', 'hml-electron-1.90.0-setup.exe', 'hml-1.90.0-karui.AppImage', '']
+  assert.deepEqual(lib.strayRequests([...own, ...stray]), stray)
+})
+
+test("the steps in HML's README are read whole", () => {
+  const text = '# HML\n\n**Linux:**\n\n1. Close HML.\n2. Run\n   `it`, then\n   wait.\n\n**Back:**\n\n1. Close it.\n\n1. Not this.\n'
+  assert.deepEqual(lib.stepsBelow(text, '**Linux:**'), ['Close HML.', 'Run `it`, then wait.'])
+  assert.deepEqual(lib.stepsBelow(text, '**Back:**'), ['Close it.'])
+  assert.throws(() => lib.stepsBelow(text, '**Windows:**'), /no steps/)
+})

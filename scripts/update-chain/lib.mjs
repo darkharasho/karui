@@ -42,6 +42,20 @@ export const redact = (text, secrets) => secrets.filter(Boolean).reduce((rest, s
 
 export const hashOf = (file) => sha256(readFileSync(file))
 
+/** Those of the paths `files` that only a KarUI build has, by the name of the file or a folder it is in. */
+export const karuiFiles = (files) => files.filter((file) => file.split(/[\\/]/).some((name) => /karui|-rescue|-host(\.exe)?$|^THIRD-PARTY-LICENSES\.txt$/i.test(name)))
+
+/** Those of a feed's `requests` that an HML on the default channel has no reason for. */
+export const strayRequests = (requests) => requests.filter((name) => !/^(latest(-linux)?\.yml|hml-\d+\.\d+\.\d+(\.AppImage|-setup\.exe(\.blockmap)?))$/.test(name))
+
+/** The numbered steps below the line `heading` of a Markdown text, each on one line. */
+export function stepsBelow(text, heading) {
+  const [, below] = text.split(`\n${heading}\n`)
+  const list = /^\n((?:(?:\d+\.| {2,}) ?.*\n)+)/.exec(below ?? '')?.[1]
+  if (!list) throw new Error(`no steps below ${heading}`)
+  return list.split(/^\d+\. /m).slice(1).map((step) => step.trim().replace(/\s+/g, ' '))
+}
+
 /** The parts of a `Range` header, as [first, last] pairs. */
 const partsOf = (range) => range.slice('bytes='.length).split(',').map((part) => part.trim().split('-').map(Number))
 

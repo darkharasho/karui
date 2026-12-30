@@ -4,9 +4,9 @@ import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync
 import { execFile, execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createConnection } from 'node:net'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { FEED_PORT, PUBLISHED } from './builds.mjs'
-import { PATIENCE, dataFolder, hashOf, hmlProcesses, isRunning, isolatedSession, redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
+import { PATIENCE, dataFolder, hashOf, hmlProcesses, isRunning, isolatedSession, karuiFiles, redact, serveFeed, sha256, snapshot, stepsBelow, strayRequests, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 
 const CHECK = 'hml:update:check'
@@ -274,16 +274,7 @@ export const CASES = {
         pid = await chain.updateByRestart(pid, builds[feed], engine, version)
         const file = join(chain.apps, `hml-${version}.AppImage`)
         assert.deepEqual(chain.installed(), [basename(file)])
-        await chain.waitFor(() => handlerOf(session)[0] === file && readFileSync(commandOf(session), 'utf8').includes(`'${file}'`), 'both entries to start the new file')
-        // Answered by the running HML, and by itself.
-        for (const running of [true, false]) {
-          if (!running) await chain.quit(pid)
-          checkGames(await runCommand(session, ['games']), { unpacks: 'APPIMAGE_EXTRACT_AND_RUN' in env })
-        }
-        const link = nxmLink(version)
-        openLink(session, link)
-        pid = await chain.one(engine, version)
-        await chain.waitFor(() => linksOf(chain, pid).includes(link), 'the link to reach the new app')
+        pid = await useEntries(chain, pid, file, engine, version)
       }
       chain.checkAlways()
     }
@@ -385,6 +376,74 @@ export const CASES = {
       chain.checkInstalled(join(builds.second, 'hml-electron-1.90.1.AppImage'))
       await chain.checkSecrets(pid)
       assert.deepEqual(snapshot(session.home), before)
+      chain.checkAlways()
+    }
+  },
+
+  // What everybody gets while Electron is the default: KarUI must not show in any of it.
+  async 'stays-on-electron'(open) {
+    for (const [wallet, ...ways] of [['kwallet', 'restart', 'quit'], ['secret-service', 'quit', 'restart']]) {
+      const chain = await open(wallet)
+      const { builds, feed, session } = chain
+      let pid = await chain.start(chain.install(builds.published), 'electron', PUBLISHED)
+      await makeEntries(session, pid)
+      await chain.writeSecrets(pid)
+      const before = snapshot(session.home)
+      const { entries } = session.walletState()
+      for (const [i, [name, version]] of [['plain', '1.90.0'], ['back', '1.90.1']].entries()) {
+        const image = `hml-${version}.AppImage`
+        const file = join(chain.apps, image)
+        if (ways[i] === 'restart') {
+          pid = await chain.updateByRestart(pid, builds[name], 'electron', version)
+        } else {
+          await chain.download(pid, builds[name], version)
+          await chain.quit(pid)
+          assert.ok(!session.journal('start').some((event) => event.version === version), 'it was started, though the user quit')
+          // The published one leaves this to the next start.
+          if (name === 'back') assert.deepEqual(entriesOf(session), [file, file], 'the entries before the next start')
+          pid = await chain.start(file, 'electron', version)
+        }
+        const where = `after the update to ${version} by ${ways[i]}`
+        chain.checkInstalled(join(builds[name], image))
+        for (const asked of ['latest-linux.yml', image]) assert.ok(feed.requests.includes(asked), `${asked} was not asked for`)
+        checkPlain(chain, pid)
+        await chain.checkSecrets(pid)
+        await chain.syncShared(pid)
+        pid = await useEntries(chain, pid, file, 'electron', version)
+        assert.deepEqual(snapshot(session.home), before, `the files ${where}`)
+        assert.ok(sameKeys(session.walletState().entries, entries), `the key in the wallet changed ${where}`)
+      }
+      checkPlain(chain, pid)
+      chain.checkAlways()
+    }
+  },
+
+  async 'by-hand'(open) {
+    for (const [wallet, newFirst] of [['kwallet', false], ['secret-service', true]]) {
+      const chain = await open(wallet)
+      const { builds, session } = chain
+      checkReadme(builds.readme)
+      let old = chain.install(builds.published)
+      let pid = await chain.start(old, 'electron', PUBLISHED)
+      await makeEntries(session, pid)
+      await chain.writeSecrets(pid)
+      const before = snapshot(session.home)
+      const { entries } = session.walletState()
+      for (const engine of ['karui', 'electron']) {
+        const build = join(builds.first, `hml-${engine}-1.90.0.AppImage`)
+        const where = `after changing to ${engine}${newFirst ? ', with the new one started first' : ''}`
+        pid = await changeByHand(chain, { pid, old, build, engine, newFirst })
+        const file = join(chain.apps, basename(build))
+        chain.checkInstalled(build)
+        await chain.checkSecrets(pid)
+        await chain.syncShared(pid)
+        pid = await useEntries(chain, pid, file, engine, '1.90.0')
+        assert.deepEqual(entriesNaming(session, basename(old)), [], `what still names the old file ${where}`)
+        assert.equal(entriesNaming(session, basename(file)).length, 2, `the entries ${where}`)
+        assert.deepEqual(snapshot(session.home), before, `the files ${where}`)
+        assert.ok(sameKeys(session.walletState().entries, entries), `the key in the wallet changed ${where}`)
+        old = file
+      }
       chain.checkAlways()
     }
   },
@@ -521,6 +580,87 @@ const entriesOf = (session) => [handlerOf(session)[0], /^exec '(.*)' --cli/m.exe
 /** Has the running HML make both entries. */
 async function makeEntries(session, pid) {
   for (const channel of ['hml:nxRegisterHandler', 'hml:installCli']) await session.ask(pid, 'invoke', { channel })
+}
+
+/**
+ * Waits until both entries start `file`, whose HML runs as `pid`, and uses them: the command with HML
+ * running and closed, then a link, which opens it. Returns the new process id.
+ */
+async function useEntries(chain, pid, file, engine, version) {
+  const { session } = chain
+  await chain.waitFor(() => entriesOf(session).every((program) => program === file), 'both entries to start the new file')
+  for (const running of [true, false]) {
+    if (!running) await chain.quit(pid)
+    checkGames(await runCommand(session, ['games']), { unpacks: 'APPIMAGE_EXTRACT_AND_RUN' in session.env })
+  }
+  const link = nxmLink(version)
+  openLink(session, link)
+  const next = await chain.one(engine, version)
+  await chain.waitFor(() => linksOf(chain, next).includes(link), 'the link to reach the new app')
+  return next
+}
+
+/** HML's README on changing the engine by hand on Linux, a line each; `image` and `old` are its names for the files. */
+const README_STEPS = (image, old) => [
+  'Close HML.',
+  `Download \`${image}\`.`,
+  "Make it executable. In your file manager, right-click the file, open **Properties** and allow it to run as a program (the wording differs between desktops). Or run this in a terminal, in the file's folder: " + `\`chmod +x ${image}\``,
+  `Delete ${old}.`,
+  'Start the new one.'
+]
+const README_NEW_FIRST = 'So delete the old one first. If you started the new one first, close HML, delete the old file and start HML again.'
+
+/** Fails if HML's README has other steps than `changeByHand` takes. */
+function checkReadme(readme) {
+  assert.deepEqual(stepsBelow(readme, '**Linux, to the beta:**'), README_STEPS('hml-karui-<version>.AppImage', 'your old HML AppImage'), "the README's steps to the beta")
+  assert.deepEqual(stepsBelow(readme, '**Linux, back to Electron:**'), README_STEPS('hml-electron-<version>.AppImage', 'the KarUI AppImage'), "the README's steps back")
+  assert.ok(readme.replace(/\s+/g, ' ').includes(README_NEW_FIRST), 'the README says something else about starting the new one first')
+}
+
+/**
+ * Has the user change from the AppImage `old`, which runs as `pid`, to `build`, as HML's README says; or,
+ * with `newFirst`, start the new one before the old one is deleted. Returns the new process id.
+ */
+async function changeByHand(chain, { pid, old, build, engine, newFirst }) {
+  const { session } = chain
+  // "Close HML."
+  await chain.quit(pid)
+  // "Download `hml-karui-<version>.AppImage`." A browser makes no file executable.
+  const file = chain.install(build)
+  chmodSync(file, 0o644)
+  // "Make it executable. [...] run this in a terminal, in the file's folder: `chmod +x hml-karui-<version>.AppImage`"
+  execFileSync('chmod', ['+x', basename(file)], { cwd: chain.apps })
+  if (newFirst) {
+    // "If you started the new one first, close HML,"
+    const early = await chain.start(file, engine, '1.90.0')
+    assert.deepEqual(entriesOf(session), [old, old], 'the entries while the old file is there')
+    await chain.quit(early)
+  }
+  // "Delete your old HML AppImage."
+  rmSync(old)
+  // "Start the new one."
+  return chain.start(file, engine, '1.90.0')
+}
+
+/** The files that desktops and shells look in, with the text `name` in them. */
+function entriesNaming(session, name) {
+  const { home } = session
+  const files = ['.local/bin', '.local/share', '.config/autostart'].filter((folder) => existsSync(join(home, folder)))
+    .flatMap((folder) => readdirSync(join(home, folder), { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name))
+  return [...files, join(home, '.config/mimeapps.list')].filter((file) => readFileSync(file).includes(name))
+}
+
+/** The Electron HML that runs as `pid` has nothing of KarUI's in it, and left nothing of it. */
+function checkPlain(chain, pid) {
+  const { feed, session } = chain
+  const { exe } = hmlProcesses().find((process) => process.pid === pid)
+  const files = readdirSync(dirname(exe), { recursive: true })
+  assert.ok(files.includes('resources/app.asar'), 'these are not the files of the running HML')
+  assert.deepEqual(karuiFiles(files), [], "KarUI's files in the installed HML")
+  assert.deepEqual(strayRequests(feed.requests), [], 'what else it asked the feed for')
+  assert.ok(!existsSync(join(session.env.XDG_CACHE_HOME, 'karui')), 'KarUI ran')
+  assert.deepEqual(session.journal('start').filter(({ engine }) => engine !== 'electron'), [], 'KarUI ran')
 }
 
 /** An update that renames `image` of 1.90.0 changes both entries before the old HML has ended. */

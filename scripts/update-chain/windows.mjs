@@ -24,7 +24,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve, win32 } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { FEED_PORT, PUBLISHED, target, yaml } from './builds.mjs'
-import { redact, serveFeed, sha256, snapshot, waitFor } from './lib.mjs'
+import { karuiFiles, redact, serveFeed, sha256, snapshot, strayRequests, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
@@ -229,6 +229,15 @@ class Chain {
     return next
   }
 
+  /** Has the user quit, which installs `version` from `feed` and must not start it. */
+  async updateByQuit(pid, feed, engine, version) {
+    await this.download(pid, feed, version)
+    await this.quit(pid)
+    await this.waitFor(async () => (await installRecord(this.places.install)).entries[0]?.version === version, `${version} to be installed`)
+    await this.checkInstalled(engine, version)
+    assert.ok(!this.session.journal('start').some((event) => event.version === version), 'it was started, though the user quit')
+  }
+
   async quit(pid) {
     await this.session.ask(pid, 'quit')
     await this.waitFor(async () => !isRunning(pid) && !mainProcesses(await processes(), this.places).length, 'HML to quit')
@@ -422,16 +431,11 @@ const CASES = {
 
   async quit(open) {
     const chain = await open()
-    const { builds, session } = chain
+    const { builds } = chain
     await chain.install(builds.published)
     for (const [engine, version, feed, next] of [['electron', PUBLISHED, builds.first, '1.90.0'], ['karui', '1.90.0', builds.second, '1.90.1']]) {
       const pid = await chain.start(engine, version)
-      await chain.download(pid, feed, next)
-      await chain.quit(pid)
-      await chain.waitFor(async () => (await installRecord(chain.places.install)).entries[0]?.version === next, `${next} to be installed`)
-      await chain.checkInstalled('karui', next)
-      // Not started: the user quit.
-      assert.ok(!session.journal('start').some((event) => event.version === next))
+      await chain.updateByQuit(pid, feed, 'karui', next)
     }
     await chain.start('karui', '1.90.1')
     await chain.checkAlways()
@@ -458,6 +462,51 @@ const CASES = {
       }
       await chain.checkAlways()
       console.log(`  data and secrets kept: ${PUBLISHED}, karui 1.90.0, ${engine} 1.90.1`)
+    }
+  },
+
+  // What everybody gets while Electron is the default: KarUI must not show in any of it.
+  async 'stays-on-electron'(open) {
+    for (const ways of [['restart', 'quit'], ['quit', 'restart']]) {
+      const chain = await open()
+      const { builds, feed, places, session } = chain
+      const checkPlain = () => {
+        assert.deepEqual(karuiFiles(chain.files()), [], "KarUI's files in the installed HML")
+        assert.deepEqual(strayRequests(feed.requests), [], 'what else it asked the feed for')
+        assert.ok(!existsSync(places.karui), 'KarUI ran')
+        assert.deepEqual(session.journal('start').filter(({ engine }) => engine !== 'electron'), [], 'KarUI ran')
+      }
+      try {
+        await chain.install(builds.published)
+        let pid = await chain.start('electron', PUBLISHED)
+        await chain.registerLinks(pid)
+        await chain.writeSecrets(pid)
+        const [before, key] = [snapshot(places.home), await chain.keyHash()]
+        for (const [i, [name, version]] of [['plain', '1.90.0'], ['back', '1.90.1']].entries()) {
+          const where = `after the update to ${version} by ${ways[i]}`
+          if (ways[i] === 'restart') {
+            pid = await chain.updateByRestart(pid, builds[name], 'electron', version)
+          } else {
+            await chain.updateByQuit(pid, builds[name], 'electron', version)
+            pid = await chain.start('electron', version)
+          }
+          for (const asked of ['latest.yml', `hml-${version}-setup.exe`]) assert.ok(feed.requests.includes(asked), `${asked} was not asked for`)
+          checkPlain()
+          await chain.checkSecrets(pid)
+          // Offline: HML must not give the shared profile up.
+          await session.ask(pid, 'invoke', { channel: 'hml:syncNow', args: [OWNER.game, OWNER.profileId] })
+          await chain.checkLinks(pid)
+          await chain.followLink('electron', version, pid)
+          await chain.quit(pid)
+          pid = await chain.followLink('electron', version)
+          assert.deepEqual(snapshot(places.home), before, `the files ${where}`)
+          assert.equal(await chain.keyHash(), key, `the key ${where}`)
+        }
+        checkPlain()
+        await chain.checkAlways()
+      } finally {
+        await forgetHandler('nxm')
+      }
     }
   },
 
