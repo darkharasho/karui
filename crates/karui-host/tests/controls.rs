@@ -460,7 +460,7 @@ fn textarea_controlled_rewrite_keeps_caret(cx: &mut TestAppContext) {
         let seq = event["seq"].as_u64().expect("text field input events are numbered");
         rig.batch(view, cx, &format!(r#"[["p",3,{{"value":"{value}","__answer":{seq}}},[]]]"#));
     };
-    for (i, key) in keys.chars().enumerate() {
+    for (i, key) in keys.char_indices() {
         cx.simulate_input(&key.to_string());
         if i >= 3 {
             answer(i - 3, &view, cx);
@@ -704,7 +704,7 @@ fn input_controlled_rewrite_keeps_caret_while_ahead(cx: &mut TestAppContext) {
         let seq = event["seq"].as_u64().expect("numbered");
         rig.batch(view, cx, &format!(r#"[["p",3,{{"value":"{value}","__answer":{seq}}},[]]]"#));
     };
-    for (i, key) in keys.chars().enumerate() {
+    for (i, key) in keys.char_indices() {
         cx.simulate_input(&key.to_string());
         if i >= 2 {
             answer(i - 2, &view, cx);
