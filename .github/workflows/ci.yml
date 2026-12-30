@@ -137,6 +137,11 @@ jobs:
         if: runner.os == 'Windows'
         run: node --test scripts/licences.test.mjs
 
+      # release.yml's script, with a stand-in for GitHub.
+      - name: Test the release script (Linux)
+        if: runner.os == 'Linux'
+        run: node --test scripts/release-run.test.mjs
+
       - name: Test karui-tree (Linux)
         if: runner.os == 'Linux'
         run: cargo test --release -p karui-tree

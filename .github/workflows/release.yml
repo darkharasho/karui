@@ -1,0 +1,48 @@
+# Publishes KarUI: the release archives that one run of ci.yml made, as the release v<version> on
+# that run's commit (scripts/release-run.mjs). Nothing is built. Start it by hand.
+#
+# A published version is never replaced; a fix gets a new number.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The CI run whose archives are published (the number in its address)
+        required: true
+        type: number
+      version:
+        description: The version of its archives, x.y.z
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+# One at a time, so that a second start finds what the first released.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.22.3
+
+      - name: Publish the run's archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+          VERSION: ${{ inputs.version }}
+        run: node scripts/release-run.mjs
