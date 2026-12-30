@@ -158,7 +158,7 @@ describe('wrap', () => {
     expect(yaml(artifacts.find((file) => file.endsWith('.yml')))).toMatchObject({ version: '1.2.3', path: 'hml-karui-1.2.3-setup.exe' })
 
     const installed = unpackInstaller(artifacts.find((file) => file.endsWith('.exe')))
-    expect(readdirSync(installed).sort()).toEqual(['hml-rescue.exe', 'hml.exe', 'resources', 'vcruntime140.dll'])
+    expect(readdirSync(installed).sort()).toEqual(['THIRD-PARTY-LICENSES.txt', 'hml-rescue.exe', 'hml.exe', 'resources', 'vcruntime140.dll'])
     expect(yaml(join(installed, 'resources/app-update.yml'))).toEqual({
       provider: 'github', owner: 'someone', repo: 'hml', releaseType: 'draft', channel: 'karui', updaterCacheDirName: 'hml-updater'
     })
