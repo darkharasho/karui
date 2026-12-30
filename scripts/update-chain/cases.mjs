@@ -87,6 +87,13 @@ class Chain {
     return this.one(engine, version)
   }
 
+  /** Starts `file` after an update on quit, which must not have started it: that may show only now. */
+  async startAfterQuit(file, engine, version) {
+    const pid = await this.start(file, engine, version)
+    assert.equal(this.session.journal('start').filter((event) => event.version === version).length, 1, `the starts of ${version}, which the user quit to install`)
+    return pid
+  }
+
   /** Has the running HML find `version` in the feed's folder `feed` and download it. */
   async download(pid, feed, version) {
     this.feed.dir = feed
@@ -197,18 +204,16 @@ export const CASES = {
     const { first, second, published } = chain.builds
     const file = chain.install(published, 'hml.appimage')
     const steps = [
-      { runs: ['electron', PUBLISHED], feed: first, next: '1.90.0' },
-      { runs: ['karui', '1.90.0'], feed: second, next: '1.90.1' }
+      { feed: first, next: '1.90.0' },
+      { feed: second, next: '1.90.1' }
     ]
-    for (const { runs, feed, next } of steps) {
-      const pid = await chain.start(file, ...runs)
+    let pid = await chain.start(file, 'electron', PUBLISHED)
+    for (const { feed, next } of steps) {
       await chain.download(pid, feed, next)
       await chain.quit(pid)
-      // Installed, and not started: the user quit.
       chain.checkInstalled(join(feed, `hml-${next}.AppImage`), 'hml.appimage')
-      assert.deepEqual(chain.session.journal('start').map(({ version }) => version).includes(next), false)
+      pid = await chain.startAfterQuit(file, 'karui', next)
     }
-    await chain.start(file, 'karui', '1.90.1')
     chain.checkAlways()
   },
 
@@ -398,22 +403,21 @@ export const CASES = {
         } else {
           await chain.download(pid, builds[name], version)
           await chain.quit(pid)
-          assert.ok(!session.journal('start').some((event) => event.version === version), 'it was started, though the user quit')
           // The published one leaves this to the next start.
           if (name === 'back') assert.deepEqual(entriesOf(session), [file, file], 'the entries before the next start')
-          pid = await chain.start(file, 'electron', version)
+          pid = await chain.startAfterQuit(file, 'electron', version)
         }
         const where = `after the update to ${version} by ${ways[i]}`
         chain.checkInstalled(join(builds[name], image))
-        for (const asked of ['latest-linux.yml', image]) assert.ok(feed.requests.includes(asked), `${asked} was not asked for`)
-        checkPlain(chain, pid)
+        assert.ok(feed.requests.includes(image), `${image} was not asked for`)
+        await checkPlain(chain, pid)
         await chain.checkSecrets(pid)
         await chain.syncShared(pid)
         pid = await useEntries(chain, pid, file, 'electron', version)
         assert.deepEqual(snapshot(session.home), before, `the files ${where}`)
         assert.ok(sameKeys(session.walletState().entries, entries), `the key in the wallet changed ${where}`)
       }
-      checkPlain(chain, pid)
+      await checkPlain(chain, pid)
       chain.checkAlways()
     }
   },
@@ -651,15 +655,26 @@ function entriesNaming(session, name) {
   return [...files, join(home, '.config/mimeapps.list')].filter((file) => readFileSync(file).includes(name))
 }
 
-/** The Electron HML that runs as `pid` has nothing of KarUI's in it, and left nothing of it. */
-function checkPlain(chain, pid) {
+/** The Electron HML that runs as `pid` has nothing of KarUI's in it, left nothing of it and follows the default channel. */
+async function checkPlain(chain, pid) {
   const { feed, session } = chain
   const { exe } = hmlProcesses().find((process) => process.pid === pid)
   const files = readdirSync(dirname(exe), { recursive: true })
   assert.ok(files.includes('resources/app.asar'), 'these are not the files of the running HML')
   assert.deepEqual(karuiFiles(files), [], "KarUI's files in the installed HML")
-  assert.deepEqual(strayRequests(feed.requests), [], 'what else it asked the feed for')
-  assert.ok(!existsSync(join(session.env.XDG_CACHE_HOME, 'karui')), 'KarUI ran')
+  // Again if a folder goes away meanwhile.
+  const left = await chain.waitFor(() => readdirSync(session.home, { recursive: true }), "the files in the user's folder")
+  assert.deepEqual(karuiFiles(left), [], "KarUI's files in the user's folder")
+
+  // What was asked by this version is not told from what the last one asked, so it has to ask again.
+  const states = () => session.journal('update').filter((event) => event.pid === pid)
+  await chain.waitFor(() => ['none', 'error'].includes(states().at(-1)?.status), 'the first check')
+  assert.deepEqual(strayRequests(feed.requests), [], 'what else was asked of the feed until now')
+  feed.requests.length = 0
+  const known = states().length
+  await session.ask(pid, 'invoke', { channel: CHECK })
+  await chain.waitFor(() => states().slice(known).some(({ status }) => status === 'none'), 'the running HML to find no update')
+  assert.deepEqual(feed.requests, ['latest-linux.yml'], 'what the running HML asks of the feed')
   assert.deepEqual(session.journal('start').filter(({ engine }) => engine !== 'electron'), [], 'KarUI ran')
 }
 

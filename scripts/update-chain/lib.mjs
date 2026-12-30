@@ -48,12 +48,25 @@ export const karuiFiles = (files) => files.filter((file) => file.split(/[\\/]/).
 /** Those of a feed's `requests` that an HML on the default channel has no reason for. */
 export const strayRequests = (requests) => requests.filter((name) => !/^(latest(-linux)?\.yml|hml-\d+\.\d+\.\d+(\.AppImage|-setup\.exe(\.blockmap)?))$/.test(name))
 
-/** The numbered steps below the line `heading` of a Markdown text, each on one line. */
+/**
+ * The steps of the lists below the line `heading` of a Markdown text, each on one line, up to the next heading
+ * or line that is a bold text with a colon.
+ */
 export function stepsBelow(text, heading) {
-  const [, below] = text.split(`\n${heading}\n`)
-  const list = /^\n((?:(?:\d+\.| {2,}) ?.*\n)+)/.exec(below ?? '')?.[1]
-  if (!list) throw new Error(`no steps below ${heading}`)
-  return list.split(/^\d+\. /m).slice(1).map((step) => step.trim().replace(/\s+/g, ' '))
+  const steps = []
+  // Whether what isn't indented still belongs to the last step.
+  let goesOn = false
+  const lines = text.split('\n')
+  const at = lines.indexOf(heading)
+  for (const line of at === -1 ? [] : lines.slice(at + 1)) {
+    if (/^(#+ |\*\*.*:\*\*$)/.test(line)) break
+    const step = /^(?:\d+[.)]|[-*+]) +(.*)/.exec(line)?.[1]
+    if (step !== undefined) steps.push([step])
+    else if (steps.length && line.trim() && (goesOn || /^\s/.test(line))) steps.at(-1).push(line)
+    goesOn = step !== undefined || (goesOn && line.trim() !== '')
+  }
+  if (!steps.length) throw new Error(`no steps below ${heading}`)
+  return steps.map((lines) => lines.join(' ').trim().replace(/\s+/g, ' '))
 }
 
 /** The parts of a `Range` header, as [first, last] pairs. */

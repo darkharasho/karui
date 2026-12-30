@@ -229,13 +229,16 @@ class Chain {
     return next
   }
 
-  /** Has the user quit, which installs `version` from `feed` and must not start it. */
+  /** Has the user quit, which installs `version` from `feed`, and starts it. Returns its process id. */
   async updateByQuit(pid, feed, engine, version) {
     await this.download(pid, feed, version)
     await this.quit(pid)
     await this.waitFor(async () => (await installRecord(this.places.install)).entries[0]?.version === version, `${version} to be installed`)
     await this.checkInstalled(engine, version)
-    assert.ok(!this.session.journal('start').some((event) => event.version === version), 'it was started, though the user quit')
+    const next = await this.start(engine, version)
+    // The update must not have started it. That may show only now.
+    assert.equal(this.session.journal('start').filter((event) => event.version === version).length, 1, `the starts of ${version}, which the user quit to install`)
+    return next
   }
 
   async quit(pid) {
@@ -433,11 +436,8 @@ const CASES = {
     const chain = await open()
     const { builds } = chain
     await chain.install(builds.published)
-    for (const [engine, version, feed, next] of [['electron', PUBLISHED, builds.first, '1.90.0'], ['karui', '1.90.0', builds.second, '1.90.1']]) {
-      const pid = await chain.start(engine, version)
-      await chain.updateByQuit(pid, feed, 'karui', next)
-    }
-    await chain.start('karui', '1.90.1')
+    let pid = await chain.start('electron', PUBLISHED)
+    for (const [feed, version] of [[builds.first, '1.90.0'], [builds.second, '1.90.1']]) pid = await chain.updateByQuit(pid, feed, 'karui', version)
     await chain.checkAlways()
   },
 
@@ -470,10 +470,24 @@ const CASES = {
     for (const ways of [['restart', 'quit'], ['quit', 'restart']]) {
       const chain = await open()
       const { builds, feed, places, session } = chain
-      const checkPlain = () => {
+      const checkPlain = async (pid) => {
         assert.deepEqual(karuiFiles(chain.files()), [], "KarUI's files in the installed HML")
-        assert.deepEqual(strayRequests(feed.requests), [], 'what else it asked the feed for')
+        for (const folder of [places.data, places.updater]) {
+          // Again if a folder goes away meanwhile.
+          const left = await chain.waitFor(() => readdirSync(folder, { recursive: true }), `the files in ${folder}`)
+          assert.deepEqual(karuiFiles(left), [], `KarUI's files in ${folder}`)
+        }
         assert.ok(!existsSync(places.karui), 'KarUI ran')
+
+        // What was asked by this version is not told from what the last one asked, so it has to ask again.
+        const states = () => session.journal('update').filter((event) => event.pid === pid)
+        await chain.waitFor(() => ['none', 'error'].includes(states().at(-1)?.status), 'the first check')
+        assert.deepEqual(strayRequests(feed.requests), [], 'what else was asked of the feed until now')
+        feed.requests.length = 0
+        const known = states().length
+        await session.ask(pid, 'invoke', { channel: CHECK })
+        await chain.waitFor(() => states().slice(known).some(({ status }) => status === 'none'), 'the running HML to find no update')
+        assert.deepEqual(feed.requests, ['latest.yml'], 'what the running HML asks of the feed')
         assert.deepEqual(session.journal('start').filter(({ engine }) => engine !== 'electron'), [], 'KarUI ran')
       }
       try {
@@ -487,11 +501,11 @@ const CASES = {
           if (ways[i] === 'restart') {
             pid = await chain.updateByRestart(pid, builds[name], 'electron', version)
           } else {
-            await chain.updateByQuit(pid, builds[name], 'electron', version)
-            pid = await chain.start('electron', version)
+            pid = await chain.updateByQuit(pid, builds[name], 'electron', version)
           }
-          for (const asked of ['latest.yml', `hml-${version}-setup.exe`]) assert.ok(feed.requests.includes(asked), `${asked} was not asked for`)
-          checkPlain()
+          const setup = `hml-${version}-setup.exe`
+          assert.ok(feed.requests.includes(setup), `${setup} was not asked for`)
+          await checkPlain(pid)
           await chain.checkSecrets(pid)
           // Offline: HML must not give the shared profile up.
           await session.ask(pid, 'invoke', { channel: 'hml:syncNow', args: [OWNER.game, OWNER.profileId] })
@@ -502,7 +516,7 @@ const CASES = {
           assert.deepEqual(snapshot(places.home), before, `the files ${where}`)
           assert.equal(await chain.keyHash(), key, `the key ${where}`)
         }
-        checkPlain()
+        await checkPlain(pid)
         await chain.checkAlways()
       } finally {
         await forgetHandler('nxm')

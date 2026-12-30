@@ -60,8 +60,32 @@ test("what the default channel's HML may ask of the feed", () => {
 })
 
 test("the steps in HML's README are read whole", () => {
-  const text = '# HML\n\n**Linux:**\n\n1. Close HML.\n2. Run\n   `it`, then\n   wait.\n\n**Back:**\n\n1. Close it.\n\n1. Not this.\n'
-  assert.deepEqual(lib.stepsBelow(text, '**Linux:**'), ['Close HML.', 'Run `it`, then wait.'])
+  const text = `# HML
+
+**Linux:**
+
+1. Close HML.
+2. Run
+   \`it\`, then
+wait.
+
+   And look.
+
+3. Start it.
+
+Not a step.
+
+- One more.
+
+**Back:**
+
+1. Close it.
+
+## Next
+
+1. Not this.
+`
+  assert.deepEqual(lib.stepsBelow(text, '**Linux:**'), ['Close HML.', 'Run `it`, then wait. And look.', 'Start it.', 'One more.'])
   assert.deepEqual(lib.stepsBelow(text, '**Back:**'), ['Close it.'])
   assert.throws(() => lib.stepsBelow(text, '**Windows:**'), /no steps/)
 })
