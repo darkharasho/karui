@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { basename, dirname, join } from 'node:path'
 import { FEED_PORT, PUBLISHED } from './builds.mjs'
-import { PATIENCE, dataFolder, hashOf, hmlProcesses, isRunning, isolatedSession, karuiFiles, redact, serveFeed, sha256, snapshot, stepsBelow, strayRequests, waitFor } from './lib.mjs'
+import { PATIENCE, checkLicences, dataFolder, hashOf, hmlProcesses, isRunning, isolatedSession, karuiFiles, redact, serveFeed, sha256, snapshot, stepsBelow, strayRequests, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 
 const CHECK = 'hml:update:check'
@@ -72,7 +72,11 @@ class Chain {
       const start = events[last]
       return start?.engine === engine && start.version === version && events.slice(last).some(({ event }) => event === 'loaded') && running[0].pid
     }, what)
-    if (engine === 'karui') await this.waitFor(() => this.launches().running.length === 0, `the first frame of KarUI ${version}`)
+    if (engine === 'karui') {
+      await this.waitFor(() => this.launches().running.length === 0, `the first frame of KarUI ${version}`)
+      // It runs from the AppImage's own mount.
+      checkLicences(dirname(hmlProcesses().find((process) => process.pid === pid).exe))
+    }
     assert.deepEqual(hmlProcesses().map((process) => process.pid), [pid], what)
     return pid
   }

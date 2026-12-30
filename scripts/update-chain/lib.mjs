@@ -45,6 +45,13 @@ export const hashOf = (file) => sha256(readFileSync(file))
 /** Those of the paths `files` that only a KarUI build has, by the name of the file or a folder it is in. */
 export const karuiFiles = (files) => files.filter((file) => file.split(/[\\/]/).some((name) => /karui|-rescue|-host(\.exe)?$|^THIRD-PARTY-LICENSES\.txt$/i.test(name)))
 
+/** Throws unless the KarUI build whose programs are in `folder` has the licences of what is in it. */
+export function checkLicences(folder) {
+  const file = join(folder, 'THIRD-PARTY-LICENSES.txt')
+  if (!existsSync(file)) throw new Error('the installed KarUI has no THIRD-PARTY-LICENSES.txt')
+  if (!statSync(file).size) throw new Error('THIRD-PARTY-LICENSES.txt of the installed KarUI is empty')
+}
+
 /** Those of a feed's `requests` that an HML on the default channel has no reason for. */
 export const strayRequests = (requests) => requests.filter((name) => !/^(latest(-linux)?\.yml|hml-\d+\.\d+\.\d+(\.AppImage|-setup\.exe(\.blockmap)?))$/.test(name))
 

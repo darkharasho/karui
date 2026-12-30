@@ -24,7 +24,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve, win32 } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { FEED_PORT, PUBLISHED, target, yaml } from './builds.mjs'
-import { karuiFiles, redact, serveFeed, sha256, snapshot, strayRequests, waitFor } from './lib.mjs'
+import { checkLicences, karuiFiles, redact, serveFeed, sha256, snapshot, strayRequests, waitFor } from './lib.mjs'
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
@@ -169,7 +169,10 @@ class Chain {
       const pids = await running()
       return pids.length === 1 && isLoaded(pids[0]) && pids[0]
     }, what)
-    if (engine === 'karui') await this.waitFor(() => this.launches().running.length === 0, `the first frame of KarUI ${version}`)
+    if (engine === 'karui') {
+      await this.waitFor(() => this.launches().running.length === 0, `the first frame of KarUI ${version}`)
+      checkLicences(this.places.install)
+    }
     assert.deepEqual(await running(), [pid], what)
     await this.picture(`${this.name}-${engine}-${version}`)
     return pid

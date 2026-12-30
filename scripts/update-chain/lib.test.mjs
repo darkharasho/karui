@@ -2,7 +2,7 @@
 // A session ends every process it can see, so outside the sandbox there must be none. Here
 // `process.kill` only takes notes: even without the check nothing would be killed.
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mock, test } from 'node:test'
@@ -51,6 +51,20 @@ test('the files that only KarUI has are told by their names', () => {
   const electron = ['hml', 'resources/app.asar', 'resources/app-update.yml', 'chrome_crashpad_handler', 'LICENSES.chromium.html', 'LICENSE.electron.txt', 'locales/en-US.pak', 'hml.exe', 'resources\\elevate.exe', 'Uninstall HML.exe']
   const karui = ['hml-host', 'hml-host.exe', 'hml-rescue.exe', 'karui-rescue', 'THIRD-PARTY-LICENSES.txt', 'resources/app/node_modules/@karui/dom/index.js', 'resources\\karui\\page.js', 'hml-KarUI.txt']
   assert.deepEqual(lib.karuiFiles([...electron, ...karui]), karui)
+})
+
+test('an installed KarUI has the licences of what is in it', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'update-chain-'))
+  try {
+    const file = join(folder, 'THIRD-PARTY-LICENSES.txt')
+    assert.throws(() => lib.checkLicences(folder), /has no THIRD-PARTY-LICENSES\.txt/)
+    writeFileSync(file, '')
+    assert.throws(() => lib.checkLicences(folder), /THIRD-PARTY-LICENSES\.txt .*is empty/)
+    writeFileSync(file, 'MIT')
+    lib.checkLicences(folder)
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
 })
 
 test("what the default channel's HML may ask of the feed", () => {
