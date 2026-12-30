@@ -1,5 +1,6 @@
 # Publishes KarUI: the release archives that one run of ci.yml made, as the release v<version> on
-# that run's commit (scripts/release-run.mjs). Nothing is built. Start it by hand.
+# that run's commit (scripts/release-run.mjs). Nothing is built. Start it by hand, from main: the
+# script refuses another branch (GITHUB_REF).
 #
 # A published version is never replaced; a fix gets a new number.
 name: Release
