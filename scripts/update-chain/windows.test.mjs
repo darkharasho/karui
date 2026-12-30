@@ -176,6 +176,19 @@ test('the hook answers, and notices another one that uses the data folder', { ti
   }
 })
 
+test('what the programs of a case said can be forgotten', async () => {
+  const chain = openChain(join(folder, 'forgetful'))
+  const say = (text) => chain.start(process.execPath, ['-e', `console.log('${text}')`])
+  say('first')
+  await waitFor(() => chain.output().includes('first'), 20_000, 'the output')
+  chain.forgetOutput()
+  assert.equal(chain.output(), '')
+  // One that still runs may go on.
+  say('second')
+  await waitFor(() => readFileSync(join(chain.folder, 'output'), 'utf8').includes('second'), 20_000, 'more output')
+  assert.equal(chain.output(), '')
+})
+
 test('without a folder the hook does nothing', async () => {
   const hook = fakeApp('plain')
   const { HML_CHAIN_DIR, ...env } = process.env

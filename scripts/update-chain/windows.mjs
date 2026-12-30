@@ -140,7 +140,7 @@ class Chain {
       `asked of HML: ${asked.join('; ') || 'nothing'}`,
       'last events:', ...journal
     ]
-    if (this.name === 'signed') return lines.join('\n    ')
+    if (this.name === 'signed' || QUIET.includes(this.name)) return lines.join('\n    ')
     // Before it is shortened: part of a secret would not be found.
     const output = redact(this.session.output(), this.confidential()).split('\n').filter((line) => !line.startsWith('karui: image ')).slice(-15).map((line) => line.slice(0, 300))
     return [...lines, 'last output:', ...output].join('\n    ')
@@ -808,10 +808,13 @@ async function runCases({ only, hml, builds, signed }) {
         if (chain && !error.message.includes('last events:')) state = await chain.state().catch(() => undefined)
         await chain?.picture(`${name}-failed`)
       }
+      // The next case removes this one's HML first. Should that fail, it is told under the next one's name.
+      const quiet = [name, chain?.name].some((of) => QUIET.includes(of))
+      if (quiet) chain?.session.forgetOutput()
       console.log(`${failure ? 'FAIL' : 'ok'} ${name} (${((Date.now() - start) / 1000).toFixed(1)} s)`)
       if (failure) {
         failed.push(name)
-        for (const line of failureLines({ error: failure, state, secrets: chain?.confidential() ?? [], quiet: QUIET.includes(name) })) console.log(line)
+        for (const line of failureLines({ error: failure, state, secrets: chain?.confidential() ?? [], quiet })) console.log(line)
       }
     }
   } finally {

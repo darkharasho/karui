@@ -294,6 +294,7 @@ export function openChain(folder) {
   mkdirSync(folder, { recursive: true })
   const text = (name) => (existsSync(join(folder, name)) ? readFileSync(join(folder, name), 'utf8') : '')
   const asked = []
+  let isForgotten = false
   return {
     folder,
     /** What `ask` asked, without what may be secret in it. */
@@ -304,7 +305,11 @@ export function openChain(folder) {
       return event ? all.filter((entry) => entry.event === event) : all
     },
     /** What the programs said that `start` started. An installer's HML says it to nobody. */
-    output: () => text('output'),
+    output: () => (isForgotten ? '' : text('output')),
+    /** From now on `output` gives nothing, whatever still runs and says more. */
+    forgetOutput() {
+      isForgotten = true
+    },
     start(file, args = [], env = {}) {
       const output = openSync(join(folder, 'output'), 'a')
       const child = spawn(file, args, { env: { ...process.env, HML_CHAIN_DIR: folder, ...env }, stdio: ['ignore', output, output] })
