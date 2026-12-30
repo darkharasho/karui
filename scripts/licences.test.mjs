@@ -139,6 +139,16 @@ describe('which texts a package gets', () => {
     for (const part of ['Copyright (c) Somebody', 'Neither the name', 'Made with care']) assert.ok(text.includes(part), part)
   })
 
+  test("every notice, of a licence the package isn't used under too: it credits somebody else", () => {
+    const notices = [{ name: 'comment', text: `Parts by Somebody Else\n\n${standardText('Apache-2.0')}` }]
+    const { text, problems } = combine([pkg('credits', 'MIT OR Apache-2.0', { LICENSE: mit('Somebody') }, { notices })])
+    assert.deepEqual(problems, [])
+    assert.match(text, /Parts by Somebody Else/)
+    // A GPL one can't be left out either.
+    const gpl = [{ name: 'comment', text: 'GNU General Public License, version 2' }]
+    assert.match(problemsOf('culprit', 'MIT OR GPL-2.0', { LICENSE: mit('B') }, { notices: gpl })[0], /culprit 1\.0\.0.*GPL text/)
+  })
+
   test("those of what it bundles, but not of its tests'", () => {
     const { text } = combine([pkg('deep', 'MIT', {
       LICENSE: mit('Outer'), 'src/inner/LICENSE': mit('Inner'), 'tests/fonts/LICENSE': mit('Font'), 'examples/LICENSE': mit('Example')

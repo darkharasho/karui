@@ -150,31 +150,33 @@ function licencesIn(text) {
 /**
  * The licences a package is used under, and the texts that go with them: its own, and the standard one
  * of a licence it has no text of. Of several licences to choose from it is the first whose text it has.
- * `seen` has the names of nested files that somebody looked at.
+ * `notices` credit somebody else's code, so they are all kept. `seen` has the names of nested files that
+ * somebody looked at.
  */
-function settle({ licence, texts, source, seen = {}, ...pkg }) {
+function settle({ licence, texts, notices = [], source, seen = {}, ...pkg }) {
   const needSource = (chosen) => {
     if (NEEDS_SOURCE.test(chosen.join(' ')) && !source) throw new Error(`${chosen.join(' AND ')} needs the address of the source`)
   }
   if ('accepted' in pkg) {
     if (typeof pkg.accepted !== 'string' || !pkg.accepted.trim()) throw new Error('`accepted` has to give the reason')
     needSource([licence])
-    return { chosen: [licence], texts: texts.map(({ text }) => text) }
+    return { chosen: [licence], texts: [...texts, ...notices].map(({ text }) => text) }
   }
   const options = alternatives(licence)
   const allowed = options.filter((all) => all.every((name) => name in ACCEPTED))
   if (!allowed.length) throw new Error(`"${licence}" is not accepted (scripts/licences/accepted.json)`)
-  const present = new Set(texts.filter(({ nested }) => !nested).flatMap(({ text }) => licencesIn(text)))
+  const present = new Set([...texts.filter(({ nested }) => !nested), ...notices].flatMap(({ text }) => licencesIn(text)))
   const chosen = allowed.find((all) => all.every((name) => present.has(name))) ?? allowed[0]
   needSource(chosen)
 
   const others = options.flat().filter((name) => !chosen.includes(name))
+  const gpl = (name) => new Error(`${name} is a GPL text, and its licence is given as "${licence}"`)
   const used = texts.filter(({ name, text, nested }) => {
     const found = licencesIn(text)
     // The package's choice isn't one for what it bundles.
     if (isGpl(text)) {
       if (!nested && others.some((other) => other.includes('GPL'))) return false
-      throw new Error(`${name} is a GPL text, and its licence is given as "${licence}"`)
+      throw gpl(name)
     }
     if (nested) {
       if (!found.length && !(name in seen)) throw new Error(`${name} is of no accepted licence: see what it is (scripts/licences/parts.json, "seen")`)
@@ -182,8 +184,10 @@ function settle({ licence, texts, source, seen = {}, ...pkg }) {
     }
     return !found.length || /notice|copyright|third/i.test(name) || !found.every((name) => others.includes(name))
   })
+  const bad = notices.find(({ text }) => isGpl(text))
+  if (bad) throw gpl(bad.name)
   const missing = chosen.filter((name) => !present.has(name))
-  return { chosen, missing, texts: [...used.map(({ text }) => text), ...missing.map(standardText)] }
+  return { chosen, missing, texts: [...[...used, ...notices].map(({ text }) => text), ...missing.map(standardText)] }
 }
 
 const title = ({ name, version }) => (version ? `${name} ${version}` : name)
@@ -205,8 +209,9 @@ of what that is, in the order of the alphabet, then the texts. A component with 
 is used under the one that is named first. The libraries in lib/, on Linux, have theirs beside them.`
 
 /**
- * The file for `packages`: each `{ name, version, licence, texts, authors, address, source, note }`, with
- * its licence files' texts as `{ name, text }`. `problems` says what keeps it from being complete.
+ * The file for `packages`: each `{ name, version, licence, texts, notices, authors, address, source, note }`,
+ * with its licence files' texts, and the comments that credit others, as `{ name, text }`. `problems` says
+ * what keeps it from being complete.
  */
 export function combine(packages) {
   const problems = []
@@ -306,7 +311,8 @@ function crates(platform) {
       name, version, licence: license, authors, address, source: download, seen,
       // vendor/'s.
       note: source ? undefined : `Changed for KarUI: https://github.com/darkharasho/karui, vendor/${name}`,
-      texts: [...(existsSync(join(TEXTS, own)) ? [ownText(own)] : licenceFiles(dir, { deep: nested ?? true })), ...notices]
+      texts: existsSync(join(TEXTS, own)) ? [ownText(own)] : licenceFiles(dir, { deep: nested ?? true }),
+      notices
     }, ...parts]
   })
 }
