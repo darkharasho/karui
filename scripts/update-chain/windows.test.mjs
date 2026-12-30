@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { waitFor } from './lib.mjs'
 import { followFeed, hookKarui } from './windows-builds.mjs'
 import {
-  checkMachine, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink, ownProcesses, placesOf, powershell, processes, protect, signForTest, summary, withoutDebug
+  checkMachine, chooseCases, failureLines, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink, ownProcesses, placesOf, powershell, processes, protect, signForTest, summary, withoutDebug
 } from './windows-session.mjs'
 
 const onWindows = { skip: process.platform !== 'win32' && 'needs Windows' }
@@ -47,7 +47,45 @@ test('the end says which cases were not run', () => {
   const all = ['quit', 'data', 'signed']
   assert.deepEqual(summary({ all, only: ['quit', 'data'], failed: [] }), ['skipped signed (no --signed)', 'update-chain: 2 of 3 cases ok, 1 not run'])
   assert.deepEqual(summary({ all, only: ['quit'], failed: ['quit'], signed: 'x' }), ['skipped data', 'skipped signed', 'update-chain: 0 of 3 cases ok, 1 failed, 2 not run'])
+  assert.deepEqual(summary({ all: ['signed-back'], only: [], failed: [] })[0], 'skipped signed-back (no --signed)')
   assert.deepEqual(summary({ all, only: all, failed: [], signed: 'x' }), ['update-chain: 3 of 3 cases ok'])
+})
+
+test('with --signed the cases that need it are run, or nothing is', () => {
+  const all = ['quit', 'signed', 'signed-back']
+  const [karui, electron] = [join('out', 'karui', 'karui.yml'), join('out', 'electron', 'electron.yml')]
+  const choose = (more, files = [karui, electron]) => chooseCases({ all, exists: (file) => files.includes(file), ...more })
+  const signed = join('out', 'karui')
+  assert.deepEqual(choose({ signed }), all)
+  assert.deepEqual(choose({}), ['quit'])
+  assert.deepEqual(choose({ signed, only: ['signed-back'] }), ['signed-back'])
+  assert.throws(() => choose({ signed }, [karui]), /--signed: there is no .*electron\.yml/)
+  assert.throws(() => choose({ signed }, [electron]), /--signed: there is no .*karui\.yml/)
+  // Whatever else is asked for.
+  assert.throws(() => choose({ signed, only: ['quit'] }, []), /--signed: there is no/)
+  // As from a variable that isn't set.
+  assert.throws(() => choose({ signed: '' }), /--signed: there is no/)
+  for (const name of ['signed', 'signed-back']) assert.throws(() => choose({ only: ['quit', name] }), new RegExp(`the case ${name} needs --signed`))
+  assert.throws(() => choose({ only: ['none'] }), /no case none; there are quit, signed, signed-back/)
+})
+
+test('a failed case is told without its secrets, and the one with a real publisher only by its place', () => {
+  const error = new Error("a s3cret of CN=Somebody\n    at x (file:///C:/Somebody/windows.mjs:1:1)")
+  error.stack = `Error: ${error.message}\n    at Chain.one (file:///C:/karui/scripts/update-chain/windows.mjs:12:3)\n    at node:internal/x:1:2\n    at async back (file:///C:/karui/scripts/update-chain/windows.mjs:34:5)`
+  const told = failureLines({ error, state: 'running: s3cret', secrets: ['s3cret'] }).join('\n')
+  assert.match(told, /^ {2}a \[secret\] of CN=Somebody\n/)
+  assert.match(told, /running: \[secret\]/)
+  assert.match(told, /windows\.mjs:34:5/)
+  const quiet = failureLines({ error, state: 'running: Somebody', secrets: [], quiet: true })
+  assert.deepEqual(quiet, ["  what failed isn't shown, as it could name the publisher; it was at windows.mjs:12, windows.mjs:34"])
+  // The files a case compares are shown as a diff, which node:assert puts in the message.
+  let diff
+  try {
+    assert.deepEqual(['Somebody'], ['Somebody else'])
+  } catch (e) {
+    diff = e
+  }
+  assert.doesNotMatch(failureLines({ error: diff, secrets: [], quiet: true }).join('\n'), /Somebody/)
 })
 
 test("only HML's own processes are seen as its own", () => {
@@ -158,6 +196,9 @@ test('an installed KarUI HML gets the hook and another version, and says whom it
   assert.deepEqual(followFeed(repo, install), ['Somebody'])
   assert.equal(followFeed(repo, install, { publisherName: ['Somebody'] }), undefined)
   assert.match(readFileSync(config, 'utf8'), /^provider: generic\nurl: http:\/\/127\.0\.0\.1:\d+\nchannel: karui\nupdaterCacheDirName: fake-updater\npublisherName:\n  - Somebody\n$/)
+  // The parser's own error shows the lines around the mistake.
+  writeFileSync(config, 'publisherName: Somebody\n  oops: [\n')
+  assert.throws(() => followFeed(repo, install), (error) => /is not YAML$/.test(error.message) && !/Somebody/.test(`${error.stack}${error.cause}`))
 })
 
 test('Windows says what runs and what is installed', { ...onWindows, timeout: 60_000 }, async () => {

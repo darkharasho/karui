@@ -76,7 +76,14 @@ function release({ hml, host, version, defaultEngine }) {
 export function followFeed(hml, folder, more = {}) {
   const file = join(folder, 'resources/app-update.yml')
   const { load, dump } = yaml(hml)
-  const { channel, updaterCacheDirName, publisherName } = load(readFileSync(file, 'utf8'))
+  let config
+  try {
+    config = load(readFileSync(file, 'utf8'))
+  } catch {
+    // The parser's own error quotes the text, and so the publisher.
+    throw new Error(`${file} is not YAML`)
+  }
+  const { channel, updaterCacheDirName, publisherName } = config
   // Without a publisher's name, as nobody signed what is in the feed.
   writeFileSync(file, dump({ ...FEED, ...(channel && { channel }), updaterCacheDirName, ...more }))
   return publisherName

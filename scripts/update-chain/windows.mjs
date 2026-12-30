@@ -15,8 +15,10 @@
 // that the installer can't get past. Pictures of the screen are left in target/update-chain/pictures.
 //
 // `--signed` is the `karui` folder of what karui-release makes with --sign, of a version above the
-// published one. The case `signed` needs it, and is left out without it. Its files name the publisher,
-// a person, so nothing here may print what they, or an updater that refuses them, say about that.
+// published one, with the `electron` folder beside it. The cases `signed` and `signed-back` need them, and
+// are left out without `--signed`; with it, a missing folder is an error. Their files name the publisher,
+// a person, so nothing here may print what they, or a program that refuses them, say about that.
+// `signed-back` prints only whether it passed, and where it failed, and takes no pictures.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
@@ -28,8 +30,8 @@ import { checkLicences, karuiFiles, redact, serveFeed, sha256, snapshot, strayRe
 import { OWNER, newSecrets, seedProfile } from './seed-profile.mjs'
 import { CHAIN_DIR, describeAgain, followFeed, hookKarui, hookPublished, prepare } from './windows-builds.mjs'
 import {
-  SIGNER, blockNetwork, checkMachine, endOwn, forget, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink,
-  ownProcesses, placesOf, powershell, processes, protect, signForTest, summary, takePicture, unblockNetwork, withoutDebug
+  SIGNER, blockNetwork, checkMachine, chooseCases, endOwn, failureLines, forget, forgetHandler, handlerOf, installRecord, installers, isRunning, keyHash, mainProcesses, openChain, openLink,
+  ownProcesses, placesOf, powershell, processes, protect, signForTest, signedFolders, summary, takePicture, unblockNetwork, withoutDebug
 } from './windows-session.mjs'
 
 const CHECK = 'hml:update:check'
@@ -39,6 +41,8 @@ const PATIENCE = 240_000
 /** How long an old app stays after it was told to quit, in the case about that. */
 const SLOW_EXIT = 5
 const PICTURES = join(target, 'pictures')
+/** The cases of which nothing is shown but whether they passed, and where they failed. */
+const QUIET = ['signed-back']
 
 /** How long the installer waits for an app that is closing: KARUI_CLOSING_MS in installer.nsh. */
 const CLOSING = 30
@@ -184,6 +188,7 @@ class Chain {
   }
 
   async picture(name) {
+    if (QUIET.includes(this.name)) return
     mkdirSync(PICTURES, { recursive: true })
     await takePicture(join(PICTURES, `${name}.png`)).catch((error) => console.log(`  no picture of ${name}: ${error.message}`))
   }
@@ -242,6 +247,51 @@ class Chain {
     // The update must not have started it. That may show only now.
     assert.equal(this.session.journal('start').filter((event) => event.version === version).length, 1, `the starts of ${version}, which the user quit to install`)
     return next
+  }
+
+  /** Two launches that never draw, after which the next one offers the Electron version. */
+  async failToDraw() {
+    const { session } = this
+    for (const n of [1, 2]) {
+      session.start(this.program, [], { HML_CHAIN_STALL: '1' })
+      const stalled = await this.waitFor(() => session.journal('stalled')[n - 1], `launch ${n}, which draws nothing`)
+      process.kill(stalled.pid, 'SIGKILL')
+      await this.waitFor(() => !isRunning(stalled.pid), 'it to end')
+    }
+  }
+
+  /** Starts HML, whose rescue program then makes its offer, and answers "install". */
+  acceptOffer() {
+    this.session.start(this.program, [], { KARUI_RESCUE_ANSWER: 'install' })
+  }
+
+  /** Has the installed KarUI `version` name `other` as its publisher: its rescue program refuses the feed's installer. */
+  async refuseOffer(version, other) {
+    const { feed, places, session } = this
+    followFeed(this.hml, places.install, { publisherName: other })
+    const files = this.files()
+    this.acceptOffer()
+    const refused = /couldn't be installed: the installer is signed by somebody else\. .* You can download it from (\S+)/
+    const [, page] = await this.waitFor(() => session.output().match(refused), 'the installer to be refused')
+    assert.equal(page, `${feed.url}/`)
+    await this.waitFor(async () => !ownProcesses(await processes(), places).length, 'the rescue to end')
+    await this.checkInstalled('karui', version)
+    assert.deepEqual(this.files(), files, 'the installed files')
+    assert.deepEqual(readdirSync(places.karui).filter((name) => name.endsWith('.exe')), [], 'the refused installer')
+  }
+
+  /** None of the publishers `names` is in anything that the programs said or wrote down. */
+  checkUnnamed(names) {
+    const { session } = this
+    const said = session.output() + JSON.stringify(session.journal()) + JSON.stringify(this.launches())
+    for (const name of names) assert.ok(!said.includes(name), 'the output or a log has the name of a signer')
+  }
+
+  /** Windows finds the installed programs called `names` signed. */
+  async checkSignatures(names) {
+    const programs = names.map((name) => win32.join(win32.normalize(this.places.install), name))
+    const statuses = await powershell('foreach ($file in $job.programs) { [string](Get-AuthenticodeSignature -LiteralPath $file).Status }', { programs })
+    assert.deepEqual(statuses.trim().split(/\r?\n/), programs.map(() => 'Valid'), 'the signatures of the installed programs')
   }
 
   async quit(pid) {
@@ -541,9 +591,7 @@ const CASES = {
     await chain.quit(pid)
     await chain.waitFor(async () => (await installRecord(places.install)).entries[0]?.version === version, `${version} to be installed`)
     await chain.checkInstalled('karui', version)
-    const programs = ['hml.exe', 'hml-rescue.exe', 'Uninstall HML.exe'].map((name) => win32.join(win32.normalize(places.install), name))
-    const statuses = await powershell('foreach ($file in $job.programs) { [string](Get-AuthenticodeSignature -LiteralPath $file).Status }', { programs })
-    assert.deepEqual(statuses.trim().split(/\r?\n/), programs.map(() => 'Valid'), 'the signatures of the installed programs')
+    await chain.checkSignatures(['hml.exe', 'hml-rescue.exe', 'Uninstall HML.exe'])
 
     // KarUI's turn to check one: it says that it is older, so the same installer is an update.
     const older = '1.89.0'
@@ -566,6 +614,40 @@ const CASES = {
     await chain.checkAlways()
   },
 
+  // The way back with the packages as users get them: karui-rescue takes the signed Electron installer
+  // by the publisher that the signed KarUI came with, and no other.
+  async 'signed-back'(open) {
+    const chain = await open()
+    const { feed, hml, places } = chain
+    const { karui, electron } = signedFolders(chain.signed)
+    const read = (file) => yaml(hml).load(readFileSync(file, 'utf8'))
+    const { path, version } = read(join(karui, 'karui.yml'))
+    assert.equal(read(join(electron, 'electron.yml')).version, version)
+    await chain.install(join(karui, path))
+    const publisher = followFeed(hml, places.install)
+    assert.ok(publisher?.length, 'the signed KarUI names no publisher')
+    hookKarui(places.install, version)
+    await chain.quit(await chain.start('karui', version))
+    feed.dir = electron
+    await chain.failToDraw()
+    const other = 'Somebody else'
+    await chain.refuseOffer(version, other)
+
+    followFeed(hml, places.install, { publisherName: publisher })
+    chain.acceptOffer()
+    await chain.waitFor(() => existsSync(join(places.install, 'resources/app.asar')), 'the installer to be accepted')
+    await chain.checkInstalled('electron', version)
+    // The installer starts it. It has no hook, but a page shows that it got as far as a window.
+    const hasPage = async () => {
+      const all = await processes()
+      return mainProcesses(all, places).length === 1 && ownProcesses(all, places).some(({ command }) => / --type=renderer\b/.test(command))
+    }
+    await chain.waitFor(hasPage, 'the Electron HML to run')
+    await chain.checkSignatures(['hml.exe', 'Uninstall HML.exe'])
+    chain.checkUnnamed([publisher, other].flat())
+    await chain.checkAlways()
+  },
+
   async 'back-by-offer'(open) {
     const chain = await open()
     const { builds, feed, places, session } = chain
@@ -582,12 +664,7 @@ const CASES = {
       const before = snapshot(places.home)
       await chain.quit(pid)
       feed.dir = signed
-      for (const n of [1, 2]) {
-        session.start(chain.program, [], { HML_CHAIN_STALL: '1' })
-        const stalled = await chain.waitFor(() => session.journal('stalled')[n - 1], `launch ${n}, which draws nothing`)
-        process.kill(stalled.pid, 'SIGKILL')
-        await chain.waitFor(() => !isRunning(stalled.pid), 'it to end')
-      }
+      await chain.failToDraw()
       // What the user is asked, for a picture; nobody answers.
       session.start(chain.program)
       const rescue = await chain.waitFor(async () => (await processes()).find(({ exe }) => exe.toLowerCase().endsWith('\\hml-rescue.exe')), 'the offer')
@@ -595,21 +672,10 @@ const CASES = {
       await chain.picture('back-by-offer-question')
       await endOwn(places)
 
-      const install = () => session.start(chain.program, [], { KARUI_RESCUE_ANSWER: 'install' })
       const other = 'Somebody else'
-      followFeed(chain.hml, places.install, { publisherName: other })
-      const files = chain.files()
-      install()
-      const refused = /couldn't be installed: the installer is signed by somebody else\. .* You can download it from (\S+)/
-      const [, page] = await chain.waitFor(() => session.output().match(refused), 'the installer to be refused')
-      assert.equal(page, `${feed.url}/`)
-      await chain.waitFor(async () => !ownProcesses(await processes(), places).length, 'the rescue to end')
-      await chain.checkInstalled('karui', '1.90.0')
-      assert.deepEqual(chain.files(), files, 'the installed files')
-      assert.deepEqual(readdirSync(places.karui).filter((name) => name.endsWith('.exe')), [], 'the refused installer')
-
+      await chain.refuseOffer('1.90.0', other)
       followFeed(chain.hml, places.install, { publisherName: SIGNER })
-      install()
+      chain.acceptOffer()
       pid = await chain.one('electron', '1.90.0')
       await chain.checkInstalled('electron', '1.90.0')
       await chain.checkSecrets(pid)
@@ -618,8 +684,7 @@ const CASES = {
       assert.ok(feed.requests.includes('electron.yml') && !feed.requests.includes('latest.yml'), 'it follows the electron channel')
       await chain.checkSecrets(pid)
       assert.deepEqual(snapshot(places.home), before)
-      const said = session.output() + JSON.stringify(session.journal()) + JSON.stringify(chain.launches())
-      for (const name of [SIGNER, other]) assert.ok(!said.includes(name), 'the output or a log has the name of a signer')
+      chain.checkUnnamed([SIGNER, other])
       await chain.checkAlways()
     } finally {
       await forget(thumbprint)
@@ -746,9 +811,7 @@ async function runCases({ only, hml, builds, signed }) {
       console.log(`${failure ? 'FAIL' : 'ok'} ${name} (${((Date.now() - start) / 1000).toFixed(1)} s)`)
       if (failure) {
         failed.push(name)
-        console.log(`  ${redact(failure.message, chain?.confidential() ?? [])}`)
-        if (state) console.log(`    ${redact(state, chain.confidential())}`)
-        console.log(failure.stack.split('\n').filter((line) => /^\s+at .*windows\.mjs/.test(line)).slice(0, 4).join('\n'))
+        for (const line of failureLines({ error: failure, state, secrets: chain?.confidential() ?? [], quiet: QUIET.includes(name) })) console.log(line)
       }
     }
   } finally {
@@ -762,13 +825,10 @@ async function runCases({ only, hml, builds, signed }) {
 function readOptions() {
   const text = { type: 'string' }
   const { values } = parseArgs({ options: { only: text, hml: text, host: text, signed: text } })
-  const only = values.only?.split(',') ?? Object.keys(CASES).filter((name) => name !== 'signed' || values.signed)
-  const unknown = only.filter((name) => !Object.hasOwn(CASES, name))
-  if (unknown.length) throw new Error(`no case ${unknown.join(', ')}; there are ${Object.keys(CASES).join(', ')}`)
+  const signed = values.signed === undefined ? undefined : resolve(values.signed)
+  const only = chooseCases({ all: Object.keys(CASES), only: values.only?.split(','), signed })
   const hml = values.hml ?? process.env.HML_DIR
   if (!hml || !values.host) throw new Error('--host and --hml are needed')
-  const signed = values.signed && resolve(values.signed)
-  if (only.includes('signed') && !(signed && existsSync(join(signed, 'karui.yml')))) throw new Error('the case signed needs --signed, a folder with karui.yml')
   return { only, hml: resolve(hml), host: resolve(values.host), signed }
 }
 

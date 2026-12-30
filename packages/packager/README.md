@@ -93,7 +93,7 @@ Which engine an install has follows from the file it was installed from, and it 
 - `stays-on-electron` is what everybody gets, on Linux and Windows.
 - `by-hand` is on Linux only, and fails if that README has other steps than it takes. Changing by hand on Windows
   isn't tested.
-- The Linux cases run in KarUI's CI. The Windows ones need a machine that is thrown away, and one of them signed
+- The Linux cases run in KarUI's CI. The Windows ones need a machine that is thrown away, and two of them signed
   packages, so they run in HML's signed test build: `.github/workflows/karui-test-build.yml` in HML's repository.
 
 ## The release archive

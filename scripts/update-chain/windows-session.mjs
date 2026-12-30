@@ -4,10 +4,10 @@
 import { execFile, spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { createConnection } from 'node:net'
-import { join, win32 } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { PATIENCE, dataFolder, waitFor } from './lib.mjs'
+import { PATIENCE, dataFolder, redact, waitFor } from './lib.mjs'
 
 /**
  * HML's folders of the user whose home folder is `home`. It is installed in `install`, unless given
@@ -39,13 +39,53 @@ export function checkMachine({ env, platform, places, exists = existsSync }) {
   if (found.length) throw new Error(`there is an HML here, or what one left: ${found.join(', ')}. This needs a Windows without`)
 }
 
+/** The cases that need the signed packages. */
+const NEED_SIGNED = ['signed', 'signed-back']
+
+/** The folders of the signed packages of two channels: `signed`, which is karui's, and electron's beside it. */
+export const signedFolders = (signed) => ({ karui: signed, electron: join(dirname(signed), 'electron') })
+
+/**
+ * The cases to run: `only`, or those of `all` that can be. With `signed` given, even if empty, both of its
+ * folders have to be there, so that no case that needs them is left out because they are missing.
+ */
+export function chooseCases({ all, only, signed, exists = existsSync }) {
+  if (signed !== undefined) {
+    for (const [channel, folder] of Object.entries(signedFolders(signed))) {
+      const file = join(folder, `${channel}.yml`)
+      if (!exists(file)) throw new Error(`--signed: there is no ${file}`)
+    }
+  }
+  const chosen = only ?? all.filter((name) => signed !== undefined || !NEED_SIGNED.includes(name))
+  const unknown = chosen.filter((name) => !all.includes(name))
+  if (unknown.length) throw new Error(`no case ${unknown.join(', ')}; there are ${all.join(', ')}`)
+  const needs = signed === undefined && chosen.find((name) => NEED_SIGNED.includes(name))
+  if (needs) throw new Error(`the case ${needs} needs --signed`)
+  return chosen
+}
+
+/**
+ * What to print about a case that failed with `error`, without `secrets`. If `quiet`, only where it was:
+ * then a message, a diff or `state` could have the publisher's name in it.
+ */
+export function failureLines({ error, state, secrets, quiet }) {
+  const { message, stack } = error
+  // The message is the first part of it.
+  const calls = stack.slice(stack.indexOf(message) + message.length).split('\n').filter((line) => /^\s+at .*windows\.mjs/.test(line)).slice(0, 4)
+  if (quiet) {
+    const places = calls.map((line) => `windows.mjs:${/windows\.mjs:(\d+)/.exec(line)?.[1]}`)
+    return [`  what failed isn't shown, as it could name the publisher; it was at ${places.join(', ') || 'an unknown place'}`]
+  }
+  return [`  ${redact(message, secrets)}`, ...(state ? [`    ${redact(state, secrets)}`] : []), ...calls]
+}
+
 /**
  * What to say at the end about the cases called `all`, of which `only` were run and `failed` failed:
  * one that wasn't run is never left out.
  */
 export function summary({ all, only, failed, signed }) {
   const left = all.filter((name) => !only.includes(name))
-  const lines = left.map((name) => `skipped ${name}${name === 'signed' && !signed ? ' (no --signed)' : ''}`)
+  const lines = left.map((name) => `skipped ${name}${NEED_SIGNED.includes(name) && !signed ? ' (no --signed)' : ''}`)
   const passed = only.length - failed.length
   const counts = [`${passed} of ${all.length} cases ok`, ...(failed.length ? [`${failed.length} failed`] : []), ...(left.length ? [`${left.length} not run`] : [])]
   return [...lines, `update-chain: ${counts.join(', ')}`]
