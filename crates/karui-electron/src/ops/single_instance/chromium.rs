@@ -39,9 +39,12 @@ const MAX_CLIENTS: usize = 16;
 const LAST_MESSAGES: Duration = Duration::from_millis(250);
 /// How long to wait for one that was told to go ahead to have the lock and its socket, before the
 /// next is told. An Electron took 0.3 ms, and at most 3.4 on a PC with twice as many busy threads as
-/// it can run. So only one that died, or ended without the lock, takes this long.
+/// it can run. So only one that died, or ended without the lock, takes this long, or a live one that
+/// this process can't see: in another PID or network namespace, or with no `/proc` to read.
 const TURN: Duration = Duration::from_millis(100);
-/// The same for all of them together: the app's end, and an update's new app, wait for it.
+/// The same for all of them together: the app's end, and an update's new app, wait for it. So does
+/// `app.releaseSingleInstanceLock()`, which with launches waiting can block for about 0.55 s
+/// ([`LAST_MESSAGES`] and this).
 const TURNS: Duration = Duration::from_millis(300);
 /// A new Electron has the lock for a moment before it has the socket.
 const STARTING: Duration = Duration::from_secs(1);
@@ -886,16 +889,26 @@ mod tests {
     async fn a_launch_heard_only_at_the_end_waits_for_its_turn() {
         let _one = lock(&ONE_AT_A_TIME);
         let folder = Folder::new("late");
-        let (held, []) = quitting_with(&folder).await;
+        let (held, [queued]) = quitting_with(&folder).await;
         lock(&held.inbox).released = true;
         let late = folder.connect();
         send(&late, b"nothing an Electron says");
-        while lock(&held.inbox).messages.is_empty() {
+        while lock(&held.inbox).messages.len() < 2 {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(hears_nothing(&late));
-        held.release_within(LONG, LONG);
+        let user_data = folder.0.clone();
+        let release = std::thread::spawn(move || held.release_within(LONG, LONG));
+        assert_eq!(reply(queued), "SHUTDOWN");
+        assert!(hears_nothing(&late), "nobody has the lock yet");
+
+        symlink(own_lock(), user_data.join(LOCK)).unwrap();
+        assert!(hears_nothing(&late), "the lock has no socket yet");
+        let path = user_data.join("its-socket");
+        symlink(&path, user_data.join(SOCKET)).unwrap();
+        let _holder = UnixListener::bind(&path).unwrap();
         assert_eq!(reply(late), "SHUTDOWN");
+        release.join().unwrap();
     }
 
     /// One that just started, and was never told anything, can be the first to take the lock.
