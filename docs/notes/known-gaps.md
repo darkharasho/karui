@@ -119,4 +119,5 @@
   is quitting.
 - **Two launches on Electron at the same moment can lose one's link** (Linux). Electron has its single-instance lock
   a fraction of a millisecond before the socket others hand their arguments to; one that comes in between quits, and
-  nobody has its arguments. A KarUI that quits lets those who wait go one at a time, so that it never causes this.
+  nobody has its arguments. A KarUI that quits lets those who wait go one at a time, so it doesn't bring this about
+  unless one takes over 100 ms for that step.
