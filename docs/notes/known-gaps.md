@@ -117,3 +117,6 @@
   `requestSingleInstanceLock()` is `false`; the app gets the message if it goes on. Chromium waits 20 s, then ends
   the app that hangs and starts (read for Linux, `process_singleton_posix.cc`). KarUI does that only with a KarUI that
   is quitting.
+- **Two launches on Electron at the same moment can lose one's link** (Linux). Electron has its single-instance lock
+  a fraction of a millisecond before the socket others hand their arguments to; one that comes in between quits, and
+  nobody has its arguments. A KarUI that quits lets those who wait go one at a time, so that it never causes this.

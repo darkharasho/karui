@@ -37,6 +37,12 @@ const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const MAX_CLIENTS: usize = 16;
 /// A client writes as soon as it has connected, so at exit this is plenty.
 const LAST_MESSAGES: Duration = Duration::from_millis(250);
+/// How long to wait for one that was told to go ahead to have the lock and its socket, before the
+/// next is told. An Electron took 0.3 ms, and at most 3.4 on a PC with twice as many busy threads as
+/// it can run. So only one that died, or ended without the lock, takes this long.
+const TURN: Duration = Duration::from_millis(100);
+/// The same for all of them together: the app's end, and an update's new app, wait for it.
+const TURNS: Duration = Duration::from_millis(300);
 /// A new Electron has the lock for a moment before it has the socket.
 const STARTING: Duration = Duration::from_secs(1);
 /// How long to look whether a starting Electron took the new lock for a stale one.
@@ -44,6 +50,7 @@ const SETTLE: Duration = Duration::from_millis(3);
 /// How long a killed process may take to be gone.
 const DYING: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
+const TURN_POLL: Duration = Duration::from_millis(1);
 
 /// The lock this process has. Process-wide, as it is given up by whichever thread ends the
 /// process.
@@ -79,6 +86,8 @@ struct Inbox {
     /// Messages stay unanswered until the process ends.
     quitting: bool,
     released: bool,
+    /// Everybody who waited was told to go ahead, and so is whoever still comes.
+    is_over: bool,
 }
 
 struct Message {
@@ -481,8 +490,11 @@ impl Lock {
     fn receive(&self, client: UnixStream) {
         let message = read_message(&client, Instant::now() + PATIENCE);
         let mut inbox = lock(&self.inbox);
-        if inbox.released {
+        if inbox.is_over {
             answer(&client, b"SHUTDOWN");
+        } else if inbox.released {
+            // Whatever it said, it goes for the lock when its turn comes.
+            inbox.messages.push_back(Message { payload: String::new(), client });
         } else {
             match message {
                 Ok(Some(payload)) => {
@@ -490,7 +502,9 @@ impl Lock {
                     self.news.notify_waiters();
                 }
                 // Too long: a client without an answer would kill this process.
-                Ok(None) => answer(&client, b"ACK"),
+                Ok(None) => {
+                    answer(&client, b"ACK");
+                }
                 Err(_) => {}
             }
         }
@@ -506,7 +520,14 @@ impl Lock {
     /// Removes the links, then tells every client still waiting to go ahead. In this order: a
     /// client that is told so while the lock is there gives up. And they must be told: one that
     /// only sees the connection end kills the process in the lock, by then perhaps the next app.
+    ///
+    /// One at a time: an Electron has the lock before its socket. Another that comes in between
+    /// ends as if it had handed over its arguments, but nobody has them.
     fn release(&self) {
+        self.release_within(TURN, TURNS);
+    }
+
+    fn release_within(&self, turn: Duration, turns: Duration) {
         undo(&self.user_data, &self.links);
         let _ = std::fs::remove_dir_all(&self.folder);
         lock(&self.inbox).released = true;
@@ -516,17 +537,52 @@ impl Lock {
         unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
         let inbox = lock(&self.inbox);
         let left = |inbox: &mut Inbox| inbox.listening || inbox.readers > 0;
-        let (mut inbox, _) = self.fewer.wait_timeout_while(inbox, LAST_MESSAGES, left).unwrap_or_else(PoisonError::into_inner);
-        for message in inbox.messages.drain(..) {
-            answer(&message.client, b"SHUTDOWN");
+        drop(self.fewer.wait_timeout_while(inbox, LAST_MESSAGES, left).unwrap_or_else(PoisonError::into_inner));
+        let end = Instant::now() + turns;
+        let mut is_next_expected = false;
+        while let Some(Message { client, .. }) = self.next_waiting() {
+            let limit = end.min(Instant::now() + turn);
+            while Instant::now() < limit && !is_settled(&self.user_data, is_next_expected) {
+                std::thread::sleep(TURN_POLL);
+            }
+            // One that is gone won't take the lock.
+            is_next_expected = answer(&client, b"SHUTDOWN");
         }
+    }
+
+    fn next_waiting(&self) -> Option<Message> {
+        let mut inbox = lock(&self.inbox);
+        let next = inbox.messages.pop_front();
+        inbox.is_over = next.is_none();
+        next
     }
 }
 
-/// The client reads until the end, so an answer without one is none.
-fn answer(mut client: &UnixStream, token: &[u8]) {
-    let _ = client.write_all(token);
+/// Whether another process can try for the lock in `user_data` without coming between the two steps
+/// of one that takes it. Free is not settled when somebody is expected to take it.
+fn is_settled(user_data: &Path, is_next_expected: bool) -> bool {
+    let is_free = std::fs::read_link(user_data.join(LOCK)).is_err();
+    if is_free { !is_next_expected } else { holder(user_data).is_some() && is_listening(user_data) }
+}
+
+/// Whether the socket in `user_data` takes connections. Asked of the kernel: Electron logs an empty
+/// connection as an error and keeps it for 20 s.
+fn is_listening(user_data: &Path) -> bool {
+    /// `__SO_ACCEPTCON`, in the fourth field of `/proc/net/unix`.
+    const LISTENS: u32 = 0x10000;
+    let Ok(socket) = std::fs::read_link(user_data.join(SOCKET)) else { return false };
+    let sockets = std::fs::read("/proc/net/unix").unwrap_or_default();
+    let suffix = format!(" {}", socket.to_string_lossy());
+    String::from_utf8_lossy(&sockets).lines().filter_map(|line| line.strip_suffix(&suffix)?.split_whitespace().nth(3)).any(|flags| {
+        u32::from_str_radix(flags, 16).is_ok_and(|flags| flags & LISTENS != 0)
+    })
+}
+
+/// The client reads until the end, so an answer without one is none. `false` when it is gone.
+fn answer(mut client: &UnixStream, token: &[u8]) -> bool {
+    let is_told = client.write_all(token).is_ok();
     let _ = client.shutdown(Shutdown::Write);
+    is_told
 }
 
 /// Reads until the client has said everything. `None` for a message that is too long.
@@ -740,6 +796,136 @@ mod tests {
             assert_eq!(client.join().unwrap(), ("SHUTDOWN".to_owned(), false));
         }
         assert!(!held.folder.exists());
+    }
+
+    /// No test gets there unless something is wrong.
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// The lock, given up by nobody else, with `N` Electrons that wait for its process to end.
+    async fn quitting_with<const N: usize>(folder: &Folder) -> (Arc<Lock>, [UnixStream; N]) {
+        let held = acquire(&folder.0).unwrap().unwrap();
+        let clients = std::array::from_fn(|i| {
+            let client = folder.connect();
+            send(&client, format!("START\0/\x001\0{i}").as_bytes());
+            while lock(&held.inbox).messages.len() <= i {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            client
+        });
+        hold_until_exit();
+        lock(&HELD).lock = None;
+        (held, clients)
+    }
+
+    /// Whether nothing was answered, some time after everything that could lead to an answer.
+    fn hears_nothing(mut client: &UnixStream) -> bool {
+        client.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let heard = client.read(&mut [0; 16]);
+        client.set_read_timeout(None).unwrap();
+        heard.is_err_and(|err| err.kind() == ErrorKind::WouldBlock)
+    }
+
+    /// Electron has the lock before the socket. Another one let go in between gives up, and nobody
+    /// hears of what it was started with.
+    #[tokio::test]
+    async fn the_next_launch_is_let_go_when_the_one_before_listens() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("turns");
+        let (held, [first, second, third]) = quitting_with(&folder).await;
+        let release = std::thread::spawn(move || held.release_within(LONG, LONG));
+        assert_eq!(reply(first), "SHUTDOWN");
+        assert!(hears_nothing(&second), "nobody has the lock yet");
+
+        symlink(own_lock(), folder.0.join(LOCK)).unwrap();
+        assert!(hears_nothing(&second), "the lock has no socket yet");
+        let path = folder.0.join("its-socket");
+        symlink(&path, folder.0.join(SOCKET)).unwrap();
+        // SAFETY: makes a new descriptor, or fails.
+        let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(socket >= 0);
+        // SAFETY: just made, and nobody else's.
+        let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+        // SAFETY: all zeros is a valid address of no family.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (to, from) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+            *to = *from as libc::c_char;
+        }
+        // SAFETY: the address is valid for the size given.
+        let bound = unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size_of_val(&address) as libc::socklen_t) };
+        assert_eq!(bound, 0);
+        assert!(hears_nothing(&second), "nobody can connect to the socket yet");
+
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::listen(socket.as_raw_fd(), 5) }, 0);
+        assert_eq!([second, third].map(reply), ["SHUTDOWN"; 2]);
+        release.join().unwrap();
+        // The new app's socket was not even touched: Electron takes an empty connection for an error.
+        let listener = UnixListener::from(socket);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_is_gone_or_alone_is_not_waited_for() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("gone");
+        let start = Instant::now();
+        let (held, [first, second]) = quitting_with(&folder).await;
+        drop(first);
+        held.release_within(LONG, LONG);
+        assert_eq!(reply(second), "SHUTDOWN");
+        let (held, [only]) = quitting_with(&folder).await;
+        held.release_within(LONG, LONG);
+        assert_eq!(reply(only), "SHUTDOWN");
+        assert!(start.elapsed() < LONG / 2);
+    }
+
+    /// They could come between the first one's lock and its socket as well.
+    #[tokio::test]
+    async fn a_launch_heard_only_at_the_end_waits_for_its_turn() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("late");
+        let (held, []) = quitting_with(&folder).await;
+        lock(&held.inbox).released = true;
+        let late = folder.connect();
+        send(&late, b"nothing an Electron says");
+        while lock(&held.inbox).messages.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(hears_nothing(&late));
+        held.release_within(LONG, LONG);
+        assert_eq!(reply(late), "SHUTDOWN");
+    }
+
+    /// One that just started, and was never told anything, can be the first to take the lock.
+    #[tokio::test]
+    async fn nobody_is_let_go_while_a_stranger_takes_the_lock() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("stranger");
+        let (held, [client]) = quitting_with(&folder).await;
+        let path = folder.0.join(LOCK);
+        std::fs::remove_file(&path).unwrap();
+        symlink("stranger-1", &path).unwrap();
+        let release = std::thread::spawn(move || held.release_within(LONG, LONG));
+        assert!(hears_nothing(&client));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reply(client), "SHUTDOWN");
+        release.join().unwrap();
+    }
+
+    /// As when each of them is killed, or ends at once.
+    #[tokio::test]
+    async fn launches_that_never_take_the_lock_hold_up_the_others_only_so_long() {
+        let _one = lock(&ONE_AT_A_TIME);
+        let folder = Folder::new("limits");
+        for (each, all) in [(Duration::from_millis(100), LONG), (LONG, Duration::from_millis(100))] {
+            let (held, clients) = quitting_with::<3>(&folder).await;
+            let start = Instant::now();
+            held.release_within(each, all);
+            assert!(start.elapsed() >= each.min(all) && start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+            assert_eq!(clients.map(reply), ["SHUTDOWN"; 3]);
+        }
     }
 
     #[test]
