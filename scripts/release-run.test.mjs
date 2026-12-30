@@ -1,7 +1,7 @@
 // node --test scripts/release-run.test.mjs
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { after, describe, test } from 'node:test'
@@ -229,7 +229,6 @@ describe('release', () => {
     const tmp = mkdtempSync(join(root, 'tmp-'))
     await github().start({ tmp })
     await assert.rejects(github({ fail: 'release create' }).start({ tmp }))
-    assert.deepEqual((await import('node:fs')).readdirSync(tmp), [])
-    assert.ok(existsSync(tmp))
+    assert.deepEqual(readdirSync(tmp), [])
   })
 })

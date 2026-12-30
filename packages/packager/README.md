@@ -94,8 +94,8 @@ It makes `karui-<version>-linux.tar.gz` (or `-win`) and prints its sha256. It is
 `v<version>`; the script publishes nothing.
 
 CI makes both archives on every push, as the artifacts `karui-archive-linux` and `karui-archive-win` of its run.
-To release them, start the `Release` workflow (`.github/workflows/release.yml`) with the run's number and the
-version. It publishes exactly those two files as `v<version>`, with their sha256 in the notes, and tags the run's
+To release them, start the `Release` workflow (`.github/workflows/release.yml`) with the run's number (the one in its
+address, as `ciRun` in HML's `karui.json`) and the version. It publishes exactly those two files as `v<version>`, with their sha256 in the notes, and tags the run's
 commit. It refuses a run that isn't a green push run of `ci.yml`, a commit that isn't on `main`, an archive of
 another version, and a version that has a tag or a release already. A published version is never replaced.
 
