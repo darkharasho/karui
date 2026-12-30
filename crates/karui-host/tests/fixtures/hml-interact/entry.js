@@ -185,4 +185,12 @@ const describe = (e) => (e && e.stack) || String(e)
 process.on('uncaughtException', (e) => console.log(`karui-interact: main-error uncaught ${describe(e)}`))
 process.on('unhandledRejection', (e) => console.log(`karui-interact: main-error unhandled rejection ${describe(e)}`))
 
+// The parity run's preload (engine-preload.js), registered before HML makes its window.
+if (process.versions.karui === undefined) {
+  const { app, session } = require('electron')
+  app.whenReady().then(() => {
+    session.defaultSession.registerPreloadScript({ type: 'frame', filePath: path.join(here, 'engine-preload.js') })
+  })
+}
+
 require(path.join(stage, 'out', 'main', 'index.js'))

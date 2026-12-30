@@ -60,6 +60,7 @@
   },
   {
     "name": "settings_modal",
+    "engine": "karui",
     "steps": [
       {"click": {"title": "Settings"}},
       {"wait": {"exact": "Game colors"}}
@@ -71,7 +72,7 @@
       {"name": "close", "find": {"tag": "button", "classHas": "right-3.5"}},
       {"name": "body", "find": {"tag": "div", "classHas": "overscroll-contain"}},
       {"name": "game_colors", "find": {"exact": "Game colors"}},
-      {"name": "game_colors_switch", "find": {"tag": "button", "classHas": "rounded-full"}},
+      {"name": "game_colors_switch", "find": {"switch": "Game colors"}},
       {"name": "update_notifications", "find": {"exact": "Update notifications"}}
     ]
   },

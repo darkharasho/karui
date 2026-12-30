@@ -24,8 +24,9 @@ import { fileURLToPath } from 'node:url'
  * The first element under `root`, in document order, that `find` describes, or null. The meaning
  * of each kind is hml_rig's: `text` and `exact` are about an element's own text nodes (contains,
  * or equal once trimmed), `placeholder`, `title` and `bench` (data-bench) are equal attributes,
- * `{tag, classHas}` a tag whose class attribute contains the string. Self-contained: it is sent
- * to the page as source.
+ * `{tag, classHas}` a tag whose class attribute contains the string, and `{switch}` the button
+ * nearest around the text `switch` (hml_rig's `toggle_near`). Self-contained: it is sent to the page
+ * as source.
  */
 export function findInDocument(root, find) {
   const ownText = (el) =>
@@ -33,23 +34,43 @@ export function findInDocument(root, find) {
       .filter((n) => n.nodeType === 3)
       .map((n) => n.textContent)
       .join('')
+  const elements = (el) => Array.from(el.childNodes).filter((n) => n.nodeType === 1)
+  const firstButton = (el) => {
+    for (const child of elements(el)) {
+      const found = child.tagName.toLowerCase() === 'button' ? child : firstButton(child)
+      if (found) return found
+    }
+    return null
+  }
   const matches = (el) => {
     if (find.text !== undefined) return ownText(el).includes(find.text)
     if (find.exact !== undefined) return ownText(el).trim() === find.exact
     if (find.placeholder !== undefined) return el.getAttribute('placeholder') === find.placeholder
     if (find.title !== undefined) return el.getAttribute('title') === find.title
     if (find.bench !== undefined) return el.getAttribute('data-bench') === find.bench
+    if (find.switch !== undefined) return ownText(el).trim() === find.switch
     if (find.tag !== undefined) {
       return el.tagName.toLowerCase() === find.tag && (el.getAttribute('class') ?? '').includes(find.classHas)
     }
     throw new Error(`unknown find ${JSON.stringify(find)}`)
   }
+  const parents = new Map()
   const stack = [root]
   while (stack.length) {
     const el = stack.pop()
-    if (el !== root && matches(el)) return el
-    const children = Array.from(el.childNodes).filter((n) => n.nodeType === 1)
-    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i])
+    if (el !== root && matches(el)) {
+      if (find.switch === undefined) return el
+      for (let row = parents.get(el); row; row = parents.get(row)) {
+        const button = firstButton(row)
+        if (button) return button
+      }
+      return null
+    }
+    const children = elements(el)
+    for (let i = children.length - 1; i >= 0; i--) {
+      parents.set(children[i], el)
+      stack.push(children[i])
+    }
   }
   return null
 }
@@ -238,6 +259,19 @@ class Page {
       this.eval(`!window.__karuiParityOld && !!document.querySelector('[data-bench="grid-scroll"] img, [data-bench="grid-scroll"] li')`).catch(() => false)
     )
     await this.settle()
+  }
+
+  /**
+   * A fresh page that takes `engine`, Electron's own unless given, for the one it runs on (the
+   * scenario app's engine-preload.js).
+   */
+  async useEngine(engine) {
+    await this.eval(`localStorage.setItem('karui-parity-engine', ${JSON.stringify(engine ?? '')})`)
+    await this.reload()
+    const named = await this.eval('window.hmlEngine')
+    if (named !== (engine ?? 'electron')) {
+      throw new Error(`the page says it runs on ${named}, not ${engine ?? 'electron'}`)
+    }
   }
 
   async shot(file) {
@@ -429,7 +463,7 @@ async function main() {
     const out = {}
     const text = {}
     for (const screen of screens) {
-      await page.reload()
+      await page.useEngine(screen.engine)
       try {
         for (const step of screen.steps) await page.step(step)
         await page.settle()
@@ -448,6 +482,8 @@ async function main() {
     }
     writeFileSync(opt.out, JSON.stringify(out, null, 2) + '\n')
     writeFileSync(`${opt.out}.text.json`, JSON.stringify(text, null, 2) + '\n')
+    // The checks are of HML on Electron.
+    await page.useEngine()
     const results = await adaptations(page)
     results.no_page_errors = page.errors.length ? page.errors.join('\n') : null
     writeFileSync(`${opt.out}.adaptations.json`, JSON.stringify(results, null, 2) + '\n')

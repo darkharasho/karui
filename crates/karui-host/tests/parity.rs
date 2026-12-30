@@ -4,7 +4,8 @@
 //! (R10), and so must each one's computed font size and line height (which its box alone does not
 //! show). `tests/fixtures/parity/screens.json` says what each screen does and measures, and
 //! `scripts/parity/electron-bounds.mjs` is Electron's side. It also checks the karui branch's HML
-//! changes in that Electron session.
+//! changes in that Electron session. HML hides a setting on KarUI, so a screen with
+//! `"engine": "karui"` has Electron's HML take KarUI's name too, and both lay out the same page.
 //!
 //! Wider tolerances in screens.json (R10: up to 8 px for an edge that depends on text shaping):
 //! `heading`, `search` (library) and `game_name` (game_mods) are 7 px, because GPUI has no letter
@@ -77,6 +78,8 @@ enum Find {
     Placeholder { placeholder: String },
     Title { title: String },
     Bench { bench: String },
+    /// The switch in the row of the text `switch`.
+    Switch { switch: String },
     Class {
         tag: String,
         #[serde(rename = "classHas")]
@@ -134,6 +137,7 @@ fn find(tree: &Tree, what: &Find) -> Option<u64> {
         Find::Placeholder { placeholder } => find_placeholder(tree, placeholder),
         Find::Title { title } => find_title(tree, title),
         Find::Bench { bench } => find_bench(tree, bench),
+        Find::Switch { switch } => toggle_near(tree, switch),
         Find::Class { tag, class_has } => find_where(tree, |t, p| {
             tag_name(t) == *tag && p.class_name.as_deref().unwrap_or("").contains(class_has.as_str())
         }),
@@ -276,7 +280,10 @@ fn run_electron() -> Result<ElectronRun, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| electron_stage().join("node_modules/electron/dist/electron"));
     let out = data.join("bounds.json");
+    // Pictures to look at, not a cache: every run measures Electron anew. Emptied first, so a run
+    // that stops early leaves none of an older one.
     let shots = repo().join("target/parity-electron");
+    let _ = std::fs::remove_dir_all(&shots);
 
     let mut session = Headless::start().map_err(|e| format!("{e:#}"))?;
     let env = session.env();
@@ -500,6 +507,10 @@ fn find_query_matches_same_node_in_rust_and_js() {
         ["c",6,"button",{"className":"h-9 rounded-md","title":"Close"}],["t",60,"  Config "],["a",6,60],["a",5,6],
         ["c",7,"button",{"className":"h-9 rounded-full","title":"Close"}],["t",70,"Config files"],["a",7,70],["a",5,7],
         ["c",8,"input",{"placeholder":"Search games","className":"h-9 rounded-md"}],["a",2,8],
+        ["c",9,"div",{}],["a",2,9],
+        ["c",10,"div",{}],["a",9,10],["c",11,"p",{}],["t",110,"Browser"],["a",11,110],["a",10,11],["c",12,"button",{}],["a",10,12],
+        ["c",13,"div",{}],["a",9,13],["c",14,"div",{}],["a",13,14],["c",15,"p",{}],["t",150,"Colors"],["a",15,150],["a",14,15],
+        ["c",16,"button",{}],["a",13,16],
         ["a",0,2]
     ]"#;
     let mut tree = Tree::new();
@@ -517,11 +528,14 @@ fn find_query_matches_same_node_in_rust_and_js() {
         r#"{"tag":"header","classHas":"z-[60]"}"#,
         r#"{"tag":"div","classHas":"gap-6"}"#,
         r#"{"exact":"nothing"}"#,
+        r#"{"switch":"Colors"}"#,
+        r#"{"switch":"Browser"}"#,
+        r#"{"switch":"nothing"}"#,
     ];
     let rust: Vec<Option<u64>> = queries.iter().map(|q| find(&tree, &serde_json::from_str(q).unwrap())).collect();
     assert_eq!(
         rust,
-        [Some(7), Some(6), Some(6), Some(3), Some(4), Some(6), Some(4), Some(7), Some(2), Some(5), None]
+        [Some(7), Some(6), Some(6), Some(3), Some(4), Some(6), Some(4), Some(7), Some(2), Some(5), None, Some(16), Some(12), None]
     );
 
     fn dom(tree: &Tree, id: u64) -> serde_json::Value {

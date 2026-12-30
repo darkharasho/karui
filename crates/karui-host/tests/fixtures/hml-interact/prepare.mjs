@@ -179,6 +179,7 @@ export async function prepare(appDataDir, stageDir, now = new Date()) {
   await put(join(app, 'package.json'), JSON.stringify(manifest, null, 2))
   await put(join(app, 'stage.json'), JSON.stringify({ stage }))
   await copyFile(join(here, 'entry.js'), join(app, 'entry.js'))
+  await copyFile(join(here, 'engine-preload.js'), join(app, 'engine-preload.js'))
   await copyFile(join(here, 'table-mod-readme.md'), join(app, 'readme.md'))
   await copyFile(join(here, 'browse.json'), join(app, 'browse.json'))
   await copyFile(join(here, 'github-readme.md'), join(app, 'github-readme.md'))
