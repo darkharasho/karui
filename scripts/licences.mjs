@@ -9,8 +9,12 @@
 //   - the crates that karui and karui-rescue are linked from: cargo tree's normal dependencies, without
 //     build scripts, macros and what only tests need;
 //   - what those crates and Rust's library bring from elsewhere, such as SpiderMonkey and ICU in
-//     mozjs_sys: licences/parts.json, which is for one version of each and has to be looked at again for
-//     another;
+//     mozjs_sys: licences/parts.json, whose entries are for one version (or a list) and have to be looked
+//     at again for another. An entry has
+//       parts: components of their own, with `texts` from licences/texts and `files` of the crate;
+//       notices: comments in the crate's code, as file#words, that go with the crate's own texts;
+//       seen: licence files in its folders that show no accepted licence, and what they are;
+//       nested: false if its folders have licence files of what isn't in the programs;
 //   - the JavaScript in the host (crates/karui-js/js) and React, which @karui/react-dom puts in a page.
 //
 // licences/texts has the standard texts, for packages without a file of their own (from SPDX's
@@ -37,8 +41,10 @@ const PROGRAMS = {
 }
 
 const LICENCE_FILE = /^((mit|apache)-)?(licen[sc]es?|unlicense|copying|copyright|notice|patents)([-_.].*)?$/i
+/** These ask that whoever has the program can get its source. */
+const NEEDS_SOURCE = /\b(MPL|LGPL)-/
 const NOT_IN_PROGRAMS = /^(tests?|examples?|benches|docs?|target|node_modules)$/
-const GPL = /^\s*GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICENSE/i
+const isGpl = (text) => /^[\s/*#]*(the )?GNU (LESSER |LIBRARY |AFFERO )?GENERAL PUBLIC LICENSE/im.test(text.slice(0, 2000))
 
 /** A text in one form, so that equal ones are found: some files have Windows' line ends or spaces at the end of lines. */
 const tidy = (text) => text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/[ \t]+$/gm, '').replace(/^\n+|\n+$/g, '')
@@ -58,25 +64,28 @@ export const standardText = (licence) =>
 
 /**
  * The licence files in `dir`, all files of a folder for them, and unless `deep` is false those of what it
- * has in folders of its own.
+ * has in folders of its own. Those are `nested`, unless the folder is one for licences.
  */
 export function licenceFiles(dir, { deep = true, inside = '' } = {}) {
   const entries = readdirSync(join(dir, inside), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))
   const all = LICENCE_FILE.test(inside.split('/').at(-2) ?? '')
+  const nested = inside !== '' && !LICENCE_FILE.test(inside.split('/')[0])
   return [
     ...entries.filter((e) => e.isFile() && (all || LICENCE_FILE.test(e.name))).map((e) => inside + e.name)
-      .map((name) => ({ name, text: readText(join(dir, name)) })),
+      .map((name) => ({ name, nested, text: readText(join(dir, name)) })),
     ...entries.filter((e) => deep && e.isDirectory() && !NOT_IN_PROGRAMS.test(e.name))
       .flatMap((e) => licenceFiles(dir, { inside: `${inside}${e.name}/` }))
   ]
 }
 
-/** The comments of a source file, without what marks them. */
+/** The comments of a source file, or the <copyright> of a Wayland protocol, without what marks them. */
 export function comments(source) {
-  return [...source.matchAll(/\/\*[^]*?\*\/|(?:^[ \t]*\/\/.*\n?)+/gm)].map(([comment]) =>
-    tidy(comment.startsWith('/*')
+  return [...source.matchAll(/\/\*[^]*?\*\/|(?:^[ \t]*\/\/.*\n?)+|<copyright>([^]*?)<\/copyright>/gm)].map(([comment, xml]) => {
+    if (xml) return tidy(xml.replace(/^ {4}/gm, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&'))
+    return tidy(comment.startsWith('/*')
       ? comment.replace(/^\/\*+|\*+\/$/g, '').replace(/^[ \t]*\* ?/gm, '')
-      : comment.replace(/^[ \t]*\/\/+ ?/gm, '')))
+      : comment.replace(/^[ \t]*\/\/+ ?/gm, ''))
+  })
 }
 
 const findComment = (file, words) => comments(readText(file)).find((comment) => comment.includes(words))
@@ -141,27 +150,40 @@ function licencesIn(text) {
 /**
  * The licences a package is used under, and the texts that go with them: its own, and the standard one
  * of a licence it has no text of. Of several licences to choose from it is the first whose text it has.
+ * `seen` has the names of nested files that somebody looked at.
  */
-function settle({ licence, texts, source, accepted }) {
-  if (accepted) return { chosen: [licence], texts: texts.map(({ text }) => text) }
+function settle({ licence, texts, source, seen = {}, ...pkg }) {
+  const needSource = (chosen) => {
+    if (NEEDS_SOURCE.test(chosen.join(' ')) && !source) throw new Error(`${chosen.join(' AND ')} needs the address of the source`)
+  }
+  if ('accepted' in pkg) {
+    if (typeof pkg.accepted !== 'string' || !pkg.accepted.trim()) throw new Error('`accepted` has to give the reason')
+    needSource([licence])
+    return { chosen: [licence], texts: texts.map(({ text }) => text) }
+  }
   const options = alternatives(licence)
   const allowed = options.filter((all) => all.every((name) => name in ACCEPTED))
   if (!allowed.length) throw new Error(`"${licence}" is not accepted (scripts/licences/accepted.json)`)
-  const present = new Set(texts.flatMap(({ text }) => licencesIn(text)))
+  const present = new Set(texts.filter(({ nested }) => !nested).flatMap(({ text }) => licencesIn(text)))
   const chosen = allowed.find((all) => all.every((name) => present.has(name))) ?? allowed[0]
-  if (chosen.includes('MPL-2.0') && !source) throw new Error('MPL-2.0 needs the address of the source')
+  needSource(chosen)
 
   const others = options.flat().filter((name) => !chosen.includes(name))
-  const own = texts.filter(({ name, text }) => {
-    if (GPL.test(text)) {
-      if (others.some((other) => other.includes('GPL'))) return false
+  const used = texts.filter(({ name, text, nested }) => {
+    const found = licencesIn(text)
+    // The package's choice isn't one for what it bundles.
+    if (isGpl(text)) {
+      if (!nested && others.some((other) => other.includes('GPL'))) return false
       throw new Error(`${name} is a GPL text, and its licence is given as "${licence}"`)
     }
-    const found = licencesIn(text)
+    if (nested) {
+      if (!found.length && !(name in seen)) throw new Error(`${name} is of no accepted licence: see what it is (scripts/licences/parts.json, "seen")`)
+      return true
+    }
     return !found.length || /notice|copyright|third/i.test(name) || !found.every((name) => others.includes(name))
   })
   const missing = chosen.filter((name) => !present.has(name))
-  return { chosen, missing, texts: [...own.map(({ text }) => text), ...missing.map(standardText)] }
+  return { chosen, missing, texts: [...used.map(({ text }) => text), ...missing.map(standardText)] }
 }
 
 const title = ({ name, version }) => (version ? `${name} ${version}` : name)
@@ -215,13 +237,14 @@ export function combine(packages) {
       ...(missing.length || (pkg.accepted && pkg.authors) ? [wrap(`By ${by}`, '  ')] : []),
       ...(pkg.note ? [wrap(pkg.note, '  ')] : []),
       ...(pkg.address ? [`  ${pkg.address}`] : []),
-      ...(chosen.includes('MPL-2.0') ? [`  Source: ${pkg.source}`] : [])
+      ...(NEEDS_SOURCE.test(used) ? [`  Source: ${pkg.source}`] : [])
     ].join('\n')]
   })
   const line = '-'.repeat(80)
   const bodies = [...texts].map(([text, { number, users }]) =>
     `${line}\nText ${number}\n${wrap(`For ${[...new Set(users)].join(', ')}`)}\n${line}\n\n${text}`)
-  return { text: `${[INTRODUCTION, ...list, ...bodies].join('\n\n')}\n`, problems }
+  // Two crates can contain the same part.
+  return { text: `${[INTRODUCTION, ...new Set(list), ...bodies].join('\n\n')}\n`, problems }
 }
 
 function run(command, args) {
@@ -231,23 +254,25 @@ function run(command, args) {
 }
 
 /** What parts.json has for `name`, whose version is `version`, or nothing. */
-function partsOf(name, version, platform, { dir, source } = {}) {
+export function partsOf(name, version, platform, { dir, source } = {}) {
   const entry = PARTS[name]
   if (!entry) return undefined
-  if (version !== entry.version) {
-    throw new Error(`scripts/licences/parts.json is for ${name} ${entry.version}, and this is ${version}: see what it contains now`)
+  const versions = [entry.version].flat()
+  if (!versions.includes(version)) {
+    throw new Error(`scripts/licences/parts.json is for ${name} ${versions.join(' and ')}, and this is ${version}: see what it contains now`)
   }
-  return entry.parts.filter((part) => (part.platform ?? platform) === platform).map(({ files = [], texts = [], ...part }) => ({
-    ...part,
-    source,
-    texts: [
-      ...files.map((file) => {
-        const [path, words] = file.split('#')
-        return words ? commentIn(join(dir, path), words) : { name: path, text: readText(join(dir, path)) }
-      }),
-      ...texts.map(ownText)
-    ]
-  }))
+  const { parts = [], notices = [], seen, nested } = entry
+  const fromCrate = (file) => {
+    const [path, words] = file.split('#')
+    return words ? commentIn(join(dir, path), words) : { name: path, text: readText(join(dir, path)) }
+  }
+  return {
+    seen, nested,
+    notices: notices.map(fromCrate),
+    parts: parts.filter((part) => (part.platform ?? platform) === platform).map(({ files = [], texts = [], ...part }) => ({
+      ...part, source, texts: [...files.map(fromCrate), ...texts.map(ownText)]
+    }))
+  }
 }
 
 /** The crates in one program, without KarUI's own, by name and version. */
@@ -276,19 +301,19 @@ function crates(platform) {
     const address = `https://crates.io/crates/${name}/${version}`
     const download = `https://static.crates.io/crates/${name}/${name}-${version}.crate`
     const own = `${name}-${version}.txt`
-    const parts = partsOf(name, version, platform, { dir, source: download })
+    const { parts = [], notices = [], seen, nested } = partsOf(name, version, platform, { dir, source: download }) ?? {}
     return [{
-      name, version, licence: license, authors, address, source: download,
+      name, version, licence: license, authors, address, source: download, seen,
       // vendor/'s.
       note: source ? undefined : `Changed for KarUI: https://github.com/darkharasho/karui, vendor/${name}`,
-      texts: existsSync(join(TEXTS, own)) ? [ownText(own)] : licenceFiles(dir, { deep: !parts })
-    }, ...(parts ?? [])]
+      texts: [...(existsSync(join(TEXTS, own)) ? [ownText(own)] : licenceFiles(dir, { deep: nested ?? true })), ...notices]
+    }, ...parts]
   })
 }
 
 function rustLibrary(platform) {
   const version = run('rustc', ['--version']).match(/ (\d+\.\d+)\./)[1]
-  return partsOf('rust', version, platform)
+  return partsOf('rust', version, platform).parts
 }
 
 /** The packages in js/vendor's bundles, whose texts are at the top of each, and Node's code. */

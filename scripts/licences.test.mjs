@@ -7,7 +7,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { collect, combine, comments, licenceFiles, standardText } from './licences.mjs'
+import { collect, combine, comments, licenceFiles, partsOf, standardText } from './licences.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const root = mkdtempSync(join(tmpdir(), 'licences-'))
@@ -52,8 +52,46 @@ describe('which licences are accepted', () => {
 
   test("a GPL text that the package doesn't speak of", () => {
     const gpl = '   GNU LESSER GENERAL PUBLIC LICENSE\n   Version 2.1'
-    assert.match(problemsOf('culprit', 'MIT', { LICENSE: mit('B'), 'src/COPYING.LIB': gpl })[0], /culprit 1\.0\.0.*src\/COPYING\.LIB/)
+    for (const file of ['COPYING.LIB', 'src/COPYING.LIB']) {
+      assert.match(problemsOf('culprit', 'MIT', { LICENSE: mit('B'), [file]: gpl })[0], new RegExp(`culprit 1\\.0\\.0.*${file}`))
+    }
   })
+
+  test('a GPL text below other lines', () => {
+    for (const start of ['Copyright 2020 Somebody\n\nThis library is under the\n', '// Of this folder:\n// ']) {
+      assert.match(problemsOf('culprit', 'MIT', { LICENSE: mit('B'), 'src/COPYING': `${start}GNU General Public License, version 2` })[0], /src\/COPYING/)
+    }
+  })
+
+  test('a GPL text of something bundled, when the package has a choice', () => {
+    const files = { LICENSE: mit('B'), 'src/inner/COPYING': 'GNU GENERAL PUBLIC LICENSE\nVersion 2' }
+    assert.match(problemsOf('culprit', 'MIT OR GPL-2.0', files)[0], /culprit 1\.0\.0.*src\/inner\/COPYING/)
+  })
+
+  test('a text of something bundled that is of no accepted licence, unless it was looked at', () => {
+    const files = { LICENSE: mit('B'), 'src/inner/LICENSE': 'Ask me first' }
+    assert.match(problemsOf('culprit', 'MIT', files)[0], /culprit 1\.0\.0.*src\/inner\/LICENSE/)
+    assert.match(problemsOf('culprit', 'MIT', files, { seen: { 'src/other/LICENSE': 'fine' } })[0], /src\/inner\/LICENSE/)
+    const { text, problems } = combine([pkg('seen', 'MIT', files, { seen: { 'src/inner/LICENSE': 'They said yes.' } })])
+    assert.deepEqual(problems, [])
+    assert.match(text, /Ask me first/)
+  })
+
+  test('another licence with a reason, but not without one', () => {
+    const files = { LICENSE: 'Keep this notice' }
+    assert.deepEqual(problemsOf('odd', 'Odd', files, { accepted: 'It asks for its notice only.' }), [])
+    for (const accepted of ['', ' ', null, true]) {
+      // MIT: it must not count as a package without the key either.
+      assert.match(problemsOf('odd', 'MIT', files, { accepted })[0], /odd 1\.0\.0.*reason/, JSON.stringify(accepted))
+    }
+  })
+})
+
+test("parts.json's entries are for one version", () => {
+  assert.throws(() => partsOf('freetype-sys', '0.20.2', 'linux'), /freetype-sys 0\.20\.1, and this is 0\.20\.2/)
+  assert.throws(() => partsOf('skrifa', '0.99.0', 'linux'), /skrifa.*0\.99\.0/)
+  assert.deepEqual(partsOf('freetype-sys', '0.20.1', 'linux').parts, [])
+  assert.equal(partsOf('not-in-it', '1.0.0', 'linux'), undefined)
 })
 
 describe('which texts a package gets', () => {
@@ -109,6 +147,29 @@ describe('which texts a package gets', () => {
     assert.doesNotMatch(text, /Font|Example/)
   })
 
+  test('all of what it bundles, whatever the package itself is used under', () => {
+    const { text, problems } = combine([pkg('deep', 'MIT OR Apache-2.0', {
+      'LICENSE-MIT': mit('Outer'), 'LICENSE-APACHE': `Outer's\n${standardText('Apache-2.0')}`, 'src/inner/LICENSE': `Inner's\n${standardText('Apache-2.0')}`
+    })])
+    assert.deepEqual(problems, [])
+    assert.match(text, /\(c\) Outer[^]*Inner's/)
+    assert.doesNotMatch(text, /Outer's/)
+  })
+
+  test('the standard one if only something it bundles has it', () => {
+    const { text } = combine([pkg('bare', 'MIT', { 'src/inner/LICENSE': mit('Inner') })])
+    assert.match(entry(text, 'bare 1.0.0'), /A\. Uthor/)
+    assert.match(text, /\(c\) Inner/)
+    assert.match(text, /authors named in the list/)
+  })
+
+  test('the address of the exact source, for the LGPL', () => {
+    const reason = { accepted: 'Because.' }
+    const { text } = combine([pkg('lgpl', 'LGPL-2.1-or-later', { COPYING: 'GNU LESSER' }, reason)])
+    assert.match(entry(text, 'lgpl 1.0.0'), /Source: https:\/\/example\.com\/lgpl-1\.0\.0\.crate/)
+    assert.match(problemsOf('lgpl', 'LGPL-2.1-or-later', {}, { ...reason, source: undefined })[0], /lgpl 1\.0\.0.*source/)
+  })
+
   test('the address of the exact source, for MPL-2.0', () => {
     const { text } = combine([pkg('mpl', 'MPL-2.0')])
     assert.match(entry(text, 'mpl 1.0.0'), /Source: https:\/\/example\.com\/mpl-1\.0\.0\.crate/)
@@ -133,6 +194,12 @@ describe('the file', () => {
     assert.notEqual(number('Apple'), number('mango'))
   })
 
+  test('names a part once that two packages contain', () => {
+    const part = { ...pkg('part', 'MIT', { LICENSE: same }), source: 'https://example.com/one' }
+    const { text } = combine([part, { ...part, source: 'https://example.com/two' }])
+    assert.equal(count(text, '\npart 1.0.0\n'), 1)
+  })
+
   test('is in the order of the alphabet, whatever order the packages came in', () => {
     const { text } = combine(packages())
     assert.equal(combine(packages().reverse()).text, text)
@@ -146,6 +213,8 @@ test('comments', () => {
   const found = comments(source)
   assert.equal(found[0].trim(), 'One\ntwo\n  * three')
   assert.ok(found.includes('Four\n\nfive'))
+  const xml = '<protocol>\n  <copyright>\n    Copyright 2020 A &lt;a@b&gt;\n\n    Permission\n  </copyright>\n</protocol>'
+  assert.deepEqual(comments(xml), ['Copyright 2020 A <a@b>\n\nPermission'])
 })
 
 test('every accepted licence has its text, and is known by it', () => {
@@ -161,6 +230,21 @@ describe('the real tree', () => {
       assert.deepEqual(problems, [])
       for (const name of ['gpui', 'SpiderMonkey', 'ICU', 'double-conversion', 'Node.js', 'readable-stream', 'react-reconciler', 'ring']) {
         assert.match(text, new RegExp(`^${name}( \\d.*)?$`, 'm'))
+      }
+      // What crates have from others, whom their own licence files don't name.
+      for (const holder of [
+        'Copyright (c) Microsoft Corporation', 'Copyright (c) 2017 Eric Lengyel', 'The Chromium Authors', 'Stephen M. Coakley', 'Anthony Dekker',
+        'Thomas G. Lane, Guido Vollbeding', 'work of the Independent JPEG Group', 'Contributors to the OpenEXR Project', 'Dmitry Vyukov', 'Thomas Pornin',
+        'Juerg Lehni', 'Pascal Getreuer', 'The FreeType', 'Victor Zverovich', 'the Brotli Authors', 'Sun Microsystems', 'Alexei Sibidanov',
+        'David Judd', 'Daniel McCarney', 'The Rust Project Developers'
+      ]) assert.ok(text.includes(holder), holder)
+      for (const holder of ["Go's math/big", 'Siyu Wang', 'Zeeshan Ali Khan', 'Michael Stapelberg', 'Bart Massey', 'Oracle and/or', 'Drew DeVault', 'Xaver Hugl', 'GNOME Foundation']) {
+        assert.equal(text.includes(holder), platform === 'linux', holder)
+      }
+      if (platform === 'linux') {
+        const blur = entry(text, "KDE's blur protocol")
+        assert.match(blur, /Source: https:\/\/static\.crates\.io\/crates\/wayland-protocols-plasma\/wayland-protocols-plasma-0\.3\.12\.crate/)
+        assert.match(blur, /plasma-wayland-protocols\/-\/blob\/[0-9a-f]{40}\/src\/protocols\/blur\.xml/)
       }
       // Of the musl that karui-rescue has in it, a library for Linux and one for Windows.
       assert.equal(/^musl \d/m.test(text), platform === 'linux')

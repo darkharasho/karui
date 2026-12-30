@@ -21,6 +21,7 @@
   },
   "mozjs_sys": {
     "version": "153.6.0-2",
+    "nested": false,
     "parts": [
       { "name": "SpiderMonkey", "version": "153.6.0", "licence": "MPL-2.0", "authors": ["Mozilla"], "address": "https://spidermonkey.dev", "note": "Mozilla's JavaScript engine, as the crate mozjs_sys has it" },
       { "name": "SpiderMonkey's asm.js and WebAssembly code", "version": "153.6.0", "licence": "Apache-2.0", "authors": ["Mozilla Foundation"], "note": "js/src/wasm" },
@@ -41,19 +42,227 @@
   },
   "libz-sys": {
     "version": "1.1.31",
+    "nested": false,
     "parts": [
       { "name": "zlib", "version": "1.3.2", "platform": "win", "licence": "Zlib", "files": ["src/zlib/LICENSE"], "address": "https://zlib.net", "note": "Linux has its own" }
     ]
   },
   "freetype-sys": {
     "version": "0.20.1",
+    "nested": false,
     "why": "Nothing calls the FreeType it brings, so the linker leaves it out: the host has no FT_ symbol.",
     "parts": []
   },
   "wayland-protocols-plasma": {
     "version": "0.3.12",
+    "nested": false,
     "parts": [
-      { "name": "KDE's blur protocol", "licence": "LGPL-2.1-or-later", "accepted": "The crate, which is MIT, makes its Rust code from this description of a protocol. What the host has of it are the names and the forms of its messages.", "files": ["plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt"], "authors": ["Martin Gräßlin", "Marco Martin"], "address": "https://invent.kde.org/libraries/plasma-wayland-protocols", "note": "blur.xml, from which the crate wayland-protocols-plasma makes its code; the file is in that crate" }
+      { "name": "KDE's blur protocol", "licence": "LGPL-2.1-or-later", "accepted": "The crate, which is MIT, makes its Rust code from this description of a protocol. What the host has of it are the names and the forms of its messages.", "files": ["plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt"], "authors": ["Martin Gräßlin", "Marco Martin"], "address": "https://invent.kde.org/libraries/plasma-wayland-protocols/-/blob/3d8327f5c8727702c5b14730c32d70b30e2ae106/src/protocols/blur.xml", "note": "blur.xml, from which the crate wayland-protocols-plasma makes its code; the crate has the file too" }
+    ]
+  },
+  "gpui": {
+    "version": "0.3.0",
+    "parts": [
+      { "name": "Windows Terminal", "licence": "MIT", "texts": ["microsoft-terminal.txt"], "address": "https://github.com/microsoft/terminal/tree/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas", "note": "In GPUI, its gamma and contrast of text" }
+    ]
+  },
+  "gpui_renderer_wgpu": {
+    "version": "0.3.0",
+    "parts": [
+      { "name": "Windows Terminal", "licence": "MIT", "texts": ["microsoft-terminal.txt"], "address": "https://github.com/microsoft/terminal/tree/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas", "note": "In GPUI, its gamma and contrast of text" },
+      { "name": "Slug", "licence": "MIT", "texts": ["slug.txt"], "address": "https://github.com/EricLengyel/Slug/tree/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98", "note": "In GPUI, parts of its pixel shader" }
+    ]
+  },
+  "gpui_renderer_d3d11": {
+    "version": "0.3.0",
+    "parts": [
+      { "name": "Windows Terminal", "licence": "MIT", "texts": ["microsoft-terminal.txt"], "address": "https://github.com/microsoft/terminal/tree/1283c0f5b99a2961673249fa77c6b986efb5086c/src/renderer/atlas", "note": "In GPUI, its gamma and contrast of text" },
+      { "name": "Slug", "licence": "MIT", "texts": ["slug.txt"], "address": "https://github.com/EricLengyel/Slug/tree/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98", "note": "In GPUI, parts of its pixel shader" }
+    ]
+  },
+  "gpui_http_client": {
+    "version": "0.3.0",
+    "parts": [
+      { "name": "Isahc", "licence": "MIT", "texts": ["isahc.txt"], "address": "https://github.com/sagebind/isahc/tree/5c533f1ef4d6bdf1fd291b5103c22110f41d0bf0", "note": "In GPUI's HTTP client, the body of a request" }
+    ]
+  },
+  "accesskit": {
+    "version": "0.24.1",
+    "parts": [
+      { "name": "Chromium's accessibility code", "licence": "BSD-3-Clause", "texts": ["accesskit-chromium.txt"], "address": "https://github.com/AccessKit/accesskit/blob/accesskit-v0.24.1/LICENSE.chromium", "note": "In AccessKit, which is derived from it" }
+    ]
+  },
+  "accesskit_atspi_common": {
+    "version": "0.19.1",
+    "parts": [
+      { "name": "Chromium's accessibility code", "licence": "BSD-3-Clause", "texts": ["accesskit-chromium.txt"], "address": "https://github.com/AccessKit/accesskit/blob/accesskit-v0.24.1/LICENSE.chromium", "note": "In AccessKit, which is derived from it" }
+    ]
+  },
+  "accesskit_consumer": {
+    "version": "0.38.0",
+    "parts": [
+      { "name": "Chromium's accessibility code", "licence": "BSD-3-Clause", "texts": ["accesskit-chromium.txt"], "address": "https://github.com/AccessKit/accesskit/blob/accesskit-v0.24.1/LICENSE.chromium", "note": "In AccessKit, which is derived from it" }
+    ]
+  },
+  "accesskit_windows": {
+    "version": "0.34.0",
+    "parts": [
+      { "name": "Chromium's accessibility code", "licence": "BSD-3-Clause", "texts": ["accesskit-chromium.txt"], "address": "https://github.com/AccessKit/accesskit/blob/accesskit-v0.24.1/LICENSE.chromium", "note": "In AccessKit, which is derived from it" }
+    ]
+  },
+  "accesskit_unix": {
+    "version": "0.22.1",
+    "notices": ["src/executor.rs#Zeeshan Ali Khan"]
+  },
+  "ashpd": {
+    "version": ["0.13.13", "0.14.3"],
+    "notices": ["src/desktop/usb.rs#GNOME Foundation"]
+  },
+  "brotli-decompressor": {
+    "version": "5.0.3",
+    "parts": [
+      { "name": "Brotli", "licence": "MIT", "texts": ["brotli.txt"], "address": "https://github.com/google/brotli", "note": "The crates brotli and brotli-decompressor are ported from it" }
+    ]
+  },
+  "color_quant": {
+    "version": "1.1.0",
+    "notices": ["src/lib.rs#Anthony Dekker"]
+  },
+  "exr": {
+    "version": "1.74.3",
+    "parts": [
+      { "name": "OpenEXR", "licence": "BSD-3-Clause", "texts": ["openexr.txt"], "address": "https://github.com/AcademySoftwareFoundation/openexr", "note": "In the crate exr, its DWA compression" }
+    ]
+  },
+  "futures-channel": {
+    "version": "0.3.34",
+    "notices": ["src/mpsc/queue.rs#Dmitry Vyukov"]
+  },
+  "image": {
+    "version": "0.25.10",
+    "parts": [
+      { "name": "libjpeg", "version": "9a", "licence": "IJG", "accepted": "It asks for its notice to be kept, and for the documentation to name the Independent JPEG Group, as the note does.", "files": ["src/codecs/jpeg/transform.rs#Thomas G. Lane"], "address": "https://www.ijg.org", "note": "In the crate image: this software is based in part on the work of the Independent JPEG Group" }
+    ]
+  },
+  "is-wsl": {
+    "version": "0.4.0",
+    "notices": ["src/lib.rs#Siyu Wang"]
+  },
+  "libm": {
+    "version": "0.2.16",
+    "notices": [
+      "src/math/acos.rs#Sun Microsystems",
+      "src/math/cbrt.rs#Alexei Sibidanov"
+    ]
+  },
+  "lyon_geom": {
+    "version": "1.0.20",
+    "parts": [
+      { "name": "Paper.js", "licence": "MIT", "texts": ["paper.js.txt"], "address": "https://github.com/paperjs/paper.js/tree/0deddebb2c83ea2a0c848f7c8ba5e22fa7562a4e", "note": "In lyon_geom, how curves cross" }
+    ]
+  },
+  "num-bigint-dig": {
+    "version": "0.9.1",
+    "parts": [
+      { "name": "Go's math/big", "licence": "BSD-3-Clause", "texts": ["go.txt"], "address": "https://github.com/golang/go/tree/go1.10/src/math/big", "note": "In num-bigint-dig, prime numbers and the greatest common divisor" }
+    ]
+  },
+  "polyval": {
+    "version": "0.7.3",
+    "parts": [
+      { "name": "BearSSL", "licence": "MIT", "texts": ["bearssl.txt"], "address": "https://bearssl.org/gitweb/?p=BearSSL;a=tree;h=4b6046412", "note": "In polyval, its GHASH" }
+    ]
+  },
+  "regex-syntax": {
+    "version": "0.8.11",
+    "seen": { "src/unicode_tables/LICENSE-UNICODE": "An older text of Unicode's licence for its data, as free as Unicode-3.0." }
+  },
+  "resvg": {
+    "version": "0.49.0",
+    "parts": [
+      { "name": "Gaussian blur of Pascal Getreuer", "licence": "BSD-2-Clause", "authors": ["Pascal Getreuer"], "address": "http://www.getreuer.info/home/gaussianiir", "note": "In resvg, one of its two blurs" }
+    ]
+  },
+  "ring": {
+    "version": "0.17.14",
+    "notices": [
+      "src/debug.rs#Trent Clarke",
+      "src/digest/sha1.rs#Simon Sapin",
+      "src/limb.rs#David Judd",
+      "crypto/fipsmodule/ec/ecp_nistz.c#Intel Corporation",
+      "crypto/poly1305/poly1305.c#Google Inc."
+    ],
+    "seen": { "third_party/fiat/LICENSE": "Apache-2.0, by its notice instead of its text, which ring has." }
+  },
+  "rustls-webpki": {
+    "version": "0.103.16",
+    "notices": [
+      "src/crl/mod.rs#Daniel McCarney",
+      "src/subject_name/mod.rs#Rafael Fern"
+    ]
+  },
+  "schemars": {
+    "version": "1.2.3",
+    "notices": ["src/_private/regex_syntax.rs#The Rust Project Developers"]
+  },
+  "skrifa": {
+    "version": ["0.40.0", "0.44.0", "0.50.0"],
+    "parts": [
+      { "name": "FreeType", "licence": "FTL", "accepted": "The FreeType licence asks to be named in the documentation, as the note does.", "texts": ["freetype.txt"], "address": "https://gitlab.freedesktop.org/freetype/freetype/-/tree/57617782464411201ce7bbc93b086c1b4d7d84a5", "note": "In skrifa, parts of its hinting. Portions of this software are copyright The FreeType Project (www.freetype.org). All rights reserved." }
+    ]
+  },
+  "wayland-client": {
+    "version": "0.31.15",
+    "notices": ["wayland.xml#Kristian"]
+  },
+  "wayland-protocols": {
+    "version": "0.32.13",
+    "notices": [
+      "protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml#Collabora",
+      "protocols/stable/viewporter/viewporter.xml#Collabora",
+      "protocols/stable/xdg-shell/xdg-shell.xml#Samsung",
+      "protocols/staging/cursor-shape/cursor-shape-v1.xml#Simon Ser",
+      "protocols/staging/ext-background-effect/ext-background-effect-v1.xml#Xaver Hugl",
+      "protocols/staging/xdg-activation/xdg-activation-v1.xml#Aleix Pol",
+      "protocols/staging/xdg-system-bell/xdg-system-bell-v1.xml#Red Hat",
+      "protocols/unstable/pointer-gestures/pointer-gestures-unstable-v1.xml#Red Hat",
+      "protocols/unstable/primary-selection/primary-selection-unstable-v1.xml#Red Hat",
+      "protocols/unstable/text-input/text-input-unstable-v3.xml#Purism",
+      "protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml#Simon Ser"
+    ]
+  },
+  "wayland-protocols-wlr": {
+    "version": "0.3.12",
+    "notices": ["wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml#Drew DeVault"]
+  },
+  "x11rb": {
+    "version": "0.13.2",
+    "notices": ["src/cursor/find_cursor.rs#Keith Packard"],
+    "parts": [
+      { "name": "XCB's protocol descriptions", "version": "1.17.0", "licence": "MIT", "texts": ["xcb-proto.txt"], "address": "https://gitlab.freedesktop.org/xorg/proto/xcbproto/-/tree/xcb-proto-1.17.0", "note": "x11rb and x11rb-protocol make their code from them" },
+      { "name": "libxcb-cursor", "licence": "MIT", "texts": ["libxcb-cursor.txt"], "address": "https://gitlab.freedesktop.org/xorg/lib/libxcb-cursor", "note": "In x11rb, how it finds a cursor" }
+    ]
+  },
+  "x11rb-protocol": {
+    "version": "0.13.2",
+    "parts": [
+      { "name": "XCB's protocol descriptions", "version": "1.17.0", "licence": "MIT", "texts": ["xcb-proto.txt"], "address": "https://gitlab.freedesktop.org/xorg/proto/xcbproto/-/tree/xcb-proto-1.17.0", "note": "x11rb and x11rb-protocol make their code from them" }
+    ]
+  },
+  "xkbcommon": {
+    "version": "0.8.0",
+    "notices": [
+      "src/xkb/keysyms.rs#Copyright 1987, 1994, 1998  The Open Group",
+      "src/xkb/keysyms.rs#Copyright (c) 1991, Oracle",
+      "src/xkb/keysyms.rs#Copyright 1991, 1998  The Open Group",
+      "src/xkb/keysyms.rs#Copyright 1988, 1998  The Open Group",
+      "src/xkb/keysyms.rs#Copyright 1987, 1998  The Open Group"
+    ]
+  },
+  "zmij": {
+    "version": "1.0.23",
+    "parts": [
+      { "name": "Victor Zverovich's Zmij", "licence": "MIT", "texts": ["zverovich-zmij.txt"], "address": "https://github.com/vitaut/zmij", "note": "The crate zmij is ported from it" }
     ]
   }
 }
