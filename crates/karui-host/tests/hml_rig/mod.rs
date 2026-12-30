@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, Point, ScrollDelta, ScrollEvent, point, px,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, PlatformTextSystem as _, Point, ScrollDelta, ScrollEvent, point, px,
 };
 use karui_electron::WindowOp;
 use karui_host::dialog::{FAKE_PICKER_MISUSE, FakePicker};
@@ -419,20 +419,16 @@ pub struct Rig {
     clock: Instant,
 }
 
+/// A headless GPUI that measures text with the system's fonts.
 pub fn headless_cx() -> HeadlessAppContext {
     #[cfg(target_os = "linux")]
-    {
-        HeadlessAppContext::with_platform(
-            Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans")),
-            Arc::new(()),
-            gpui_platform::current_headless_renderer,
-        )
-    }
+    let (text, renderer) = (Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Noto Sans")), gpui_platform::current_headless_renderer);
+    // No headless renderer here: no screenshots, the rest is the same. `false`: a headless
+    // platform's text system is a fake (every character 0.6 em wide). No window is opened.
     #[cfg(not(target_os = "linux"))]
-    {
-        // No headless renderer here: no screenshots, the rest is the same.
-        HeadlessAppContext::with_platform(gpui_platform::current_platform(true).text_system(), Arc::new(()), || Ok(None))
-    }
+    let (text, renderer) = (gpui_platform::current_platform(false).text_system(), || Ok(None));
+    assert!(!text.all_font_names().is_empty(), "the text system has no fonts: layout would not be the app's");
+    HeadlessAppContext::with_platform(text, Arc::new(()), renderer)
 }
 
 impl Rig {
