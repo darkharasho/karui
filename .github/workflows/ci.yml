@@ -137,6 +137,10 @@ jobs:
         if: runner.os == 'Windows'
         run: node --test scripts/licences.test.mjs
 
+      - name: Test which licences the Linux host's build leaves (Linux)
+        if: runner.os == 'Linux'
+        run: node --test scripts/build-host-linux.test.mjs
+
       # release.yml's script, with a stand-in for GitHub.
       - name: Test the release script (Linux)
         if: runner.os == 'Linux'

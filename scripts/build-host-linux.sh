@@ -69,11 +69,14 @@ CONTAINERFILE
       nice -n 19 scripts/build-host-linux.sh --programs'
 }
 
-# First, as it takes seconds, and fails if something has no accepted licence.
-licences() {
-  mkdir -p "$out"
-  node "$repo/scripts/licences.mjs" --platform linux --out "$out/THIRD-PARTY-LICENSES.txt"
+# First, as it takes seconds, and fails if something has no accepted licence. The file goes beside the
+# programs once they are made: `programs` removes the old one with the old programs.
+make_licences() {
+  licences="$(mktemp)"
+  trap 'rm -f "$licences"' EXIT
+  node "$repo/scripts/licences.mjs" --platform linux --out "$licences"
 }
+place_licences() { install -m 644 "$licences" "$out/THIRD-PARTY-LICENSES.txt"; }
 
 # The names of the libraries $1 asks for.
 needed() { readelf --dynamic "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
@@ -135,7 +138,7 @@ bundle_xkb() {
   cp /usr/share/doc/libxcb-xkb1/copyright "$out/lib/LICENSE.libxcb-xkb.txt"
 }
 
-# Everything but the licences, on this machine.
+# Everything but the licences, on this machine. Without them the packager refuses the folder.
 programs() {
   local name path
   cd "$repo"
@@ -145,7 +148,7 @@ programs() {
   rustup target add "$MUSL"
   cargo build --profile rescue --locked -p karui-rescue --target "$MUSL"
   mkdir -p "$out"
-  rm -rf "$out/karui" "$out/karui-rescue" "$out/lib"
+  rm -rf "$out/karui" "$out/karui-rescue" "$out/lib" "$out/THIRD-PARTY-LICENSES.txt"
   mkdir "$out/lib"
   cp "${CARGO_TARGET_DIR:-target}/release/karui" "$out/karui"
   cp "${CARGO_TARGET_DIR:-target}/$MUSL/rescue/karui-rescue" "$out/karui-rescue"
@@ -169,10 +172,10 @@ programs() {
 
 case "${1:-}" in
   --packages) echo "${PACKAGES[@]}" ;;
-  --direct) licences; programs ;;
+  --direct) make_licences; programs; place_licences ;;
   # For the container, which has no Node.
   --programs) programs ;;
-  '') licences; in_container ;;
+  '') make_licences; in_container; place_licences ;;
   *)
     echo 'usage: scripts/build-host-linux.sh [--direct | --packages]' >&2
     exit 2
