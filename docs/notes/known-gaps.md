@@ -7,6 +7,8 @@
 - **Scrollbars** have no buttons at the ends, and `scrollbar-width`, `scrollbar-color` and `scrollbar-gutter` do nothing.
   In Chromium a press on one also focuses a box that takes focus (a textarea), the middle button drags the thumb,
   and a held track pauses while the pointer is beside it.
+  At a scale of 1.5, content that is 1 px too large, given in px, gets no scrollbar: the sizes are rounded to
+  the screen's pixels first, which leaves 0.67 px, and a scrollbar needs 1.
 - **No letter spacing.** GPUI has none, so `tracking-tight` headings are about 6 px wider than in
   Chromium (`tests/parity.rs` allows 7 px there).
 - **`net.request` drops `Authorization` on a redirect to another origin** (scheme, host or port),
